@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-export PATH="/usr/local/go/bin:/usr/local/bin:${PATH}"
+export PATH="/usr/local/go/bin:/usr/local/bin:${HOME}/.local/bin:${PATH}"
 if [[ -z "${TRUX_LIBJWT_PREFIX:-}" && ! -d /opt/libjwt && -d "${HOME}/.cache/trux/libjwt" ]]; then
   export TRUX_LIBJWT_PREFIX="${HOME}/.cache/trux/libjwt"
 fi

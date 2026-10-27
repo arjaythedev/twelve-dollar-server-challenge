@@ -1,15 +1,30 @@
 package handlers
 
 func digit(ch string) int {
-  let digits string = "0123456789"
-  let i int = 0
-  for i < 10 {
-    if digits[i] == ch {
-      return i
-    }
-    i = i + 1
-  }
+  if ch == "0" { return 0 }
+  if ch == "1" { return 1 }
+  if ch == "2" { return 2 }
+  if ch == "3" { return 3 }
+  if ch == "4" { return 4 }
+  if ch == "5" { return 5 }
+  if ch == "6" { return 6 }
+  if ch == "7" { return 7 }
+  if ch == "8" { return 8 }
+  if ch == "9" { return 9 }
   return -1
+}
+
+func digitChar(d int) string {
+  if d == 0 { return "0" }
+  if d == 1 { return "1" }
+  if d == 2 { return "2" }
+  if d == 3 { return "3" }
+  if d == 4 { return "4" }
+  if d == 5 { return "5" }
+  if d == 6 { return "6" }
+  if d == 7 { return "7" }
+  if d == 8 { return "8" }
+  return "9"
 }
 
 func intToString(n int) string {
@@ -22,11 +37,16 @@ func intToString(n int) string {
     neg = true
     v = -v
   }
-  let digits string = "0123456789"
+  if v < 10 {
+    if neg {
+      return "-" + digitChar(v)
+    }
+    return digitChar(v)
+  }
   let out string = ""
   for v > 0 {
     let d int = v % 10
-    out = digits[d:d + 1] + out
+    out = digitChar(d) + out
     v = v / 10
   }
   if neg {

@@ -16,13 +16,7 @@ func readText(path string) string {
 }
 
 func degraded(request int, msg string) int {
-  let doc *json.MutDoc = json.newDoc()
-  let obj *json.MutVal = json.newObject(doc)
-  json.setRoot(doc, obj)
-  json.addString(doc, obj, "status", "degraded")
-  json.addString(doc, obj, "db", "unreachable")
-  json.addString(doc, obj, "error", msg)
-  http.json(request, 503, json.write(doc))
+  http.json(request, 503, "{\"status\":\"degraded\",\"db\":\"unreachable\",\"error\":\"" + msg + "\"}")
   return 0
 }
 
@@ -56,12 +50,6 @@ pub func health(request int) int {
     }
     return degraded(request, msg)
   }
-  let doc *json.MutDoc = json.newDoc()
-  let obj *json.MutVal = json.newObject(doc)
-  json.setRoot(doc, obj)
-  json.addString(doc, obj, "status", "ok")
-  json.addString(doc, obj, "db", "ok")
-  json.addInt(doc, obj, "uptime_s", uptime())
-  http.json(request, 200, json.write(doc))
+  http.json(request, 200, "{\"status\":\"ok\",\"db\":\"ok\",\"uptime_s\":" + intToString(uptime()) + "}")
   return 0
 }

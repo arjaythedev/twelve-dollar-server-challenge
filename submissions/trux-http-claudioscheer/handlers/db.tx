@@ -10,6 +10,10 @@ func setting(name string) string {
 }
 
 func openDB() (*sqlite.DB, error) {
+  let cached *sqlite.DB, cerr error = sqlite.openThreadLocal("")
+  if cerr == nil {
+    return cached, nil
+  }
   let path string = setting("SQLITE_PATH")
   let db *sqlite.DB, err error = sqlite.openThreadLocal(path)
   if err != nil {

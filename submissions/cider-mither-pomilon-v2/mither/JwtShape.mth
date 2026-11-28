@@ -1,0 +1,37 @@
+import mither.Core
+
+-- JWT claim-shape decisions. Cider performs HMAC and decodes the token; Mither
+-- checks the shape of alg/exp/sub/username and decides the auth outcome.
+
+@[noalloc] def jwtByte (off : Nat) : Nat := byteAt (add word7 off)
+@[noalloc] def payloadLen : Nat := jwtFact 0 0 0
+@[noalloc] def expValue : Nat := jwtFact 3 0 0
+
+@[noalloc] def countDigits (n : Nat) : Nat :=
+  Nat.rec.{1} (fun (_ : Nat) => Nat) 0
+    (fun (i : Nat) (acc : Nat) =>
+      let (b : Nat) := jwtByte i :
+      add acc (and01 (lt01 47 b) (lt01 b 58))) n
+
+@[noalloc] def timeDecision : Nat :=
+  let (now : Nat) := nowMs :
+  let (e : Nat) := expValue :
+  sel (eq01 e 0) 0 (sel (lt01 now e) 1 2)
+
+@[noalloc] def shapeScore : Nat :=
+  add (add word0 word1) (add (add word2 word3) (add (add word4 word5) word6))
+
+@[noalloc] def verdict : Nat :=
+  let (tp : Nat) := word0 :
+  let (sig : Nat) := word1 :
+  let (alg : Nat) := word2 :
+  let (exd : Nat) := word3 :
+  let (exf : Nat) := word4 :
+  let (sub : Nat) := word5 :
+  let (usr : Nat) := word6 :
+  let (digits : Nat) := countDigits payloadLen :
+  let (tdok : Nat) := eq01 timeDecision 1 :
+  sel (eq01 tp 0) 1
+    (sel (eq01 sig 0) 2
+      (sel (or01 (eq01 alg 0) (or01 (eq01 exd 0) (or01 (eq01 exf 0) (eq01 tdok 0)))) 2
+        (sel (or01 (eq01 sub 0) (or01 (eq01 usr 0) (eq01 digits 0))) 3 0)))

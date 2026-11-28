@@ -61,8 +61,6 @@ void checkpoint_loop(dbx* h, CkState* st, int role) {
 
 
 constexpr size_t kFeedLen = 20;
-// Dense counters are useful only while their ID span fits a bounded budget.
-constexpr size_t kLikeCap = (16u * 1024u * 1024u) / sizeof(unsigned);
 
 uint64_t varint(const uint8_t* p, size_t len, size_t& i) {
   if (i < len && p[i] < 0x80) return p[i++];
@@ -162,21 +160,10 @@ Db::Db(Db&& other) noexcept
     : h_(other.h_),
       ck_(std::move(other.ck_)),
       rows_(std::move(other.rows_)),
-      like_counts_(std::move(other.like_counts_)),
-      like_base_(other.like_base_),
-      like_counts_ok_(other.like_counts_ok_),
-      like_counts_off_(other.like_counts_off_),
       text_buf_(other.text_buf_),
       text_len_(other.text_len_),
       order_(std::move(other.order_)) {
   other.h_ = nullptr;
-  other.like_counts_ok_ = false;
-  author_off_ = std::move(other.author_off_);
-  author_len_ = std::move(other.author_len_);
-  author_names_ = std::move(other.author_names_);
-  authors_ok_ = other.authors_ok_;
-  authors_off_ = other.authors_off_;
-  other.authors_ok_ = false;
   other.feed_table_ok_ = false;
   other.feed_table_checked_ = true;
 }
@@ -203,20 +190,9 @@ void Db::text_put(const uint8_t* p, size_t n) {
 
 void Db::begin() {
   if (dbx_begin(h_) != 0) throw DbError{};
-  if (!like_counts_ok_ && !like_counts_off_ && !rebuild_like_counts()) {
-    /* 范围超出上限（或 cell 格式不认识）：永久退回逐次扫描，不再重试。 */
-    like_counts_off_ = true;
-  }
   if (!feed_table_checked_) {
     feed_table_checked_ = true;
     feed_table_ok_ = check_feed_order();
-  }
-  if (!authors_ok_ && !authors_off_) {
-    /* NO_AUTHORS=1 关掉缓存，用来在本机做 A/B（缓存本身只是把 users 表读进内存）。 */
-    if (std::getenv("NO_AUTHORS"))
-      authors_off_ = true;
-    else if (!rebuild_authors())
-      authors_off_ = true;
   }
 }
 
@@ -224,9 +200,6 @@ unsigned long long g_commits = 0;
 bool Db::commit() {
   g_commits++;
   if (dbx_commit(h_) == 0) return true;
-  /* 事务没提交上：内存里的 like 计数已经跟着插入走了，可能和表不一致。标记失效，
-   * 下一次 begin() 重建；这一批的响应会整体变成 500，调用方不会读到旧计数。 */
-  like_counts_ok_ = false;
   return false;
 }
 
@@ -266,20 +239,12 @@ bool Db::health(std::string& err) {
 }
 
 int64_t Db::count_likes(int64_t id) {
-  if (like_counts_ok_) return static_cast<int64_t>(likes_of(id));
   long long n = dbx_likes(h_, id);
   if (n < 0) throw DbError{};
   return n;
 }
 
 bool Db::author(int64_t user_id, ByteBuf& out) {
-  if (authors_ok_) {
-    const uint8_t* name = nullptr;
-    uint32_t n = 0;
-    if (!author_name(user_id, name, n)) return false;
-    buf_append(out, name, n);  // cache contains JSON string contents, without quotes
-    return true;
-  }
   int r = dbx_seek(h_, DBX_USERS, user_id);
   if (r == 0) return false;
   if (r != 1) throw DbError{};
@@ -339,50 +304,6 @@ void Db::feed(ByteBuf& out) {
    * 那会输出 body/author 为空、like_count 为 0 的坏数据；按 SPEC「其它情况 500」处理。 */
   if (!feed_rows()) throw DbError{};
   feed_json(out);
-}
-
-bool Db::rebuild_authors() {
-  author_off_.clear();
-  author_len_.clear();
-  author_names_.clear();
-  author_names_.reserve(1u << 21);
-  std::vector<uint8_t> escaped;
-  int r = dbx_first(h_, DBX_USERS);
-  if (r < 0) return false;
-  while (r == 1) {
-    const long long id = dbx_key(h_, DBX_USERS);
-    if (id < 0 || id > (1 << 22)) return false;
-    uint32_t plen = 0;
-    const uint8_t* p = payload(h_, DBX_USERS, plen);
-    Col c[2];
-    columns(p, plen, c);
-    uint32_t n = 0;
-    const uint8_t* name = text_of(c[1], n);
-    const size_t idx = static_cast<size_t>(id);
-    if (author_off_.size() <= idx) {
-      author_off_.resize(idx + 1, 0);
-      author_len_.resize(idx + 1, 0);
-    }
-    escaped.resize(json::esc_bound(n) + 1);
-    json::Cur cur{escaped.data(), escaped.data() + escaped.size()};
-    cur.esc(name, n);
-    const size_t len = static_cast<size_t>(cur.p - escaped.data());
-    author_off_[idx] = static_cast<uint32_t>(author_names_.size());
-    author_len_[idx] = static_cast<uint32_t>(len);
-    author_names_.insert(author_names_.end(), escaped.data(), escaped.data() + len);
-    r = dbx_next(h_, DBX_USERS);
-  }
-  if (r < 0) return false;
-  authors_ok_ = true;
-  return true;
-}
-
-bool Db::author_name(int64_t id, const uint8_t*& p, uint32_t& n) const {
-  if (id < 0 || static_cast<size_t>(id) >= author_off_.size()) return false;
-  n = author_len_[static_cast<size_t>(id)];
-  if (n == 0) return false;
-  p = author_names_.data() + author_off_[static_cast<size_t>(id)];
-  return true;
 }
 
 bool Db::check_feed_order() {
@@ -534,47 +455,32 @@ bool Db::feed_rows() {
 
   if (!rows_.empty()) {
     const size_t n = rows_.size();
-    if (authors_ok_) {
-      for (size_t k = 0; k < n; k++) {
-        Row& row = rows_[order_[k]];
-        const uint8_t* name = nullptr;
-        uint32_t alen = 0;
-        if (!author_name(row.user_id, name, alen)) return false;
-        // Cache storage is immutable while serializing the response: no staging copy.
-        row.author_off = author_off_[static_cast<size_t>(row.user_id)];
-        row.author_len = alen;
-      }
-    } else {
-      std::array<long long, kFeedLen> uids{};
-      std::array<unsigned, kFeedLen> ulens{};
-      std::array<unsigned char, kFeedLen * 256> ubuf{};
-      std::array<uint32_t, kFeedLen> uorder{};
-      for (size_t k = 0; k < n; k++) uorder[k] = static_cast<uint32_t>(k);
-      std::sort(uorder.begin(), uorder.begin() + static_cast<ptrdiff_t>(n),
-                [&](uint32_t a, uint32_t b) {
-                  return rows_[order_[a]].user_id < rows_[order_[b]].user_id;
-                });
-      for (size_t k = 0; k < n; k++) uids[k] = rows_[order_[uorder[k]]].user_id;
-      if (dbx_users_seek_many(h_, uids.data(), static_cast<int>(n), ubuf.data(), ulens.data()) != 0)
-        throw DbError{};
-      for (size_t k = 0; k < n; k++) {
-        Row& row = rows_[order_[uorder[k]]];
-        if (ulens[k] == 0) return false;
-        Col c[2];
-        columns(ubuf.data() + k * 256, ulens[k], c);
-        uint32_t alen = 0;
-        const uint8_t* name = text_of(c[1], alen);
-        row.author_off = static_cast<uint32_t>(text_len_);
-        row.author_len = alen;
-        text_put(name, alen);
-      }
+    std::array<long long, kFeedLen> uids{};
+    std::array<unsigned, kFeedLen> ulens{};
+    std::array<unsigned char, kFeedLen * 256> ubuf{};
+    std::array<uint32_t, kFeedLen> uorder{};
+    for (size_t k = 0; k < n; k++) uorder[k] = static_cast<uint32_t>(k);
+    std::sort(uorder.begin(), uorder.begin() + static_cast<ptrdiff_t>(n),
+              [&](uint32_t a, uint32_t b) {
+                return rows_[order_[a]].user_id < rows_[order_[b]].user_id;
+              });
+    for (size_t k = 0; k < n; k++) uids[k] = rows_[order_[uorder[k]]].user_id;
+    if (dbx_users_seek_many(h_, uids.data(), static_cast<int>(n), ubuf.data(), ulens.data()) != 0)
+      throw DbError{};
+    for (size_t k = 0; k < n; k++) {
+      Row& row = rows_[order_[uorder[k]]];
+      if (ulens[k] == 0) return false;
+      Col c[2];
+      columns(ubuf.data() + k * 256, ulens[k], c);
+      uint32_t alen = 0;
+      const uint8_t* name = text_of(c[1], alen);
+      row.author_off = static_cast<uint32_t>(text_len_);
+      row.author_len = alen;
+      text_put(name, alen);
     }
   }
 
-  if (!rows_.empty() && like_counts_ok_) {
-    for (size_t k = 0; k < rows_.size(); k++)
-      rows_[order_[k]].likes = static_cast<int64_t>(likes_of(rows_[order_[k]].id));
-  } else if (!rows_.empty()) {
+  if (!rows_.empty()) {
     const size_t n = rows_.size();
     std::array<long long, kFeedLen> ids{};
     std::array<unsigned, kFeedLen> counts{};
@@ -592,41 +498,6 @@ bool Db::feed_rows() {
     for (size_t k = 0; k < n; k++) rows_[order_[k]].likes = counts[k];
   }
   return true;
-}
-
-/* 启动时扫一次全表。行数不超过 kLikeCap 组时建立缓存，否则放弃（feed 退回逐次扫）。
- * 之后每次成功的 like 插入让对应计数 +1，所以只有在 commit 失败回滚或数据被外部
- * 改动时才需要重建。 */
-bool Db::rebuild_like_counts() {
-  long long lo = 0, hi = 0;
-  int r = dbx_likes_range(h_, &lo, &hi);
-  if (r < 0) return false;
-  if (r == 0) {
-    like_counts_.clear();
-    like_base_ = 0;
-    like_counts_ok_ = true;
-    return true;
-  }
-  // Unsigned subtraction avoids signed overflow even for extreme rowids.
-  if (hi < lo || static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo) >= kLikeCap) {
-    std::vector<unsigned>().swap(like_counts_);
-    return false;
-  }
-  like_base_ = lo;
-  like_counts_.assign(static_cast<size_t>(static_cast<uint64_t>(hi) -
-                                         static_cast<uint64_t>(lo)) + 1, 0);
-  if (dbx_likes_fill(h_, lo, like_counts_.data(), like_counts_.size()) != 0) {
-    like_counts_.clear();
-    return false;
-  }
-  like_counts_ok_ = true;
-  return true;
-}
-
-unsigned Db::likes_of(int64_t id) const {
-  if (!like_counts_ok_ || id < like_base_) return 0;
-  const uint64_t idx = static_cast<uint64_t>(id) - static_cast<uint64_t>(like_base_);
-  return idx < like_counts_.size() ? like_counts_[static_cast<size_t>(idx)] : 0;
 }
 
 int Db::count_likes_one(long long id) {
@@ -650,11 +521,8 @@ void Db::feed_json(ByteBuf& out) {
   constexpr size_t kRowLiteral =
       sizeof(",{\"id\":,\"body\":\"\",\"created_at\":\"\",\"author\":\"\",\"like_count\":}") - 1;
   constexpr size_t kRow = kRowLiteral + 2 * json::INT_BOUND;
-  size_t author_bytes = 0;
-  if (authors_ok_)
-    for (const Row& row : rows_) author_bytes += row.author_len;
   const size_t bound = (sizeof("{\"posts\":[]}") - 1) + rows_.size() * kRow +
-                       json::esc_bound(text_len_) + author_bytes;
+                       json::esc_bound(text_len_);
   const uint8_t* text = text_buf_.data();
   json::fill(out, bound, [&](json::Cur& c) {
     c.lit("{\"posts\":[");
@@ -668,10 +536,7 @@ void Db::feed_json(ByteBuf& out) {
       c.lit("\",\"created_at\":\"");
       c.raw(text + row.created_off, row.created_len);
       c.lit("\",\"author\":\"");
-      if (authors_ok_)
-        c.raw(author_names_.data() + row.author_off, row.author_len);
-      else
-        c.esc(text + row.author_off, row.author_len);
+      c.esc(text + row.author_off, row.author_len);
       c.lit("\",\"like_count\":");
       c.int_(row.likes);
       c.byte('}');
@@ -705,29 +570,7 @@ int64_t Db::insert_post(int64_t user_id, const uint8_t* body, size_t n, char cre
 bool Db::insert_like(int64_t user_id, int64_t post_id) {
   begin();
   int r = dbx_insert_like(h_, user_id, post_id);
-  if (r == 1) {
-    // A sparse initial likes table may start above an existing post id.
-    // Rebuild on next begin() instead of silently losing that new like.
-    if (like_counts_ok_ && post_id < like_base_) like_counts_ok_ = false;
-    if (like_counts_ok_ && post_id >= like_base_) {
-      const uint64_t distance = static_cast<uint64_t>(post_id) - static_cast<uint64_t>(like_base_);
-      if (distance >= kLikeCap) {
-        like_counts_ok_ = false;
-        like_counts_off_ = true;
-        std::vector<unsigned>().swap(like_counts_);
-      } else {
-        const size_t idx = static_cast<size_t>(distance);
-        if (idx >= like_counts_.size()) {
-          const size_t size = std::min(idx + 64, kLikeCap);
-          // Do not let vector::resize's geometric growth exceed the budget.
-          if (size > like_counts_.capacity()) like_counts_.reserve(size);
-          like_counts_.resize(size, 0);
-        }
-        like_counts_[idx]++;
-      }
-    }
-    return true;
-  }
+  if (r == 1) return true;
   if (r == 0) return false;
   throw DbError{};
 }

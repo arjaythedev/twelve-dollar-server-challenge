@@ -31,7 +31,7 @@ checks=0
 p=fresh('normal')
 full=run(p); verify(p,full); checks+=1
 verify(p,run(p,'counts')); checks+=1
-for extra in ({'NO_AUTHORS':'1'},{'NO_TABLE':'1'},{'NO_AUTHORS':'1','NO_TABLE':'1'}):
+for extra in ({'NO_TABLE':'1'},):
  rows=run(p,extra=extra); assert rows==full; verify(p,rows); checks+=1
 p=fresh('special')
 with closing(sqlite3.connect(p)) as c, c:
@@ -40,15 +40,15 @@ with closing(sqlite3.connect(p)) as c, c:
  for i,uid in enumerate(ids): c.execute('UPDATE users SET username=? WHERE id=?',(names[i%2]+str(uid),uid))
 full=run(p); verify(p,full); checks+=1
 verify(p,run(p,'counts')); checks+=1
-for extra in ({'NO_AUTHORS':'1'},{'NO_TABLE':'1'},{'NO_AUTHORS':'1','NO_TABLE':'1'}):
+for extra in ({'NO_TABLE':'1'},):
  rows=run(p,extra=extra); assert rows==full; verify(p,rows); checks+=1
 rows=run(p,'writes'); rows.pop('feed'); verify(p,rows); assert rows['duplicate']==['0']; assert json.loads(rows['after_commit'][0])['post']['like_count']==2; checks+=1
-rows=run(p,'move'); verify(p,rows); assert rows['moved_cache']==['1']; checks+=1
+rows=run(p,'move'); verify(p,rows); checks+=1
 p=fresh('sparse')
 with closing(sqlite3.connect(p)) as c, c: c.execute('DELETE FROM likes WHERE post_id<100000')
 rows=run(p,'lowlike'); rows.pop('feed'); rows.pop('post'); verify(p,rows); assert json.loads(rows['after_lowlike'][0])['post']['like_count']==1; checks+=1
 p=fresh('empty')
 with closing(sqlite3.connect(p)) as c, c: c.execute('DELETE FROM likes'); c.execute('DELETE FROM posts')
-for extra in ({},{'NO_TABLE':'1'},{'NO_AUTHORS':'1','NO_TABLE':'1'}):
+for extra in ({},{'NO_TABLE':'1'}):
  rows=run(p,extra=extra); verify(p,rows); assert json.loads(rows['feed'][0])=={'posts':[]}; checks+=1
 print('PASS:',checks,'SQLite/differential cases: escapes, UTF-8, fallbacks, writes, duplicate likes, move, empty feed')

@@ -34,10 +34,6 @@ dbx_checkpoint_stats dbx_ck_stats(dbx *h); /* Event-loop snapshot. */
 /* 当前 WAL 里的帧数（兼作闸门计数，检查点拷完会被清零）。 */
 long long dbx_wal_frames_now(dbx *h);
 long long dbx_wal_frames_total(dbx *h);
-/* like 索引的 post_id 范围：返回 1 有行、0 空表、-1 失败。 */
-int dbx_likes_range(dbx *h, long long *lo, long long *hi);
-/* 把 counts[post_id - lo] 填成该 post 的 like 行数。返回 0 成功、-1 失败。 */
-int dbx_likes_fill(dbx *h, long long lo, unsigned *counts, size_t n);
 
 int dbx_first(dbx *h, int c);
 int dbx_seek(dbx *h, int c, long long rowid);

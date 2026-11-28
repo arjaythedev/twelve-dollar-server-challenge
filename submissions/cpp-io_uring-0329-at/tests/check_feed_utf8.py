@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolated UTF-8 feed and bounded dense-like-cache regressions (B/full, repo R)."""
+"""Isolated UTF-8 feed and per-request sparse-like regressions (B/full, repo R)."""
 import json
 import os
 from pathlib import Path
@@ -35,7 +35,7 @@ def memory_limit():
 
 def run(db, mode='check', extra=None):
     env = os.environ.copy()
-    for key in ('NO_TABLE', 'NO_AUTHORS'):
+    for key in ('NO_TABLE',):
         env.pop(key, None)
     env.update(extra or {})
     result = subprocess.run([str(B / 'full'), str(db), mode], env=env,
@@ -63,12 +63,11 @@ for label, char in (('ascii', 'a'), ('cjk', '汉'), ('emoji', '😀')):
                 (char * 500, f'2090-01-01T00:00:{rank:02d}.000Z', pid))
     expected = reference(p)
     assert len(expected) == 20 and all(len(row['body']) == 500 for row in expected)
-    for extra in ({}, {'NO_TABLE': '1'}, {'NO_AUTHORS': '1'},
-                  {'NO_TABLE': '1', 'NO_AUTHORS': '1'}):
+    for extra in ({}, {'NO_TABLE': '1'}):
         run(p, extra=extra)
         checks += 1
 
-# Initial sparse histogram and insertion-induced growth exercise distinct guards.
+# Sparse initial and newly inserted likes must be read from SQLite on each request.
 for label, initial_high_like in (('sparse_initial', True), ('sparse_growth', False)):
     p = fresh(label)
     with closing(sqlite3.connect(p)) as c, c:

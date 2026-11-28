@@ -1100,51 +1100,6 @@ int dbx_likes_many(dbx *h, const long long *ids, int n, unsigned *counts) {
   }
 }
 
-/* like 索引里最小 / 最大的 post_id（索引按 post_id 递增，所以首尾各解一个 cell 就够）。
- * 返回 1 有行、0 空表、-1 失败。 */
-int dbx_likes_range(dbx *h, long long *lo, long long *hi) {
-  BtCursor *c = h->cur[DBX_LIKES_IDX];
-  int r = dbx_first(h, DBX_LIKES_IDX);
-  if (r < 0) return -1;
-  if (r == 0) return 0;
-  /* 根页常常是内部页，cell 是「子页号 + 键 + rowid」，不是我们要解的那张格式。 */
-  while (!c->pPage->leaf) {
-    if (sqlite3BtreeNext(c, 0) != SQLITE_OK) return -1;
-  }
-  if (like_cell_id(c->pPage, c->ix, lo)) return -1;
-  int empty = 1;
-  if (sqlite3BtreeLast(c, &empty) != SQLITE_OK) return -1;
-  if (empty) return 0;
-  if (like_cell_id(c->pPage, c->ix, hi)) return -1;
-  return 1;
-}
-
-/* 把整张 like 索引的直方图填进 counts（下标 = post_id - lo，长度 n）。一次顺序遍历，
- * 不解分组、不留临时数组。返回 0 成功，-1 失败（cell 格式不认识或 post_id 越界）。 */
-int dbx_likes_fill(dbx *h, long long lo, unsigned *counts, size_t n) {
-  int r = dbx_first(h, DBX_LIKES_IDX);
-  if (r <= 0) return r < 0 ? -1 : 0;
-  BtCursor *c = h->cur[DBX_LIKES_IDX];
-  for (;;) {
-    MemPage *pg = c->pPage;
-    /* Index interior cells are real entries, unlike table separator keys.
-     * Count exactly the current interior entry, then let Next descend its
-     * following child. Jumping to nCell-1 would skip both keys and subtrees. */
-    int i = c->ix, last = pg->leaf ? pg->nCell : i + 1;
-    for (; i < last; i++) {
-      long long v;
-      if (like_cell_id(pg, i, &v)) return -1;
-      long long d = v - lo;
-      if (d < 0 || (size_t)d >= n) return -1;
-      counts[d]++;
-    }
-    c->ix = (u16)(last - 1);
-    int rc = sqlite3BtreeNext(c, 0);
-    if (rc == SQLITE_DONE) return 0;
-    if (rc != SQLITE_OK) return -1;
-  }
-}
-
 static void check_tx(struct dbx *h) {
   if (h->in_tx && sqlite3_get_autocommit(h->db)) {
     h->in_tx = 0;

@@ -46,10 +46,6 @@ class Db {
   bool commit();
   [[nodiscard]] long long wal_frames_total() const;
   [[nodiscard]] dbx_checkpoint_stats checkpoint_stats() const;
-  /* like 计数缓存是否生效（STATS 行）。false 表示退回逐次扫描，功能正确但更慢。 */
-  [[nodiscard]] bool like_cache_on() const { return like_counts_ok_; }
-  /* 作者名缓存是否生效（STATS 行）。 */
-  [[nodiscard]] bool author_cache_on() const { return authors_ok_; }
   /* feed 是否走 posts 表尾（STATS 行）。false 表示退回索引扫描 + 按 id 回表。 */
   [[nodiscard]] bool feed_from_table() const { return feed_table_ok_; }
   /* 每个 pass 调一次：推进检查点状态机，需要线程干活时唤醒它。 */
@@ -76,15 +72,6 @@ class Db {
   };
 
   void begin();
-  /* like 计数在进程内维护：启动时（或 commit 失败后）全表算一次直方图，之后
-   * 每成功插入一行 like 就 +1。feed 因此不再逐次扫索引——like 表越大，逐次扫
-   * 越慢（20 个 post 的 id 跨度里所有的 like 行都要解码一遍）。 */
-  bool rebuild_like_counts();
-  [[nodiscard]] unsigned likes_of(int64_t id) const;
-  /* 作者名同理：feed 的每一行都要一条 users 记录，而用户名永远不会变（没有接口改它），
-   * 所以启动时把整张 users 表读进内存，之后每个 slot 只是一次数组查表，不再寻址加解记录。 */
-  bool rebuild_authors();
-  [[nodiscard]] bool author_name(int64_t id, const uint8_t*& p, uint32_t& n) const;
   void text_put(const uint8_t* p, size_t n);
   bool author(int64_t user_id, ByteBuf& out);
   int64_t count_likes(int64_t id);
@@ -98,17 +85,6 @@ class Db {
   dbx* h_ = nullptr;
   std::unique_ptr<CkState> ck_;
   std::vector<Row> rows_;
-  /* post_id 从 like_base_ 开始连续，所以计数可以直接按下标存。 */
-  std::vector<unsigned> like_counts_;
-  int64_t like_base_ = 0;
-  bool like_counts_ok_ = false;
-  bool like_counts_off_ = false; /* 直方图超上限：永久退回逐次扫描 */
-  /* users.id 连续，author_names_ 存已 JSON 转义、不带引号的名字；偏移和长度直接用于写出。 */
-  std::vector<uint32_t> author_off_;
-  std::vector<uint32_t> author_len_;
-  std::vector<uint8_t> author_names_;
-  bool authors_ok_ = false;
-  bool authors_off_ = false;
   bool feed_table_ok_ = false;
   bool feed_table_checked_ = false;
   /* 表尾那篇 post 的 created_at：新帖的时间戳只要比它小，索引顺序就不再等于 id 顺序。 */

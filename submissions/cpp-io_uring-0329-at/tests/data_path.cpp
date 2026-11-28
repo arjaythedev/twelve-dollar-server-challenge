@@ -50,7 +50,6 @@ int main(int argc, char** argv) {
         if(!db.commit())return 8;
         app::Db moved(std::move(db));
         out.len=0; moved.feed(out); output("moved_feed",out);
-        std::printf("moved_cache %d\n",int(moved.author_cache_on()));
         if(!moved.commit())return 9;
       } else if(!db.commit())return 10;
     }

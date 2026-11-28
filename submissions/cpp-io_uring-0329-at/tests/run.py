@@ -14,8 +14,7 @@ with tempfile.TemporaryDirectory(prefix='cpp-data-test-') as tmp:
  run(['gcc','-std=c11','-O2','-march=native','-I'+str(S/'vendor')]+['-D'+x for x in defs]+['-c',S/'src/shim.c','-o',B/'shim.o'])
  common=['g++','-std=c++23','-O3','-march=native','-I'+str(S/'src')]
  run(common+[S/'tests/data_path.cpp',S/'src/db.cpp',S/'src/json.cpp',B/'shim.o','-lpthread','-lm','-o',B/'full'])
- run(common+[S/'tests/histogram_dump.cpp',B/'shim.o','-lpthread','-lm','-o',B/'histogram_dump'])
- run(['python3',S/'tests/check_data.py',B,R]); run(['python3',S/'tests/check_histogram.py',B,R])
+ run(['python3',S/'tests/check_data.py',B,R])
  src=(S/'src/db.cpp').read_text(); h=(S/'src/db.hpp').read_text(); test=(S/'tests/checkpoint_dispatch.cpp').read_text()
  a=test.index('struct CkState'); z=test.index('struct dbx',a); state=function(h,'struct CkState')
  test=test[:a]+state+';'+chr(10)+test[z:]

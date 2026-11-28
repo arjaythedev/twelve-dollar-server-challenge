@@ -1,0 +1,71 @@
+import mither.Core
+
+-- The request line is scanned through trusted Cider byte reads. Mither owns
+-- the method classification, path classification, and query decisions.
+
+@[noalloc] def mByte (off : Nat) : Nat := byteAt (add word0 off)
+@[noalloc] def pByte (off : Nat) : Nat := byteAt (add word2 off)
+@[noalloc] def qByte (off : Nat) : Nat := byteAt (add word4 off)
+
+@[noalloc] def getFlag : Nat :=
+  let (a : Nat) := eq01 (mByte 0) 71 :
+  let (b : Nat) := eq01 (mByte 1) 69 :
+  let (c : Nat) := eq01 (mByte 2) 84 :
+  let (d : Nat) := eq01 (mByte 3) 0 :
+  let (l : Nat) := eq01 word1 3 :
+  and01 (and01 (and01 a b) (and01 c d)) l
+
+@[noalloc] def postFlag : Nat :=
+  let (a : Nat) := eq01 (mByte 0) 80 :
+  let (b : Nat) := eq01 (mByte 1) 79 :
+  let (c : Nat) := eq01 (mByte 2) 83 :
+  let (d : Nat) := eq01 (mByte 3) 84 :
+  let (e : Nat) := eq01 (mByte 4) 0 :
+  let (l : Nat) := eq01 word1 4 :
+  and01 (and01 (and01 a b) (and01 c d)) (and01 e l)
+
+@[noalloc] def methodCode : Nat :=
+  sel (eq01 getFlag 1) 1 (sel (eq01 postFlag 1) 2 0)
+
+@[noalloc] def pathHealth : Nat := scanOp 2 word2 word3 0
+@[noalloc] def pathFeed : Nat := scanOp 2 word2 word3 1
+@[noalloc] def pathPosts : Nat := scanOp 2 word2 word3 2
+@[noalloc] def pathPostSub : Nat := scanOp 3 word2 word3 3
+
+@[noalloc] def pathCode : Nat :=
+  let (h : Nat) := eq01 pathHealth 1 :
+  let (f : Nat) := eq01 pathFeed 1 :
+  let (p : Nat) := eq01 pathPosts 1 :
+  let (s : Nat) := eq01 pathPostSub 1 :
+  sel h 1 (sel f 2 (sel p 3 (sel s 4 0)))
+
+@[noalloc] def countAmp (n : Nat) : Nat :=
+  Nat.rec.{1} (fun (_ : Nat) => Nat) 0
+    (fun (i : Nat) (acc : Nat) => add acc (eq01 (qByte i) 38)) n
+
+@[noalloc] def countEq (n : Nat) : Nat :=
+  Nat.rec.{1} (fun (_ : Nat) => Nat) 0
+    (fun (i : Nat) (acc : Nat) => add acc (eq01 (qByte i) 61)) n
+
+@[noalloc] def doubleAmp (n : Nat) : Nat :=
+  Nat.rec.{1} (fun (_ : Nat) => Nat) 0
+    (fun (i : Nat) (acc : Nat) =>
+      add acc (and01 (eq01 (qByte i) 38) (eq01 (qByte (add i 1)) 38))) n
+
+@[noalloc] def queryParams : Nat :=
+  let (n : Nat) := word5 :
+  sel (eq01 n 0) 0 (add (countAmp n) 1)
+
+@[noalloc] def queryBad : Nat :=
+  let (n : Nat) := word5 :
+  let (has : Nat) := lt01 0 n :
+  let (eqc : Nat) := countEq n :
+  let (dbl : Nat) := doubleAmp n :
+  let (lead : Nat) := eq01 (qByte 0) 38 :
+  and01 has (or01 (eq01 eqc 0) (or01 lead (lt01 0 dbl)))
+
+@[noalloc] def action : Nat :=
+  let (pc : Nat) := pathCode :
+  let (mc : Nat) := methodCode :
+  let (bad : Nat) := queryBad :
+  sel (eq01 bad 1) 3 (sel (eq01 pc 0) 2 (sel (eq01 mc 0) 2 1))

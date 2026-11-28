@@ -1,0 +1,13 @@
+bin/
+vendor/
+src/*.o
+src/*.cidm
+build/
+target/
+.cider-cache/
+*.cidm
+
+tests/*.o
+tests/abi_smoke
+tests/abi_smoke.cid
+tests/server_step.cid

@@ -1621,7 +1621,10 @@ commit, checkpoint thread; not merged: it scored below the merged row) held **24
 writes during FULL checkpoints, batched author lookups and a second likes-index cursor to skip empty like scans; not
 merged: it scored below the merged row) held **250,000** (24,111 req/s, p95 37.5 / p99 596.4 ms, 0 err, 70 % CPU,
 26 µs/req, 1,132 MB, 2026-11-28), 42/42 tests: 260,000 failed the 2-minute probe on p95/p99 (144 ms / 2.40 s at 72 %
-CPU, 0 errors) and 280,000 on p99 (2.31 s at 83 % CPU).
+CPU, 0 errors) and 280,000 on p99 (2.31 s at 83 % CPU). Its next head `1ad04ea` (passive checkpoints with a RESTART
+at 65,536 frames, VFS write grouping removed, bounded write batches) held **210,000** (20,589 req/s, p95 13.7 / p99
+41.4 ms, 0 err, 56 % CPU, 25 µs/req, 696 MB, 2026-11-28), 42/42 tests: 220,000 failed the 2-minute probe on p99
+(3.83 s at 64 % CPU, 0 errors) and 240,000 on p99 (1.95 s at 65 % CPU). Also not merged.
 
 ᵚ **kotlin-trikeshed-jnorthrup** stays on its merged #298 row. Its follow-up **#554** (`1c3383b`, mmap off, a 48 MiB
 page cache, a larger WAL checkpoint gate, a lower-priority checkpoint thread and `mlock` of its own code pages; not

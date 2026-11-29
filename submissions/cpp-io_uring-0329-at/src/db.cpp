@@ -5,8 +5,6 @@
 #include <bit>
 #include <atomic>
 #include <chrono>
-#include <cerrno>
-#include <cstdio>
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
@@ -22,40 +20,45 @@ namespace app {
 
 namespace {
 
-// Roles are fixed for each worker's lifetime: no unprivileged nice restoration.
-// Dispatch samples WAL once per complete dbx_ck_run stage, not during a pass.
-enum { kCkBulk = 0, kCkUrgent = 1, kCkTail = 2 };
-constexpr long long kCkBehindFrames = 32768;
+// 检查点线程跑在 nice 19：单 vCPU 上，与主循环同优先级的 pass 会占满整个时间片，
+// 这种抢占直接体现在 p95 上（c-iouring-public #158 实测：nice 0 时 3 次 hold 有 2 次
+// 失败，nice 19 时 3 次全过）。
+/* 单调时钟，纳秒。用于给 hold 期间的检查点循环设时间上限。 */
+static long long mono_ns() {
+  struct timespec ts {};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<long long>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
 
-void checkpoint_loop(dbx* h, CkState* st, int role) {
-  if (std::getenv("NO_CKPT")) return;
-  const int requested = role == kCkBulk ? 19 : role == kCkUrgent ? 10 : 0;
-  // Tail inherits the event-loop priority. Do not try to restore it to zero.
-  if (role != kCkTail && setpriority(PRIO_PROCESS, 0, requested) != 0) {
-    const int e = errno;
-    std::fprintf(stderr, "checkpoint role=%d setpriority(%d) failed: %s (%d)\n",
-                 role, requested, std::strerror(e), e);
-  }
-  errno = 0;
-  const int actual = getpriority(PRIO_PROCESS, 0);
-  const int e = errno;
-  if (e != 0) {
-    std::fprintf(stderr, "checkpoint role=%d getpriority failed: %s (%d)\n",
-                 role, std::strerror(e), e);
-  } else {
-    std::fprintf(stderr, "checkpoint role=%d requested_nice=%d actual_nice=%d\n",
-                 role, requested, actual);
-  }
+void checkpoint_loop(dbx* h, CkState* st) {
+  setpriority(PRIO_PROCESS, 0, 19);
   std::unique_lock<std::mutex> lk(st->mu);
   while (!st->stop.load()) {
-    st->cv.wait(lk, [&] { return st->stop.load() || st->pending == role; });
+    st->cv.wait_for(lk, std::chrono::milliseconds(50), [st] { return st->stop.load(); });
     if (st->stop.load()) break;
-    st->pending = -1;
-    st->running = true;
     lk.unlock();
-    dbx_ck_run(h, role == kCkTail);
+    // PASSIVE 检查点从不等主循环的读者：能拷多少拷多少，全部帧拷完后闸门打开，
+    // 下一次写让日志从第 1 帧重新开始（不需要 truncate）。闸门挂起期间，只在每次 pass
+    // 确实拷到东西时继续：一个什么都没拷到的 pass（主循环的读者还挡着）不能循环重试，
+    // 否则线程会白白烧掉这颗唯一的核。
+    if (dbx_wal_frames(h) >= 1024) {
+      int copied = 0;
+      int r = dbx_checkpoint(h, &copied);
+      int last = copied;
+      /* 闸门挂起期间一直拷，直到拷完或者 hold 快到期。没拷动时让出 50 µs 再试，而不是立刻
+       * 放弃：PASSIVE 遇到主循环的写锁会返回 BUSY，让出一下就能在下一次 COMMIT 之间拿到。
+       * 原来的写法是「没进展就 break」，于是同一次积压要等 50 ms 后的下一轮，写请求便一次次
+       * 被 hold。 */
+      const long long t0 = mono_ns();
+      while (r == 1 && dbx_writes_held(h) && mono_ns() - t0 < 200000000LL) {
+        r = dbx_checkpoint(h, &copied);
+        if (copied == last) {
+          usleep(50);
+        }
+        last = copied;
+      }
+    }
     lk.lock();
-    st->running = false;
   }
 }
 
@@ -150,34 +153,25 @@ bool Db::open(const char* path, std::string& err) {
   order_.reserve(kFeedLen);
   ck_ = std::make_unique<CkState>();
   dbx* h = h_;
-  ck_->th_bulk = std::thread([h, st = ck_.get()] { checkpoint_loop(h, st, kCkBulk); });
-  ck_->th_urgent = std::thread([h, st = ck_.get()] { checkpoint_loop(h, st, kCkUrgent); });
-  ck_->th_tail = std::thread([h, st = ck_.get()] { checkpoint_loop(h, st, kCkTail); });
+  ck_->th = std::thread([h, st = ck_.get()] { checkpoint_loop(h, st); });
   return true;
 }
 
 Db::Db(Db&& other) noexcept
     : h_(other.h_),
-      ck_(std::move(other.ck_)),
       rows_(std::move(other.rows_)),
       text_buf_(other.text_buf_),
       text_len_(other.text_len_),
-      order_(std::move(other.order_)) {
+      order_(std::move(other.order_)),
+      ck_(std::move(other.ck_)) {
   other.h_ = nullptr;
-  other.feed_table_ok_ = false;
-  other.feed_table_checked_ = true;
 }
 
 Db::~Db() {
   if (ck_) {
-    {
-      std::lock_guard<std::mutex> lk(ck_->mu);
-      ck_->stop.store(true);
-    }
+    ck_->stop.store(true);
     ck_->cv.notify_all();
-    if (ck_->th_bulk.joinable()) ck_->th_bulk.join();
-    if (ck_->th_urgent.joinable()) ck_->th_urgent.join();
-    if (ck_->th_tail.joinable()) ck_->th_tail.join();
+    if (ck_->th.joinable()) ck_->th.join();
   }
   if (h_) dbx_close(h_);
 }
@@ -190,38 +184,11 @@ void Db::text_put(const uint8_t* p, size_t n) {
 
 void Db::begin() {
   if (dbx_begin(h_) != 0) throw DbError{};
-  if (!feed_table_checked_) {
-    feed_table_checked_ = true;
-    feed_table_ok_ = check_feed_order();
-  }
 }
 
-unsigned long long g_commits = 0;
-bool Db::commit() {
-  g_commits++;
-  if (dbx_commit(h_) == 0) return true;
-  return false;
-}
+bool Db::commit() { return dbx_commit(h_) == 0; }
 
-long long Db::wal_frames_total() const { return dbx_wal_frames_total(h_); }
-dbx_checkpoint_stats Db::checkpoint_stats() const { return dbx_ck_stats(h_); }
-
-
-void Db::ck_kick() {
-  std::lock_guard<std::mutex> lk(ck_->mu);
-  // Keep the shared SQLITE_OPEN_NOMUTEX checkpoint connection single-owner,
-  // including the gap between publishing *_DONE and returning from ck_run.
-  if (ck_->running || ck_->pending != -1) return;
-  if (!dbx_ck_kick(h_)) return;
-  if (dbx_ck_wants(h_, true)) {
-    ck_->pending = kCkTail;
-  } else if (dbx_ck_wants(h_, false)) {
-    ck_->pending = dbx_wal_frames_now(h_) >= kCkBehindFrames ? kCkUrgent : kCkBulk;
-  }
-  if (ck_->pending != -1) ck_->cv.notify_all();
-}
-
-bool Db::checkpoint_needs_boundary() const { return dbx_ck_needs_boundary(h_) != 0; }
+void Db::tick() {}
 
 bool Db::writes_held() const { return dbx_writes_held(h_) != 0; }
 
@@ -301,74 +268,14 @@ bool Db::post_exists(int64_t id) {
 
 void Db::feed(ByteBuf& out) {
   begin();
-  /* feed_rows() 只有在数据不符合 B-tree 计划的假设时才返回 false（例如 posts 指向的 user
-   * 行不存在：参考 SQL 的 JOIN 会把这一行丢掉）。这里绝不能拿半填的 rows_ 去拼 JSON——
-   * 那会输出 body/author 为空、like_count 为 0 的坏数据；按 SPEC「其它情况 500」处理。 */
-  if (!feed_rows()) throw DbError{};
+  feed_rows();
   feed_json(out);
-}
-
-bool Db::check_feed_order() {
-  /* NO_TABLE=1：强制走「索引取 id + 回表」的旧路径，用来在本机做 A/B。 */
-  if (std::getenv("NO_TABLE")) return false;
-  long long ids[kFeedLen] = {};
-  size_t n = 0;
-  int r = dbx_first(h_, DBX_FEED_IDX);
-  while (r == 1 && n < kFeedLen) {
-    uint32_t plen = 0;
-    const uint8_t* p = payload(h_, DBX_FEED_IDX, plen);
-    Col c[3];
-    columns(p, plen, c);
-    ids[n] = int_of(c[1]);
-    if (n == 0) {
-      uint32_t clen = 0;
-      const uint8_t* created = text_of(c[0], clen);
-      if (clen >= sizeof feed_max_created_) return false;
-      std::memcpy(feed_max_created_, created, clen);
-      feed_max_len_ = clen;
-    }
-    n++;
-    r = dbx_next(h_, DBX_FEED_IDX);
-  }
-  if (r < 0 || n == 0) return false;
-  int rt = dbx_last(h_, DBX_POSTS);
-  size_t k = 0;
-  while (rt == 1 && k < n) {
-    if (dbx_key(h_, DBX_POSTS) != ids[k]) return false;
-    k++;
-    rt = dbx_prev(h_, DBX_POSTS);
-  }
-  return k == n;
 }
 
 bool Db::feed_rows() {
   rows_.clear();
   text_len_ = 0;
 
-  if (feed_table_ok_) {
-    int rt = dbx_last(h_, DBX_POSTS);
-    while (rt == 1 && rows_.size() < kFeedLen) {
-      uint32_t plen = 0;
-      const uint8_t* p = payload(h_, DBX_POSTS, plen);
-      Col c[4];
-      columns(p, plen, c);
-      Row row{};
-      row.id = dbx_key(h_, DBX_POSTS);
-      row.user_id = int_of(c[1]);
-      uint32_t n = 0;
-      const uint8_t* body = text_of(c[2], n);
-      row.body_off = static_cast<uint32_t>(text_len_);
-      row.body_len = n;
-      text_put(body, n);
-      const uint8_t* created = text_of(c[3], n);
-      row.created_off = static_cast<uint32_t>(text_len_);
-      row.created_len = n;
-      text_put(created, n);
-      rows_.push_back(row);
-      rt = dbx_prev(h_, DBX_POSTS);
-    }
-    if (rt < 0) throw DbError{};
-  } else {
   int r = dbx_first(h_, DBX_FEED_IDX);
   while (r == 1 && rows_.size() < kFeedLen) {
     uint32_t plen = 0;
@@ -386,7 +293,6 @@ bool Db::feed_rows() {
     r = dbx_next(h_, DBX_FEED_IDX);
   }
   if (r < 0) throw DbError{};
-  }
 
   order_.clear();
   for (size_t i = rows_.size(); i-- > 0;) order_.push_back(static_cast<uint32_t>(i));
@@ -403,7 +309,7 @@ bool Db::feed_rows() {
     });
   }
 
-  if (!feed_table_ok_ && !rows_.empty()) {
+  {
     const long long lo = rows_[order_[0]].id;
     const long long hi = rows_[order_.back()].id;
     const long long span = hi - lo;
@@ -463,12 +369,9 @@ bool Db::feed_rows() {
     std::array<uint32_t, kFeedLen> uorder{};
     for (size_t k = 0; k < n; k++) uorder[k] = static_cast<uint32_t>(k);
     std::sort(uorder.begin(), uorder.begin() + static_cast<ptrdiff_t>(n),
-              [&](uint32_t a, uint32_t b) {
-                return rows_[order_[a]].user_id < rows_[order_[b]].user_id;
-              });
+              [&](uint32_t a, uint32_t b) { return rows_[order_[a]].user_id < rows_[order_[b]].user_id; });
     for (size_t k = 0; k < n; k++) uids[k] = rows_[order_[uorder[k]]].user_id;
-    if (dbx_users_seek_many(h_, uids.data(), static_cast<int>(n), ubuf.data(), ulens.data()) != 0)
-      throw DbError{};
+    if (dbx_users_seek_many(h_, uids.data(), static_cast<int>(n), ubuf.data(), ulens.data()) != 0) throw DbError{};
     for (size_t k = 0; k < n; k++) {
       Row& row = rows_[order_[uorder[k]]];
       if (ulens[k] == 0) return false;
@@ -524,7 +427,7 @@ void Db::feed_json(ByteBuf& out) {
       sizeof(",{\"id\":,\"body\":\"\",\"created_at\":\"\",\"author\":\"\",\"like_count\":}") - 1;
   constexpr size_t kRow = kRowLiteral + 2 * json::INT_BOUND;
   const size_t bound = (sizeof("{\"posts\":[]}") - 1) + rows_.size() * kRow +
-                       json::escaped_size(text_buf_.data(), text_len_);
+                       json::esc_bound(text_len_);
   const uint8_t* text = text_buf_.data();
   json::fill(out, bound, [&](json::Cur& c) {
     c.lit("{\"posts\":[");
@@ -556,16 +459,6 @@ int64_t Db::insert_post(int64_t user_id, const uint8_t* body, size_t n, char cre
                       created, &cn) != 0)
     throw DbError{};
   created_len = cn;
-  if (feed_table_ok_) {
-    const std::string_view now(created, static_cast<size_t>(cn));
-    if (now < std::string_view(feed_max_created_, feed_max_len_)) {
-      /* 时钟倒退：新帖的 created_at 比现有最大的还小，索引顺序不再等于 id 顺序。 */
-      feed_table_ok_ = false;
-    } else {
-      std::memcpy(feed_max_created_, created, static_cast<size_t>(cn));
-      feed_max_len_ = static_cast<uint32_t>(cn);
-    }
-  }
   return static_cast<int64_t>(id);
 }
 

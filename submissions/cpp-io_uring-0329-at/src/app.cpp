@@ -181,8 +181,8 @@ void error(ByteBuf& out, int status, const char* msg) {
   finish(out, b);
 }
 
-App::App(Db&& dbase, const uint8_t* secret, size_t secret_len)
-    : db(std::move(dbase)), jwt_(secret, secret_len), started_(std::chrono::steady_clock::now()) {
+App::App(Db&& db, const uint8_t* secret, size_t secret_len)
+    : db(std::move(db)), jwt_(secret, secret_len), started_(std::chrono::steady_clock::now()) {
   body_.reserve(2048);
 }
 
@@ -237,7 +237,7 @@ bool App::handle(const http::Request& req, ByteBuf& out, bool writes_ok) {
           }
           if (!writes_ok) return true;
           like(req, rest, idl, out);
-          } else {
+        } else {
           error(out, 404, "not found");
         }
       } else {

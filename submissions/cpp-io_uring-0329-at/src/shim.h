@@ -33,6 +33,8 @@ typedef struct dbx_checkpoint_stats {
   long long logical_frames, limit_frames;
   uint64_t hold_calls, rewinds;
   uint64_t resets; /* Full backfills that were followed by an early commit. */
+  uint64_t bulk_calls, bulk_errors, bulk_max_ns, bulk_max_backlog;
+  uint64_t tail_calls, tail_errors, tail_max_ns, tail_max_backlog;
 } dbx_checkpoint_stats;
 dbx_checkpoint_stats dbx_ck_stats(dbx *h); /* Event-loop snapshot. */
 /* 当前 WAL 里的帧数（兼作闸门计数，检查点拷完会被清零）。 */

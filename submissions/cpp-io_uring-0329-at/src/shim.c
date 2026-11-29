@@ -43,6 +43,8 @@ struct dbx {
   int ck_nlog, ck_ndone; /* Worker-published via DONE release/acquire. */
   long long ck_limit_frames, ck_hold_ns, ck_hold_retry;
   uint64_t ck_hold_calls, ck_rewinds;
+  _Atomic uint64_t ck_bulk_calls, ck_bulk_errors, ck_bulk_max_ns, ck_bulk_max_backlog;
+  _Atomic uint64_t ck_tail_calls, ck_tail_errors, ck_tail_max_ns, ck_tail_max_backlog;
   long long ck_retry_after; /* Event-loop owned; failed cycles cannot spin. */
   uint64_t ck_force_calls, ck_force_max_ns, ck_hold_timeouts; /* Event-loop owned. */
   _Atomic uint64_t ck_tail_incomplete;
@@ -783,6 +785,32 @@ static int ck_pass(struct dbx *h, int *nlog, int *ndone) {
   return *ndone >= *nlog ? 0 : 1;
 }
 
+static uint64_t ck_now_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void ck_atomic_max(_Atomic uint64_t *target, uint64_t value) {
+  uint64_t old = atomic_load_explicit(target, memory_order_relaxed);
+  while (old < value &&
+         !atomic_compare_exchange_weak_explicit(target, &old, value, memory_order_relaxed,
+                                                memory_order_relaxed)) {}
+}
+
+static void ck_record_stage(struct dbx *h, int tail, uint64_t elapsed, int nlog, int ndone,
+                            int error) {
+  uint64_t backlog = nlog >= 0 && ndone >= 0 && nlog > ndone ? (uint64_t)(nlog - ndone) : 0;
+  _Atomic uint64_t *calls = tail ? &h->ck_tail_calls : &h->ck_bulk_calls;
+  _Atomic uint64_t *errors = tail ? &h->ck_tail_errors : &h->ck_bulk_errors;
+  _Atomic uint64_t *max_ns = tail ? &h->ck_tail_max_ns : &h->ck_bulk_max_ns;
+  _Atomic uint64_t *max_backlog = tail ? &h->ck_tail_max_backlog : &h->ck_bulk_max_backlog;
+  atomic_fetch_add_explicit(calls, 1, memory_order_relaxed);
+  if (error) atomic_fetch_add_explicit(errors, 1, memory_order_relaxed);
+  ck_atomic_max(max_ns, elapsed);
+  ck_atomic_max(max_backlog, backlog);
+}
+
 /* 拷之前对整段日志做 readahead 试过一版（c-iouring-jowinjestine #404 的做法）：本地成对 A/B
  * 里它让吞吐从 9.9k 掉到 8.9k——日志的帧本来就在页缓存里，readahead 走一遍 16 MB 的范围只是
  * 白白占掉主循环的时间，所以去掉。 */
@@ -890,7 +918,9 @@ void dbx_ck_run(dbx *h, int tail) {
   h->ck_error = 0;
   if (tail) {
     h->ck_snapshot_total = atomic_load_explicit(&h->wal_frames_total, memory_order_relaxed);
+    uint64_t started = ck_now_ns();
     int r = ck_pass(h, &nlog, &ndone);
+    ck_record_stage(h, 1, ck_now_ns() - started, nlog, ndone, r < 0);
     h->ck_error = r < 0;
     h->ck_nlog = nlog; h->ck_ndone = ndone;
     if (r != 0) atomic_fetch_add_explicit(&h->ck_tail_incomplete, 1, memory_order_relaxed);
@@ -900,6 +930,7 @@ void dbx_ck_run(dbx *h, int tail) {
   }
   int full = 0;
   int last = -1;
+  uint64_t started = ck_now_ns();
   for (int i = 0; i < 8; i++) {
     h->ck_snapshot_total = atomic_load_explicit(&h->wal_frames_total, memory_order_relaxed);
     int r = ck_pass(h, &nlog, &ndone);
@@ -914,6 +945,7 @@ void dbx_ck_run(dbx *h, int tail) {
     usleep(200);
   }
   h->ck_nlog = nlog; h->ck_ndone = ndone;
+  ck_record_stage(h, 0, ck_now_ns() - started, nlog, ndone, h->ck_error);
   atomic_store_explicit(&h->ck_full, full, memory_order_relaxed);
   atomic_store_explicit(&h->ck_state, CK_BULK_DONE, memory_order_release);
 }
@@ -944,6 +976,14 @@ dbx_checkpoint_stats dbx_ck_stats(dbx *h) {
     .tail_incomplete = atomic_load_explicit(&h->ck_tail_incomplete, memory_order_relaxed),
     .hold_timeouts = h->ck_hold_timeouts,
     .resets = h->ck_resets,
+    .bulk_calls = atomic_load_explicit(&h->ck_bulk_calls, memory_order_relaxed),
+    .bulk_errors = atomic_load_explicit(&h->ck_bulk_errors, memory_order_relaxed),
+    .bulk_max_ns = atomic_load_explicit(&h->ck_bulk_max_ns, memory_order_relaxed),
+    .bulk_max_backlog = atomic_load_explicit(&h->ck_bulk_max_backlog, memory_order_relaxed),
+    .tail_calls = atomic_load_explicit(&h->ck_tail_calls, memory_order_relaxed),
+    .tail_errors = atomic_load_explicit(&h->ck_tail_errors, memory_order_relaxed),
+    .tail_max_ns = atomic_load_explicit(&h->ck_tail_max_ns, memory_order_relaxed),
+    .tail_max_backlog = atomic_load_explicit(&h->ck_tail_max_backlog, memory_order_relaxed),
     .logical_frames = atomic_load_explicit(&h->wal_frames_seen, memory_order_relaxed),
     .hold_calls = h->ck_hold_calls, .rewinds = h->ck_rewinds,
     .limit_frames = h->ck_limit_frames,

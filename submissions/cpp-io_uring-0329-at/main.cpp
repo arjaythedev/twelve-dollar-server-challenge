@@ -71,9 +71,8 @@ constexpr uint32_t kReadBudget = 16384;
 /* 每 256 个完成就把 CQ 头和 buffer ring 的尾指针交还内核（见 drain）。 */
 constexpr size_t kPublishEvery = 256;
 
-// Execution and transport have independent budgets. A pass executes at most
-// 256 application requests; receiving/publishing buffers is bounded separately.
-constexpr uint32_t kAnswersPerPass = 256;
+// Execution and transport have independent budgets; transport remains bounded separately.
+constexpr uint32_t kAnswersPerPass = 2048;
 // Write admission opens once per window. Writes admitted to a pass commit at its
 // end; a dirty SQLite transaction never survives into the next pass.
 constexpr uint64_t kCommitWindowNs = 20000000ULL;
@@ -170,15 +169,12 @@ class Server {
     /* 普通 send 默认；本地积压对照的内核成本更低。ZC=1 保留实机 A/B。 */
     const char* zc = std::getenv("ZC");
     if (zc && zc[0] == '1') zc_ok_ = true;
-    /* ANSWERS 覆盖每 pass 的答案上限：310,000 那次保持用的是 2,048（kensac #264 的数），
-     * 本地 20k 连接的 A/B 又支持 256，留一个旋钮在评测机上复测，默认保持 256。 */
+    /* ANSWERS 可覆盖每 pass 的执行预算；默认 2,048 与 kensac #264 的 310k 配置一致，
+     * 但本实现尚无官方对照证明该预算提升了保持分数。 */
     if (const char* a = std::getenv("ANSWERS")) {
       long v = std::strtol(a, nullptr, 10);
       if (v > 0 && v <= 65536) answers_cap_ = static_cast<uint32_t>(v);
     }
-    // Independent switches permit FIFO-only and recovery-only comparisons.
-    const char* policy = std::getenv("READY_FIFO");
-    scheduler_.fifo(policy && std::strcmp(policy, "0") != 0);
     if (const char* h = std::getenv("HELD_RECOVERY")) independent_held_ = std::strcmp(h, "0") != 0;
     /* COMMIT_WINDOW_MS：组提交窗口。0 = 关闭（退回每 pass 一次提交），负值同关。 */
     if (const char* cw = std::getenv("COMMIT_WINDOW_MS")) {
@@ -418,7 +414,7 @@ class Server {
       }
       const uint64_t p1 = now_ns();
       last_cqes = 0;
-      // 旧 ready 先获得本轮额度；否则新 CQE 可每轮耗尽额度，让老化策略永远无机会运行。
+      // Drain queued FIFO work before harvesting fresh completions; arrivals cannot jump the queue.
       run_ready();
       // Transport harvesting always runs; queued requests retain scheduler ownership.
       for (size_t i = 0; i < workers_.size(); i++)
@@ -530,6 +526,11 @@ class Server {
                  ck.state, ck.wal_frames, ck.held, ck.force_calls, ck.force_max_ns / 1e6,
                  ck.tail_incomplete, ck.hold_timeouts, ck.resets, app_->db.wal_bytes() / 1048576.0,
                  ck.logical_frames, ck.limit_frames, ck.hold_calls, ck.rewinds);
+          errlog("checkpoint_io: bulk={} errors={} max_ms={:.1f} max_backlog={} "
+                 "tail={} errors={} max_ms={:.1f} max_backlog={}",
+                 ck.bulk_calls, ck.bulk_errors, ck.bulk_max_ns / 1e6, ck.bulk_max_backlog,
+                 ck.tail_calls, ck.tail_errors, ck.tail_max_ns / 1e6, ck.tail_max_backlog);
+          errlog("memory: cgroup={} max={} sock={} psi_some={:.2f} psi_full={:.2f} rcvbuf={} samples={} changes={}", mg_.cg_cur, mg_.cg_max, mg_.cg_sock, mg_.psi_some, mg_.psi_full, mg_.current, mg_.samples, mg_.changes);
           enter_base_[0] = io::Ring::enters(0);
           enter_base_[1] = io::Ring::enters(1);
           enter_base_[2] = io::Ring::enters(2);
@@ -763,7 +764,7 @@ class Server {
   void receive(Worker& w, uint32_t wi, uint32_t idx, const uint8_t* data, size_t n) {
     auto& c = w.table().at(idx);
     if (c.request != runtime::RequestState::Idle || !scheduler_.remaining() ||
-        (scheduler_.fifo() && !scheduler_.ready_empty()))
+        !scheduler_.ready_empty())
       defer(wi, idx, c, data, n);
     else
       serve(w, wi, idx, data, n);

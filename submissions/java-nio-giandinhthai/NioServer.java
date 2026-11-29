@@ -34,11 +34,33 @@ public class NioServer {
 
     static Client[] clients = new Client[1 << 16];                               // indexed by fd
 
+    // File-descriptor limit handling. The box caps the process at 65,535 fds. Past that, accept4 fails but the listening
+    // socket still reads as ready, so the loop spins at 100% CPU and new users time out in the listen queue. Instead we
+    // stop accepting a little below the limit and, while users are waiting, answer with "Connection: close": the client
+    // reconnects and a waiting user takes the freed slot. Idle keep-alive users are never closed while nobody waits.
+    static int nOpen;                    // connections currently open
+    static int fdCap = Integer.MAX_VALUE;// stop accepting at this many (soft limit minus room for SQLite, epoll, JVM files)
+    static boolean listenOff, pressure;  // listen socket removed from epoll / users are waiting: close after each reply
+    static final int FD_RESERVE = 256, RESUME_GAP = 64;
+
+    static int fdLimit() {
+        try {
+            for (String l : java.nio.file.Files.readAllLines(java.nio.file.Path.of("/proc/self/limits")))
+                if (l.startsWith("Max open files")) {
+                    String v = l.substring(14).trim().split("\\s+")[0];
+                    return v.equals("unlimited") ? Integer.MAX_VALUE : Integer.parseInt(v);
+                }
+        } catch (Exception ignored) { }
+        return Integer.MAX_VALUE;
+    }
+
     public static void main(String[] a) throws Exception {
         openDb();
         int port = a.length > 1 ? Integer.parseInt(a[1]) : Integer.parseInt(System.getenv().getOrDefault("PORT", "3000"));
         String host = System.getenv().getOrDefault("HOST", "127.0.0.1");
         Net.listen(host, port);
+        int lim = fdLimit();
+        if (lim != Integer.MAX_VALUE) fdCap = Math.max(lim - FD_RESERVE, 64);
         System.out.println("listening on " + host + ":" + port + " threads=1 (epoll)");
         while (true) {
             int n = Net.await();
@@ -63,11 +85,16 @@ public class NioServer {
 
     static void acceptAll() {
         int fd;
-        while ((fd = Net.accept()) >= 0) {
+        while (nOpen < fdCap && (fd = Net.accept()) >= 0) {
             if (fd >= clients.length) clients = Arrays.copyOf(clients, Math.max(fd + 1, clients.length * 2));
             clients[fd] = new Client(fd);
             Net.ctl(Net.CTL_ADD, fd, Net.EPOLLIN);
+            nOpen++;
         }
+        if (nOpen >= fdCap) {                                  // full: leave the rest in the listen queue, recycle connections
+            pressure = true;
+            if (!listenOff) { Net.ctl(Net.CTL_DEL, Net.listenFd, 0); listenOff = true; }
+        } else pressure = false;                               // queue drained
     }
 
     // One read transaction per loop pass: starting and ending a WAL read lock costs ~2 us per statement, so all reads
@@ -93,6 +120,8 @@ public class NioServer {
         if (cl.closed) return;
         cl.closed = true;
         clients[cl.fd] = null;
+        nOpen--;
+        if (listenOff && nOpen <= fdCap - RESUME_GAP) { Net.ctl(Net.CTL_ADD, Net.listenFd, Net.EPOLLIN); listenOff = false; }
         Net.close(cl.fd);                                   // also removes it from the epoll set
     }
 
@@ -190,6 +219,7 @@ public class NioServer {
                 ls = le + 2;
             }
             if (contentLength < 0 || contentLength > MAX_BODY) { close(cl); return; }
+            if (pressure) close = true;                                     // users are waiting for a free fd slot
             int bodyStart = he + 4;
             if (len - bodyStart < contentLength) break;                      // wait for the rest of the body
             int q = indexOf(buf, (byte) '?', sp1 + 1, sp2);

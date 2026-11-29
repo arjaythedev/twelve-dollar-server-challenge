@@ -4,6 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
-exec java --enable-preview --enable-native-access=ALL-UNNAMED -Dsqlite.lib=lib/libsqlite3.so \
+JAVA_HOME="${JAVA_HOME_21:-/usr/lib/jvm/java-21-openjdk-amd64}"
+[ -x "$JAVA_HOME/bin/java" ] || JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")"
+exec "$JAVA_HOME/bin/java" --enable-preview --enable-native-access=ALL-UNNAMED -Dsqlite.lib=lib/libsqlite3.so \
   -XX:+UseSerialGC -XX:ActiveProcessorCount=1 -Xms160m -Xmx160m -Xmn40m -XX:+AlwaysPreTouch \
   -cp classes NioServer

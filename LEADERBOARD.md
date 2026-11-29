@@ -1305,7 +1305,11 @@ after a full checkpoint) held **280,000** (26,680 req/s, p95 86.5 / p99 503.6 ms
 #526 at `65709b8` (the like/author caches removed) held **210,000** (20,560 req/s, p95 27.8 / p99 79.9 ms, 0 errors,
 61 % CPU, 27 µs/req, 848 MB, 2026-11-29); 220,000 failed the 2-minute probe on p99 (1.34 s, 0 errors), 240,000 on p99
 5.65 s and 320,000 on 43.4 % errors (connection refused). Below the merged 290,000, so #526 isn't merged and the row
-stays at `656946e`.
+stays at `656946e`. #526 at `c752e4d` (checkpoint boundary/backoff, ring count from the actual slots, sparse like
+seeks) held **266,000** (25,394 req/s, p95 51.1 / p99 853.3 ms, 0 errors, 71 % CPU, 25 µs/req, 987 MB, 2026-11-29);
+280,000 passed the 2-minute probe but failed the 5-minute hold on p99 (3.68 s, 0 errors), 290,000 failed on p99 6.69 s
+and 300,000 on p99 8.41 s. Below the merged 290,000, so #526 isn't merged and the row stays at `656946e`. The head moved
+to `9fe8bd3` during that run; it is queued for its own run.
 
 ⁱ **Swift io_uring #314 is scored at `952fd62`**, which spills connections to extra rings when a ring's
 direct-descriptor table nears full: 257,000 held at 76 % CPU (28 µs/req, 675 MB, 0 err); 270,000 passed the 2-minute

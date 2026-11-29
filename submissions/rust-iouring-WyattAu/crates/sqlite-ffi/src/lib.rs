@@ -23,8 +23,8 @@
 
 #![allow(non_camel_case_types, non_snake_case)]
 
-use std::ffi::CString;
-use std::os::raw::{c_char, c_int};
+use std::ffi::{CString, CStr};
+use std::os::raw::{c_char, c_int, c_void};
 
 pub type Pgno = u32;
 pub type BtShared = [u8; 0];
@@ -32,6 +32,7 @@ pub type BtCursor = [u8; 0];
 pub type Btree = [u8; 0];
 pub type KeyInfo = [u8; 0];
 pub type sqlite3 = [u8; 0];
+pub type sqlite3_stmt = [u8; 0];
 
 pub const SQLITE_OPEN_READONLY: c_int = 0x00000001;
 pub const SQLITE_OPEN_NOMUTEX: c_int = 0x00008000;
@@ -387,3 +388,77 @@ impl BtreeConn {
 
 #[cfg(test)]
 mod probe;
+
+
+unsafe extern "C" {
+    pub fn sqlite3_prepare_v2(
+        db: *mut sqlite3,
+        z_sql: *const c_char,
+        n_byte: c_int,
+        pp_stmt: *mut std::os::raw::c_void,
+        pz_tail: *mut *const c_char,
+    ) -> c_int;
+    pub fn sqlite3_step(p_stmt: *mut std::os::raw::c_void) -> c_int;
+    pub fn sqlite3_finalize(p_stmt: *mut std::os::raw::c_void) -> c_int;
+    pub fn sqlite3_column_text(p_stmt: *mut std::os::raw::c_void, col: c_int) -> *const c_char;
+    pub fn sqlite3_column_bytes(p_stmt: *mut std::os::raw::c_void, col: c_int) -> c_int;
+}
+pub const SQLITE_ROW: c_int = 100;
+
+impl BtreeConn {
+    /// Single-value TEXT query (the first column of the first row).
+    pub fn query_text(&self, sql: &str) -> Result<Option<Vec<u8>>, String> {
+        let csql = CString::new(sql).map_err(|_| "sql contains NUL")?;
+        let mut stmt: *mut std::os::raw::c_void = std::ptr::null_mut();
+        let rc = unsafe { sqlite3_prepare_v2(self.db, csql.as_ptr(), -1, stmt as *mut _, std::ptr::null_mut()) };
+        if rc != 0 {
+            return Err(format!("prepare rc={rc}"));
+        }
+        let result = unsafe {
+            let step = sqlite3_step(stmt);
+            if step == SQLITE_ROW {
+                let ptr = sqlite3_column_text(stmt, 0);
+                if ptr.is_null() {
+                    None
+                } else {
+                    let len = sqlite3_column_bytes(stmt, 0);
+                    let slice = std::slice::from_raw_parts(ptr.cast::<u8>(), len as usize);
+                    Some(slice.to_vec())
+                }
+            } else {
+                None
+            }
+        };
+        unsafe { sqlite3_finalize(stmt) };
+        Ok(result)
+    }
+
+    /// BEGIN a write transaction (group-commit form, rule 6).
+    pub fn begin_write(&self) -> Result<(), String> {
+        self.exec("BEGIN IMMEDIATE")
+    }
+
+    pub fn commit_write(&self) -> Result<(), String> {
+        self.exec("COMMIT")
+    }
+}
+
+/// SQLite SQL text-literal escaping: single quotes doubled. Rejects
+/// embedded NULs (the SPEC bodies are TEXT; NULs never reach us).
+pub fn sql_escape_text(bytes: &[u8]) -> Result<String, String> {
+    if bytes.contains(&0) {
+        return Err("NUL byte in text".into());
+    }
+    let mut out = String::with_capacity(bytes.len() + 2);
+    out.push('\'');
+    for &b in bytes {
+        if b == b'\'' {
+            out.push('\'');
+            out.push('\'');
+        } else {
+            out.push(b as char);
+        }
+    }
+    out.push('\'');
+    Ok(out)
+}

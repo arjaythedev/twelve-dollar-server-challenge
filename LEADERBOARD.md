@@ -1313,7 +1313,11 @@ to `9fe8bd3` during that run; it is queued for its own run. #526 at `9fe8bd3` (r
 fairness, group-commit response epochs, half-close handling) held **253,000** (24,330 req/s, p95 22.8 / p99 359.0 ms,
 0 errors, 66 % CPU, 25 µs/req, 1,091 MB, 2026-11-29); 280,000 passed the 2-minute probe but failed the 5-minute hold
 on p99 (8.93 s, 0 errors), 266,000 failed the hold on p99 1.27 s, 290,000 failed the 2-minute probe on p99 8.67 s and
-300,000 on p99 9.39 s. Below the merged 290,000, so #526 isn't merged and the row stays at `656946e`.
+300,000 on p99 9.39 s. Below the merged 290,000, so #526 isn't merged and the row stays at `656946e`. #526 at
+`0ed5217` (the merged tree with `kAcceptDepth` 2048) held **220,000** (21,476 req/s, p95 16.8 / p99 155.6 ms, 0 errors,
+62 % CPU, 27 µs/req, 609 MB, 2026-11-29); 230,000 failed the 2-minute probe on p99 (7.69 s, 0 errors), 240,000 on p99
+1.80 s and 320,000 on 81.0 % errors (mostly connection refused). Below the merged 290,000, so #526 isn't merged and the
+row stays at `656946e`.
 
 ⁱ **Swift io_uring #314 is scored at `952fd62`**, which spills connections to extra rings when a ring's
 direct-descriptor table nears full: 257,000 held at 76 % CPU (28 µs/req, 675 MB, 0 err); 270,000 passed the 2-minute

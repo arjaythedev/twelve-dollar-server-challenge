@@ -1326,7 +1326,11 @@ like count by the leaf-page walk) held **244,000** (23,601 req/s, p95 19.6 / p99
 checkpoints no longer hold writes, a bounded tail hold only near a WAL size limit) held **250,000** (24,091 req/s,
 p95 24.0 / p99 231.7 ms, 0 errors, 66 % CPU, 25 µs/req, 1,033 MB, 2026-11-29); 260,000 failed the 2-minute probe on
 p99 (2.07 s, 0 errors), 280,000 on p99 9.29 s and 320,000 on p99 10.6 s. Below the merged 290,000, so #526 isn't
-merged and the row stays at `656946e`.
+merged and the row stays at `656946e`. #526 at `98622cf` (accept depth 2,048, a held-write recovery budget between
+requests, opt-in `READY_FIFO` off) held **235,000** (22,801 req/s, p95 18.1 / p99 136.8 ms, 0 errors, 58 % CPU,
+23 µs/req, 1,256 MB, 2026-11-29); 260,000 passed the 2-minute probe but failed the 5-minute hold on p99 (3.30 s,
+0 errors), 247,000 failed the hold on p99 3.21 s, 270,000 failed the 2-minute probe on p99 2.13 s, 280,000 on p99
+2.40 s and 320,000 on p99 9.29 s. Below the merged 290,000, so #526 isn't merged and the row stays at `656946e`.
 
 ⁱ **Swift io_uring #314 is scored at `952fd62`**, which spills connections to extra rings when a ring's
 direct-descriptor table nears full: 257,000 held at 76 % CPU (28 µs/req, 675 MB, 0 err); 270,000 passed the 2-minute

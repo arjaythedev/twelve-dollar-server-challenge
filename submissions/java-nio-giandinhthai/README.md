@@ -23,7 +23,10 @@ with `--enable-preview`. There are no libraries and no JDBC.
   hot pages when memory is tight. Measured miss rate in the load pattern: about 0%.
 - **Background WAL checkpoint** (PASSIVE, every 500 ms, own connection), with `wal_autocheckpoint=0`: no commit waits for
   a checkpoint, and the WAL cannot grow without limit under heavy write load.
-- Keep-alive, pipelining and Content-Length bodies; idle connections are never closed by the server.
+- Keep-alive, pipelining and Content-Length bodies. Idle connections are never closed while there is room.
+- **File-descriptor limit.** The server reads its open-file limit and stops accepting 256 below it, so `accept` never fails
+  and the loop never spins. While users wait in the listen queue it answers with `Connection: close`, so clients reconnect
+  and a waiting user takes the freed slot. More users than descriptors can be served, one slot at a time.
 - `start.sh` raises the soft open-file limit to the hard limit and fixes the heap (no heap-growth full GCs).
 
 Measured on one pinned core, 2 GB cgroup, 200k concurrent users: about 21k req/s, p95 between 10 and 140 ms, no errors

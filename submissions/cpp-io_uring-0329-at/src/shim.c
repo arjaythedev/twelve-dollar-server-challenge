@@ -553,10 +553,13 @@ dbx *dbx_open(const char *path, char *err, int n) {
   }
 
   h->wal_path = sqlite3_mprintf("%s-wal", path);
-  /* Soft watermark, not a hard disk bound: half available disk, capped at 512 MiB.
-   * CK_LIMIT_MB and CK_HOLD_MS are explicit tuning controls, never workload detection. */
+  /* Soft watermark, not a hard disk bound: a small fixed cap keeps the WAL and its dirty pages
+   * out of the 2 GB box's memory budget. The 512 MiB default let the WAL reach 517 MiB under a
+   * sustained write storm, which is the memory the official runs peak at (98622cf 1,256 MB,
+   * 235k) while the 16 MiB-gate run (89861f2, 290k) stayed at 853 MB. CK_LIMIT_MB and
+   * CK_HOLD_MS are explicit tuning controls, never workload detection. */
   struct statvfs space;
-  uint64_t limit = 512ULL * 1024 * 1024;
+  uint64_t limit = 32ULL * 1024 * 1024;
   if (statvfs(path, &space) == 0) {
     uint64_t half = (uint64_t)space.f_bavail * space.f_frsize / 2;
     if (half < limit) limit = half;
@@ -567,8 +570,8 @@ dbx *dbx_open(const char *path, char *err, int n) {
   h->ck_limit_frames = limit > 32 ? (long long)((limit - 32) / 4120) : 1;
   if (h->ck_limit_frames < 1) h->ck_limit_frames = 1;
   const char *he = getenv("CK_HOLD_MS");
-  long long ms = he ? atoll(he) : 150;
-  if (ms < 0 || ms > 1000) ms = 150;
+  long long ms = he ? atoll(he) : 400;
+  if (ms < 0 || ms > 1000) ms = 400;
   h->ck_hold_ns = ms * 1000000;
   shim_log("checkpoint soft watermark=%lld frames, hold=%lld ms", h->ck_limit_frames, ms);
   static const char *pragmas[] = {
@@ -746,14 +749,17 @@ int dbx_commit(dbx *h) {
  * completed pass leaves <= 2,000 frames, hold writes for one bounded tail pass (delneg #437).
  * Every held pass closes its read transaction. File length is a retained high-water allocation,
  * not logical mxFrame. Timeout/error release the gate and impose a cooldown; no loop-side I/O.
- * 16,384 remains the bulk trigger; soft limit and hold duration require target-machine tuning.
+ * Default bulk trigger is 4,096 frames (16 MiB), the value the merged 290,000 row (89861f2)
+ * ran with and the one kensac #264 documents: four shorter backfills instead of one 64 MiB
+ * backfill measured 10.8% more requests/s and 11% lower p99 on the local mixed load, and kept
+ * the WAL file at 39 MiB instead of 517 MiB under a pure write storm.
  */
 static int ck_gate_frames(void) {
   static int cached = -1;
   if (cached < 0) {
     const char *e = getenv("CK_GATE");
     int v = e ? atoi(e) : 0;
-    cached = (v >= 256) ? v : 16384;
+    cached = (v >= 256) ? v : 4096;
   }
   return cached;
 }

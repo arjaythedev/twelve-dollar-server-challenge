@@ -26,6 +26,9 @@ with tempfile.TemporaryDirectory(prefix='cpp-data-test-') as tmp:
  run(['python3', S/'tests/check_checkpoint_force.py'])
  run(['python3', S/'tests/checkpoint_state_test.py'])
  run(['python3', S/'tests/check_capacity.py'])
+ for name in ['scheduler_test','transaction_epoch']:
+  run(common+['-I'+str(S),S/('tests/'+name+'.cpp'),'-o',B/name])
+  run([B/name])
  run(['python3', S/'tests/check_held.py'])
  run(['python3', S/'tests/check_ready_priority.py'])
  run(['python3', S/'tests/check_commit_visibility.py'])
@@ -34,4 +37,5 @@ with tempfile.TemporaryDirectory(prefix='cpp-data-test-') as tmp:
  import shutil
  shutil.copyfile(R/'seed/feed.db', B/'likes.db')
  run([B/'likes_paths',B/'likes.db'])
+ run(['python3', S/'tests/check_network.py'])
  print('ALL_DATA_AND_DISPATCH_TESTS_PASS',flush=True)

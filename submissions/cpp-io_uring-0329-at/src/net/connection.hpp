@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "buf.hpp"
+#include "runtime/scheduler.hpp"
 
 namespace net {
 
@@ -31,20 +32,15 @@ struct Connection {
   bool open = false;
   bool closing = false;
   bool close_after = false;
-  bool in_batch = false;
-  bool answered = false;
-  bool held = false;
-  bool ready_queued = false;
+  bool peer_eof = false;
+  runtime::RequestState request = runtime::RequestState::Idle;
   bool zbuf_done = false; /* 零拷贝发送的 NOTIF 已到 */
   bool zc_used = false;   /* 这次发送用的是 SEND_ZC（决定要不要等 NOTIF） */
-  /* 这条连接攒着的响应里包含写（like/发帖），必须在 COMMIT 返回之后才能交给内核。
-   * 组提交把 20 ms 内的写攒到一起，未提交前这些响应就留在 c.out 里不发。 */
-  bool wrote_db = false;
-  /* 已经在 pend_commit_ 里等着了（推迟可能跨多个 pass，别重复入队） */
-  bool commit_pending = false;
+  uint64_t response_epoch = 0; // Membership in exactly one transaction response batch.
   uint32_t sent = 0;
   uint32_t last_active = 0;
-  app::ByteBuf* out = nullptr;
+  app::ByteBuf* staged = nullptr; // Uncommitted response bytes for the current epoch.
+  app::ByteBuf* out = nullptr; // Committed bytes queued behind the current send.
   app::ByteBuf* wire = nullptr;
   /* 不完整请求的暂存；唯一所有者。刻意不用 pmr 池：池会持有不归还的空闲块，
    * 270k 连接时实测比 std::vector + malloc_trim 还高 117 MB。 */

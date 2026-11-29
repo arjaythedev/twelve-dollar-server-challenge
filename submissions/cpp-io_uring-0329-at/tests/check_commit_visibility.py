@@ -1,145 +1,57 @@
 #!/usr/bin/env python3
-"""Compile the real response/commit methods against a tiny deterministic harness.
-No server, SQLite database, or production process is started. Optional --source
-allows running the same regression against a pre-fix main.cpp snapshot.
-"""
-import argparse
+"""Exercise production publication methods with controlled commits and transport."""
 from pathlib import Path
-import subprocess
-import tempfile
-
-
-def method(source, signature):
-    start = source.index(signature)
-    opening = source.index('{', start)
-    depth = 1
-    pos = opening + 1
-    while depth:
-        depth += (source[pos] == '{') - (source[pos] == '}')
-        pos += 1
-    return source[start:pos]
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--source', type=Path, default=Path(__file__).resolve().parents[1] / 'main.cpp')
-    args = parser.parse_args()
-    source = args.source.read_text()
-    methods = '\n'.join(method(source, signature) for signature in
-                        ('  void flush_response(', '  void commit_and_flush('))
-    harness = r'''
+import subprocess,tempfile
+ROOT=Path(__file__).resolve().parents[1]
+def extract(s,sig):
+ a=s.index(sig);p=s.index('{',a);d=1;q=p+1
+ while d:d+=(s[q]=='{')-(s[q]=='}');q+=1
+ return s[a:q]
+s=(ROOT/'main.cpp').read_text()
+methods='\n'.join(extract(s,x) for x in ('  void flush_response(', '  void commit_and_flush('))
+h=r'''
+#include "src/runtime/transaction.hpp"
+#include "src/runtime/scheduler.hpp"
 #include <cassert>
-#include <cstdint>
-#include <memory>
 #include <string>
 #include <vector>
+#include <memory>
 namespace app {
-struct ByteBuf { uint32_t len = 0; std::string text; };
-void error(ByteBuf& b, int, const char*) { b.text = "500"; b.len = 3; }
+struct ByteBuf { std::string storage; const uint8_t* p=nullptr; unsigned len=0; void set(std::string s){storage=std::move(s);len=storage.size();p=(const uint8_t*)storage.data();} };
+void buf_append(ByteBuf& b,const uint8_t* p,unsigned n){auto s=b.storage;s.append((const char*)p,n);b.set(s);}
+void give_buf(int&,ByteBuf*& b){delete b;b=nullptr;}
+void error(ByteBuf& b,int,const char*){b.set("500");}
 }
 namespace net {
-enum class WriteState { Idle, Sending, Flushed };
-struct Connection {
- bool answered=false, close_after=false, wrote_db=false, in_batch=false;
- bool open=true, closing=false, commit_pending=false;
- uint16_t gen=1; uint32_t sent=0;
- WriteState write=WriteState::Idle;
- app::ByteBuf *out=nullptr, *wire=nullptr;
-};
+enum class WriteState {Idle,Sending,Flushed};
+struct Connection {unsigned gen=1;uint64_t response_epoch=0;bool open=true,closing=false,close_after=false;WriteState write=WriteState::Idle;app::ByteBuf* staged=nullptr,*out=nullptr,*wire=nullptr;unsigned sent=0;};
 }
-struct Worker {
- std::vector<net::Connection> conns=std::vector<net::Connection>(4);
- std::vector<uint32_t> dirty_;
- auto& table() { return conns; }
- auto& dirty() { return dirty_; }
- uint32_t index() { return 0; }
-};
-struct Db {
- bool ok=true, boundary=false; int commits=0;
- bool commit() { ++commits; return ok; }
- bool checkpoint_needs_boundary() const { return boundary; }
-};
-struct App { bool wrote=false; Db db; };
-struct ReadyRef { uint32_t wi, idx; uint16_t gen; uint64_t ts; };
+struct Worker {std::vector<net::Connection> conns=std::vector<net::Connection>(8);auto& table(){return conns;}unsigned index(){return 0;}};
+struct Db {bool boundary=false,ok=true;unsigned commits=0;bool checkpoint_needs_boundary(){return boundary;}bool commit(){++commits;return ok;}};
+struct App {bool wrote=false;Db db;};
 struct Server {
- App owned; App* app_=&owned;
- std::vector<std::unique_ptr<Worker>> workers_;
- std::vector<ReadyRef> pend_commit_;
- uint64_t now=110, last_commit_ns_=100, commit_window_ns_=20, responded_=0;
- std::vector<std::string> sent;
- Server() { workers_.push_back(std::make_unique<Worker>()); }
- uint64_t now_ns() { return now; }
- app::ByteBuf& out_of(net::Connection& c) { assert(c.out); return *c.out; }
- void arm_send(Worker&, uint32_t, uint32_t, net::Connection& c) {
-   sent.push_back(c.wire->text); c.write=net::WriteState::Sending;
- }
- void arm_close(Worker&, uint32_t, uint32_t, net::Connection&) {}
- void response(unsigned idx, app::ByteBuf& b, bool wrote=false) {
-   auto& c=workers_[0]->conns[idx]; c.out=&b; c.answered=true;
-   c.in_batch=true; c.wrote_db=wrote; workers_[0]->dirty_.push_back(idx);
- }
+App app;App*app_=&app;int pool_=0;unsigned responded_=0,sends=0,closes=0;uint64_t now=100;
+std::vector<std::unique_ptr<Worker>> workers_;runtime::ResponseBatch<runtime::RequestRef> batch_{20};
+Server(){workers_.push_back(std::make_unique<Worker>());}
+~Server(){for(auto&c:workers_[0]->table()){delete c.staged;delete c.out;delete c.wire;}}
+uint64_t now_ns(){return now;}
+auto& c(unsigned i){return workers_[0]->table()[i];}
+app::ByteBuf& out_of(net::Connection& c){if(!c.staged)c.staged=new app::ByteBuf;return *c.staged;}
+void arm_send(Worker&,unsigned,unsigned,net::Connection& c){assert(c.wire);c.write=net::WriteState::Sending;++sends;}
+void arm_close(Worker&,unsigned,unsigned,net::Connection&){++closes;}
+void add(unsigned i,const char* s){auto&v=c(i);out_of(v).set(s);batch_.include(v.response_epoch,{0,i,(uint16_t)v.gen,0});}
 METHODS
 };
-int main() {
- // A writes; B is an old ready request answered by this pass. Both must wait.
- {
-  Server s; app::ByteBuf a{3,"201"}, b{3,"dirty-read"};
-  s.app_->wrote=true; s.response(0,a,true); s.response(1,b);
-  s.commit_and_flush();
-  assert(s.sent.empty() && "cross-client read escaped before COMMIT");
-  assert(s.pend_commit_.size()==2);
-  // Another pass's C read shares the still-open transaction.
-  app::ByteBuf c{3,"later-dirty-read"}; s.response(2,c);
-  s.now=115; s.commit_and_flush();
-  assert(s.sent.empty() && s.pend_commit_.size()==3);
-  s.now=121; s.commit_and_flush();
-  assert(s.app_->db.commits==1 && s.sent.size()==3);
-  assert(s.pend_commit_.empty() && !s.app_->wrote);
- }
- // COMMIT failure must invalidate writer AND all dependent readers.
- {
-  Server s; app::ByteBuf a{3,"201"}, b{3,"dirty-read"};
-  s.app_->wrote=true; s.response(0,a,true); s.commit_and_flush();
-  s.response(1,b); s.now=115; s.commit_and_flush();
-  assert(s.sent.empty()); s.app_->db.ok=false; s.now=121; s.commit_and_flush();
-  assert(s.sent.size()==2 && s.sent[0]=="500" && s.sent[1]=="500");
-  assert(s.workers_[0]->conns[0].close_after && s.workers_[0]->conns[1].close_after);
- }
- // A true read-only transaction should not acquire a time-window delay.
- {
-  Server s; app::ByteBuf b{3,"200"}; s.response(1,b); s.commit_and_flush();
-  assert(s.sent.size()==1 && s.app_->db.commits==0 && s.pend_commit_.empty());
- }
- // Checkpoint boundary ends a pending write window through the same response barrier.
- {
-  Server s; app::ByteBuf a{3,"201"}, b{3,"dirty-read"};
-  s.app_->wrote=true; s.response(0,a,true); s.response(1,b); s.commit_and_flush();
-  assert(s.sent.empty() && s.pend_commit_.size()==2);
-  s.app_->db.boundary=true; s.app_->db.ok=false;
-  s.now=115; s.commit_and_flush();
-  assert(s.app_->db.commits==1 && s.sent.size()==2 && s.sent[0]=="500" && s.sent[1]=="500");
- }
- // Boundary releases a read-only snapshot even with no response waiting.
- {
-  Server s; s.app_->db.boundary=true; s.commit_and_flush();
-  assert(s.app_->db.commits==1 && s.sent.empty());
- }
- // Slot reuse must not send the previous generation's pending response.
- {
-  Server s; app::ByteBuf a{3,"201"}; s.app_->wrote=true; s.response(0,a,true);
-  s.commit_and_flush(); ++s.workers_[0]->conns[0].gen;
-  s.now=121; s.commit_and_flush(); assert(s.sent.empty());
- }
+int main(){
+{Server s;s.app.wrote=true;s.add(0,"writer");s.add(1,"reader");assert(!s.c(0).wire&&!s.c(1).wire);s.commit_and_flush();assert(s.app.db.commits==1&&s.sends==2&&!s.app.wrote);assert(s.c(0).wire->storage=="writer"&&s.c(1).wire->storage=="reader");}
+{Server s;s.add(0,"pure read");s.commit_and_flush();assert(s.app.db.commits==0&&s.sends==1&&s.batch_.due(100,true,false));s.app.db.boundary=true;s.commit_and_flush();assert(s.app.db.commits==1);}
+{Server s;s.add(0,"first");s.commit_and_flush();s.add(0,"committed pending");s.commit_and_flush();assert(s.c(0).out->storage=="committed pending");s.add(0,"uncommitted");s.app.wrote=true;s.app.db.ok=false;s.commit_and_flush();assert(s.c(0).wire->storage=="first");assert(s.c(0).out->storage=="committed pending500"&&s.c(0).close_after);assert(s.sends==1);}
+{Server s;s.app.wrote=true;s.app.db.ok=false;s.add(0,"writer");s.add(1,"dependent read");s.commit_and_flush();assert(s.c(0).wire->storage=="500"&&s.c(1).wire->storage=="500");assert(s.c(0).close_after&&s.c(1).close_after);}
+{Server s;s.add(0,"stale");++s.c(0).gen;s.commit_and_flush();assert(s.sends==0);s.add(1,"new");s.batch_.include(s.c(1).response_epoch,{0,1,1,0});s.commit_and_flush();assert(s.sends==1&&s.responded_==1);}
 }
-'''.replace('METHODS', methods)
-    with tempfile.TemporaryDirectory(prefix='commit-visibility-') as directory:
-        cpp = Path(directory) / 'check.cpp'
-        exe = Path(directory) / 'check'
-        cpp.write_text(harness)
-        subprocess.run(['g++', '-std=c++20', '-O0', '-Wall', '-Wextra', str(cpp), '-o', str(exe)], check=True)
-        subprocess.run([str(exe)], check=True)
-    print('PASS: real commit/flush methods preserve transaction response visibility')
-
-
-if __name__ == '__main__':
-    main()
+'''.replace('METHODS',methods)
+with tempfile.TemporaryDirectory() as d:
+ p=Path(d);(p/'test.cpp').write_text(h)
+ subprocess.run(['g++','-std=c++20','-O0','-I',str(ROOT),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
+ subprocess.run([str(p/'test')],check=True)
+print('PASS: production commit/flush, cross-connection visibility, rollback isolation, stale generation, epoch dedup')

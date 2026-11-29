@@ -27,6 +27,8 @@
 #include "src/app.hpp"
 #include "src/io/ring.hpp"
 #include "src/net/connection.hpp"
+#include "src/runtime/scheduler.hpp"
+#include "src/runtime/transaction.hpp"
 
 namespace app { extern unsigned long long g_commits; }  /* STATS 行的 commits/s */
 
@@ -65,23 +67,15 @@ constexpr size_t kDrainBudget = 2048;
  * 「在批末尾发出去的读要多等一批加最多 2 ms：p95 4.7 对 2.7 ms（20,000 用户）」，kensac
  * #264 的 read_rounds 是同一形状，他们把它记成 270k → 310k 的那一步。 */
 constexpr int kMaxReadRounds = 4;
+constexpr uint32_t kReadBudget = 16384;
 /* 每 256 个完成就把 CQ 头和 buffer ring 的尾指针交还内核（见 drain）。 */
 constexpr size_t kPublishEvery = 256;
 
-// 单个 pass 最多答多少个请求。读不受此限：超过上限的接收数据留在连接上，由后续 pass 按
-// 最老优先回答，所以一个繁忙的 pass 不会把它后面排队的所有请求一起拖慢
-// （rust-iouring-kensac #264 同样限制 2,048，并用就绪队列保序）。
-/* 每 pass 答多少请求。2,048 是错的：一个请求 27 us，2,048 个就是 55 ms，pass 本身就长，
- * 排队一叠加 p99 就失控（280k 探针 5.6 s）。fsharp-uring-delneg #437 的 ANSWERS 默认是 64，
- * 一个 pass 约 1.7 ms，backlog 被摊平成很多短 pass。 */
-/* 每 pass 答多少请求。2,048 太长（一个 pass 55 ms，ramp 期 p99 失控）；64 让 pass 只有 1.7 ms，
- * 但把 COMMIT 推到 391 次/秒（约 1.2% CPU）；256 是折中：pass 6.9 ms、COMMIT 98 次/秒，本地
- * 20k 连接的 p99 从 64 时的 227 ms 降到 87.6 ms。 */
+// Execution and transport have independent budgets. A pass executes at most
+// 256 application requests; receiving/publishing buffers is bounded separately.
 constexpr uint32_t kAnswersPerPass = 256;
-/* 组提交窗口。我们每个 pass 都提交（285k 时约 2,600 次/秒），而每次只带 0.2 个写请求，
- * 于是 85% 的提交是空的；每写一条 like 要动 3 个页（likes 表叶子、user_id 自动索引、
- * likes_post_id_idx），提交越碎，同一批页就越被反复重写，WAL 帧率越高。合并成 20 ms 一次
- * 之后本地实测帧率 −34%（2,141 → 1,415 帧/秒）、COMMIT −88%（348 → 42 次/秒）。 */
+// Write admission opens once per window. Writes admitted to a pass commit at its
+// end; a dirty SQLite transaction never survives into the next pass.
 constexpr uint64_t kCommitWindowNs = 20000000ULL;
 constexpr uint32_t kIdleSeconds = 90;
 
@@ -138,9 +132,7 @@ class Worker {
   io::Ring& ring() { return ring_; }
   io::BufRing& bufs() { return bufs_; }
   net::SlotTable& table() { return table_; }
-  std::vector<uint32_t>& dirty() { return dirty_; }
   std::deque<uint32_t>& pending() { return pending_; }
-  std::deque<std::pair<uint32_t, uint16_t>>& held() { return held_; }
   const int* listeners() const { return listeners_; }
   uint32_t* accepts() { return accepts_; }
   int& efd() { return efd_; }
@@ -161,9 +153,7 @@ class Worker {
   io::Ring ring_;
   io::BufRing bufs_;
   net::SlotTable table_;
-  std::vector<uint32_t> dirty_;
   std::deque<uint32_t> pending_;
-  std::deque<std::pair<uint32_t, uint16_t>> held_;
   int listeners_[kListeners] = {-1, -1, -1, -1, -1, -1, -1, -1};
   int efd_ = -1;
   uint32_t accepts_[kListeners] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -189,7 +179,7 @@ class Server {
     /* COMMIT_WINDOW_MS：组提交窗口。0 = 关闭（退回每 pass 一次提交），负值同关。 */
     if (const char* cw = std::getenv("COMMIT_WINDOW_MS")) {
       const long v = std::strtol(cw, nullptr, 10);
-      commit_window_ns_ = v > 0 ? static_cast<uint64_t>(v) * 1000000ULL : 0;
+      batch_.window(v > 0 ? static_cast<uint64_t>(v) * 1000000ULL : 0);
     }
   }
 
@@ -350,24 +340,20 @@ class Server {
     }
   }
 
-  // 按本轮剩余答案额度恢复挂写请求。额度耗尽后留在原队列，下轮继续。
   void retry_held() {
-    for (size_t i = 0; i < workers_.size() && answers_left_; i++) {
-      const uint32_t wi = static_cast<uint32_t>((held_ring_ + i) % workers_.size());
-      Worker& w = *workers_[wi];
-      while (!w.held().empty() && answers_left_) {
-        const auto [idx, gen] = w.held().front();
-        w.held().pop_front();
-        net::Connection& c = w.table().at(idx);
-        if (c.gen != gen || !c.held) continue;
-        c.held = false;
-        if (!c.open || c.closing) continue;
-        serve(w, wi, idx, nullptr, 0);
-      }
-      if (!answers_left_) {
-        held_ring_ = (wi + 1) % workers_.size();
-        break;
-      }
+    // Preserve at least half the pass for ordinary ready work during recovery.
+    const uint32_t reserve = scheduler_.ready_empty() ? 0 : scheduler_.remaining() / 2;
+    while (scheduler_.remaining() > reserve) {
+      auto ref = scheduler_.pop_held();
+      if (!ref) break;
+      const auto r = *ref;
+      if (r.wi >= workers_.size()) continue;
+      Worker& w = *workers_[r.wi];
+      if (r.idx >= w.table().size()) continue;
+      auto& c = w.table().at(r.idx);
+      if (c.gen != r.gen || c.request != runtime::RequestState::Held) continue;
+      c.request = runtime::RequestState::Idle;
+      if (c.open && !c.closing) serve(w, r.wi, r.idx, nullptr, 0);
     }
   }
 
@@ -384,9 +370,9 @@ class Server {
     now_sec_ = now_sec();
     for (;;) {
       const uint64_t p0 = now_ns();
-      writes_ok_ = !app_->db.writes_held();
-      if (!writes_ok_) held_gate++;
-      answers_left_ = answers_cap_;
+      writes_ok_ = !app_->db.writes_held() && batch_.due(p0, true, false);
+      if (app_->db.writes_held()) held_gate++;
+      scheduler_.begin(answers_cap_);
       if (writes_ok_) retry_held();
       // 只在确实没事可做时才阻塞：每个 pass 无条件等 1 ms，正是把循环钉在 ~70% CPU 却永远清不掉
       // 积压的原因（kensac/mojo 在有工作时都用 min_complete 0 进入）。「有工作」指等待读的 FIFO 和
@@ -394,7 +380,7 @@ class Server {
       // 任何答过请求的 pass 都跳过等待、在完成队列为空时立刻返回：20k 连接时循环每秒跑 4,000 个 pass
       // 却只处理 2,000 个请求，一半是空转，而空转纯属系统调用和缓存开销。
       // rust-iouring-kensac #264 的 busy 标志就是 rq/ready。
-      bool busy = answers_left_ != answers_cap_ || last_cqes >= 8 || !ready_.empty();
+      bool busy = scheduler_.remaining() != answers_cap_ || last_cqes >= 8 || !scheduler_.ready_empty();
       if (!busy) {
         for (auto& wp : workers_) {
           if (!wp->pending().empty()) {
@@ -423,18 +409,16 @@ class Server {
       last_cqes = 0;
       // 旧 ready 先获得本轮额度；否则新 CQE 可每轮耗尽额度，让老化策略永远无机会运行。
       run_ready();
-      // 即使答复额度已耗尽也收割 CQ，归还接收缓冲；新请求留在连接上排队。
+      // Transport harvesting always runs; queued requests retain scheduler ownership.
       for (size_t i = 0; i < workers_.size(); i++)
         last_cqes += drain(*workers_[i], static_cast<uint32_t>(i), kDrainBudget);
       // 先处理更早的 pass 不得不延后的请求，再处理本 pass 读到的：这样请求才不会排在它之后到达的
       // 所有请求后面。
       run_ready();
       const uint64_t p2 = now_ns();
-      /* 单发读在本 pass 内「发出去 → 收回来 → 答掉」，最多 kMaxReadRounds 轮。原来只在
-       * pass 末尾发出去，完成要等下一个 pass 的 drain，于是每个走单发读的连接都要多等一个
-       * 完整的 pass（低负载时是 1 ms 的等待，突发时是整个 backlog 的长度）。只发本 pass
-       * 还答得掉的个数：多读进来的请求只能 defer，而 defer 会为它分配一块 part 缓冲。 */
-      reads_budget_ = answers_left_;
+      // Receive recovery is independent of execution quota. Excess input spills
+      // once into its connection; all rings publish buffers even under backlog.
+      reads_budget_ = kReadBudget;
       for (int round = 0; round < kMaxReadRounds && reads_budget_ != 0; round++) {
         size_t issued = 0;
         for (size_t i = 0; i < workers_.size(); i++)
@@ -446,7 +430,7 @@ class Server {
           got += drain(*workers_[i], static_cast<uint32_t>(i), kDrainBudget);
         last_cqes += got;
         if (!got) break;
-        reads_budget_ = answers_left_; /* 这一轮答案用掉多少，下一轮就只能读多少 */
+        // One read budget spans all rounds, independently of request execution.
       }
       maybe_grow();
       const uint64_t p3 = now_ns();
@@ -455,7 +439,7 @@ class Server {
       /* 检查点状态机：WAL 过闸门帧数先做不挂写的大块拷贝，只剩尾段时才挂写并由普通优先级
        * 线程拷完（见 shim.c 的 CK_* 状态机）。 */
       app_->db.ck_kick();
-      if (!writes_ok_) writes_ok_ = !app_->db.writes_held();
+      writes_ok_ = !app_->db.writes_held() && batch_.due(now_ns(), true, false);
       // 按时间而不是按 pass 驱动：负载下 pass 频率没有下界，按 pass 节奏清扫会在每秒把整张槽位表
       // 走很多遍。
       /* 每 10 秒一次（且只在没有 backlog 时）把空闲堆还给内核。glibc 释放的内存默认留在进程的
@@ -464,7 +448,7 @@ class Server {
        * 留着一块」，我们在 210k 连接时看到的 674 MB 里绝大部分就是这个。没有 backlog 才 trim，
        * 免得在正忙的时候去遍历堆。 */
       if (p4 - last_trim >= 10000000000ULL) {
-        bool backlog = !ready_.empty();
+        bool backlog = !scheduler_.ready_empty();
         if (!backlog) {
           for (auto& wp : workers_) {
             if (!wp->pending().empty()) {
@@ -525,11 +509,10 @@ class Server {
                  io::Ring::enters(1) - enter_base_[1], io::Ring::enters(2) - enter_base_[2],
                  app::g_commits - commits_prev, app_->db.wal_frames_total() - wframes_prev,
                  static_cast<int>(app_->db.feed_from_table()));
-          const uint64_t oldest_ready_ns = ready_.empty() ? 0 : p5 - ready_.back().ts;
-          size_t held_count = 0;
-          for (const auto& wp : workers_) held_count += wp->held().size();
+          const uint64_t oldest_ready_ns = scheduler_.ready_empty() ? 0 : scheduler_.oldest(p5);
+          const size_t held_count = scheduler_.held_size();
           errlog("queue: ready={} oldest_ms={:.1f} held={} pending_commit={}",
-                 ready_.size(), oldest_ready_ns / 1e6, held_count, pend_commit_.size());
+                 scheduler_.ready_size(), oldest_ready_ns / 1e6, held_count, batch_.size());
           const auto ck = app_->db.checkpoint_stats();
           errlog("checkpoint: state={} frames={} held={} force={} force_max_ms={:.1f} "
                  "tail_incomplete={} hold_timeouts={}",
@@ -555,8 +538,8 @@ class Server {
 
 
   app::ByteBuf& out_of(net::Connection& c) {
-    if (!c.out) c.out = app::take_buf(pool_);
-    return *c.out;
+    if (!c.staged) c.staged = app::take_buf(pool_);
+    return *c.staged;
   }
 
   static bool is_write(const app::http::Request& req) {
@@ -564,11 +547,8 @@ class Server {
   }
 
   void mark(Worker& w, uint32_t idx) {
-    net::Connection& c = w.table().at(idx);
-    if (!c.in_batch) {
-      c.in_batch = true;
-      w.dirty().push_back(idx);
-    }
+    auto& c = w.table().at(idx);
+    batch_.include(c.response_epoch, runtime::RequestRef{w.index(), idx, c.gen, 0});
   }
 
   void arm_accept(Worker& w, uint32_t wi) {
@@ -752,62 +732,40 @@ class Server {
     b->user_data = ev(kEvClose, wi, c.gen, idx);
   }
 
-  struct ReadyRef {
-    uint32_t wi;
-    uint32_t idx;
-    uint16_t gen;
-    uint64_t ts; /* 进入就绪队列的时刻，用于老化 */
-  };
-
-  /* backlog 存在时谁先被回答。
-   *
-   * 最老优先（我们原来的做法，照 #264 学的）会让每个新到的请求也排在一长串旧请求后面：230k 的
-   * ramp 期所有新连接同时发第一个请求，队列一长，新请求的延迟就跟最老的请求一样高——benchmark
-   * 上就是「p99 3.54 s 但 0 错误」。objc-uring-delneg #326 论证得更细：回复晚于请求 40 ms 就要
-   * 多一个 bare ACK，约每请求 +20% CPU，而多出来的 CPU 又让 backlog 更难清掉。
-   *
-   * 所以 backlog 里最新优先（LIFO），只给等太久的请求留出口：等过 8 s 的请求拿走一半的答案
-   * 额度、等过 16 s 的全拿走（见 run_ready），既不让多数人久等，也不让任何人被饿死。连接内部
-   * 的请求顺序不变（同一连接的数据在它自己的 part 缓冲里，一次 serve 按序处理）。 */
-  static constexpr uint64_t kAgedAfterNs = 8000000000ULL;
-
-  // 把收到的字节留在连接上，本 pass 不回答。
-  void defer(uint32_t wi, uint32_t idx, net::Connection& c, const uint8_t* data, size_t n) {
-    if (!c.part) c.part = std::make_unique<std::vector<uint8_t>>();
-    c.part->insert(c.part->end(), data, data + n);
-    if (!c.held && !c.ready_queued) {
-      c.ready_queued = true;
-      ready_.push_front(ReadyRef{wi, idx, c.gen, now_ns()});
-    }
+  // Queue membership has one owner and one state per connection. New socket
+  // bytes append to that owner rather than bypassing an existing queued request.
+  void queue_ready(uint32_t wi, uint32_t idx, net::Connection& c) {
+    if (c.request != runtime::RequestState::Idle) return;
+    c.request = runtime::RequestState::Ready;
+    scheduler_.ready({wi, idx, c.gen, now_ns()});
   }
 
-  // 在 pass 还有答案额度时，按最老优先回答被延后的连接。
+  void defer(uint32_t wi, uint32_t idx, net::Connection& c, const uint8_t* data, size_t n) {
+    if (n) {
+      if (!c.part) c.part = std::make_unique<std::vector<uint8_t>>();
+      c.part->insert(c.part->end(), data, data + n);
+    }
+    queue_ready(wi, idx, c);
+  }
+
+  void receive(Worker& w, uint32_t wi, uint32_t idx, const uint8_t* data, size_t n) {
+    auto& c = w.table().at(idx);
+    if (c.request != runtime::RequestState::Idle || !scheduler_.remaining())
+      defer(wi, idx, c, data, n);
+    else
+      serve(w, wi, idx, data, n);
+  }
+
   void run_ready() {
-    uint32_t turn = 0;
-    while (!ready_.empty() && answers_left_ > 0) {
-      const uint64_t now = now_ns();
-      /* 队尾是最老的。它等过 8 s 之后**拿一半的额度**（objc-uring-delneg #326：the oldest get
-       * half of each pass），而不是一旦老化就整批取队尾——backlog 持续时队尾会一直老化，全取
-       * 队尾就退化成最老优先，新请求又被拖回原来的问题里（基准机 230k 探针 p99 3.08 s 就是
-       * 这个形状）。连接内部顺序不变，`serve()` 按自己的 part 缓冲顺序处理。 */
-      const uint64_t waited = now - ready_.back().ts;
-      const bool aged = waited > kAgedAfterNs;
-      /* 8 秒拿一半，16 秒全给老的（objc-uring-delneg #326 的第二级）——再久也不让任何请求
-       * 无限期被新请求插队。 */
-      const bool very_old = waited > 2 * kAgedAfterNs;
-      const bool take_old = very_old || (aged && ((turn++ & 1u) == 0));
-      const ReadyRef r = take_old ? ready_.back() : ready_.front();
-      if (take_old) {
-        ready_.pop_back();
-      } else {
-        ready_.pop_front();
-      }
+    while (auto ref = scheduler_.pop_ready(now_ns())) {
+      const auto r = *ref;
       if (r.wi >= workers_.size()) continue;
       Worker& w = *workers_[r.wi];
       if (r.idx >= w.table().size()) continue;
-      net::Connection& c = w.table().at(r.idx);
-      if (c.gen != r.gen || !c.open || c.closing) continue;
-      c.ready_queued = false;
+      auto& c = w.table().at(r.idx);
+      if (c.gen != r.gen || !c.open || c.closing ||
+          c.request != runtime::RequestState::Ready) continue;
+      c.request = runtime::RequestState::Idle;
       serve(w, r.wi, r.idx, nullptr, 0);
     }
   }
@@ -815,7 +773,7 @@ class Server {
   void serve(Worker& w, uint32_t wi, uint32_t idx, const uint8_t* data, size_t n) {
     net::Connection& c = w.table().at(idx);
     if (c.close_after) return;
-    if (c.held) {
+    if (c.request == runtime::RequestState::Held) {
       if (n) defer(wi, idx, c, data, n);
       return;
     }
@@ -842,40 +800,35 @@ class Server {
       size_t used = 0;
       app::http::Parsed pr = app::http::parse(buf + off, len - off, req, used);
       if (pr == app::http::Parsed::Done) [[likely]] {
-        if (answers_left_ == 0) {
-          // 本 pass 的答案额度已用完：把这个请求（以及它后面的内容）留在连接上，放到就绪队列尾部，
-          // 队列按最老优先处理。
-          if (!c.ready_queued) {
-            c.ready_queued = true;
-            ready_.push_front(ReadyRef{wi, idx, c.gen, now_ns()});
-          }
+        if (scheduler_.remaining() == 0) {
+          queue_ready(wi, idx, c);
           break;
         }
         if (!writes_ok_ && is_write(req)) {
           // WAL 闸门关闭：把这个请求（以及它后面的内容）留在连接上，稍后的 pass 再回答。什么都没写，
           // 所以也不发响应。
-          if (!c.held) {
-            c.held = true;
-            w.held().emplace_back(idx, c.gen);
-          }
+          c.request = runtime::RequestState::Held;
+          scheduler_.hold({wi, idx, c.gen, now_ns()});
           break;
         }
-        answers_left_--;
+        scheduler_.consume();
         mark(w, idx);
-        c.answered = true;
         app_->handle(req, out_of(c), writes_ok_);
-        if (app_->wrote_last) c.wrote_db = true;
         off += used;
+        if (off < len) { queue_ready(wi, idx, c); break; }
       } else if (pr == app::http::Parsed::Partial) [[likely]] {
         break;
       } else [[unlikely]] {
         mark(w, idx);
-        c.answered = true;
         app::error(out_of(c), 400, "bad request");
         c.close_after = true;
         off = len;
         break;
       }
+    }
+    if (c.peer_eof && c.request == runtime::RequestState::Idle) {
+      c.close_after = true;
+      mark(w, idx);
     }
     if (off < len) {
       if (!joined) {
@@ -941,11 +894,7 @@ class Server {
           if (res > 0) [[likely]] {
             if (has) {
               c.last_active = now_sec_;
-              if (answers_left_ == 0) [[unlikely]] {
-                defer(wi, idx, c, w.bufs().data(bid), static_cast<size_t>(res));
-              } else {
-                serve(w, wi, idx, w.bufs().data(bid), static_cast<size_t>(res));
-              }
+              receive(w, wi, idx, w.bufs().data(bid), static_cast<size_t>(res));
               w.bufs().give(bid);
             }
             if (!(flags & IORING_CQE_F_MORE)) {
@@ -958,7 +907,8 @@ class Server {
             w.pending().push_back(idx);
           } else {
             if (has) w.bufs().give(bid);
-            c.close_after = true;
+            c.peer_eof = res == 0;
+            if (res != 0 || c.request == runtime::RequestState::Idle) c.close_after = true;
             mark(w, idx);
           }
           break;
@@ -979,11 +929,7 @@ class Server {
               break;
             }
             c.last_active = now_sec_;
-            if (answers_left_ == 0) {
-              defer(wi, idx, c, w.bufs().data(bid), static_cast<size_t>(res));
-            } else {
-              serve(w, wi, idx, w.bufs().data(bid), static_cast<size_t>(res));
-            }
+            receive(w, wi, idx, w.bufs().data(bid), static_cast<size_t>(res));
             w.bufs().give(bid);
             if (static_cast<size_t>(res) == kBufSize) {
               c.read = net::ReadState::Queued;
@@ -999,7 +945,8 @@ class Server {
             w.pending().push_back(idx);
           } else {
             if (has) w.bufs().give(bid);
-            c.close_after = true;
+            c.peer_eof = res == 0;
+            if (res != 0 || c.request == runtime::RequestState::Idle) c.close_after = true;
             mark(w, idx);
           }
           break;
@@ -1067,6 +1014,7 @@ class Server {
           if (c.gen == gen && c.open) {
             const uint16_t g = c.gen;
             app::give_buf(pool_, c.out);
+            app::give_buf(pool_, c.staged);
             app::give_buf(pool_, c.wire);
             c.part.reset();
             c = net::Connection{};
@@ -1107,9 +1055,7 @@ class Server {
     return n;
   }
 
-  /* 给排队等读的连接各发一个单发读，返回发出的个数。`reads_budget_` 是本 pass 一共还能
-   * 答多少个请求：读进来的数据一定答得掉，不会被 defer 到就绪队列（那要为每个连接分配
-   * 一块 part 缓冲，正是突发时最不该做的分配）。 */
+  // Restore transport reads under an independent per-pass receive budget.
   size_t run_reads(Worker& w, uint32_t wi) {
     size_t n = 0;
     while (reads_budget_ && !w.pending().empty() && w.reads() < kBufCount) {
@@ -1128,15 +1074,21 @@ class Server {
   /* 把一条已答完的连接收尾：要么把响应交给内核，要么关连接。*/
   void flush_response(Worker& w, uint32_t idx, bool commit_ok) {
     net::Connection& c = w.table().at(idx);
-    if (!commit_ok && c.answered) {
+    if (!commit_ok && c.staged && c.staged->len) {
       app::ByteBuf& out = out_of(c);
       out.len = 0;
       app::error(out, 500, "internal server error");
       c.close_after = true;
     }
-    c.wrote_db = false;
-    c.in_batch = false;
-    c.answered = false;
+    // Publish this epoch only after its COMMIT. Previously committed bytes in
+    // out/wire remain intact even if a later epoch rolls back.
+    if (c.staged) {
+      if (c.staged->len) {
+        if (!c.out) { c.out = c.staged; c.staged = nullptr; }
+        else app::buf_append(*c.out, c.staged->p, c.staged->len);
+      }
+      app::give_buf(pool_, c.staged);
+    }
     responded_++;
     if (!c.open || c.closing || c.write == net::WriteState::Sending ||
         c.write == net::WriteState::Flushed)
@@ -1153,57 +1105,22 @@ class Server {
 
   void commit_and_flush() {
     const uint64_t now = now_ns();
-    const bool have_pending = !pend_commit_.empty();
-    // Finish the current transaction
-    // before TAIL; this also releases read-only snapshots without pending replies.
-    const bool ck_boundary = app_->db.checkpoint_needs_boundary();
-    const bool need = app_->wrote || have_pending || ck_boundary;
-    /* One SQLite connection shares the transaction across all clients. Once it has
-     * writes, any read can observe them: retain every dirty connection until COMMIT,
-     * not just the writer. Preserve whole-connection response ordering as well. */
-    if (need && !ck_boundary && commit_window_ns_ != 0 && last_commit_ns_ != 0 &&
-        now - last_commit_ns_ < commit_window_ns_) {
-      for (auto& wp : workers_) {
-        Worker& w = *wp;
-        for (uint32_t idx : w.dirty()) {
-          net::Connection& c = w.table().at(idx);
-          c.in_batch = false;
-          /* Even another client's read may depend on this uncommitted transaction.
-           * Keep answered set so a failed COMMIT replaces its response with a 500.
-           * commit_pending deduplicates clients touched again in later passes. */
-          if (c.open && !c.closing && !c.commit_pending) {
-            c.commit_pending = true;
-            pend_commit_.push_back(ReadyRef{w.index(), idx, c.gen, 0});
-          }
-        }
-        w.dirty().clear();
-      }
-      return;
-    }
+    const bool boundary = app_->db.checkpoint_needs_boundary();
+    const bool changed = app_->wrote;
     bool ok = true;
-    if (need) {
+    if (changed || boundary) {
       ok = app_->db.commit();
-      last_commit_ns_ = now;
+      if (changed) batch_.committed(now);
+      app_->wrote = false;
     }
-    app_->wrote = false;
-    /* 先补发上一轮攒下的写响应，再发本 pass 的。*/
-    if (!pend_commit_.empty()) {
-      for (const ReadyRef& pr : pend_commit_) {
-        if (pr.wi >= workers_.size()) continue;
-        Worker& w = *workers_[pr.wi];
-        net::Connection& c = w.table().at(pr.idx);
-        /* 槽位已被回收复用：旧响应跟着旧连接一起没了，别发给新连接。 */
-        if (c.gen != pr.gen) continue;
-        c.commit_pending = false;
-        flush_response(w, pr.idx, ok);
-      }
-      pend_commit_.clear();
-    }
-    for (auto& wp : workers_) {
-      Worker& w = *wp;
-      for (uint32_t idx : w.dirty()) flush_response(w, idx, ok);
-      w.dirty().clear();
-    }
+    batch_.release([&](const runtime::RequestRef& r) {
+      if (r.wi >= workers_.size()) return;
+      auto& w = *workers_[r.wi];
+      if (r.idx >= w.table().size()) return;
+      auto& c = w.table().at(r.idx);
+      if (c.gen != r.gen || c.response_epoch != batch_.epoch()) return;
+      flush_response(w, r.idx, ok);
+    });
   }
 
   std::vector<std::unique_ptr<Worker>> workers_;
@@ -1214,21 +1131,14 @@ class Server {
   uint32_t slots_;
   uint32_t slot_cap_ = 0;   /* slots the ring actually registered; may be below slots_ */
   unsigned cq_;
-  uint32_t max_rings_ = 1;  /* kTargetConns / slots, capped */
-  size_t held_ring_ = 0;
-  uint32_t answers_left_ = 0;
+  uint32_t max_rings_ = 1;  // Derived from actual usable descriptor capacity.
   uint32_t answers_cap_ = kAnswersPerPass;
   uint32_t reads_budget_ = 0;
   uint64_t enobufs_ = 0;
   uint64_t last_trim = 0;
-  uint64_t last_commit_ns_ = 0;
-    uint64_t commit_window_ns_ = kCommitWindowNs;
-  /* 等提交的写响应：(worker, slot)。提交后统一发出去。 */
-    /* 等提交的写响应。带 gen：推迟期间连接可能被关闭、槽位被新连接复用，
-     * 只按 (worker, slot) 找回来就会把旧响应发给别人。 */
-    std::vector<ReadyRef> pend_commit_;
-  bool zc_ok_ = false; /* ZC=1 显式启用；-EINVAL 后永久关闭 */
-  std::deque<ReadyRef> ready_;
+  runtime::Scheduler scheduler_;
+  runtime::ResponseBatch<runtime::RequestRef> batch_{kCommitWindowNs};
+  bool zc_ok_ = false;
   const char* host_ = nullptr;
   uint16_t port_ = 0;
   uint64_t responded_ = 0;

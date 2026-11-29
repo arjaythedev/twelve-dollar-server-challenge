@@ -79,6 +79,7 @@ unsafe extern "C" {
     // them directly, so every operation the server needs is a wrapper)
     pub fn sqlite3_ffi_btree(db: *mut sqlite3, i_db: c_int) -> *mut Btree;
     pub fn sqlite3_ffi_keyinfo_desc(db: *mut sqlite3, n_field: c_int) -> *mut KeyInfo;
+    pub fn sqlite3_ffi_keyinfo_desc2(db: *mut sqlite3) -> *mut KeyInfo;
     pub fn sqlite3_ffi_begin_read(bt: *mut Btree) -> c_int;
     pub fn sqlite3_ffi_end_read(bt: *mut Btree) -> c_int;
     pub fn sqlite3_ffi_cursor_new(
@@ -97,6 +98,7 @@ unsafe extern "C" {
         cap: c_int,
     ) -> c_int;
     pub fn sqlite3_ffi_table_moveto(cur: *mut BtCursor, rowid: i64) -> c_int;
+    pub fn sqlite3_ffi_table_seek_rowid(cur: *mut BtCursor, rowid: i64) -> c_int;
     pub fn sqlite3_ffi_index_first(cur: *mut BtCursor) -> c_int;
     pub fn sqlite3_ffi_index_next(cur: *mut BtCursor) -> c_int;
     pub fn sqlite3_ffi_index_eof(cur: *mut BtCursor) -> c_int;
@@ -119,6 +121,12 @@ impl BtreeConn {
     /// connection (the KeyInfo comes from this connection's pool).
     pub fn desc_int_cursor(&self, root: Pgno) -> Option<IndexCursor> {
         IndexCursor::desc_int_on(self.btree, root, self.db)
+    }
+
+    /// Opens a 2-field descending index cursor (created_at DESC, id
+    /// DESC — the feed's ORDER BY index).
+    pub fn desc2_cursor(&self, root: Pgno) -> Option<IndexCursor> {
+        IndexCursor::desc2_on(self.btree, root, self.db)
     }
 
     /// Opens the database READ-ONLY, NOMUTEX (single-thread pass loop),
@@ -199,6 +207,11 @@ impl TableCursor {
     pub fn moveto(&self, rowid: i64) -> bool {
         unsafe { sqlite3_ffi_table_moveto(self.cur, rowid) == 0 }
     }
+
+    /// Seeks by rowid; true = sitting exactly on the row.
+    pub fn seek_rowid(&self, rowid: i64) -> bool {
+        unsafe { sqlite3_ffi_table_seek_rowid(self.cur, rowid) == 0 }
+    }
 }
 
 impl Drop for TableCursor {
@@ -216,6 +229,23 @@ pub struct IndexCursor {
 }
 
 impl IndexCursor {
+    /// Opens an index cursor with the descending 2-field KeyInfo
+    /// (created_at DESC, id DESC — the feed's ORDER BY index).
+    pub fn desc2_on(bt: *mut Btree, root: Pgno, db: *mut sqlite3) -> Option<Self> {
+        unsafe {
+            let ki = sqlite3_ffi_keyinfo_desc2(db);
+            if ki.is_null() {
+                return None;
+            }
+            let cur = sqlite3_ffi_cursor_new(bt, root, ki);
+            if cur.is_null() {
+                sqlite3_ffi_keyinfo_unref(ki);
+                return None;
+            }
+            Some(IndexCursor { cur, keyinfo: ki })
+        }
+    }
+
     /// Opens an index cursor with the descending 1-field KeyInfo.
     pub fn desc_int_on(bt: *mut Btree, root: Pgno, db: *mut sqlite3) -> Option<Self> {
         unsafe {

@@ -14,6 +14,14 @@ void sqlite3_ffi_keyinfo_unref(KeyInfo *ki) {
     sqlite3KeyInfoUnref(ki);
 }
 
+KeyInfo *sqlite3_ffi_keyinfo_desc2(sqlite3 *db) {
+    KeyInfo *k = sqlite3KeyInfoAlloc(db, 2, 0);
+    if (k == 0) return 0;
+    k->aSortFlags[0] = KEYINFO_ORDER_DESC;
+    k->aSortFlags[1] = KEYINFO_ORDER_DESC;
+    return k;
+}
+
 KeyInfo *sqlite3_ffi_keyinfo_desc(sqlite3 *db, int nField) {
     KeyInfo *k = sqlite3KeyInfoAlloc(db, nField, 0);
     if (k == 0) return 0;
@@ -21,6 +29,12 @@ KeyInfo *sqlite3_ffi_keyinfo_desc(sqlite3 *db, int nField) {
         k->aSortFlags[i] = KEYINFO_ORDER_DESC;
     }
     return k;
+}
+
+// Seeks a TABLE cursor to `rowid` (returns 0 = found exactly).
+int sqlite3_ffi_table_seek_rowid(BtCursor *cur, i64 rowid) {
+    int res = 0;
+    return sqlite3BtreeTableMoveto(cur, rowid, 0, &res) == SQLITE_OK ? res : -1;
 }
 
 int sqlite3_ffi_begin_read(Btree *bt) {

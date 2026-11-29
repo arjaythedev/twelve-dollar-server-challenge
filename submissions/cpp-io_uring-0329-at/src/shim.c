@@ -1050,6 +1050,13 @@ const unsigned char *dbx_record(dbx *h, int c, unsigned *len) {
 }
 
 long long dbx_likes(dbx *h, long long post_id) {
+  /* The single-id page walk avoids a payload fetch and BtreeNext per like.
+   * A shape/overflow fallback re-seeks below; sparse many() only calls back
+   * here for n > 1, so this cannot recurse through its single-id path. */
+  unsigned fast_count = 0;
+  int fast = dbx_likes_many(h, &post_id, 1, &fast_count);
+  if (fast < 0) return -1;
+  if (fast == 0) return (long long)fast_count;
   int r = dbx_seek_ge(h, DBX_LIKES_IDX, post_id);
   if (r <= 0) return r;
   long long count = 0;
@@ -1131,7 +1138,10 @@ int dbx_likes_many(dbx *h, const long long *ids, int n, unsigned *counts) {
       if (v > hi) return 0;
       while (j < n && ids[j] < v) j++;
       if (j == n) return 0;
-      if (ids[j] == v) counts[j]++;
+      if (ids[j] == v) {
+        if (counts[j] == (unsigned)-1) return 1;
+        counts[j]++;
+      }
     }
     c->ix = (u16)(last - 1);
     int rc = sqlite3BtreeNext(c, 0);

@@ -221,6 +221,8 @@ void Db::ck_kick() {
   if (ck_->pending != -1) ck_->cv.notify_all();
 }
 
+bool Db::checkpoint_needs_boundary() const { return dbx_ck_needs_boundary(h_) != 0; }
+
 bool Db::writes_held() const { return dbx_writes_held(h_) != 0; }
 
 bool Db::health(std::string& err) {

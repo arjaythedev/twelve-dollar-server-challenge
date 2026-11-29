@@ -257,6 +257,11 @@ class Server {
       Worker::Init r = w->init(i, slots, listeners_, cq, &err);
       if (r == Worker::Init::Ok) {
         slot_cap_ = slots;
+        // Registration can shrink the table. Preserve the target using actual usable
+        // slots, rather than retaining the ring count derived from requested slots.
+        const uint32_t usable = slots > kAcceptDepth ? slots - kAcceptDepth : 1;
+        const uint32_t needed = (kTargetConns + usable - 1) / usable;
+        max_rings_ = std::max(max_rings_, std::min(needed, kMaxRingsLimit));
         break;
       }
       if (r == Worker::Init::BufFail) return false;
@@ -288,8 +293,14 @@ class Server {
         ::close(efd);
       }
     }
-    errlog("ring {} up: {} rings x {} slots", i,
-                 static_cast<unsigned>(workers_.size()), slots_);
+    uint64_t capacity = 0, usable_capacity = 0;
+    for (const auto& worker : workers_) {
+      const uint32_t actual = worker->table().size();
+      capacity += actual;
+      usable_capacity += actual > kAcceptDepth ? actual - kAcceptDepth : 0;
+    }
+    errlog("ring {} up: actual_slots={} rings={} capacity={} usable={} ring_limit={}", i,
+           slots, workers_.size(), capacity, usable_capacity, max_rings_);
     return true;
   }
 
@@ -1143,11 +1154,14 @@ class Server {
   void commit_and_flush() {
     const uint64_t now = now_ns();
     const bool have_pending = !pend_commit_.empty();
-    const bool need = app_->wrote || have_pending;
+    // Finish the current transaction
+    // before TAIL; this also releases read-only snapshots without pending replies.
+    const bool ck_boundary = app_->db.checkpoint_needs_boundary();
+    const bool need = app_->wrote || have_pending || ck_boundary;
     /* One SQLite connection shares the transaction across all clients. Once it has
      * writes, any read can observe them: retain every dirty connection until COMMIT,
      * not just the writer. Preserve whole-connection response ordering as well. */
-    if (need && commit_window_ns_ != 0 && last_commit_ns_ != 0 &&
+    if (need && !ck_boundary && commit_window_ns_ != 0 && last_commit_ns_ != 0 &&
         now - last_commit_ns_ < commit_window_ns_) {
       for (auto& wp : workers_) {
         Worker& w = *wp;
@@ -1318,7 +1332,7 @@ int main() {
     errlog("server init failed");
     return 1;
   }
-  errlog("listening on {}:{}; up to {} rings x {} slots (={} connections), cq={}", host, port_s,
+  errlog("listening on {}:{}; initially planned {} rings x {} requested slots (={}), cq={}; see ring logs for actual capacity", host, port_s,
          rings_needed, slots, rings_needed * slots, cq);
   server.run();
 }

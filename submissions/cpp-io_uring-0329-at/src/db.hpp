@@ -50,6 +50,7 @@ class Db {
   [[nodiscard]] bool feed_from_table() const { return feed_table_ok_; }
   /* 每个 pass 调一次：推进检查点状态机，需要线程干活时唤醒它。 */
   void ck_kick();
+  [[nodiscard]] bool checkpoint_needs_boundary() const;
   bool writes_held() const;
   bool health(std::string& err);
 

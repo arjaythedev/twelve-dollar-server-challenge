@@ -24,8 +24,14 @@ with tempfile.TemporaryDirectory(prefix='cpp-data-test-') as tmp:
  test=test[:a]+constants+loop+chr(10)+kick+chr(10)+test[z:]
  (B/'dispatch.cpp').write_text(test); run(common+[B/'dispatch.cpp','-lpthread','-o',B/'dispatch']); env=os.environ.copy();env.pop('NO_CKPT',None);run([B/'dispatch'],env=env)
  run(['python3', S/'tests/check_checkpoint_force.py'])
+ run(['python3', S/'tests/checkpoint_state_test.py'])
+ run(['python3', S/'tests/check_capacity.py'])
  run(['python3', S/'tests/check_held.py'])
  run(['python3', S/'tests/check_ready_priority.py'])
  run(['python3', S/'tests/check_commit_visibility.py'])
  run(['python3', S/'tests/check_feed_utf8.py', B, R])
+ run(common+[S/'tests/likes_paths.cpp',B/'shim.o','-lpthread','-lm','-o',B/'likes_paths'])
+ import shutil
+ shutil.copyfile(R/'seed/feed.db', B/'likes.db')
+ run([B/'likes_paths',B/'likes.db'])
  print('ALL_DATA_AND_DISPATCH_TESTS_PASS',flush=True)

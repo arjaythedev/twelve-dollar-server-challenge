@@ -18,6 +18,7 @@ int dbx_commit(dbx *h);
 int dbx_health(dbx *h, char *err, int n);
 int dbx_users_seek_many(dbx *h, const long long *ids, int n, unsigned char *buf, unsigned *lens);
 int dbx_ck_kick(dbx *h);
+int dbx_ck_needs_boundary(dbx *h); /* Close the current transaction before advancing. */
 int dbx_ck_wants(dbx *h, int tail);
 void dbx_ck_run(dbx *h, int tail);
 int dbx_writes_held(dbx *h);

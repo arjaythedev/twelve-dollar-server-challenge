@@ -28,11 +28,14 @@ static int ck_gate_frames(void) { return 16384; }
 static long long tick;
 static long long mono_ns(void) { return ++tick; }
 static void usleep(unsigned n) { (void)n; }
+static int sqlite3_get_autocommit(void *db) { (void)db; return 1; }
 
 typedef struct dbx {
-    void *ckdb;
+    void *db, *ckdb;
     _Atomic int wal_frames, ck_state, ck_full, gate_held;
-    _Atomic long long gate_since;
+    _Atomic long long gate_since, wal_frames_total;
+    long long ck_snapshot_total, ck_retry_after;
+    int ck_error;
     uint64_t ck_force_calls, ck_force_max_ns, ck_hold_timeouts;
     _Atomic uint64_t ck_tail_incomplete;
 } dbx;

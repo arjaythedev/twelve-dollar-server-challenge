@@ -36,6 +36,10 @@ struct dbx {
   /* 检查点状态机（见 dbx_ck_kick）：CK_IDLE → CK_BULK → CK_BULK_DONE → CK_TAIL → CK_TAIL_DONE。 */
   _Atomic int ck_state;
   _Atomic int ck_full;
+  /* Published before DONE; consumed through ck_state acquire/release. */
+  long long ck_snapshot_total;
+  int ck_error;
+  long long ck_retry_after; /* Event-loop owned; failed cycles cannot spin. */
   uint64_t ck_force_calls, ck_force_max_ns, ck_hold_timeouts; /* Event-loop owned. */
   _Atomic uint64_t ck_tail_incomplete;
   unsigned char *rec;
@@ -768,11 +772,17 @@ static int ck_pass(struct dbx *h, int *nlog, int *ndone) {
  * 里它让吞吐从 9.9k 掉到 8.9k——日志的帧本来就在页缓存里，readahead 走一遍 16 MB 的范围只是
  * 白白占掉主循环的时间，所以去掉。 */
 
+/* Only this transition needs an early commit of the current window. */
+int dbx_ck_needs_boundary(dbx *h) {
+  return atomic_load_explicit(&h->ck_state, memory_order_acquire) == CK_BULK_DONE;
+}
+
 /* 由事件循环每个 pass 调一次。返回非 0 表示状态刚刚切到「有活干」，要唤醒检查点线程。 */
 int dbx_ck_kick(dbx *h) {
   int st = atomic_load_explicit(&h->ck_state, memory_order_acquire);
   switch (st) {
     case CK_IDLE: {
+      if (mono_ns() < h->ck_retry_after) break;
       int frames = atomic_load_explicit(&h->wal_frames, memory_order_relaxed);
       if (frames >= CK_FORCE_FRAMES) {
         /* 兜底：线程追不上（读者一直挡着帧，或者磁盘太慢），循环自己拷一次，别让日志无限长。 */
@@ -783,6 +793,7 @@ int dbx_ck_kick(dbx *h) {
         ++h->ck_force_calls;
         if (elapsed > h->ck_force_max_ns) h->ck_force_max_ns = elapsed;
         if (r == 0) atomic_store_explicit(&h->wal_frames, 0, memory_order_relaxed);
+        else h->ck_retry_after = mono_ns() + CK_HOLD_NS;
         return 0;
       }
       if (frames >= ck_gate_frames()) {
@@ -792,7 +803,16 @@ int dbx_ck_kick(dbx *h) {
       break;
     }
     case CK_BULK_DONE:
-      if (atomic_load_explicit(&h->ck_full, memory_order_relaxed)) {
+      /* A window transaction can pin the exact read mark needed by TAIL.
+       * The loop first commits/flushed responses, then retries this transition. */
+      if (!sqlite3_get_autocommit(h->db)) break;
+      if (h->ck_error) {
+        h->ck_retry_after = mono_ns() + CK_HOLD_NS;
+        atomic_store_explicit(&h->ck_state, CK_IDLE, memory_order_release);
+        break;
+      }
+      if (atomic_load_explicit(&h->ck_full, memory_order_relaxed) &&
+          h->ck_snapshot_total == atomic_load_explicit(&h->wal_frames_total, memory_order_relaxed)) {
         atomic_store_explicit(&h->wal_frames, 0, memory_order_relaxed);
         atomic_store_explicit(&h->ck_state, CK_IDLE, memory_order_release);
         break;
@@ -803,8 +823,13 @@ int dbx_ck_kick(dbx *h) {
       atomic_store_explicit(&h->ck_state, CK_TAIL, memory_order_release);
       return 1;
     case CK_TAIL_DONE:
-      if (atomic_load_explicit(&h->ck_full, memory_order_relaxed)) {
+      /* full describes a checkpoint snapshot, not the live WAL after timeout. */
+      if (atomic_load_explicit(&h->ck_full, memory_order_relaxed) &&
+          atomic_load_explicit(&h->gate_held, memory_order_relaxed) &&
+          h->ck_snapshot_total == atomic_load_explicit(&h->wal_frames_total, memory_order_relaxed)) {
         atomic_store_explicit(&h->wal_frames, 0, memory_order_relaxed);
+      } else {
+        h->ck_retry_after = mono_ns() + CK_HOLD_NS;
       }
       atomic_store_explicit(&h->gate_held, 0, memory_order_relaxed);
       atomic_store_explicit(&h->ck_state, CK_IDLE, memory_order_release);
@@ -824,8 +849,11 @@ int dbx_ck_wants(dbx *h, int tail) {
 /* 线程侧：做这一阶段的拷贝，然后把状态推到 *_DONE（由循环接手推进）。 */
 void dbx_ck_run(dbx *h, int tail) {
   int nlog = 0, ndone = 0;
+  h->ck_error = 0;
   if (tail) {
+    h->ck_snapshot_total = atomic_load_explicit(&h->wal_frames_total, memory_order_relaxed);
     int r = ck_pass(h, &nlog, &ndone);
+    h->ck_error = r < 0;
     if (r != 0) atomic_fetch_add_explicit(&h->ck_tail_incomplete, 1, memory_order_relaxed);
     atomic_store_explicit(&h->ck_full, r == 0, memory_order_relaxed);
     atomic_store_explicit(&h->ck_state, CK_TAIL_DONE, memory_order_release);
@@ -834,8 +862,9 @@ void dbx_ck_run(dbx *h, int tail) {
   int full = 0;
   int last = -1;
   for (int i = 0; i < 8; i++) {
+    h->ck_snapshot_total = atomic_load_explicit(&h->wal_frames_total, memory_order_relaxed);
     int r = ck_pass(h, &nlog, &ndone);
-    if (r < 0) break;
+    if (r < 0) { h->ck_error = 1; break; }
     if (r == 0) {
       full = 1;
       break;
@@ -1077,6 +1106,17 @@ static int like_cell_id(MemPage *pg, int i, long long *out) {
 int dbx_likes_many(dbx *h, const long long *ids, int n, unsigned *counts) {
   if (n <= 0) return 0;
   memset(counts, 0, sizeof(unsigned) * (size_t)n);
+  /* Keep dense feeds on one page walk; bound unrelated cells on sparse feeds.
+   * The budget scales with the number of requested ids, not the whole id range. */
+  if (n > 1 && (unsigned long long)ids[n - 1] - (unsigned long long)ids[0] > 10ULL * (unsigned)n) {
+    for (int k = 0; k < n; ++k) {
+      long long count = dbx_likes(h, ids[k]);
+      if (count < 0) return -1;
+      if ((unsigned long long)count > 0xffffffffULL) return 1;
+      counts[k] = (unsigned)count;
+    }
+    return 0;
+  }
   int r = dbx_seek_ge(h, DBX_LIKES_IDX, ids[0]);
   if (r <= 0) return r < 0 ? -1 : 0;
   BtCursor *c = h->cur[DBX_LIKES_IDX];

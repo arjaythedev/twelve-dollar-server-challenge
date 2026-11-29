@@ -54,7 +54,11 @@ struct Worker {
  auto& dirty() { return dirty_; }
  uint32_t index() { return 0; }
 };
-struct Db { bool ok=true; int commits=0; bool commit() { ++commits; return ok; } };
+struct Db {
+ bool ok=true, boundary=false; int commits=0;
+ bool commit() { ++commits; return ok; }
+ bool checkpoint_needs_boundary() const { return boundary; }
+};
 struct App { bool wrote=false; Db db; };
 struct ReadyRef { uint32_t wi, idx; uint16_t gen; uint64_t ts; };
 struct Server {
@@ -105,6 +109,20 @@ int main() {
  {
   Server s; app::ByteBuf b{3,"200"}; s.response(1,b); s.commit_and_flush();
   assert(s.sent.size()==1 && s.app_->db.commits==0 && s.pend_commit_.empty());
+ }
+ // Checkpoint boundary ends a pending write window through the same response barrier.
+ {
+  Server s; app::ByteBuf a{3,"201"}, b{3,"dirty-read"};
+  s.app_->wrote=true; s.response(0,a,true); s.response(1,b); s.commit_and_flush();
+  assert(s.sent.empty() && s.pend_commit_.size()==2);
+  s.app_->db.boundary=true; s.app_->db.ok=false;
+  s.now=115; s.commit_and_flush();
+  assert(s.app_->db.commits==1 && s.sent.size()==2 && s.sent[0]=="500" && s.sent[1]=="500");
+ }
+ // Boundary releases a read-only snapshot even with no response waiting.
+ {
+  Server s; s.app_->db.boundary=true; s.commit_and_flush();
+  assert(s.app_->db.commits==1 && s.sent.empty());
  }
  // Slot reuse must not send the previous generation's pending response.
  {

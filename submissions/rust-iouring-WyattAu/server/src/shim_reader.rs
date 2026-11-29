@@ -12,6 +12,10 @@ pub struct ShimReader {
     pub posts: TableCursor,
     pub users: TableCursor,
     pub likes: IndexCursor,
+    /// A read txn is currently open (arjay's diagnosis: the first pass
+    /// called end_read before any begin_read -> SQLITE_ERROR -> the
+    /// shim disabled itself at startup).
+    txn_open: bool,
 }
 
 impl ShimReader {
@@ -25,21 +29,31 @@ impl ShimReader {
             .ok_or_else(|| "shim: users cursor".to_string())?;
         let likes = conn.desc_int_cursor(roots.likes_idx)
             .ok_or_else(|| "shim: likes cursor".to_string())?;
-        Ok(ShimReader { conn, posts, users, likes })
+        Ok(ShimReader { conn, posts, users, likes, txn_open: false })
     }
 
     /// Per-pass snapshot: end the previous read transaction and start a
     /// fresh one — every request reads the database as of its pass
     /// (rule 5's "reads its data from SQLite while it is being served").
     pub fn begin_pass(&mut self) -> Result<(), String> {
-        let rc = unsafe { sqlite_ffi::sqlite3_ffi_end_read(self.conn.btree) };
-        if rc != 0 {
-            return Err(format!("end_read rc={rc}"));
+        // end the previous read txn ONLY if one is open (the first
+        // pass has none — committing then errored and disabled the
+        // shim at startup, arjay's first diagnosis)
+        if self.txn_open {
+            let rc = unsafe { sqlite_ffi::sqlite3_ffi_end_read(self.conn.btree) };
+            if rc != 0 {
+                self.txn_open = false;
+                let msg = self.conn.last_err();
+                return Err(format!("end_read rc={rc}: {msg}"));
+            }
         }
         let rc = unsafe { sqlite_ffi::sqlite3_ffi_begin_read(self.conn.btree) };
         if rc != 0 {
-            return Err(format!("begin_read rc={rc}"));
+            self.txn_open = false;
+            let msg = self.conn.last_err();
+            return Err(format!("begin_read rc={rc}: {msg}"));
         }
+        self.txn_open = true;
         Ok(())
     }
 }

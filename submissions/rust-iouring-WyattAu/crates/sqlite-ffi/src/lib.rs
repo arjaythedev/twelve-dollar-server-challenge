@@ -438,6 +438,14 @@ impl BtreeConn {
         self.exec("BEGIN IMMEDIATE")
     }
 
+    /// The last error message from this connection (diagnostics).
+    pub fn last_err(&self) -> String {
+        unsafe {
+            let e = sqlite3_errmsg(self.db);
+            if e.is_null() { "unknown".into() } else { std::ffi::CStr::from_ptr(e).to_string_lossy().into_owned() }
+        }
+    }
+
     pub fn commit_write(&self) -> Result<(), String> {
         self.exec("COMMIT")
     }

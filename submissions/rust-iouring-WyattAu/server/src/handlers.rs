@@ -171,130 +171,41 @@ pub fn reader_feed_emit(store: &Store, max: usize, out: &mut Vec<u8>) -> Result<
     // rule-2-compliant path first: SQLite's own B-tree API (the shim).
     // A shim fault falls through to the mmap reader, then bundled (R7).
     if let Some(shim) = &store.shim {
-        // rule 2 (ruling 2026-11-28): reads go through SQLite's own
-        // B-tree API — the mmap reader is off the path entirely. A shim
-        // fault yields Err, which the caller's bundled-SQLite fallback
-        // (rule-2-legal: it IS SQLite) serves.
+        // rule 2 (arjay's ruling + agent request): reads go through
+        // SQLite's own B-tree API. A shim fault degrades to plain SQL
+        // through SQLite (the caller's fallback) — NEVER to the mmap
+        // reader (rule 2 bans our own file-format engine on the path).
         if crate::shim_reader::feed_emit(&mut shim.borrow_mut(), max, out).is_ok() {
             return Ok(());
         }
         out.clear();
         return Err(ReaderError::OutOfRange);
     }
-    let r = store.reader().ok_or(ReaderError::OutOfRange)?;
-    let roots = &store.roots;
+    // no shim (it disabled itself): the reads are plain SQL through the
+    // bundled writer connection — rule-2 legal (SQLite is the database)
+    let rows = fallback_feed(&store.writer, max);
     out.reserve(4096);
     out.extend_from_slice(b"{\"posts\":[");
-
-    // pass A: collect the feed's post ids (descending rowids)
-    let mut ids: Vec<i64> = Vec::with_capacity(max);
-    {
-        let mut cur = Cursor::table(r, roots.posts)?;
-        if cur.last()? != Step::Moved {
-            out.push(b']');
-            out.push(b'}');
-            return Ok(());
-        }
-        loop {
-            ids.push(cur.rowid()?);
-            if ids.len() == max || cur.prev()? != Step::Moved {
-                break;
-            }
-        }
-    }
-
-    // CL-001b: ONE batch index walk (single B-tree descent) instead of
-    // one root-to-leaf walk per row — the 51%-of-Ir class
-    let mut ids_asc = ids.clone();
-    ids_asc.reverse();
-    let mut scan = IndexScan::new(r, roots.likes_idx)?;
-    let counts = scan.count_each(&ids_asc)?;
-
-    // pass B: decode + emit (author resolve unchanged)
-    let mut cur = Cursor::table(r, roots.posts)?;
-    let mut ucur = Cursor::table(r, roots.users)?;
-    let mut emitted = 0usize;
-    if cur.last()? != Step::Moved {
-        out.push(b']');
-        out.push(b'}');
-        return Ok(());
-    }
-    loop {
-        let id = cur.rowid()?;
-        let payload = cur.payload()?;
-        let (f, nf) = {
-            let mut buf = [Field { serial_type: 0, offset: 0, len: 0 }; 8];
-            let (_, n) = decode_header(payload, &mut buf).map_err(|_| ReaderError::Corrupt("posts record"))?;
-            (buf, n)
-        };
-        if nf < 4 || f[0].serial_type != 0 {
-            return Err(ReaderError::Corrupt("unexpected posts record shape"));
-        }
-        let user_id = {
-            let b = &payload[f[1].offset..f[1].offset + f[1].len];
-            match f[1].serial_type {
-                1 => b[0] as i8 as i64,
-                2 => i16::from_be_bytes([b[0], b[1]]) as i64,
-                3 => ((b[0] as i64) << 16) | ((b[1] as i64) << 8) | (b[2] as i64),
-                4 => i32::from_be_bytes([b[0], b[1], b[2], b[3]]) as i64,
-                8 => 0,
-                9 => 1,
-                _ => return Err(ReaderError::Corrupt("user_id type")),
-            }
-        };
-        let created = &payload[f[3].offset..f[3].offset + f[3].len];
-        // author resolve (users seek by rowid)
-        if ucur.table_seek(user_id)? != TableSeek::Found {
-            // JOIN drops author-less posts
-            if cur.prev()? != Step::Moved {
-                break;
-            }
-            continue;
-        }
-        let username = {
-            let up = ucur.payload()?;
-            let (uf, unf) = {
-                let mut ub = [Field { serial_type: 0, offset: 0, len: 0 }; 4];
-                let (_, un) = decode_header(up, &mut ub).map_err(|_| ReaderError::Corrupt("users record"))?;
-                (ub, un)
-            };
-            if unf < 2 {
-                return Err(ReaderError::Corrupt("users record short"));
-            }
-            &up[uf[1].offset..uf[1].offset + uf[1].len]
-        };
-        // batch-precomputed count: position in the descending id list
-        let like_count = {
-            let pos = ids
-                .binary_search_by(|probe| id.cmp(probe))
-                .expect("feed id must be in the batched set");
-            counts[pos]
-        };
-        // emit row: {"id":N,"body":"…","created_at":"…","author":"…","like_count":N}
-        if emitted > 0 {
+    for (i, p) in rows.iter().enumerate() {
+        if i > 0 {
             out.push(b',');
         }
         out.extend_from_slice(b"{\"id\":");
         let mut num = [0u8; 20];
-        let nd = uring_http::json::write_decimal(&mut num, 0, id);
+        let nd = uring_http::json::write_decimal(&mut num, 0, p.id);
         out.extend_from_slice(&num[..nd]);
         out.extend_from_slice(b",\"body\":\"");
-        // JSON-escape (quotes/control chars); SPEC passes <>&/ and non-ASCII raw
         let mut esc = [0u8; 2048];
-        let nesc = uring_http::json::write_escaped(&mut esc, &payload[f[2].offset..f[2].offset + f[2].len]);
+        let nesc = uring_http::json::write_escaped(&mut esc, &p.body);
         out.extend_from_slice(&esc[..nesc]);
         out.extend_from_slice(b"\",\"created_at\":\"");
-        out.extend_from_slice(created);
+        out.extend_from_slice(&p.created_at);
         out.extend_from_slice(b"\",\"author\":\"");
-        out.extend_from_slice(username);
+        out.extend_from_slice(&p.author);
         out.extend_from_slice(b"\",\"like_count\":");
-        let nd2 = uring_http::json::write_decimal(&mut num, 0, like_count);
+        let nd2 = uring_http::json::write_decimal(&mut num, 0, p.like_count);
         out.extend_from_slice(&num[..nd2]);
         out.push(b'}');
-        emitted += 1;
-        if emitted == max || cur.prev()? != Step::Moved {
-            break;
-        }
     }
     out.extend_from_slice(b"]}");
     Ok(())

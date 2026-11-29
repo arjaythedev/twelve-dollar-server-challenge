@@ -16,6 +16,8 @@ pub struct Roots {
     pub users: u32,
     pub posts: u32,
     pub likes_idx: u32,
+    pub posts_created_idx: u32,
+    pub posts_user_idx: u32,
 }
 
 pub struct Store {
@@ -54,6 +56,10 @@ impl Store {
         writer.pragma_update(None, "journal_mode", "WAL").map_err(|e| e.to_string())?;
         writer.pragma_update(None, "synchronous", "NORMAL").map_err(|e| e.to_string())?;
         writer.pragma_update(None, "wal_autocheckpoint", 0).map_err(|e| e.to_string())?;
+        // the shim's read txn holds a WAL read-mark across passes; the
+        // writer's lock attempts must retry (not insta-BUSY) — the 500s
+        // under load were exactly this
+        writer.pragma_update(None, "busy_timeout", 5000).map_err(|e| e.to_string())?;
         writer.pragma_update(None, "temp_store", "MEMORY").map_err(|e| e.to_string())?;
 
         // layout verification: column order must match what the reader decodes
@@ -78,10 +84,10 @@ impl Store {
             }
         }
 
-        let mut roots = Roots { users: 0, posts: 0, likes_idx: 0 };
+        let mut roots = Roots { users: 0, posts: 0, likes_idx: 0, posts_created_idx: 0, posts_user_idx: 0 };
         {
             let mut st = writer
-                .prepare("SELECT name, rootpage FROM sqlite_schema WHERE name IN ('users','posts','likes_post_id_idx')")
+                .prepare("SELECT name, rootpage FROM sqlite_schema WHERE name IN ('users','posts','likes_post_id_idx','posts_created_at_id_idx','posts_user_id_idx')")
                 .map_err(|e| e.to_string())?;
             let mut rows = st.query([]).map_err(|e| e.to_string())?;
             while let Some(r) = rows.next().map_err(|e| e.to_string())? {
@@ -91,6 +97,8 @@ impl Store {
                     "users" => roots.users = page as u32,
                     "posts" => roots.posts = page as u32,
                     "likes_post_id_idx" => roots.likes_idx = page as u32,
+                    "posts_created_at_id_idx" => roots.posts_created_idx = page as u32,
+                    "posts_user_id_idx" => roots.posts_user_idx = page as u32,
                     _ => {}
                 }
             }
@@ -143,12 +151,14 @@ impl Store {
     /// committed through the writer connection.
     pub fn refresh_snapshot(&mut self) {
         // shim per-pass snapshot: end the previous read txn, start a
-        // fresh one (rule 5: reads as-of the serving pass). A fault
-        // disables the shim (falls back to the mmap reader / bundled).
+        // fresh one (rule 5: reads as-of the serving pass). TRANSIENT
+        // faults retry next pass (the shim stays enabled); only the
+        // OPEN failure (at startup) removes it. The read path degrades
+        // to plain SQL through SQLite — never to the mmap reader
+        // (rule 2: our own file-format engine is off the path).
         if let Some(shim) = &self.shim {
-            if shim.borrow_mut().begin_pass().is_err() {
-                eprintln!("store: shim begin_pass failed; disabling shim");
-                self.shim = None;
+            if let Err(e) = shim.borrow_mut().begin_pass() {
+                eprintln!("store: shim begin_pass failed ({e}); reads fall back to SQL this pass");
             }
         }
         if let Some(r) = self.reader.as_mut() {

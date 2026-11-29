@@ -353,7 +353,7 @@ impl Server {
                     // (old enqueue semantics)
                     self.queue_error(fd, generation, err);
                     if let Some(conn) = self.conns.get_mut(&fd) {
-                        conn.consumed = total;
+                        conn.consumed += total;
                         if conn.consumed > 32 * 1024 {
                             conn.buf.drain(..conn.consumed);
                             conn.consumed = 0;
@@ -369,7 +369,7 @@ impl Server {
                 Outcome::Ready { total, kind } => {
                     self.queue.push(Queued { fd, generation, kind });
                     if let Some(conn) = self.conns.get_mut(&fd) {
-                        conn.consumed = total;
+                        conn.consumed += total;
                         if conn.consumed > 32 * 1024 {
                             conn.buf.drain(..conn.consumed);
                             conn.consumed = 0;
@@ -660,7 +660,10 @@ impl Server {
                             )
                             .into_bytes(),
                         ),
-                        Err(_) => (500, error_body(errors::INTERNAL)),
+                        Err(e) => {
+                            eprintln!("like insert failed: {e}");
+                            (500, error_body(errors::INTERNAL))
+                        }
                     };
                 }
                 _ => {}
@@ -703,6 +706,9 @@ impl Server {
         status: u16,
         body: &[u8],
     ) {
+        if status >= 400 && std::env::var_os("RESP_LOG").is_some() {
+            eprintln!("resp: status={status} bytes={}", body.len());
+        }
         if std::env::var_os("LOOP_DEBUG").is_some() {
             eprintln!("send_response fd {fd} status {status} len {}", body.len());
         }

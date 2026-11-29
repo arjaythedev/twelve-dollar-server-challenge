@@ -252,7 +252,7 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 | 140 | prolog-swipl-unorig-username | #471 | Prolog (SWI-Prolog, SQLite C binding, epoll C module) | **71,000** ᶠ ᴴ | 6,548 | 79.9 | 117.8 | 0.93 | 84 | 120 | 684 | 2026-11-16 |
 | 140 | rust-axum-sham-404 | #524 | Rust (Axum) | **71,000** ᶠ ᶭ | 6,165 | 112.1 | 238.8 | 0.99 | 69 | 104 | 1,587 | 2026-11-19 |
 | 140 | rust-epoll-fexaop | #550 | Rust (epoll, one SQLite worker thread) | **71,000** ᶠ | 6,551 | 105.6 | 203.6 | 0.93 | 100 | 143 | 162 | 2026-11-28 |
-| 140 | java-nio-giandinhthai ᵖ | #560 | Java 21 (FFM epoll, SQLite) | **71,000** ᶠ | 6,556 | 1.0 | 3.7 | 0.93 | 100 | 143 | 1,509 | 2026-11-29 |
+| 140 | java-nio-giandinhthai | #560 | Java 21 (FFM epoll, SQLite) | **71,000** ᶠ | 6,555 | 1.1 | 9.2 | 0.93 | 100 | 143 | 1,486 | 2026-11-29 |
 | 140 | c-fio-tbsvttr | #5 | C (facil.io) | **71,000** | 6,959 | 130 | 621 | 0.00 | 81 | 108 | 646 | 2026-10-26 |
 | 140 | ruby-async-cicloid | #71 | Ruby (async, YJIT) | **71,000** | 6,967 | 121 | 349 | 0.00 | 83 | 111 | 362 | 2026-10-27 |
 | 140 | forth-gforth-FantasticForth | #171 | Forth (gforth, epoll) | **71,000** | 6,916 | 291 | 765 | 0.00 | 92 | 124 | 318 | 2026-10-29 |
@@ -1750,10 +1750,6 @@ committed in this repo.
   `cargo build`, but that repo is private (git asks for credentials, exit 128) and the box has no Rust; `build.sh`
   doesn't use Mither. Patch for the run: the Mither block removed from `install.sh`. With that it built, passed 42/42
   and held 208,000. `c55b4a4` drops the Mither block and was re-run unpatched: 195,000 (the row above).
-- **Java #560** (`3094341`, direct) — build failed: `javac` on the box's `PATH` is a JDK 27 left over from an earlier
-  entry, which rejects `--release 21 --enable-preview`; install.sh's openjdk-21 is installed at
-  `/usr/lib/jvm/java-21-openjdk-amd64`. Patch for the run: `build.sh` and `start.sh` call that JDK's `javac`/`java` by
-  path. With that it built, passed 42/42 and held 71,000 (the row above).
 
 ## Rule flags from code review (nothing malicious found; please fix in a follow-up PR)
 

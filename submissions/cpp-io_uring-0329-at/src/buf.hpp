@@ -65,18 +65,49 @@ inline void buf_release(ByteBuf& b) {
   b.cap = 0;
 }
 
-using Pool = std::vector<ByteBuf*>;
+constexpr size_t kPoolCap = 4096;
+// First candidate, not a measured optimum. Bounds idle payload only, not in-flight
+// responses, allocator metadata or RSS (free need not return pages to the OS).
+constexpr size_t kPoolByteCap = 16 * 1024 * 1024;
 
-// 响应缓冲按连接持有，只活到该响应的 send 完成，所以池决定了在途内存的上限：
-// 4,096 个可复用缓冲，每个不超过 8 x kOutCap 字节。池被抽干时（在途数超过上限，
-// 例如检查点停顿期间）会新分配一个并计数，于是 miss 率会出现在 STATS 行里，
-// 而不是悄悄变成每个响应一次分配。
+// Composition intentionally hides the vector: every insertion/removal accounts
+// for capacity. push_back transfers ownership, freeing buffers over any limit.
+// back() is a borrowed pointer; remove it before modifying the buffer's capacity.
+class Pool {
+ public:
+  [[nodiscard]] bool empty() const { return buffers_.empty(); }
+  [[nodiscard]] size_t size() const { return buffers_.size(); }
+  [[nodiscard]] size_t idle_bytes() const { return idle_bytes_; }
+  [[nodiscard]] ByteBuf* back() const { return buffers_.back(); }
+  void reserve(size_t n) { buffers_.reserve(n); }
+  void pop_back() {
+    idle_bytes_ -= buffers_.back()->cap;
+    buffers_.pop_back();
+  }
+  void push_back(ByteBuf* b) {
+    if (!b) return;
+    if (buffers_.size() < kPoolCap && b->cap <= 8 * kOutCap &&
+        b->cap <= kPoolByteCap - idle_bytes_) {
+      buffers_.push_back(b);
+      idle_bytes_ += b->cap;
+    } else {
+      buf_release(*b);
+      delete b;
+    }
+  }
+
+ private:
+  std::vector<ByteBuf*> buffers_;
+  size_t idle_bytes_ = 0;
+};
+
+// Response buffers live until send completion. Only idle retention is bounded;
+// an empty pool still allocates and records a miss for additional in-flight work.
 inline unsigned long& pool_misses() {
   static unsigned long misses = 0;
   return misses;
 }
 
-constexpr size_t kPoolCap = 4096;
 // 启动时预填：响应缓冲在收割完成时取走、在 send 完成时归还，所以繁忙的 pass 里
 // 每次 take 都发生在对应的 give 之前。因此一个空池会在每个 pass 的每个请求上 miss
 // （实测：每个响应一次分配，10 秒内 37,738 次 brk）。事先把池填满，就变成纯粹的
@@ -107,13 +138,8 @@ inline ByteBuf* take_buf(Pool& pool) {
 
 inline void give_buf(Pool& pool, ByteBuf*& b) {
   if (!b) return;
-  if (pool.size() < kPoolCap && b->cap <= 8 * kOutCap) {
-    b->len = 0;
-    pool.push_back(b);
-  } else {
-    buf_release(*b);
-    delete b;
-  }
+  b->len = 0;
+  pool.push_back(b);
   b = nullptr;
 }
 

@@ -443,6 +443,32 @@ void escape_slow(ByteBuf& out, const uint8_t* s, size_t n) {
 
 }
 
+size_t escaped_size(const uint8_t* s, size_t n) {
+  size_t extra = 0, i = 0;
+  auto count = [&](size_t start, uint32_t mask) {
+    while (mask) {
+      unsigned bit = static_cast<unsigned>(__builtin_ctz(mask));
+      const uint8_t c = s[start + bit];
+      extra += c == '"' || c == '\\' || c == '\b' || c == '\f' ||
+               c == '\n' || c == '\r' || c == '\t' ? 1 : 5;
+      mask &= mask - 1;
+    }
+  };
+#if defined(__AVX2__)
+  for (; i + 32 <= n; i += 32) count(i, esc_mask32(s + i));
+#endif
+#if defined(__SSE2__)
+  for (; i + 16 <= n; i += 16) count(i, esc_mask16(s + i));
+#endif
+  for (; i < n; ++i) {
+    const uint8_t c = s[i];
+    if (c < 0x20 || c == '"' || c == '\\')
+      extra += c == '"' || c == '\\' || c == '\b' || c == '\f' ||
+               c == '\n' || c == '\r' || c == '\t' ? 1 : 5;
+  }
+  return n + extra;
+}
+
 void escape_into(ByteBuf& out, const uint8_t* s, size_t n) {
   size_t i = 0;
   bool clean = true;

@@ -29,6 +29,10 @@ with tempfile.TemporaryDirectory(prefix='cpp-data-test-') as tmp:
  for name in ['scheduler_test','transaction_epoch']:
   run(common+['-I'+str(S),S/('tests/'+name+'.cpp'),'-o',B/name])
   run([B/name])
+ run(common+[S/'tests/json_size.cpp',S/'src/json.cpp','-o',B/'json_size'])
+ run([B/'json_size'])
+ run(common+[S/'tests/buffer_pool.cpp','-fno-builtin-free','-Wl,--wrap=free','-o',B/'buffer_pool'])
+ run([B/'buffer_pool'])
  run(['python3', S/'tests/check_held.py'])
  run(['python3', S/'tests/check_ready_priority.py'])
  run(['python3', S/'tests/check_commit_visibility.py'])

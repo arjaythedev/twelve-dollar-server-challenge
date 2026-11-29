@@ -97,7 +97,7 @@ struct Server {
     for (auto& w : workers_) for (auto& c : w->slots) {
       app::give_buf(pool_, c.staged); app::give_buf(pool_, c.out); app::give_buf(pool_, c.wire);
     }
-    for (auto* b : pool_) { app::buf_release(*b); delete b; }
+    while (!pool_.empty()) { auto* b = app::take_buf(pool_); app::buf_release(*b); delete b; }
   }
   uint64_t now_ns() const { return clock; }
   void mark(Worker&, uint32_t) {

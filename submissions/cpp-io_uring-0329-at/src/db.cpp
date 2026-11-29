@@ -524,7 +524,7 @@ void Db::feed_json(ByteBuf& out) {
       sizeof(",{\"id\":,\"body\":\"\",\"created_at\":\"\",\"author\":\"\",\"like_count\":}") - 1;
   constexpr size_t kRow = kRowLiteral + 2 * json::INT_BOUND;
   const size_t bound = (sizeof("{\"posts\":[]}") - 1) + rows_.size() * kRow +
-                       json::esc_bound(text_len_);
+                       json::escaped_size(text_buf_.data(), text_len_);
   const uint8_t* text = text_buf_.data();
   json::fill(out, bound, [&](json::Cur& c) {
     c.lit("{\"posts\":[");

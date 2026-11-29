@@ -45,6 +45,7 @@ class Db {
 
   bool commit();
   [[nodiscard]] long long wal_frames_total() const;
+  [[nodiscard]] long long wal_bytes() const;
   [[nodiscard]] dbx_checkpoint_stats checkpoint_stats() const;
   /* feed 是否走 posts 表尾（STATS 行）。false 表示退回索引扫描 + 按 id 回表。 */
   [[nodiscard]] bool feed_from_table() const { return feed_table_ok_; }

@@ -42,6 +42,8 @@ struct dbx {
   long long ck_retry_after; /* Event-loop owned; failed cycles cannot spin. */
   uint64_t ck_force_calls, ck_force_max_ns, ck_hold_timeouts; /* Event-loop owned. */
   _Atomic uint64_t ck_tail_incomplete;
+  uint64_t ck_resets; /* Event-loop owned: full backfills that actually reset the gate. */
+  char *wal_path; /* "<db>-wal": real file size for STATS. */
   unsigned char *rec;
   unsigned rec_cap;
 };
@@ -221,6 +223,7 @@ void dbx_close(dbx *h) {
   for (int i = 0; i < 32; i++) sqlite3_free(h->acur[i]);
   if (h->rec) sqlite3_free(h->rec);
   if (h->ckdb) sqlite3_close(h->ckdb);
+  sqlite3_free(h->wal_path);
   sqlite3_close(h->db);
   sqlite3_free(h);
 }
@@ -544,6 +547,7 @@ dbx *dbx_open(const char *path, char *err, int n) {
     return 0;
   }
 
+  h->wal_path = sqlite3_mprintf("%s-wal", path);
   static const char *pragmas[] = {
       "PRAGMA journal_mode = WAL", "PRAGMA synchronous = NORMAL",
       "PRAGMA temp_store = MEMORY", "PRAGMA cache_size = -65536",
@@ -736,11 +740,12 @@ static int ck_gate_frames(void) {
   if (cached < 0) {
     const char *e = getenv("CK_GATE");
     int v = e ? atoi(e) : 0;
-    cached = (v >= 256) ? v : 4096;
+    cached = (v >= 256) ? v : 16384;
   }
   return cached;
 }
-#define CK_FORCE_FRAMES 131072 /* 512 MiB: 线程长期追不上时的兜底 */
+/* 影子帧数超过这里只说明后台线程长期追不上：仅用于计数与升级派发，事件循环不再拷贝。 */
+#define CK_FORCE_FRAMES 131072
 #define CK_TAIL_FRAMES 64
 #define CK_HOLD_NS 400000000LL /* 失败后的退避间隔；不是挂写上限 */
 enum { CK_IDLE = 0, CK_BULK, CK_BULK_DONE, CK_TAIL, CK_TAIL_DONE };
@@ -765,7 +770,15 @@ static int ck_pass(struct dbx *h, int *nlog, int *ndone) {
 
 /* Only this transition needs an early commit of the current window. */
 int dbx_ck_needs_boundary(dbx *h) {
-  return atomic_load_explicit(&h->ck_state, memory_order_acquire) == CK_BULK_DONE;
+  int st = atomic_load_explicit(&h->ck_state, memory_order_acquire);
+  if (st == CK_BULK_DONE) return 1;
+  /* TAIL 拷完时主循环可能还开着 TAIL 开始前那个读事务：那个读锁会让下一次写无法回绕
+   * WAL，而影子计数已经归零，闸门此后按偏小的数字触发。所以这里也要求先提交一次，
+   * 等 autocommit 成立后再归零。 */
+  if (st == CK_TAIL_DONE && atomic_load_explicit(&h->ck_full, memory_order_relaxed) &&
+      h->ck_snapshot_total == atomic_load_explicit(&h->wal_frames_total, memory_order_relaxed))
+    return 1;
+  return 0;
 }
 
 /* 由事件循环每个 pass 调一次。返回非 0 表示状态刚刚切到「有活干」，要唤醒检查点线程。 */
@@ -776,16 +789,12 @@ int dbx_ck_kick(dbx *h) {
       if (mono_ns() < h->ck_retry_after) break;
       int frames = atomic_load_explicit(&h->wal_frames, memory_order_relaxed);
       if (frames >= CK_FORCE_FRAMES) {
-        /* 兜底：线程追不上（读者一直挡着帧，或者磁盘太慢），循环自己拷一次，别让日志无限长。 */
-        int nlog = 0, ndone = 0;
-        long long started = mono_ns();
-        int r = ck_pass(h, &nlog, &ndone);
-        uint64_t elapsed = (uint64_t)(mono_ns() - started);
+        /* 后台长期追不上（读者一直挡着帧，或者磁盘太慢）：只记账并派发 BULK。原实现在这里
+         * 同步 PASSIVE、失败后每 400 ms 重来，等于在 1 vCPU 上周期性地把主循环按几百毫秒，
+         * 比它想避免的挂写更伤 p99；拷贝必须留在后台线程。 */
         ++h->ck_force_calls;
-        if (elapsed > h->ck_force_max_ns) h->ck_force_max_ns = elapsed;
-        if (r == 0) atomic_store_explicit(&h->wal_frames, 0, memory_order_relaxed);
-        else h->ck_retry_after = mono_ns() + CK_HOLD_NS;
-        return 0;
+        atomic_store_explicit(&h->ck_state, CK_BULK, memory_order_release);
+        return 1;
       }
       if (frames >= ck_gate_frames()) {
         atomic_store_explicit(&h->ck_state, CK_BULK, memory_order_release);
@@ -805,6 +814,7 @@ int dbx_ck_kick(dbx *h) {
       if (atomic_load_explicit(&h->ck_full, memory_order_relaxed) &&
           h->ck_snapshot_total == atomic_load_explicit(&h->wal_frames_total, memory_order_relaxed)) {
         atomic_store_explicit(&h->wal_frames, 0, memory_order_relaxed);
+        ++h->ck_resets;
         atomic_store_explicit(&h->ck_state, CK_IDLE, memory_order_release);
         break;
       }
@@ -814,16 +824,24 @@ int dbx_ck_kick(dbx *h) {
        * 已经由 needs_boundary 的提交完成。 */
       atomic_store_explicit(&h->ck_state, CK_TAIL, memory_order_release);
       return 1;
-    case CK_TAIL_DONE:
+    case CK_TAIL_DONE: {
       /* full describes a checkpoint snapshot, not the live WAL after timeout. */
-      if (atomic_load_explicit(&h->ck_full, memory_order_relaxed) &&
-          h->ck_snapshot_total == atomic_load_explicit(&h->wal_frames_total, memory_order_relaxed)) {
-        atomic_store_explicit(&h->wal_frames, 0, memory_order_relaxed);
-      } else {
+      const int settled =
+          atomic_load_explicit(&h->ck_full, memory_order_relaxed) &&
+          h->ck_snapshot_total == atomic_load_explicit(&h->wal_frames_total, memory_order_relaxed);
+      if (!settled) {
         h->ck_retry_after = mono_ns() + CK_HOLD_NS;
+        atomic_store_explicit(&h->ck_state, CK_IDLE, memory_order_release);
+        break;
       }
+      /* 拷完还不够：主循环可能还开着 TAIL 之前那个读事务，它会挡住 WAL 回绕。needs_boundary
+       * 已经返回真，等本轮提交（autocommit）之后再归零，下一次 begin 才取 READ_LOCK(0)。 */
+      if (!sqlite3_get_autocommit(h->db)) break;
+      atomic_store_explicit(&h->wal_frames, 0, memory_order_relaxed);
+      ++h->ck_resets;
       atomic_store_explicit(&h->ck_state, CK_IDLE, memory_order_release);
       break;
+    }
     default:
       break;
   }
@@ -877,9 +895,10 @@ long long dbx_wal_frames_now(dbx *h) {
 
 int dbx_writes_held(dbx *h) {
   (void)h;
-  /* 写永不因检查点挂起。WAL 由线程在自己节奏上搬，事件循环只在 needs_boundary 时
-   * 提交一次事务把读者让开；写请求因此不会在准入处排队。最坏情况是 WAL 变长，
-   * 由 CK_FORCE_FRAMES 的兜底拷贝封顶——那是一条几乎不走的路径。 */
+  /* 写永不因检查点挂起（delneg #437 同机对照：挂写 p99 590-875 ms，不挂写 215 ms）。
+   * 因此 WAL 长度没有硬上限：CK_FORCE_FRAMES 只触发后台派发与计数。真实长度由 STATS 的
+   * wal_mb 观测；若官方 run 里它持续上涨，下一步补的是 delneg 那种「接近上限时受控挂一次」，
+   * 而不是把拷贝放回事件循环。 */
   return 0;
 }
 
@@ -892,11 +911,19 @@ dbx_checkpoint_stats dbx_ck_stats(dbx *h) {
     .force_max_ns = h->ck_force_max_ns,
     .tail_incomplete = atomic_load_explicit(&h->ck_tail_incomplete, memory_order_relaxed),
     .hold_timeouts = h->ck_hold_timeouts,
+    .resets = h->ck_resets,
   };
 }
 
 long long dbx_wal_frames_total(dbx *h) {
   return atomic_load_explicit(&h->wal_frames_total, memory_order_relaxed);
+}
+
+/* 真实 WAL 文件大小。影子计数归零后可能与磁盘上的日志脱钩，STATS 用这个值核对。 */
+long long dbx_wal_bytes(dbx *h) {
+  struct stat st;
+  if (!h->wal_path || stat(h->wal_path, &st) != 0) return -1;
+  return (long long)st.st_size;
 }
 
 /* The author lookups go through the users table cursor: one TableMoveto per id.  A batched

@@ -30,11 +30,14 @@ typedef struct dbx_checkpoint_stats {
   uint64_t force_calls, force_max_ns;
   uint64_t tail_incomplete; /* TAIL returned an error or only partially backfilled. */
   uint64_t hold_timeouts; /* Gate actually opened due to an expired deadline. */
+  uint64_t resets; /* Full backfills that were followed by an early commit. */
 } dbx_checkpoint_stats;
 dbx_checkpoint_stats dbx_ck_stats(dbx *h); /* Event-loop snapshot. */
 /* 当前 WAL 里的帧数（兼作闸门计数，检查点拷完会被清零）。 */
 long long dbx_wal_frames_now(dbx *h);
 long long dbx_wal_frames_total(dbx *h);
+/* 磁盘上 -wal 的实际字节数；影子计数脱钩时用来核对。 */
+long long dbx_wal_bytes(dbx *h);
 
 int dbx_first(dbx *h, int c);
 int dbx_seek(dbx *h, int c, long long rowid);

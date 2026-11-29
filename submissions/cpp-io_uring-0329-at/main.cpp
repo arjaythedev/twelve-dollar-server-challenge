@@ -515,9 +515,9 @@ class Server {
                  scheduler_.ready_size(), oldest_ready_ns / 1e6, held_count, batch_.size());
           const auto ck = app_->db.checkpoint_stats();
           errlog("checkpoint: state={} frames={} held={} force={} force_max_ms={:.1f} "
-                 "tail_incomplete={} hold_timeouts={}",
+                 "tail_incomplete={} hold_timeouts={} resets={} wal_mb={:.1f}",
                  ck.state, ck.wal_frames, ck.held, ck.force_calls, ck.force_max_ns / 1e6,
-                 ck.tail_incomplete, ck.hold_timeouts);
+                 ck.tail_incomplete, ck.hold_timeouts, ck.resets, app_->db.wal_bytes() / 1048576.0);
           enter_base_[0] = io::Ring::enters(0);
           enter_base_[1] = io::Ring::enters(1);
           enter_base_[2] = io::Ring::enters(2);

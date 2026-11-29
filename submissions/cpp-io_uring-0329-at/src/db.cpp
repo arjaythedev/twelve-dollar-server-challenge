@@ -204,6 +204,7 @@ bool Db::commit() {
 }
 
 long long Db::wal_frames_total() const { return dbx_wal_frames_total(h_); }
+long long Db::wal_bytes() const { return dbx_wal_bytes(h_); }
 dbx_checkpoint_stats Db::checkpoint_stats() const { return dbx_ck_stats(h_); }
 
 

@@ -40,6 +40,8 @@ static int sqlite3_get_autocommit(void *db) { (void)db; return autocommit; }
 
 typedef struct dbx {
     void *db, *ckdb;
+    _Atomic int wal_frames_seen;
+    int ck_nlog, ck_ndone; long long ck_limit_frames, ck_hold_ns, ck_hold_retry; uint64_t ck_hold_calls, ck_rewinds;
     _Atomic int wal_frames, ck_state, ck_full, gate_held;
     _Atomic long long gate_since, wal_frames_total;
     long long ck_snapshot_total, ck_retry_after;

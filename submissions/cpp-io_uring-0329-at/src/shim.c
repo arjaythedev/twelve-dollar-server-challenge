@@ -4,6 +4,7 @@
 #include <stdatomic.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <string.h>
@@ -39,6 +40,9 @@ struct dbx {
   /* Published before DONE; consumed through ck_state acquire/release. */
   long long ck_snapshot_total;
   int ck_error;
+  int ck_nlog, ck_ndone; /* Worker-published via DONE release/acquire. */
+  long long ck_limit_frames, ck_hold_ns, ck_hold_retry;
+  uint64_t ck_hold_calls, ck_rewinds;
   long long ck_retry_after; /* Event-loop owned; failed cycles cannot spin. */
   uint64_t ck_force_calls, ck_force_max_ns, ck_hold_timeouts; /* Event-loop owned. */
   _Atomic uint64_t ck_tail_incomplete;
@@ -66,6 +70,7 @@ static int wal_cb(void *p, sqlite3 *db, const char *name, int frames) {
   long long prev = atomic_load_explicit(&h->wal_frames_seen, memory_order_relaxed);
   /* 差值就是这次提交新写进去的帧。帧号变小只有一种情况：日志在全部拷回之后从第 1 帧重新开始。 */
   long long added = (frames > prev) ? (long long)(frames - prev) : (long long)frames;
+  if (frames < prev) ++h->ck_rewinds; /* Observed frame-number drops; not file truncations. */
   atomic_fetch_add_explicit(&h->wal_frames_total, added, memory_order_relaxed);
   atomic_store_explicit(&h->wal_frames_seen, frames, memory_order_relaxed);
   atomic_store_explicit(&h->wal_frames, frames, memory_order_relaxed);
@@ -548,6 +553,24 @@ dbx *dbx_open(const char *path, char *err, int n) {
   }
 
   h->wal_path = sqlite3_mprintf("%s-wal", path);
+  /* Soft watermark, not a hard disk bound: half available disk, capped at 512 MiB.
+   * CK_LIMIT_MB and CK_HOLD_MS are explicit tuning controls, never workload detection. */
+  struct statvfs space;
+  uint64_t limit = 512ULL * 1024 * 1024;
+  if (statvfs(path, &space) == 0) {
+    uint64_t half = (uint64_t)space.f_bavail * space.f_frsize / 2;
+    if (half < limit) limit = half;
+  }
+  const char *le = getenv("CK_LIMIT_MB");
+  long long mb = le ? atoll(le) : 0;
+  if (mb >= 1 && mb <= 4096) limit = (uint64_t)mb * 1024 * 1024;
+  h->ck_limit_frames = limit > 32 ? (long long)((limit - 32) / 4120) : 1;
+  if (h->ck_limit_frames < 1) h->ck_limit_frames = 1;
+  const char *he = getenv("CK_HOLD_MS");
+  long long ms = he ? atoll(he) : 150;
+  if (ms < 0 || ms > 1000) ms = 150;
+  h->ck_hold_ns = ms * 1000000;
+  shim_log("checkpoint soft watermark=%lld frames, hold=%lld ms", h->ck_limit_frames, ms);
   static const char *pragmas[] = {
       "PRAGMA journal_mode = WAL", "PRAGMA synchronous = NORMAL",
       "PRAGMA temp_store = MEMORY", "PRAGMA cache_size = -65536",
@@ -719,22 +742,12 @@ int dbx_commit(dbx *h) {
 }
 
 /* ---- checkpoint state machine ---------------------------------------------------------
- * 写不因检查点挂起。fsharp-uring-delneg #437 在同一台机器、同样 CPU、磁盘限到 25 MB/s 的
- * 对照里量过：旧的「挂写到拷完」方案 p95/p99 154-163/590-875 ms，每次运行 186 次 hold 超时；
- * 完全不挂写 16/215 ms（不限期 15/28 ms）。挂写时长直接叠加到写请求的排队时间上，而这里真正
- * 需要的是「读者在边界处让开一次」——事件循环提交一次事务就能做到，不必把写挡在准入口。
- *
- * 状态机保留两段，只用于搬运：
- *   1. BULK：日志到闸门帧数时，nice 19 的线程做 PASSIVE，每阶段最多 8 轮，落后不超过 64 帧、
- *      没有进展或出错都可以结束；
- *   2. TAIL：BULK 没把该快照拷完时，交给继承主线程优先级的线程继续 PASSIVE，只拷尾段。
- * 循环在 BULK_DONE 时提交事务（needs_boundary），让 TAIL 在「没有旧读者」的条件下跑。
- * 帧数超过 CK_FORCE_FRAMES 属于线程长期追不上，才是主循环自己拷一次的兜底线。
+ * Normal checkpoints never hold writes. Near a logical WAL soft watermark, and only when a
+ * completed pass leaves <= 2,000 frames, hold writes for one bounded tail pass (delneg #437).
+ * Every held pass closes its read transaction. File length is a retained high-water allocation,
+ * not logical mxFrame. Timeout/error release the gate and impose a cooldown; no loop-side I/O.
+ * 16,384 remains the bulk trigger; soft limit and hold duration require target-machine tuning.
  */
-/* 闸门默认 4,096 帧（16 MiB），取 rust-iouring-kensac #264：它是唯一在基准机上被证明过
- * 310,000 的检查点节奏，突发体积也小于内核脏页限流的量级。本地 A/B 方向不稳定（本机 k6
- * 自己是瓶颈），判据是评测机 STATS 的 frames/force：force 不为 0 才说明线程追不上、需要抬闸门。
- * CK_GATE 可覆盖，便于在评测机上 A/B。 */
 static int ck_gate_frames(void) {
   static int cached = -1;
   if (cached < 0) {
@@ -768,10 +781,10 @@ static int ck_pass(struct dbx *h, int *nlog, int *ndone) {
  * 里它让吞吐从 9.9k 掉到 8.9k——日志的帧本来就在页缓存里，readahead 走一遍 16 MB 的范围只是
  * 白白占掉主循环的时间，所以去掉。 */
 
-/* Only this transition needs an early commit of the current window. */
+/* DONE handshakes and every held pass release the main read transaction. */
 int dbx_ck_needs_boundary(dbx *h) {
   int st = atomic_load_explicit(&h->ck_state, memory_order_acquire);
-  if (st == CK_BULK_DONE) return 1;
+  if (st == CK_BULK_DONE || atomic_load_explicit(&h->gate_held, memory_order_relaxed)) return 1;
   /* TAIL 拷完时主循环可能还开着 TAIL 开始前那个读事务：那个读锁会让下一次写无法回绕
    * WAL，而影子计数已经归零，闸门此后按偏小的数字触发。所以这里也要求先提交一次，
    * 等 autocommit 成立后再归零。 */
@@ -818,10 +831,17 @@ int dbx_ck_kick(dbx *h) {
         atomic_store_explicit(&h->ck_state, CK_IDLE, memory_order_release);
         break;
       }
-      /* 大块已经拷完：剩下的尾段交给线程，写不再挂起。挂写把写请求的排队时长直接
-       * 加到 p99 上（delneg 在 25 MB/s 限速下实测：同一台机器、同样 CPU，挂写时
-       * p99 590-875 ms，不挂写 215 ms），而这里真正需要的是「读者在边界处让开一次」，
-       * 已经由 needs_boundary 的提交完成。 */
+      /* Near-limit only: do not pause writes to copy a large backlog. Logical mxFrame,
+       * rather than allocated file size or resettable scheduler estimate, selects the gate. */
+      if (h->ck_hold_ns > 0 && mono_ns() >= h->ck_hold_retry &&
+          atomic_load_explicit(&h->wal_frames_seen, memory_order_relaxed) >= h->ck_limit_frames &&
+          h->ck_nlog >= 0 && h->ck_ndone >= 0 &&
+          atomic_load_explicit(&h->wal_frames_seen, memory_order_relaxed) >= h->ck_nlog &&
+          atomic_load_explicit(&h->wal_frames_seen, memory_order_relaxed) - h->ck_ndone <= 2000) {
+        atomic_store_explicit(&h->gate_since, mono_ns(), memory_order_relaxed);
+        atomic_store_explicit(&h->gate_held, 1, memory_order_relaxed);
+        ++h->ck_hold_calls;
+      }
       atomic_store_explicit(&h->ck_state, CK_TAIL, memory_order_release);
       return 1;
     case CK_TAIL_DONE: {
@@ -830,6 +850,8 @@ int dbx_ck_kick(dbx *h) {
           atomic_load_explicit(&h->ck_full, memory_order_relaxed) &&
           h->ck_snapshot_total == atomic_load_explicit(&h->wal_frames_total, memory_order_relaxed);
       if (!settled) {
+        if (atomic_exchange_explicit(&h->gate_held, 0, memory_order_relaxed))
+          h->ck_hold_retry = mono_ns() + CK_HOLD_NS;
         h->ck_retry_after = mono_ns() + CK_HOLD_NS;
         atomic_store_explicit(&h->ck_state, CK_IDLE, memory_order_release);
         break;
@@ -837,6 +859,8 @@ int dbx_ck_kick(dbx *h) {
       /* 拷完还不够：主循环可能还开着 TAIL 之前那个读事务，它会挡住 WAL 回绕。needs_boundary
        * 已经返回真，等本轮提交（autocommit）之后再归零，下一次 begin 才取 READ_LOCK(0)。 */
       if (!sqlite3_get_autocommit(h->db)) break;
+      if (atomic_exchange_explicit(&h->gate_held, 0, memory_order_relaxed))
+        h->ck_hold_retry = mono_ns() + CK_HOLD_NS;
       atomic_store_explicit(&h->wal_frames, 0, memory_order_relaxed);
       ++h->ck_resets;
       atomic_store_explicit(&h->ck_state, CK_IDLE, memory_order_release);
@@ -862,6 +886,7 @@ void dbx_ck_run(dbx *h, int tail) {
     h->ck_snapshot_total = atomic_load_explicit(&h->wal_frames_total, memory_order_relaxed);
     int r = ck_pass(h, &nlog, &ndone);
     h->ck_error = r < 0;
+    h->ck_nlog = nlog; h->ck_ndone = ndone;
     if (r != 0) atomic_fetch_add_explicit(&h->ck_tail_incomplete, 1, memory_order_relaxed);
     atomic_store_explicit(&h->ck_full, r == 0, memory_order_relaxed);
     atomic_store_explicit(&h->ck_state, CK_TAIL_DONE, memory_order_release);
@@ -882,24 +907,25 @@ void dbx_ck_run(dbx *h, int tail) {
     last = ndone;
     usleep(200);
   }
+  h->ck_nlog = nlog; h->ck_ndone = ndone;
   atomic_store_explicit(&h->ck_full, full, memory_order_relaxed);
   atomic_store_explicit(&h->ck_state, CK_BULK_DONE, memory_order_release);
 }
 
-/* 非阻塞：写被挂起时返回真。读照常。hold 上限 400 ms，只有日志碰到 65,536 帧的兜底线时
- * 才放宽到 800 ms——那种情况说明线程已经追不上，拷完的概率更大，免得同一次积压被反复 hold。 */
-/* 当前 WAL 的帧数。检查点线程用它判断自己是不是已经落后到需要提优先级。 */
+/* Scheduler frame estimate used for background priority selection. */
 long long dbx_wal_frames_now(dbx *h) {
   return atomic_load_explicit(&h->wal_frames, memory_order_relaxed);
 }
 
 int dbx_writes_held(dbx *h) {
-  (void)h;
-  /* 写永不因检查点挂起（delneg #437 同机对照：挂写 p99 590-875 ms，不挂写 215 ms）。
-   * 因此 WAL 长度没有硬上限：CK_FORCE_FRAMES 只触发后台派发与计数。真实长度由 STATS 的
-   * wal_mb 观测；若官方 run 里它持续上涨，下一步补的是 delneg 那种「接近上限时受控挂一次」，
-   * 而不是把拷贝放回事件循环。 */
-  return 0;
+  if (!atomic_load_explicit(&h->gate_held, memory_order_relaxed)) return 0;
+  if (mono_ns() - atomic_load_explicit(&h->gate_since, memory_order_relaxed) >= h->ck_hold_ns) {
+    atomic_store_explicit(&h->gate_held, 0, memory_order_relaxed);
+    ++h->ck_hold_timeouts;
+    h->ck_hold_retry = mono_ns() + CK_HOLD_NS;
+    return 0;
+  }
+  return 1;
 }
 
 dbx_checkpoint_stats dbx_ck_stats(dbx *h) {
@@ -912,6 +938,9 @@ dbx_checkpoint_stats dbx_ck_stats(dbx *h) {
     .tail_incomplete = atomic_load_explicit(&h->ck_tail_incomplete, memory_order_relaxed),
     .hold_timeouts = h->ck_hold_timeouts,
     .resets = h->ck_resets,
+    .logical_frames = atomic_load_explicit(&h->wal_frames_seen, memory_order_relaxed),
+    .hold_calls = h->ck_hold_calls, .rewinds = h->ck_rewinds,
+    .limit_frames = h->ck_limit_frames,
   };
 }
 

@@ -30,6 +30,8 @@ typedef struct dbx_checkpoint_stats {
   uint64_t force_calls, force_max_ns;
   uint64_t tail_incomplete; /* TAIL returned an error or only partially backfilled. */
   uint64_t hold_timeouts; /* Gate actually opened due to an expired deadline. */
+  long long logical_frames, limit_frames;
+  uint64_t hold_calls, rewinds;
   uint64_t resets; /* Full backfills that were followed by an early commit. */
 } dbx_checkpoint_stats;
 dbx_checkpoint_stats dbx_ck_stats(dbx *h); /* Event-loop snapshot. */

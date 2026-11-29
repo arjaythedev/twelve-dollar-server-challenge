@@ -48,7 +48,7 @@
 
 **微架构与构建。** 编译用 `-O3 -march=native -fno-plt -fno-semantic-interposition -flto`，另加 `-falign-functions=32 -falign-loops=32`、`-fipa-pta`、`-flto-partition=one`；io_uring 的 ring 启用 `COOP_TASKRUN`/`TASKRUN_FLAG`，连接表和接收缓冲用 `MADV_HUGEPAGE` + `MADV_POPULATE_READ` 预触；有 mold 时用 `-fuse-ld=mold` 并行链接。
 
-**来源说明。** io_uring 的 multishot receive 与 ring 模型参考了 rust-iouring-kensac (#264) 的实现思路；**direct-descriptor 表大小跟随硬 `RLIMIT_NOFILE`（上限 262,144）也是 #264 的做法**——固定大表在 `NOFILE` 较小的 CI runner 上会被 `io_uring_register_files_sparse` 以 `EMFILE` 拒绝，这一点是照着他们改的。**8 个共享 `SO_REUSEPORT` listener 同样来自 #264**（`LISTENERS = 8`，与 ring 数无关）。**backlog 的 LIFO + 8 秒老化来自 objc-uring-delneg (#326)** 的论证（他们记的是每请求 +20 % CPU 的 bare ACK 代价），不是 #264 的最老优先。**drain 中途 publish 接收缓冲、以及「发读 → 收读」在同一 pass 内按轮完成**改写自 c-iouring-jowinjestine (#486/#404) 的中途 `ring_buf_publish`/`reap_all` 与 rust-iouring-kensac (#264) 的 `read_rounds`；后者的 270k → 310k 就是这一步。**两段式检查点**（大块不挂写、尾段用普通优先级线程）见于 #264 与 #404/#486；**取消挂写**取自 fsharp-uring-delneg #437 的同机对照（同 CPU、25 MB/s 限速下，挂写 p95/p99 154-163/590-875 ms、每次 186 次 hold 超时，不挂写 16/215 ms）；**闸门阈值 4,096 帧取自 #264**，本实现的 20 ms 写窗口是在基准机诊断出写尾（likes p99 4.9 s）之后自己调的，20 ms 这个量级取自 fsharp-uring-delneg #437 的 `WWIN`。`MSG_WAITALL` 发送取自 #486/#245。数据层只用 B-tree 游标 API（`sqlite3BtreeFirst/Next/TableMoveto/IndexMoveto/Payload*`）；like 计数的页级 cell 扫描与 #264 的 `td_count_likes` 同形（读游标持有的页，不自己获取/释放页面），此前那版批量作者 seek（每层共享页、页内插值二分）改写自 c-iouring-pavlyhalim (#245) 的 `src/btree.h`，因为走的是 SQLite 内部页函数、落在「B-tree cursor reads are fine」这条裁定之外，已移除。Feed 逐条用 `TableMoveto` 查 `users`。**feed 从 `posts` 表尾倒着走 20 行是本实现自己的做法**：它把「索引取 id + 按 id 回表」的两次记录解码压成一次，代价是要信赖「索引顺序 == rowid 倒序」这个不变量，所以启动时校验 20 行、并且时钟一倒退就退回索引路径（`NO_TABLE=1` 可强制走旧路径）。`sqlite3BtreeLast/Previous` 同样只是游标 API，不触碰页内部函数。WAL 写合并 VFS（`src/shim.c` 的 `wf_*`/`wv_*`）与 page-cache 的 `SQLITE_CONFIG_PCACHE2` shim（`wc_*`）同样改写自 #245 的 `src/db.h`（同一段代码，改了命名），`WAL_COALESCE=0` 可关掉 VFS 做 A/B（仅供测试，规则里没这条）。record 的变长整数与列头解码沿用 #245 的写法。除此之外的事件循环、状态机、批处理、事务与 checkpoint 策略、HTTP/JSON/SHA-256 协议层是本实现独立编写的。
+**来源说明。** io_uring 的 multishot receive 与 ring 模型参考了 rust-iouring-kensac (#264) 的实现思路；**direct-descriptor 表大小跟随硬 `RLIMIT_NOFILE`（上限 262,144）也是 #264 的做法**——固定大表在 `NOFILE` 较小的 CI runner 上会被 `io_uring_register_files_sparse` 以 `EMFILE` 拒绝，这一点是照着他们改的。**8 个共享 `SO_REUSEPORT` listener 同样来自 #264**（`LISTENERS = 8`，与 ring 数无关）。**backlog 的 LIFO + 8 秒老化来自 objc-uring-delneg (#326)** 的论证（他们记的是每请求 +20 % CPU 的 bare ACK 代价），不是 #264 的最老优先。**drain 中途 publish 接收缓冲、以及「发读 → 收读」在同一 pass 内按轮完成**改写自 c-iouring-jowinjestine (#486/#404) 的中途 `ring_buf_publish`/`reap_all` 与 rust-iouring-kensac (#264) 的 `read_rounds`；后者的 270k → 310k 就是这一步。**两段式检查点**（大块不挂写、尾段用普通优先级线程）见于 #264 与 #404/#486；**取消挂写**取自 fsharp-uring-delneg #437 的同机对照（同 CPU、25 MB/s 限速下，挂写 p95/p99 154-163/590-875 ms、每次 186 次 hold 超时，不挂写 16/215 ms）；**常规闸门保留 16,384 帧，近界小尾段 hold 参考 #437**，本实现的 20 ms 写窗口是在基准机诊断出写尾（likes p99 4.9 s）之后自己调的，20 ms 这个量级取自 fsharp-uring-delneg #437 的 `WWIN`。`MSG_WAITALL` 发送取自 #486/#245。数据层只用 B-tree 游标 API（`sqlite3BtreeFirst/Next/TableMoveto/IndexMoveto/Payload*`）；like 计数的页级 cell 扫描与 #264 的 `td_count_likes` 同形（读游标持有的页，不自己获取/释放页面），此前那版批量作者 seek（每层共享页、页内插值二分）改写自 c-iouring-pavlyhalim (#245) 的 `src/btree.h`，因为走的是 SQLite 内部页函数、落在「B-tree cursor reads are fine」这条裁定之外，已移除。Feed 逐条用 `TableMoveto` 查 `users`。**feed 从 `posts` 表尾倒着走 20 行是本实现自己的做法**：它把「索引取 id + 按 id 回表」的两次记录解码压成一次，代价是要信赖「索引顺序 == rowid 倒序」这个不变量，所以启动时校验 20 行、并且时钟一倒退就退回索引路径（`NO_TABLE=1` 可强制走旧路径）。`sqlite3BtreeLast/Previous` 同样只是游标 API，不触碰页内部函数。WAL 写合并 VFS（`src/shim.c` 的 `wf_*`/`wv_*`）与 page-cache 的 `SQLITE_CONFIG_PCACHE2` shim（`wc_*`）同样改写自 #245 的 `src/db.h`（同一段代码，改了命名），`WAL_COALESCE=0` 可关掉 VFS 做 A/B（仅供测试，规则里没这条）。record 的变长整数与列头解码沿用 #245 的写法。除此之外的事件循环、状态机、批处理、事务与 checkpoint 策略、HTTP/JSON/SHA-256 协议层是本实现独立编写的。
 
 ## 重新设计：传输、调度与提交分离
 
@@ -79,14 +79,21 @@
 
 - WAL + `synchronous=NORMAL`，通过 `unix-excl` VFS 打开；WAL 索引在进程内共享，没有 `-shm` 文件。WAL 文件上再套一层写合并 shim：帧头和页连续写时先攒进缓冲，commit 帧的页到达时一次 `pwrite` 落地（写序不变，commit 帧在 COMMIT 返回前已在内核里）。本地 A/B 里它没量出差别（本实现已按 pass 组提交，每请求 WAL 写只有 ~0.2 次，合并的理论收益约 0.6%），保留是因为它已被 #245 在基准机上量到 0.24 → 0.095 pwrite/请求。
 - **事务不跨 pass 保留脏状态。** 本轮写准入打开时，同轮写合并到一个 SQLite 事务，pass 末立即 COMMIT；同轮读可能看见这些写，因此该轮全部 staged 响应统一等提交结果。纯读事务可跨 pass 复用快照，checkpoint 请求边界时主动结束。没有作者、点赞或响应数据的跨请求缓存。
-- **写挂起只来自提交窗口。** 检查点不再挂写（见下）；只有距上次提交不足 `COMMIT_WINDOW_MS` 时，新的写请求才把字节留在连接、引用进入 Scheduler 全局 held FIFO。窗口到达后按唯一预算恢复，额度耗尽保留队列项，不转入 LIFO。挂起时长**不是** 20 ms 硬上限：窗口只决定何时允许执行，真正恢复还要消耗本 pass 的请求预算，Ready 队列非空时还会保留一半额度（`main.cpp` 的 `retry_held`），所以可能跨多个窗口。检查点不再参与挂写。
+- **写挂起来自提交窗口与近界收尾。** 常规 checkpoint 不挂写；接近逻辑 WAL 软阈值且实时未回填尾段不超过 2,000 帧时，可暂停一个有期限的 TAIL（见下）。只有距上次提交不足 `COMMIT_WINDOW_MS` 时，新的写请求才把字节留在连接、引用进入 Scheduler 全局 held FIFO。窗口到达后按唯一预算恢复，额度耗尽保留队列项，不转入 LIFO。挂起时长**不是** 20 ms 硬上限：窗口只决定何时允许执行，真正恢复还要消耗本 pass 的请求预算，Ready 队列非空时还会保留一半额度（`main.cpp` 的 `retry_held`），所以可能跨多个窗口。近界收尾另外受 `CK_HOLD_MS` 限制；这是准入暂停期限，不是请求排队时延上界。
 - **写准入窗口。** `COMMIT_WINDOW_MS` 默认 20 ms：距上次写批次不足窗口时，新的写请求进入 held，读仍可执行并在本 pass 发布。窗口到达后允许本 pass 执行写，末尾立即提交并更新时间。0 表示每 pass 可写。这取代了旧版「先执行写、跨多个 pass 累积 dirty/pend_commit 再提交」，从结构上消除读响应随脏事务跨轮等待；窗口只作用于请求准入，不延迟已经执行的写的提交。局部吞吐与尾延迟取舍需要实测，旧版 20 ms 实验数据不能直接作为此设计的收益。
-- **检查点与事务边界。** BULK_DONE 消费前结束当前读快照；写/读响应仍经过同一 COMMIT 成功屏障。工作线程报告 full 只针对其快照：累计 WAL 写入进度未变化才清零调度估计。BULK 错误不进入 TAIL；部分完成、错误与超时周期保留帧估计并退避 400 ms。此退避不是持续磁盘故障时的硬 WAL 上限，也不挂写。
+- **检查点与事务边界。** BULK_DONE 消费前结束当前读快照；写/读响应仍经过同一 COMMIT 成功屏障。工作线程报告 full 只针对其快照：累计 WAL 写入进度未变化才清零调度估计。BULK 错误不进入 TAIL；部分完成、错误与超时周期保留帧估计并退避 400 ms。此退避本身不挂写，也不构成持续磁盘故障时的硬 WAL 上限。
 - **稀疏 feed 点赞计数。** 连续 ID 保持一趟 likes 索引页扫描；最大最小 ID 差超过请求条数的十倍时，改为逐 ID seek 并精确计数，限制扫描无关帖子点赞的成本。所有计数仍在当前请求的 SQLite 事务内完成，没有跨请求缓存。隔离源代码、相同编译选项、逐桶核对：20 ID 跨度 304 时范围约 11.0–11.5 µs；跨度 9,500 时约 275–297 µs，逐 ID 路径约 4–6 µs。连续 20 ID 原路径约 0.8–1.2 µs，因此保留；这些数字是局部微基准，不等于整体吞吐收益。
 - Auto-checkpoint 关掉。检查点是**两段式**的（`src/shim.c` 的 `CK_*` 状态机，结构照 c-iouring-jowinjestine #404/#486 与 rust-iouring-kensac #264）：
   1. **BULK**：WAL 到 **16,384 帧（64 MiB）**时后台线程做 `PASSIVE`（写照常执行）；每阶段最多 8 轮，落后不超过 64 帧、没有进展或出错均可结束，因此 `BULK_DONE` 不保证只剩 64 帧。
-  2. **TAIL**：BULK 未报告当时快照已拷完时，交给继承事件循环优先级的线程继续 `PASSIVE`。写照常执行、不挂起；拷完后由下一次写自然重启 WAL，不强制 TRUNCATE/RESTART。
-  **固定优先级分派，而非在线提权。** 原实现尝试同一线程从 nice 19 改到 10，但普通容器缺少 `CAP_SYS_NICE` 且 `RLIMIT_NICE=0`，实测返回 `EACCES`，旧代码没有检查返回值。现在从主线程分别创建固定 nice 19 的 bulk、固定 nice 10 的 urgent、继承主线程优先级的 tail；仅在派发新 BULK 阶段时，影子 WAL 帧数达到 32,768 才选择 urgent，不中途切换正在运行的阶段。每个线程启动时报告实际 nice 值与失败原因。三者共用的 `SQLITE_OPEN_NOMUTEX` checkpoint 连接由 mutex/pending/running 保证单一所有者，包含 C 层发布 DONE 到函数真正返回之间的间隙。写侧没有 hold 上限：`dbx_writes_held` 恒为 0，400 ms 只作为失败后的退避间隔。影子帧数超过 131,072（512 MiB）时，`CK_IDLE` 只记一次 `force` 计数并派发 BULK——**拷贝永远在后台线程**，事件循环不再做同步 checkpoint。WAL 因此没有硬上限；真实长度在 STATS 的 `wal_mb` 里观测，影子计数每次归零都记 `resets`。TAIL 报告拷完后，主循环必须先从早于 TAIL 的读事务里提交出来（`needs_boundary` 覆盖 `CK_TAIL_DONE`），下一次 `begin` 才会取 READ_LOCK(0) 让写事务真正回绕 WAL；否则归零的只是影子计数。16,384 帧保留为默认，kensac 的 4,096 是在其自身挂写/调度设计里量到的，未在本实现上 A/B。旧文关于 128 MiB 必然触发脏页限流、TAIL 同优先级就不会拖长的说法缺少测量支持，予以撤回。
+  2. **TAIL**：BULK 未报告当时快照已拷完时，交给继承事件循环优先级的线程继续 `PASSIVE`。通常写照常执行；接近软阈值且尾段小才暂停写入，拷完后由下一次写自然重启 WAL，不强制 TRUNCATE/RESTART。
+  **固定优先级分派，而非在线提权。** 原实现尝试同一线程从 nice 19 改到 10，但普通容器缺少 `CAP_SYS_NICE` 且 `RLIMIT_NICE=0`，实测返回 `EACCES`，旧代码没有检查返回值。现在从主线程分别创建固定 nice 19 的 bulk、固定 nice 10 的 urgent、继承主线程优先级的 tail；仅在派发新 BULK 阶段时，影子 WAL 帧数达到 32,768 才选择 urgent，不中途切换正在运行的阶段。每个线程启动时报告实际 nice 值与失败原因。三者共用的 `SQLITE_OPEN_NOMUTEX` checkpoint 连接由 mutex/pending/running 保证单一所有者，包含 C 层发布 DONE 到函数真正返回之间的间隙。近界协议借鉴 fsharp-uring-delneg #437，适配当前 20 ms 写准入窗口与统一请求预算：
+  - 启动取 **512 MiB 与数据库所在磁盘可用空间一半的较小值**作为逻辑 WAL 软阈值；`CK_LIMIT_MB=1..4096` 可显式覆盖。这是待调的保护水位，**不是测得的性能拐点，也不是硬磁盘上限**。当前库固定 4 KiB 页，按 4,120 B/WAL 帧换算。
+  - BULK 完成后先结束主连接事务；仅当最新 WAL 帧号达到阈值、结果有效、最新帧号减已回填帧数不超过 **2,000** 时，暂停新写并派发 TAIL。用实时帧号减回填数，避免 checkpoint 的旧快照低估尾段。大尾段继续后台搬运，不通过挂写等待整块复制。
+  - 暂停期间每 pass 都结束读事务，防止旧读锁持续钉住尾段。TAIL full 且累计提交进度未变后，还须主连接处于 autocommit 才释放 gate；后续事务才有机会获取 READ_LOCK(0) 并回绕。后台 checkpoint 连接的单一所有者协议保持不变。
+  - `CK_HOLD_MS` 默认 **150 ms**（0 禁用，1..1000 可调），仅为保守候选。超时立即允许后续 pass 写入，不取消或并发重入仍在运行的 checkpoint；失败、超时与成功均有 **400 ms** hold 冷却，避免连续暂停。磁盘故障或持续大尾段时 WAL 仍可越过软阈值。事件循环永不执行 checkpoint I/O。
+  - `CK_GATE` 默认仍是 16,384；accept depth、256 answers/pass 与 20 ms 窗口均未更改，恢复 Held 仍遵守统一预算和 FIFO。暂停期结束不代表队列立即排空。
+  - STATS 的 `logical_frames` 是 SQLite WAL hook 报告的最近提交帧号，`limit_frames` 是软阈值，`hold_calls`/`hold_timeouts` 是近界暂停次数/超时次数；`rewinds` 记录观测到的帧号下降（相同大小回绕可能漏计）。`resets` 只是调度估计归零次数，**不是回绕次数**。`wal_mb` 是保留的文件高水位，回绕通常不会缩小它，不能单独用文件大小判断是否回绕。
+
 - 事件循环的等待是有条件的：只要还有待发的读、待写的响应或上一 pass 收到的完成，就 `min_complete=0` 直接 `enter`，**不睡那 1 ms**；只有在完全没事干时才等（1 ms）。这一条是 220k 时 29% CPU 空转的来源。
 - 空闲连接清扫按时间切片（每 50 ms 扫一个 ring 的 1/32），不在 pass 里整表扫 6 M 个槽位——一次整扫在 1 vCPU 上是 25–70 ms，正好是 p99 悬崖。
 - **page cache 外面套一层 `SQLITE_CONFIG_PCACHE2` shim**（来自 #245）：`pcache1` 记住"曾经持有过的最大页号"且从不调低，而 B-tree split 会把一页临时改名到 lock-byte 页号再改回来，于是此后**每次 COMMIT** 的 `xTruncate` 都以为文件尾之外可能有页、把整个 hash 表扫一遍（#245 量到 ~350 µs、~30 次/秒）。shim 记录进入缓存的最大 key（停在 lock-byte 页号的页单独计数），确定不可能有越界页时直接跳过扫描。本地饱和 `/feed`：50.0 → **44.5 µs/请求（−11 %）**。
@@ -183,7 +190,7 @@ A/B 用的环境变量（都有默认值，不设就是上面的行为）：`ANS
 
 ## 30万以上 p99 的诊断与本地发送对照
 
-当前保持 LIFO 的 8/16 秒老化、256 answers/pass；检查点改成不挂写、4,096 帧闸门。防止无限等待和满足 p99 < 1 秒不是同一个目标；没有队列等待与 checkpoint 停顿数据前，不把降低老化阈值或提高闸门当成已验证优化。
+当前保持 LIFO 的 8/16 秒老化、256 answers/pass；常规 checkpoint 不挂写、16,384 帧闸门，近界小尾段才允许受控 hold。防止无限等待和满足 p99 < 1 秒不是同一个目标；没有队列等待与 checkpoint 停顿数据前，不把降低老化阈值或提高闸门当成已验证优化。
 
 `STATS=1` 每秒增加两行（默认无采样开销）：
 
@@ -262,3 +269,13 @@ feed 前两对 CPU/p99 回退，重跑第三对相反；mixed CPU三对更低，
 |混合 p99 ms|39.53|34.15|53.82|
 
 新版相对备份随机单帖 CPU 两轮降低16.0%/8.9%，混合两轮降低8.2%/9.7%；短程结果支持保留该改动，但进程CPU的系统态变化也包含宿主机噪声，不能全部归因于计数函数。随机单帖峰值RSS两版均约97 MiB，混合约40 MiB，无明确内存收益；Rust约122/66 MiB。此对照没有复现官方28万连接五分钟退化，不代表达成31万或解决整机内存墙。局部计数微基准才是本轮算法收益的直接证据。
+
+### 近界 hold 验证（本地，非官方容量结果）
+
+PGO 构建、tests/run.py 全套与 42/42 HTTP conformance 通过。2048 VU、180 秒 mixed 稳定性运行显式设 CK_LIMIT_MB=16 / CK_HOLD_MS=150，以低水位主动覆盖新路径：1,652,757 请求，0 HTTP 错误，全部响应检查通过；9 次 hold 与 9 次 hook 观测帧号下降，0 hold 超时、0 tail incomplete。采样最大逻辑帧号 16,494，文件高水位 65.8 MiB；常规 bulk 闸门仍为 16,384，所以 16 MiB 软水位不会在 bulk 闸门之前触发拷贝。该运行与独立探针/回归有并发，不用于吞吐或尾延迟收益比较。
+
+512 MiB / 150 ms 是保护性候选，不是本机或官方机器已测出的拐点；本机内存、存储、连接数与 1 vCPU / 2 GB 官方环境不同。故障注入只验证期限和回绕机制，不能据此认定性能最优。
+
+同设置禁用 hold 的单轮对照：1,635,184 请求、0 错误、全部检查通过，5 次 hook 观测回绕，文件高水位 205.9 MiB；启用时为 9 次和 65.8 MiB。这支持近界暂停能够促进回绕的机制解释，但两轮后台探针/编译干扰不同，不能把 p99 503.29→480.98 ms 或吞吐差当作已验证收益，也不能从这两轮确定最佳软水位。
+
+极端隔离探针连续读写时，bulk 回来后的实时尾段可超过 2,000 帧，此时不启动 hold；人为制造可暂停窗口并注入 180 ms TAIL 延迟后，50/150/250 ms 暂停均能按期限恢复，但该饱和场景没有观测到回绕；无延迟的 150 ms 案例也超时。该结果验证放行路径，并说明该策略无法在任意饱和/慢盘条件下保证回绕。它没有给出可信的性能拐点，故不以故障注入数据调整默认值。

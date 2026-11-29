@@ -1757,7 +1757,7 @@ committed in this repo.
   Patch for the run: `export PATH=/usr/local/cargo/bin:$PATH` in `build.sh`. With that it built and the app came up,
   but it never answered the suite's first read (golden reads on a fresh database) and the suite hit its timeout
   (exit 124) on the 1 vCPU box (kernel 6.8.0-117). Not load tested.
-- **Rust #547 — tests failed 39/42** (`f5449a7`, again at `69d252a`, direct): built and started, but logged `store: shim begin_pass
+- **Rust #547 — tests failed 39/42** (`f5449a7`, again at `69d252a` and `d5f6e5f`, direct): built and started, but logged `store: shim begin_pass
   failed; disabling shim` at startup, so reads fell back to its own mmap reader of the SQLite file (not allowed under
   ruling 2). `GET /feed`, `/posts/1` and `/posts/500000` failed the golden check: every `like_count` came back 0. Not
   load tested.

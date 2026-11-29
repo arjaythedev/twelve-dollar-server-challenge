@@ -1338,7 +1338,10 @@ requests, opt-in `READY_FIFO` off) held **235,000** (22,801 req/s, p95 18.1 / p9
 (25,502 req/s, p95 34.3 / p99 508.6 ms, 0 errors, 66 % CPU, 23 µs/req, 1,414 MB, 2026-11-29); 280,000 passed the
 2-minute probe but failed the 5-minute hold on p99 (3.37 s, 0 errors), 290,000 failed the 2-minute probe on 78.7 %
 errors (connection refused: the server stopped answering mid-probe), 300,000 on p99 5.71 s and 320,000 on p99 14.1 s.
-Below the merged 290,000, so #526 isn't merged and the row stays at `656946e`.
+Below the merged 290,000, so #526 isn't merged and the row stays at `656946e`. #526 at `8392fe2` (FIFO ready queue,
+2,048 answers per pass) held **250,000** (24,138 req/s, p95 20.4 / p99 152.6 ms, 0 errors, 61 % CPU, 23 µs/req, 683 MB,
+2026-11-29); 260,000 failed the 2-minute probe on p99 2.73 s, 280,000 on p99 3.87 s and 320,000 on p99 24.4 s. Below the
+merged 290,000, so #526 isn't merged and the row stays at `656946e`.
 
 ⁱ **Swift io_uring #314 is scored at `952fd62`**, which spills connections to extra rings when a ring's
 direct-descriptor table nears full: 257,000 held at 76 % CPU (28 µs/req, 675 MB, 0 err); 270,000 passed the 2-minute

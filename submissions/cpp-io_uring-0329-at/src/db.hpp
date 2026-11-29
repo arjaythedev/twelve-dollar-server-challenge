@@ -12,7 +12,7 @@
 
 #include "buf.hpp"
 
-struct dbx;
+#include "shim.h"
 
 namespace app {
 
@@ -20,7 +20,12 @@ struct CkState {
   std::mutex mu;
   std::condition_variable cv;
   std::atomic<bool> stop{false};
-  std::thread th;
+  // Protected by mu; exactly one worker may own the checkpoint connection.
+  int pending = -1;
+  bool running = false;
+  std::thread th_bulk; /* 大块拷贝，nice 19 */
+  std::thread th_urgent; /* 新一轮积压较高时使用，固定 nice 10 */
+  std::thread th_tail; /* 尾段拷贝，普通优先级 */
 };
 
 struct DbError {};
@@ -39,7 +44,13 @@ class Db {
   bool open(const char* path, std::string& err);
 
   bool commit();
-  void tick();
+  [[nodiscard]] long long wal_frames_total() const;
+  [[nodiscard]] dbx_checkpoint_stats checkpoint_stats() const;
+  /* feed 是否走 posts 表尾（STATS 行）。false 表示退回索引扫描 + 按 id 回表。 */
+  [[nodiscard]] bool feed_from_table() const { return feed_table_ok_; }
+  /* 每个 pass 调一次：推进检查点状态机，需要线程干活时唤醒它。 */
+  void ck_kick();
+  [[nodiscard]] bool checkpoint_needs_boundary() const;
   bool writes_held() const;
   bool health(std::string& err);
 
@@ -66,13 +77,23 @@ class Db {
   bool author(int64_t user_id, ByteBuf& out);
   int64_t count_likes(int64_t id);
   int count_likes_one(long long id);
+  /* 索引顺序（created_at DESC, id DESC）与 rowid 倒序一致的校验：成立时 feed 直接从 posts
+   * 表尾倒着走 20 行，省掉「先扫索引、再按 id 回表」那两趟记录解码。 */
+  bool check_feed_order();
   bool feed_rows();
   void feed_json(ByteBuf& out);
 
   dbx* h_ = nullptr;
   std::unique_ptr<CkState> ck_;
   std::vector<Row> rows_;
-  std::array<uint8_t, 16384> text_buf_{};
+  bool feed_table_ok_ = false;
+  bool feed_table_checked_ = false;
+  /* 表尾那篇 post 的 created_at：新帖的时间戳只要比它小，索引顺序就不再等于 id 顺序。 */
+  char feed_max_created_[40] = {};
+  uint32_t feed_max_len_ = 0;
+  // 20 posts × (500 code points × 4 UTF-8 bytes + 24-byte timestamp +
+  // up to 256 bytes of uncached author record) fit below 64 KiB.
+  std::array<uint8_t, 65536> text_buf_{};
   size_t text_len_ = 0;
   std::vector<uint32_t> order_;
 };

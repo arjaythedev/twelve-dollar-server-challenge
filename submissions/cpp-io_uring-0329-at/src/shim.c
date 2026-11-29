@@ -715,43 +715,34 @@ int dbx_commit(dbx *h) {
 }
 
 /* ---- checkpoint state machine ---------------------------------------------------------
- * 旧做法：WAL 一过 4,096 帧（16 MiB）就在 WAL 钩子里挂写，然后由同一个 nice 19 的线程把
- * 整段积压拷回主库，闸门要等「全部帧都拷完」才松开——一次 hold 就是几百毫秒，而基准机上
- * 300k/320k 的探针正是「0 错误、p99 4.45 s」的形状。
+ * 写不因检查点挂起。fsharp-uring-delneg #437 在同一台机器、同样 CPU、磁盘限到 25 MB/s 的
+ * 对照里量过：旧的「挂写到拷完」方案 p95/p99 154-163/590-875 ms，每次运行 186 次 hold 超时；
+ * 完全不挂写 16/215 ms（不限期 15/28 ms）。挂写时长直接叠加到写请求的排队时间上，而这里真正
+ * 需要的是「读者在边界处让开一次」——事件循环提交一次事务就能做到，不必把写挡在准入口。
  *
- * 现在分两段（c-iouring-jowinjestine #404/#486 与 rust-iouring-kensac #264 都是这个结构）：
- *   1. BULK：日志到闸门帧数（见下一条注释）时**不挂写**，nice 19 的线程连着做 PASSIVE，每次拷的是
- *      「上一次 pass 之后又写进来的帧」，直到落后不超过 64 帧；
- *   2. TAIL：这时才挂写（读照常），由**普通优先级**的线程把剩下的几十帧拷完，几毫秒就结束；
- *      全部拷完之后下一次写让日志从第 1 帧重新开始。
- * 挂写的时间从「整个 16 MiB 的拷贝」缩到「尾段」，而尾段线程和主循环同优先级，不会被
- * nice 19 拖成几百毫秒。超过 65,536 帧（256 MiB）属于线程追不上的情况，循环自己拷一次兜底。
+ * 状态机保留两段，只用于搬运：
+ *   1. BULK：日志到闸门帧数时，nice 19 的线程做 PASSIVE，每阶段最多 8 轮，落后不超过 64 帧、
+ *      没有进展或出错都可以结束；
+ *   2. TAIL：BULK 没把该快照拷完时，交给继承主线程优先级的线程继续 PASSIVE，只拷尾段。
+ * 循环在 BULK_DONE 时提交事务（needs_boundary），让 TAIL 在「没有旧读者」的条件下跑。
+ * 帧数超过 CK_FORCE_FRAMES 属于线程长期追不上，才是主循环自己拷一次的兜底线。
  */
-/* 闸门默认 16,384 帧（64 MiB）。三条依据：
- *   1. TAIL 只拷几十帧（见上面的状态机），单次挂写是几毫秒量级；真正影响写延迟的是**每轮要拷
- *      多少**和**两轮隔多久**。每轮拷贝的总体积与闸门大小无关，但**突发体积与闸门成正比**——
- *      128 MiB 一轮会撞上内核的脏页限流，把本该只有几十帧的 TAIL 拖到接近 400 ms 上限。
- *   2. 16,384 帧在评测机约 2,000–4,000 帧/s 下是每 4–8 秒一轮，每轮 64 MiB 摊开是 8–16 MB/s
- *      的持续回写，既不密集也不粗暴。
- *   3. 榜单上把检查点做得最细的两家都在这个量级：c-iouring-jowinjestine 16,384、
- *      fsharp-uring-delneg 16,000；rust-iouring-kensac 用 4,096（16 MiB）。16,384 也正好是
- *      CK_FORCE_FRAMES（65,536，线程追不上时的兜底线）的四分之一。
- * 这个值是按机制推的，不是本地测出来的：本机的 k6 自己就是瓶颈，`gated` 恒为 0，从来没真的挂
- * 过写（30 s 上 4,096 → 32,768 好 6.4%，60 s 却是 −1.1%，方向都不一致）。真正的判据是评测机
- * STATS 里的 `gated=a/b`：若 a/b 接近 1，说明每轮都撞上 400 ms 上限，那要修的是 TAIL 本身，
- * 而不是继续抬闸门。CK_GATE 可覆盖，便于在评测机上 A/B。 */
+/* 闸门默认 4,096 帧（16 MiB），取 rust-iouring-kensac #264：它是唯一在基准机上被证明过
+ * 310,000 的检查点节奏，突发体积也小于内核脏页限流的量级。本地 A/B 方向不稳定（本机 k6
+ * 自己是瓶颈），判据是评测机 STATS 的 frames/force：force 不为 0 才说明线程追不上、需要抬闸门。
+ * CK_GATE 可覆盖，便于在评测机上 A/B。 */
 static int ck_gate_frames(void) {
   static int cached = -1;
   if (cached < 0) {
     const char *e = getenv("CK_GATE");
     int v = e ? atoi(e) : 0;
-    cached = (v >= 256) ? v : 16384;
+    cached = (v >= 256) ? v : 4096;
   }
   return cached;
 }
-#define CK_FORCE_FRAMES 65536
+#define CK_FORCE_FRAMES 131072 /* 512 MiB: 线程长期追不上时的兜底 */
 #define CK_TAIL_FRAMES 64
-#define CK_HOLD_NS 400000000LL
+#define CK_HOLD_NS 400000000LL /* 失败后的退避间隔；不是挂写上限 */
 enum { CK_IDLE = 0, CK_BULK, CK_BULK_DONE, CK_TAIL, CK_TAIL_DONE };
 
 /* 一次 PASSIVE：能拷多少拷多少，从不等读者。返回 0 = 全部拷完，1 = 还有，-1 = 出错。 */
@@ -817,21 +808,20 @@ int dbx_ck_kick(dbx *h) {
         atomic_store_explicit(&h->ck_state, CK_IDLE, memory_order_release);
         break;
       }
-      /* 大块已经拷完：从这里开始挂写，只让线程拷剩下的尾段。 */
-      atomic_store_explicit(&h->gate_since, mono_ns(), memory_order_relaxed);
-      atomic_store_explicit(&h->gate_held, 1, memory_order_relaxed);
+      /* 大块已经拷完：剩下的尾段交给线程，写不再挂起。挂写把写请求的排队时长直接
+       * 加到 p99 上（delneg 在 25 MB/s 限速下实测：同一台机器、同样 CPU，挂写时
+       * p99 590-875 ms，不挂写 215 ms），而这里真正需要的是「读者在边界处让开一次」，
+       * 已经由 needs_boundary 的提交完成。 */
       atomic_store_explicit(&h->ck_state, CK_TAIL, memory_order_release);
       return 1;
     case CK_TAIL_DONE:
       /* full describes a checkpoint snapshot, not the live WAL after timeout. */
       if (atomic_load_explicit(&h->ck_full, memory_order_relaxed) &&
-          atomic_load_explicit(&h->gate_held, memory_order_relaxed) &&
           h->ck_snapshot_total == atomic_load_explicit(&h->wal_frames_total, memory_order_relaxed)) {
         atomic_store_explicit(&h->wal_frames, 0, memory_order_relaxed);
       } else {
         h->ck_retry_after = mono_ns() + CK_HOLD_NS;
       }
-      atomic_store_explicit(&h->gate_held, 0, memory_order_relaxed);
       atomic_store_explicit(&h->ck_state, CK_IDLE, memory_order_release);
       break;
     default:
@@ -886,19 +876,11 @@ long long dbx_wal_frames_now(dbx *h) {
 }
 
 int dbx_writes_held(dbx *h) {
-  if (!atomic_load_explicit(&h->gate_held, memory_order_relaxed)) return 0;
-  long long since = atomic_load_explicit(&h->gate_since, memory_order_relaxed);
-  long long limit = CK_HOLD_NS;
-  /* 只有线程真的追不上（日志已经碰到兜底线）才把挂起上限翻倍。原来的判据是「超过 32,768 帧」，
-   * 而闸门当时就是 32,768——整个检查点过程里这个条件几乎恒真，等于把每次挂写都放宽到 800 ms。
-   * 挂写时长直接就是写请求的排队时长，所以这条只能在极端情况下生效。 */
-  if (atomic_load_explicit(&h->wal_frames, memory_order_relaxed) > CK_FORCE_FRAMES) limit *= 2;
-  if (mono_ns() - since > limit) {
-    atomic_store_explicit(&h->gate_held, 0, memory_order_relaxed);
-    ++h->ck_hold_timeouts;
-    return 0;
-  }
-  return 1;
+  (void)h;
+  /* 写永不因检查点挂起。WAL 由线程在自己节奏上搬，事件循环只在 needs_boundary 时
+   * 提交一次事务把读者让开；写请求因此不会在准入处排队。最坏情况是 WAL 变长，
+   * 由 CK_FORCE_FRAMES 的兜底拷贝封顶——那是一条几乎不走的路径。 */
+  return 0;
 }
 
 dbx_checkpoint_stats dbx_ck_stats(dbx *h) {

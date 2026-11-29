@@ -11,6 +11,15 @@ static unsigned ready(Scheduler& s, uint64_t now) {
   auto r = s.pop_ready(now); assert(r); return r->idx;
 }
 int main() {
+  { // FIFO is round-robin by request: requeued pipelines go behind older work.
+    Scheduler s; s.fifo(true); s.begin(3);
+    s.ready(ref(1, 0)); s.ready(ref(2, 1));
+    assert(ready(s, 2) == 1); s.ready(ref(1, 2));
+    assert(ready(s, 2) == 2); assert(ready(s, 2) == 1);
+    s.begin_recovery(4096);
+    assert(s.consume_recovery()); assert(s.remaining() == 3);
+    assert(s.recovery_remaining() == 4095);
+  }
   { // Zero budget cannot dequeue either queue, nor underflow.
     Scheduler s; s.ready(ref(1)); s.hold(ref(2)); s.begin(0);
     assert(!s.consume()); assert(!s.pop_ready(0)); assert(!s.pop_held());

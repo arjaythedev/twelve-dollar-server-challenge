@@ -176,6 +176,10 @@ class Server {
       long v = std::strtol(a, nullptr, 10);
       if (v > 0 && v <= 65536) answers_cap_ = static_cast<uint32_t>(v);
     }
+    // Independent switches permit FIFO-only and recovery-only comparisons.
+    const char* policy = std::getenv("READY_FIFO");
+    scheduler_.fifo(policy && std::strcmp(policy, "0") != 0);
+    if (const char* h = std::getenv("HELD_RECOVERY")) independent_held_ = std::strcmp(h, "0") != 0;
     /* COMMIT_WINDOW_MS：组提交窗口。0 = 关闭（退回每 pass 一次提交），负值同关。 */
     if (const char* cw = std::getenv("COMMIT_WINDOW_MS")) {
       const long v = std::strtol(cw, nullptr, 10);
@@ -341,10 +345,17 @@ class Server {
   }
 
   void retry_held() {
-    // Preserve at least half the pass for ordinary ready work during recovery.
-    const uint32_t reserve = scheduler_.ready_empty() ? 0 : scheduler_.remaining() / 2;
-    while (scheduler_.remaining() > reserve) {
-      auto ref = scheduler_.pop_held();
+    const uint32_t saved = scheduler_.remaining();
+    const uint32_t reserve = independent_held_ ? 0 :
+        (scheduler_.ready_empty() ? 0 : saved / 2);
+    // A count bound alone permits long uninterruptible batches on slow storage.
+    // Deadline is checked between requests, not a bound on one SQLite call.
+    const uint64_t started = now_ns();
+    if (independent_held_) scheduler_.begin_recovery(4096);
+    uint32_t visited = 0;
+    while ((independent_held_ ? scheduler_.recovery_remaining() : scheduler_.remaining()) > reserve && visited++ < 4096) {
+      if (independent_held_ && now_ns() - started >= 1000000ULL) break;
+      auto ref = scheduler_.pop_held(independent_held_);
       if (!ref) break;
       const auto r = *ref;
       if (r.wi >= workers_.size()) continue;
@@ -353,7 +364,7 @@ class Server {
       auto& c = w.table().at(r.idx);
       if (c.gen != r.gen || c.request != runtime::RequestState::Held) continue;
       c.request = runtime::RequestState::Idle;
-      if (c.open && !c.closing) serve(w, r.wi, r.idx, nullptr, 0);
+      if (c.open && !c.closing) serve(w, r.wi, r.idx, nullptr, 0, independent_held_);
     }
   }
 
@@ -751,7 +762,8 @@ class Server {
 
   void receive(Worker& w, uint32_t wi, uint32_t idx, const uint8_t* data, size_t n) {
     auto& c = w.table().at(idx);
-    if (c.request != runtime::RequestState::Idle || !scheduler_.remaining())
+    if (c.request != runtime::RequestState::Idle || !scheduler_.remaining() ||
+        (scheduler_.fifo() && !scheduler_.ready_empty()))
       defer(wi, idx, c, data, n);
     else
       serve(w, wi, idx, data, n);
@@ -771,7 +783,7 @@ class Server {
     }
   }
 
-  void serve(Worker& w, uint32_t wi, uint32_t idx, const uint8_t* data, size_t n) {
+  void serve(Worker& w, uint32_t wi, uint32_t idx, const uint8_t* data, size_t n, bool recovery = false) {
     net::Connection& c = w.table().at(idx);
     if (c.close_after) return;
     if (c.request == runtime::RequestState::Held) {
@@ -801,7 +813,7 @@ class Server {
       size_t used = 0;
       app::http::Parsed pr = app::http::parse(buf + off, len - off, req, used);
       if (pr == app::http::Parsed::Done) [[likely]] {
-        if (scheduler_.remaining() == 0) {
+        if ((recovery ? scheduler_.recovery_remaining() : scheduler_.remaining()) == 0) {
           queue_ready(wi, idx, c);
           break;
         }
@@ -812,7 +824,7 @@ class Server {
           scheduler_.hold({wi, idx, c.gen, now_ns()});
           break;
         }
-        scheduler_.consume();
+        if (recovery) scheduler_.consume_recovery(); else scheduler_.consume();
         mark(w, idx);
         app_->handle(req, out_of(c), writes_ok_);
         off += used;
@@ -1145,6 +1157,7 @@ class Server {
   uint64_t responded_ = 0;
   uint64_t stat_pass = 0;
   unsigned long enter_base_[3] = {0, 0, 0};
+  bool independent_held_ = true;
   bool writes_ok_ = true;
   uint32_t sweep_ring_ = 0;
   size_t sweep_off_ = 0;

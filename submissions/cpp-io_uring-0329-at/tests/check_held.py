@@ -81,8 +81,10 @@ struct Server {
   FakeApp fake_app;
   FakeApp* app_ = &fake_app;
   app::Pool pool_;
+  bool independent_held_ = false;
   bool writes_ok_ = true;
-  uint64_t clock = 100;
+  mutable uint64_t clock = 100;
+  uint64_t clock_step = 0;
   size_t last_cqes = 0;
   std::vector<uint32_t> drained;
   std::vector<uint32_t> drain_budget_left;
@@ -99,7 +101,7 @@ struct Server {
     }
     while (!pool_.empty()) { auto* b = app::take_buf(pool_); app::buf_release(*b); delete b; }
   }
-  uint64_t now_ns() const { return clock; }
+  uint64_t now_ns() const { auto result = clock; clock += clock_step; return result; }
   void mark(Worker&, uint32_t) {
     events.emplace_back("execute");
   }
@@ -161,6 +163,18 @@ def run_cases(src_path, cases, prefix):
 
 HELD_CASES = r'''
 int main() {
+  { // Independent recovery preserves ordinary quota, and pipelines rejoin Ready.
+    Server s; s.independent_held_ = true; s.scheduler_.fifo(true);
+    s.held_bytes(0, 0, post("/h0") + get("/pipeline"));
+    s.held_bytes(1, 0, post("/h1"));
+    s.ready_bytes(0, 1, get("/ordinary"));
+    s.begin(1);
+    assert((s.executed() == std::vector<std::string>{"/h0", "/h1"}));
+    assert(s.scheduler_.remaining() == 1 && s.scheduler_.held_size() == 0);
+    s.run_ready();
+    assert(s.executed().back() == "/ordinary" && s.scheduler_.ready_size() == 1);
+    s.begin(1); s.run_ready(); assert(s.executed().back() == "/pipeline");
+  }
   // FIFO spans workers; recovery leaves exactly floor(budget/2) for ready work.
   {
     Server s;

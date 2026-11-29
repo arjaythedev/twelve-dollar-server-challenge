@@ -35,6 +35,7 @@ with tempfile.TemporaryDirectory(prefix='cpp-data-test-') as tmp:
  run([B/'buffer_pool'])
  run(['python3', S/'tests/check_held.py'])
  run(['python3', S/'tests/check_ready_priority.py'])
+ run(['python3', S/'tests/check_fifo.py'])
  run(['python3', S/'tests/check_commit_visibility.py'])
  run(['python3', S/'tests/check_feed_utf8.py', B, R])
  run(common+[S/'tests/likes_paths.cpp',B/'shim.o','-lpthread','-lm','-o',B/'likes_paths'])

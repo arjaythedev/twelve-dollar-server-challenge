@@ -347,7 +347,7 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 | — | v-epoll-quaesitor-scientiam | #166 | V (io_uring) | **failed** (install timeout) | | | | | | | | 2026-10-30 |
 | — | d-arsd-threadedcgi-cyrusmsk | #161 | D (arsd threaded cgi) | **failed** (0: timeouts at 500 users) | | | | | | | | 2026-10-31 |
 | — | rust-iouring-viniciusvidaldev | #548 | Rust (raw io_uring)ᵖ | **failed** (tests hang) | | | | | | | | 2026-11-28 |
-| — | rust-iouring-WyattAu | #547 | Rust (io_uring, SQLite B-tree API) | **failed** (tests 39/42) | | | | | | | | 2026-11-28 |
+| — | rust-iouring-WyattAu | #547 | Rust (io_uring, SQLite B-tree API) | **failed** (tests 39/42) | | | | | | | | 2026-11-29 |
 
 ˣ **Rust #82 ran out of load generators first.** One target IP × 4 load generators caps at ~240,000 connections (source
 ports). It passed 240,000 at 79 % CPU, so it was re-searched with 3 extra IPv4s on the box and a 5th load generator
@@ -1757,7 +1757,7 @@ committed in this repo.
   Patch for the run: `export PATH=/usr/local/cargo/bin:$PATH` in `build.sh`. With that it built and the app came up,
   but it never answered the suite's first read (golden reads on a fresh database) and the suite hit its timeout
   (exit 124) on the 1 vCPU box (kernel 6.8.0-117). Not load tested.
-- **Rust #547 — tests failed 39/42** (`f5449a7`, direct): built and started, but logged `store: shim begin_pass
+- **Rust #547 — tests failed 39/42** (`f5449a7`, again at `69d252a`, direct): built and started, but logged `store: shim begin_pass
   failed; disabling shim` at startup, so reads fell back to its own mmap reader of the SQLite file (not allowed under
   ruling 2). `GET /feed`, `/posts/1` and `/posts/500000` failed the golden check: every `like_count` came back 0. Not
   load tested.

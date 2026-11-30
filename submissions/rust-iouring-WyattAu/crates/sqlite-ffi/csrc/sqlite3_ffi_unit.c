@@ -14,6 +14,13 @@ void sqlite3_ffi_keyinfo_unref(KeyInfo *ki) {
     sqlite3KeyInfoUnref(ki);
 }
 
+KeyInfo *sqlite3_ffi_keyinfo_asc_int(sqlite3 *db) {
+    KeyInfo *k = sqlite3KeyInfoAlloc(db, 1, 0);
+    if (k == 0) return 0;
+    /* ASC: aSortFlags stays 0 */
+    return k;
+}
+
 KeyInfo *sqlite3_ffi_keyinfo_desc2(sqlite3 *db) {
     KeyInfo *k = sqlite3KeyInfoAlloc(db, 2, 0);
     if (k == 0) return 0;

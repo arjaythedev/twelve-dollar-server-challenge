@@ -81,6 +81,7 @@ unsafe extern "C" {
     pub fn sqlite3_ffi_btree(db: *mut sqlite3, i_db: c_int) -> *mut Btree;
     pub fn sqlite3_ffi_keyinfo_desc(db: *mut sqlite3, n_field: c_int) -> *mut KeyInfo;
     pub fn sqlite3_ffi_keyinfo_desc2(db: *mut sqlite3) -> *mut KeyInfo;
+    pub fn sqlite3_ffi_keyinfo_asc_int(db: *mut sqlite3) -> *mut KeyInfo;
     pub fn sqlite3_ffi_begin_read(bt: *mut Btree) -> c_int;
     pub fn sqlite3_ffi_end_read(bt: *mut Btree) -> c_int;
     pub fn sqlite3_ffi_cursor_new(
@@ -122,6 +123,11 @@ impl BtreeConn {
     /// connection (the KeyInfo comes from this connection's pool).
     pub fn desc_int_cursor(&self, root: Pgno) -> Option<IndexCursor> {
         IndexCursor::desc_int_on(self.btree, root, self.db)
+    }
+
+    /// Opens an ASC integer-key index cursor bound to this connection.
+    pub fn asc_int_cursor(&self, root: Pgno) -> Option<IndexCursor> {
+        IndexCursor::asc_int_on(self.btree, root, self.db)
     }
 
     /// Opens a 2-field descending index cursor (created_at DESC, id
@@ -251,6 +257,23 @@ impl IndexCursor {
     pub fn desc_int_on(bt: *mut Btree, root: Pgno, db: *mut sqlite3) -> Option<Self> {
         unsafe {
             let ki = sqlite3_ffi_keyinfo_desc(db, 1);
+            if ki.is_null() {
+                return None;
+            }
+            let cur = sqlite3_ffi_cursor_new(bt, root, ki);
+            if cur.is_null() {
+                sqlite3_ffi_keyinfo_unref(ki);
+                return None;
+            }
+            Some(IndexCursor { cur, keyinfo: ki })
+        }
+    }
+
+    /// Opens an ASC index cursor (single integer first field — the
+    /// likes-post_id index shape). The DESC variant lands inverted.
+    pub fn asc_int_on(bt: *mut Btree, root: Pgno, db: *mut sqlite3) -> Option<Self> {
+        unsafe {
+            let ki = sqlite3_ffi_keyinfo_asc_int(db);
             if ki.is_null() {
                 return None;
             }

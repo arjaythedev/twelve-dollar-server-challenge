@@ -27,7 +27,10 @@ impl ShimReader {
             .ok_or_else(|| "shim: posts cursor".to_string())?;
         let users = TableCursor::table(conn.btree, roots.users)
             .ok_or_else(|| "shim: users cursor".to_string())?;
-        let likes = conn.desc_int_cursor(roots.likes_idx)
+        // the likes index is ASC (CREATE INDEX ... ON likes(post_id)):
+        // the DESC KeyInfo here inverted the moveto landing — every
+        // like_count came back 0 (the arjay ruling-round diagnosis)
+        let likes = conn.asc_int_cursor(roots.likes_idx)
             .ok_or_else(|| "shim: likes cursor".to_string())?;
         Ok(ShimReader { conn, posts, users, likes, txn_open: false })
     }

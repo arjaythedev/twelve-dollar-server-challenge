@@ -42,7 +42,7 @@ int main() {
     assert(!s.c(0, 0).part && s.c(0, 0).request == runtime::RequestState::Idle);
     assert(s.scheduler_.ready_size() == 0 && s.scheduler_.remaining() == 0);
   }
-  // FIFO service keeps every older ready request ahead of later arrivals.
+  // The actual Scheduler alternates aged/fresh requests, then fully prioritizes very old work.
   {
     Server s(1); s.clock = 0;
     s.ready_bytes(0, 0, get("/old0")); s.ready_bytes(0, 1, get("/old1"));
@@ -50,7 +50,7 @@ int main() {
     s.ready_bytes(0, 2, get("/new0")); s.ready_bytes(0, 3, get("/new1"));
     s.ready_bytes(0, 4, get("/new2"));
     s.begin(4, false); s.run_ready();
-    assert((s.executed() == std::vector<std::string>{"/old0", "/old1", "/new0", "/new1"}));
+    assert((s.executed() == std::vector<std::string>{"/old0", "/new2", "/old1", "/new1"}));
     assert(s.scheduler_.ready_size() == 1 && s.scheduler_.remaining() == 0);
   }
   {
@@ -109,4 +109,4 @@ int main() {
 if __name__ == '__main__':
     source = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1] / 'main.cpp'
     run_cases(source, READY_CASES, 'ready-priority-')
-    print('PASS: production ready/receive/serve ownership, FIFO, generation, pipeline quota and all-ring drain order')
+    print('PASS: production ready/receive/serve ownership, aging, generation, pipeline quota and all-ring drain order')

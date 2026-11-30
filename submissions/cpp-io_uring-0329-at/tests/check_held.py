@@ -164,7 +164,7 @@ def run_cases(src_path, cases, prefix):
 HELD_CASES = r'''
 int main() {
   { // Independent recovery preserves ordinary quota, and pipelines rejoin Ready.
-    Server s; s.independent_held_ = true;
+    Server s; s.independent_held_ = true; s.scheduler_.fifo(true);
     s.held_bytes(0, 0, post("/h0") + get("/pipeline"));
     s.held_bytes(1, 0, post("/h1"));
     s.ready_bytes(0, 1, get("/ordinary"));

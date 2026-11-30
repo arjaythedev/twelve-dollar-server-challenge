@@ -21,15 +21,15 @@ int main() {
    assert((s.executed()==std::vector<std::string>{"/valid"}));
    assert(s.scheduler_.remaining()==2 && s.scheduler_.recovery_remaining()==4095); }
 
- { Server s; s.begin(1, false);
+ { Server s; s.scheduler_.fifo(true); s.begin(1, false);
    s.ready_bytes(0,0,get("/old")); s.receive_bytes(1,0,get("/fresh"));
    assert(s.executed().empty()); s.run_ready();
    assert((s.executed()==std::vector<std::string>{"/old"}));
    s.begin(1,false); s.run_ready(); assert(s.executed().back()=="/fresh"); }
- { Server s; s.begin(4,false);
+ { Server s; s.scheduler_.fifo(true); s.begin(4,false);
    s.ready_bytes(0,0,get("/a")+get("/a2")); s.ready_bytes(1,0,get("/b"));
    s.run_ready(); assert((s.executed()==std::vector<std::string>{"/a","/b","/a2"})); }
- { Server s; s.independent_held_=true;
+ { Server s; s.independent_held_=true; s.scheduler_.fifo(true);
    s.held_bytes(0,0,post("/a")); s.held_bytes(1,0,post("/b"));
    s.begin(0,false); assert(s.executed().empty());
    s.begin(0,true); assert(s.executed().size()==2 && s.scheduler_.remaining()==0); }

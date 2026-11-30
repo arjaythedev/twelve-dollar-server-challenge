@@ -72,10 +72,16 @@ constexpr uint32_t kReadBudget = 16384;
 constexpr size_t kPublishEvery = 256;
 
 // Execution and transport have independent budgets; transport remains bounded separately.
-constexpr uint32_t kAnswersPerPass = 2048;
+/* 89861f2（官方 290,000 保持）用 256：单个请求约 27 µs，256 个约 6.9 ms 一个 pass，
+ * COMMIT 约 98 次/秒。2,048 会把一个 pass 拉长到约 55 ms，积压时排队把 p99 放大
+ * （本机 280k 探测 87.6 ms → 5.6 s），290k 的 README 明确把 2,048 记为错误。 */
+constexpr uint32_t kAnswersPerPass = 256;
 // Write admission opens once per window. Writes admitted to a pass commit at its
 // end; a dirty SQLite transaction never survives into the next pass.
-constexpr uint64_t kCommitWindowNs = 20000000ULL;
+/* 89861f2 每个 pass 都提交：一次点赞最多等一个 pass，而不是再等一个 20 ms 窗口。
+ * synchronous=NORMAL 下组提交并没有减少 WAL 同步次数，只增加写请求的在队时间；
+ * COMMIT_WINDOW_MS=20 仍可显式打开做对照。 */
+constexpr uint64_t kCommitWindowNs = 0;
 constexpr uint32_t kIdleSeconds = 90;
 
 constexpr uint64_t kEvAccept = 1;
@@ -169,13 +175,16 @@ class Server {
     /* 普通 send 默认；本地积压对照的内核成本更低。ZC=1 保留实机 A/B。 */
     const char* zc = std::getenv("ZC");
     if (zc && zc[0] == '1') zc_ok_ = true;
-    /* ANSWERS 可覆盖每 pass 的执行预算；默认 2,048 与 kensac #264 的 310k 配置一致，
-     * 但本实现尚无官方对照证明该预算提升了保持分数。 */
+    /* ANSWERS 可覆盖每 pass 的执行预算；默认 256 来自 89861f2 的 290,000 保持。 */
     if (const char* a = std::getenv("ANSWERS")) {
       long v = std::strtol(a, nullptr, 10);
       if (v > 0 && v <= 65536) answers_cap_ = static_cast<uint32_t>(v);
     }
     if (const char* h = std::getenv("HELD_RECOVERY")) independent_held_ = std::strcmp(h, "0") != 0;
+    /* READY_FIFO=1 打开严格 FIFO（最旧优先）；默认 LIFO + 老化，与 89861f2 的 290,000 一致。
+     * FIFO 下新到的字节也不能越过就绪队列；LIFO 下允许新请求先执行，避免整个队列退化成
+     * 最旧优先——那种形状在 230k 上就是 p99 3.08 s。 */
+    if (const char* rf = std::getenv("READY_FIFO")) scheduler_.fifo(rf[0] != '0');
     /* COMMIT_WINDOW_MS：组提交窗口。0 = 关闭（退回每 pass 一次提交），负值同关。 */
     if (const char* cw = std::getenv("COMMIT_WINDOW_MS")) {
       const long v = std::strtol(cw, nullptr, 10);
@@ -763,8 +772,10 @@ class Server {
 
   void receive(Worker& w, uint32_t wi, uint32_t idx, const uint8_t* data, size_t n) {
     auto& c = w.table().at(idx);
+    /* FIFO 模式下就绪队列非空时，新字节追加到队尾而不是插队执行；LIFO 模式（默认）
+     * 允许新请求先执行，只由 8 s 老化保证旧请求拿到一半预算。 */
     if (c.request != runtime::RequestState::Idle || !scheduler_.remaining() ||
-        !scheduler_.ready_empty())
+        (scheduler_.fifo() && !scheduler_.ready_empty()))
       defer(wi, idx, c, data, n);
     else
       serve(w, wi, idx, data, n);

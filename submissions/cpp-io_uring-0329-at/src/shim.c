@@ -571,9 +571,12 @@ dbx *dbx_open(const char *path, char *err, int n) {
   if (mb >= 1 && mb <= 4096) limit = (uint64_t)mb * 1024 * 1024;
   h->ck_limit_frames = limit > 32 ? (long long)((limit - 32) / 4120) : 1;
   if (h->ck_limit_frames < 1) h->ck_limit_frames = 1;
+  /* 250 ms matches the 89861f2 (290,000) / kensac #264 hold cap. The hold is only a
+   * bounded pause for the near-limit tail; a longer cap delays every hold write
+   * without making the backfill finish any sooner. */
   const char *he = getenv("CK_HOLD_MS");
-  long long ms = he ? atoll(he) : 400;
-  if (ms < 0 || ms > 1000) ms = 400;
+  long long ms = he ? atoll(he) : 250;
+  if (ms < 0 || ms > 1000) ms = 250;
   h->ck_hold_ns = ms * 1000000;
   shim_log("checkpoint soft watermark=%lld frames, hold=%lld ms", h->ck_limit_frames, ms);
   static const char *pragmas[] = {

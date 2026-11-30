@@ -26,13 +26,13 @@
 | runtime | `src/runtime/scheduler.hpp`、`src/runtime/transaction.hpp` | 请求所有权、预算、响应发布批次 |
 | app | `src/app.hpp` | 路由与五个处理器 |
 
-**连接状态机。** 传输的 `ReadState`/`WriteState` 与请求所有权 `RequestState {Idle, Ready, Held}` 分离。一个连接只能属于全局 ready 或 held 队列之一；队列引用携带 ring、slot、generation。ready 新请求只追加在队尾，不绕过已排队工作。`response_epoch` 只负责当前响应批次去重，不承担请求队列所有权。EOF 单独记录为 `peer_eof`，半关闭后继续回答已完整接收的排队请求。
+**连接状态机。** 传输的 `ReadState`/`WriteState` 与请求所有权 `RequestState {Idle, Ready, Held}` 分离。一个连接只能属于全局 ready 或 held 队列之一；队列引用携带 ring、slot、generation。ready 新请求在默认的 LIFO 模式下可以先执行，只有 8 s 老化把旧请求提到队首、拿到一半预算；`READY_FIFO=1` 的 FIFO 模式下新字节只追加到队尾，不绕过已排队工作。`response_epoch` 只负责当前响应批次去重，不承担请求队列所有权。EOF 单独记录为 `peer_eof`，半关闭后继续回答已完整接收的排队请求。
 
-**批处理。** 一个 pass 先创建唯一的执行预算（默认 2,048，`ANSWERS=` 可覆盖），确定本轮写准入，再恢复 held、处理 ready、收割所有 ring 的完成；随后最多四轮恢复单发读，末尾提交本轮写事务、发布响应、推进 checkpoint。`runtime::Scheduler` 独占预算与 ready/held 队列，`Worker` 只拥有传输资源。每次调度最多执行一个完整请求；流水线剩余字节重新排队，避免单个连接吃掉整轮。ready 请求按 FIFO 执行，限制新到请求挤压旧请求。执行预算耗尽仍收割 CQ 和归还缓冲。2,048 对齐 rust-iouring-kensac #264 在 310,000 用户保持中使用的答案预算；`ANSWERS=` 仍可覆盖。
+**批处理。** 一个 pass 先创建唯一的执行预算（默认 256，`ANSWERS=` 可覆盖），确定本轮写准入，再恢复 held、处理 ready、收割所有 ring 的完成；随后最多四轮恢复单发读，末尾提交本轮写事务、发布响应、推进 checkpoint。`runtime::Scheduler` 独占预算与 ready/held 队列，`Worker` 只拥有传输资源。每次调度最多执行一个完整请求；流水线剩余字节重新排队，避免单个连接吃掉整轮。执行预算耗尽仍收割 CQ 和归还缓冲。256 是 89861f2 官方 290,000 保持的取值：单请求约 27 µs，256 个约 6.9 ms 一个 pass、COMMIT 约 98 次/秒；2,048 会把 pass 拉长到约 55 ms，积压时排队放大 p99。
 
 **同一 pass 收读（read rounds）。** 单发读执行「提交 → 非阻塞收割」最多四轮，全轮共享独立的 16,384 次读预算，每 ring 的在途读仍受接收缓冲数约束。读预算不再等于应用答案预算：有积压时继续恢复接收并归还内核缓冲，未执行字节暂存到连接的 `part`，请求执行由 Scheduler 决定。可立即执行的完整请求直接借用本次内核缓冲，只对分段、排队和挂写请求保存字节。
 
-**backlog 的顺序。** ready 与 held 都按全局 FIFO 服务；执行恢复额度为 2,048/pass，held 使用独立恢复额度（`HELD_RECOVERY=1`，最多 4,096 次执行 / 每请求之间 1 ms 截止），以免挂写期间 held 集合增长快于释放速度。恢复出的连接只执行一个请求，流水线剩余字节重新进入 ready。`HELD_RECOVERY=0` 回到共享预算。详见 `SCHEDULING.md`。队列弹出本身不扣预算，只有实际执行一个请求才扣；陈旧 generation 不消耗答案。已经排队的连接收到新字节时只追加，不能绕过队列直接执行。
+**backlog 的顺序。** ready 默认按 **LIFO + 老化**：新请求先执行，排队超过 8 s 的请求开始拿到一半预算（从队尾取最老的），超过 16 s 优先。整队 FIFO 会让延迟回复的 VU 多等一个 pass（迟到的响应还会附带一个裸 ACK，delneg #326 量到约 +20% CPU/请求），230k 时的 p99 3.08 s 就是这种形状；`READY_FIFO=1` 可显式切回严格 FIFO 做对照。held 仍是全局 FIFO，使用独立恢复额度（`HELD_RECOVERY=1`，最多 4,096 次执行 / 每请求之间 1 ms 截止，实际执行仍消耗正常答案预算），以免挂写期间 held 集合增长快于释放速度。恢复出的连接只执行一个请求，流水线剩余字节重新进入 ready。`HELD_RECOVERY=0` 回到共享预算。详见 `SCHEDULING.md`。队列弹出本身不扣预算，只有实际执行一个请求才扣；陈旧 generation 不消耗答案。
 
 **ring 模型。** ring **按需增长**：起步 1 个，最新一个的表**半满**时加下一个（一次补齐多个，ramp 不落后），上限 **16**。ring 数量按目标连接数推导：`ceil(400,000 / 每 ring 槽位)`。每 ring 的槽位上限是 262,144，但**实际取 `min(硬 RLIMIT_NOFILE, 262,144)`**——基准机 `LimitNOFILE=65535` 时就是 7 个 ring × 65,535 = **458,745 连接**，`NOFILE=1M` 时 2 个 ring × 262,144 = 524,288。表尺寸不按 `RLIMIT_NOFILE` 一次预分配：旧版按 RLIMIT 预分配 6 × 1 M 项曾让常驻内存多出 288 MB，在 2 GB 的机器上就是 300k 连接装不装得下的区别。每 pass 的 `io_uring_enter` 是 1 次/ring；非 0 号 ring 不设 `DEFER_TASKRUN`、只提交不取事件，所以环数增加几乎不加系统调用（3 ring 存活时实测 `enter[wait=1040 sqe=0 ring=66]`）。
 
@@ -48,11 +48,11 @@
 
 **微架构与构建。** 编译用 `-O3 -march=native -fno-plt -fno-semantic-interposition -flto`，另加 `-falign-functions=32 -falign-loops=32`、`-fipa-pta`、`-flto-partition=one`；io_uring 的 ring 启用 `COOP_TASKRUN`/`TASKRUN_FLAG`，连接表和接收缓冲用 `MADV_HUGEPAGE` + `MADV_POPULATE_READ` 预触；有 mold 时用 `-fuse-ld=mold` 并行链接。
 
-**来源说明。** ready FIFO 参考 rust-iouring-kensac (#264) 与 c-iouring-jowinjestine 的最老优先队列；2,048 answers/pass 与 rust-iouring-kensac (#264) 的 310k 配置一致，但本实现尚未用官方保持测试验证收益。io_uring 的 multishot receive 与 ring 模型参考了 rust-iouring-kensac (#264) 的实现思路；**direct-descriptor 表大小跟随硬 `RLIMIT_NOFILE`（上限 262,144）也是 #264 的做法**——固定大表在 `NOFILE` 较小的 CI runner 上会被 `io_uring_register_files_sparse` 以 `EMFILE` 拒绝，这一点是照着他们改的。**8 个共享 `SO_REUSEPORT` listener 同样来自 #264**（`LISTENERS = 8`，与 ring 数无关）。**drain 中途 publish 接收缓冲、以及「发读 → 收读」在同一 pass 内按轮完成**改写自 c-iouring-jowinjestine (#486/#404) 的中途 `ring_buf_publish`/`reap_all` 与 rust-iouring-kensac (#264) 的 `read_rounds`；后者的 270k → 310k 就是这一步。**两段式检查点**（大块不挂写、尾段用普通优先级线程）见于 #264 与 #404/#486；**取消挂写**取自 fsharp-uring-delneg #437 的同机对照（同 CPU、25 MB/s 限速下，挂写 p95/p99 154-163/590-875 ms、每次 186 次 hold 超时，不挂写 16/215 ms）；**常规闸门保留 16,384 帧，近界小尾段 hold 参考 #437**，本实现的 20 ms 写窗口是在基准机诊断出写尾（likes p99 4.9 s）之后自己调的，20 ms 这个量级取自 fsharp-uring-delneg #437 的 `WWIN`。`MSG_WAITALL` 发送取自 #486/#245。数据层只用 B-tree 游标 API（`sqlite3BtreeFirst/Next/TableMoveto/IndexMoveto/Payload*`）；like 计数的页级 cell 扫描与 #264 的 `td_count_likes` 同形（读游标持有的页，不自己获取/释放页面），此前那版批量作者 seek（每层共享页、页内插值二分）改写自 c-iouring-pavlyhalim (#245) 的 `src/btree.h`，因为走的是 SQLite 内部页函数、落在「B-tree cursor reads are fine」这条裁定之外，已移除。Feed 逐条用 `TableMoveto` 查 `users`。**feed 从 `posts` 表尾倒着走 20 行是本实现自己的做法**：它把「索引取 id + 按 id 回表」的两次记录解码压成一次，代价是要信赖「索引顺序 == rowid 倒序」这个不变量，所以启动时校验 20 行、并且时钟一倒退就退回索引路径（`NO_TABLE=1` 可强制走旧路径）。`sqlite3BtreeLast/Previous` 同样只是游标 API，不触碰页内部函数。WAL 写合并 VFS（`src/shim.c` 的 `wf_*`/`wv_*`）与 page-cache 的 `SQLITE_CONFIG_PCACHE2` shim（`wc_*`）同样改写自 #245 的 `src/db.h`（同一段代码，改了命名），`WAL_COALESCE=0` 可关掉 VFS 做 A/B（仅供测试，规则里没这条）。record 的变长整数与列头解码沿用 #245 的写法。除此之外的事件循环、状态机、批处理、事务与 checkpoint 策略、HTTP/JSON/SHA-256 协议层是本实现独立编写的。
+**来源说明。** ready 的 LIFO + 8 s 老化和 held 的独立恢复额度取自 fsharp-uring-delneg (#437) 的调度形状；`READY_FIFO=1` 可切到 kensac (#264)/jowin (#486) 的最老优先。256 answers/pass 来自本实现自己的 89861f2（官方 290,000）；kensac 的 2,048 会把 pass 拉长到约 55 ms，本实现不采用。io_uring 的 multishot receive 与 ring 模型参考了 rust-iouring-kensac (#264) 的实现思路；**direct-descriptor 表大小跟随硬 `RLIMIT_NOFILE`（上限 262,144）也是 #264 的做法**——固定大表在 `NOFILE` 较小的 CI runner 上会被 `io_uring_register_files_sparse` 以 `EMFILE` 拒绝，这一点是照着他们改的。**8 个共享 `SO_REUSEPORT` listener 同样来自 #264**（`LISTENERS = 8`，与 ring 数无关）。**drain 中途 publish 接收缓冲、以及「发读 → 收读」在同一 pass 内按轮完成**改写自 c-iouring-jowinjestine (#486/#404) 的中途 `ring_buf_publish`/`reap_all` 与 rust-iouring-kensac (#264) 的 `read_rounds`；后者的 270k → 310k 就是这一步。**两段式检查点**（大块不挂写、尾段用普通优先级线程）见于 #264 与 #404/#486；**取消挂写**取自 fsharp-uring-delneg #437 的同机对照（同 CPU、25 MB/s 限速下，挂写 p95/p99 154-163/590-875 ms、每次 186 次 hold 超时，不挂写 16/215 ms）；**常规闸门保留 16,384 帧，近界小尾段 hold 参考 #437**，本实现曾在基准机诊断出写尾（likes p99 4.9 s）后试过 20 ms 写窗口（量级取自 fsharp-uring-delneg #437 的 `WWIN`），但 8392fe2 的官方结果（250,000）把它和 2,048 + FIFO 一起回退了。`MSG_WAITALL` 发送取自 #486/#245。数据层只用 B-tree 游标 API（`sqlite3BtreeFirst/Next/TableMoveto/IndexMoveto/Payload*`）；like 计数的页级 cell 扫描与 #264 的 `td_count_likes` 同形（读游标持有的页，不自己获取/释放页面），此前那版批量作者 seek（每层共享页、页内插值二分）改写自 c-iouring-pavlyhalim (#245) 的 `src/btree.h`，因为走的是 SQLite 内部页函数、落在「B-tree cursor reads are fine」这条裁定之外，已移除。Feed 逐条用 `TableMoveto` 查 `users`。**feed 从 `posts` 表尾倒着走 20 行是本实现自己的做法**：它把「索引取 id + 按 id 回表」的两次记录解码压成一次，代价是要信赖「索引顺序 == rowid 倒序」这个不变量，所以启动时校验 20 行、并且时钟一倒退就退回索引路径（`NO_TABLE=1` 可强制走旧路径）。`sqlite3BtreeLast/Previous` 同样只是游标 API，不触碰页内部函数。WAL 写合并 VFS（`src/shim.c` 的 `wf_*`/`wv_*`）与 page-cache 的 `SQLITE_CONFIG_PCACHE2` shim（`wc_*`）同样改写自 #245 的 `src/db.h`（同一段代码，改了命名），`WAL_COALESCE=0` 可关掉 VFS 做 A/B（仅供测试，规则里没这条）。record 的变长整数与列头解码沿用 #245 的写法。除此之外的事件循环、状态机、批处理、事务与 checkpoint 策略、HTTP/JSON/SHA-256 协议层是本实现独立编写的。
 
 ## 重新设计：传输、调度与提交分离
 
-本次参考竞品实现的机制与部分调度参数：kensac 的收割/读恢复阶段和 2,048 答案预算、delneg 的短执行批与写窗口、oh-meh 的连接内 FIFO 输出与提交发布、rkkautsar 的多 ring 传输分工。当前 FIFO 与预算组合仍需官方保持验证。保持单事件循环与 SQLite 的低开销访问层，重写请求所有权和事务生命周期；不再靠多个布尔量与分散队列共同描述同一个请求。
+本次参考竞品实现的机制与部分调度参数：kensac 的收割/读恢复阶段、delneg 的短执行批与 LIFO+老化、oh-meh 的连接内 FIFO 输出与提交发布、rkkautsar 的多 ring 传输分工。执行预算沿用 89861f2（290,000）的 256，写事务每 pass 提交一次。保持单事件循环与 SQLite 的低开销访问层，重写请求所有权和事务生命周期；不再靠多个布尔量与分散队列共同描述同一个请求。
 
 - **Transport / Worker：** ring、fixed files、provided buffers、accept/read/send completion；不持有应用 dirty/held 队列。
 - **Scheduler：** 全局 Ready/Held、唯一执行预算、generation 校验、一请求 quantum。
@@ -61,7 +61,7 @@
 
 ## 架构、算法、微架构审查（历史修复，当前保留）
 
-- **架构：** 对照 rust-iouring-kensac 的事务可见性、fsharp-uring-delneg 的有界队列、c-iouring-jowinjestine 的先处理旧请求再收割新 CQE，修复共享写事务的跨连接响应屏障与 ready 额度饥饿。ready 使用 FIFO，answers 默认 2,048。
+- **架构：** 对照 rust-iouring-kensac 的事务可见性、fsharp-uring-delneg 的有界队列、c-iouring-jowinjestine 的先处理旧请求再收割新 CQE，修复共享写事务的跨连接响应屏障与 ready 额度饥饿。ready 默认 LIFO + 老化，answers 默认 256。
 - **算法与内存边界：** feed 的 UTF-8 暂存由 16 KiB 改为 64 KiB，覆盖 20 条 × 500 Unicode 码点 × 4 字节，再加时间戳和作者名。
 - **微架构：** 现有 feed 仍先复制 body/时间戳到临时区，再转义写出；`app.cpp::finish` 对非四位长度响应会搬移 body。delneg/oh-meh 的 body-first 头部前置、jowin 的页上直写可减少这些字节流量，但涉及页指针寿命及流水线响应布局，尚未移植。SEND_ZC 多一个通知 CQE；本轮同机开关 A/B 支持普通 send 作为默认（数据见文末），不同内核/NIC 下仍需复测。
 - **验证：** 从真实事件循环/提交函数提取的定向用例在旧版失败、新版通过；另有用例覆盖 20 条满长度 ASCII/CJK/emoji。官方 42 项是基础验收，不能替代这些队列和输入边界测试，也不能代替评测机五分钟保持。
@@ -79,19 +79,19 @@
 
 - WAL + `synchronous=NORMAL`，通过 `unix-excl` VFS 打开；WAL 索引在进程内共享，没有 `-shm` 文件。WAL 文件上再套一层写合并 shim：帧头和页连续写时先攒进缓冲，commit 帧的页到达时一次 `pwrite` 落地（写序不变，commit 帧在 COMMIT 返回前已在内核里）。本地 A/B 里它没量出差别（本实现已按 pass 组提交，每请求 WAL 写只有 ~0.2 次，合并的理论收益约 0.6%），保留是因为它已被 #245 在基准机上量到 0.24 → 0.095 pwrite/请求。
 - **事务不跨 pass 保留脏状态。** 本轮写准入打开时，同轮写合并到一个 SQLite 事务，pass 末立即 COMMIT；同轮读可能看见这些写，因此该轮全部 staged 响应统一等提交结果。纯读事务可跨 pass 复用快照，checkpoint 请求边界时主动结束。没有作者、点赞或响应数据的跨请求缓存。
-- **写挂起来自提交窗口与近界收尾。** 常规 checkpoint 不挂写；接近逻辑 WAL 软阈值且实时未回填尾段不超过 2,000 帧时，可暂停一个有期限的 TAIL（见下）。只有距上次提交不足 `COMMIT_WINDOW_MS` 时，新的写请求才把字节留在连接、引用进入 Scheduler 全局 held FIFO。窗口到达后按独立恢复额度处理；held 恢复最多 4,096 次执行，每次请求间留出 1 ms 截止，读写执行均受正常答案预算约束。挂起时长**不是** 20 ms 硬上限：窗口只决定何时允许执行，队列排空还受恢复额度和可运行请求数影响。近界收尾另外受 `CK_HOLD_MS` 限制；这是准入暂停期限，不是请求排队时延上界。
+- **写挂起来自提交窗口与近界收尾。** 常规 checkpoint 不挂写；接近逻辑 WAL 软阈值且实时未回填尾段不超过 2,000 帧时，可暂停一个有期限的 TAIL（见下）。把 `COMMIT_WINDOW_MS` 设成正数时，距上次提交不足该窗口的写请求才把字节留在连接、引用进入 Scheduler 全局 held FIFO；默认 0 时每个 pass 都打开写准入，不存在这种等待。窗口到达后按独立恢复额度处理；held 恢复最多 4,096 次执行，每次请求间留出 1 ms 截止，读写执行均受正常答案预算约束。挂起时长**不是**窗口值的硬上限：窗口只决定何时允许执行，队列排空还受恢复额度和可运行请求数影响。近界收尾另外受 `CK_HOLD_MS` 限制；这是准入暂停期限，不是请求排队时延上界。
 - **写准入窗口。** `COMMIT_WINDOW_MS` 默认 20 ms：距上次写批次不足窗口时，新的写请求进入 held，读仍可执行并在本 pass 发布。窗口到达后允许本 pass 执行写，末尾立即提交并更新时间。0 表示每 pass 可写。这取代了旧版「先执行写、跨多个 pass 累积 dirty/pend_commit 再提交」，从结构上消除读响应随脏事务跨轮等待；窗口只作用于请求准入，不延迟已经执行的写的提交。局部吞吐与尾延迟取舍需要实测，旧版 20 ms 实验数据不能直接作为此设计的收益。
 - **检查点与事务边界。** BULK_DONE 消费前结束当前读快照；写/读响应仍经过同一 COMMIT 成功屏障。工作线程报告 full 只针对其快照：累计 WAL 写入进度未变化才清零调度估计。BULK 错误不进入 TAIL；部分完成、错误与超时周期保留帧估计并退避 400 ms。此退避本身不挂写，也不构成持续磁盘故障时的硬 WAL 上限。
 - **稀疏 feed 点赞计数。** 连续 ID 保持一趟 likes 索引页扫描；最大最小 ID 差超过请求条数的十倍时，改为逐 ID seek 并精确计数，限制扫描无关帖子点赞的成本。所有计数仍在当前请求的 SQLite 事务内完成，没有跨请求缓存。隔离源代码、相同编译选项、逐桶核对：20 ID 跨度 304 时范围约 11.0–11.5 µs；跨度 9,500 时约 275–297 µs，逐 ID 路径约 4–6 µs。连续 20 ID 原路径约 0.8–1.2 µs，因此保留；这些数字是局部微基准，不等于整体吞吐收益。
 - Auto-checkpoint 关掉。检查点是**两段式**的（`src/shim.c` 的 `CK_*` 状态机，结构照 c-iouring-jowinjestine #404/#486 与 rust-iouring-kensac #264）：
   1. **BULK**：WAL 到 **4,096 帧（16 MiB）**时后台线程做 `PASSIVE`（写照常执行）；每阶段最多 8 轮，落后不超过 64 帧、没有进展或出错均可结束，因此 `BULK_DONE` 不保证只剩 64 帧。默认值从 16,384 降到 4,096，依据是本机同负载 A/B（2,048 VU、120 秒 mixed）：4,096 帧时 13,133 req/s、p95 275 / p99 347 ms，16,384 帧时 11,854 req/s、p95 294 / p99 392 ms；写风暴下 WAL 文件高水位 39 MiB 对 517 MiB。单次运行有 ±15 % 抖动，因此这条只作为「更短、更频繁的 backfill」在内存上的收益证据，不是吞吐承诺。
   2. **TAIL**：BULK 未报告当时快照已拷完时，交给继承事件循环优先级的线程继续 `PASSIVE`。通常写照常执行；接近软阈值且尾段小才暂停写入，拷完后由下一次写自然重启 WAL，不强制 TRUNCATE/RESTART。
-  **固定优先级分派，而非在线提权。** 原实现尝试同一线程从 nice 19 改到 10，但普通容器缺少 `CAP_SYS_NICE` 且 `RLIMIT_NICE=0`，实测返回 `EACCES`，旧代码没有检查返回值。现在从主线程分别创建固定 nice 19 的 bulk、固定 nice 10 的 urgent、继承主线程优先级的 tail；仅在派发新 BULK 阶段时，影子 WAL 帧数达到 32,768 才选择 urgent，不中途切换正在运行的阶段。每个线程启动时报告实际 nice 值与失败原因。三者共用的 `SQLITE_OPEN_NOMUTEX` checkpoint 连接由 mutex/pending/running 保证单一所有者，包含 C 层发布 DONE 到函数真正返回之间的间隙。近界协议借鉴 fsharp-uring-delneg #437，适配当前 20 ms 写准入窗口与统一请求预算：
+  **固定优先级分派，而非在线提权。** 原实现尝试同一线程从 nice 19 改到 10，但普通容器缺少 `CAP_SYS_NICE` 且 `RLIMIT_NICE=0`，实测返回 `EACCES`，旧代码没有检查返回值。现在从主线程分别创建固定 nice 19 的 bulk、固定 nice 10 的 urgent、继承主线程优先级的 tail；仅在派发新 BULK 阶段时，影子 WAL 帧数达到 32,768 才选择 urgent，不中途切换正在运行的阶段。每个线程启动时报告实际 nice 值与失败原因。三者共用的 `SQLITE_OPEN_NOMUTEX` checkpoint 连接由 mutex/pending/running 保证单一所有者，包含 C 层发布 DONE 到函数真正返回之间的间隙。近界协议借鉴 fsharp-uring-delneg #437，适配每 pass 一次提交与统一请求预算：
   - 启动取 **32 MiB 与数据库所在磁盘可用空间一半的较小值**作为逻辑 WAL 软阈值；`CK_LIMIT_MB=1..4096` 可显式覆盖。这是待调的保护水位，**不是测得的性能拐点，也不是硬磁盘上限**。当前库固定 4 KiB 页，按 4,120 B/WAL 帧换算。原默认 512 MiB 在持续写风暴中会让 WAL 涨到 517 MiB，正是官方机器 1,256 MB 峰值（98622cf，235k）里多出来的那部分；而以 16 MiB 闸门运行的 89861f2（290k）峰值只有 853 MB。
   - BULK 完成后先结束主连接事务；仅当最新 WAL 帧号达到阈值、结果有效、最新帧号减已回填帧数不超过 **2,000** 时，暂停新写并派发 TAIL。用实时帧号减回填数，避免 checkpoint 的旧快照低估尾段。大尾段继续后台搬运，不通过挂写等待整块复制。
   - 暂停期间每 pass 都结束读事务，防止旧读锁持续钉住尾段。TAIL full 且累计提交进度未变后，还须主连接处于 autocommit 才释放 gate；后续事务才有机会获取 READ_LOCK(0) 并回绕。后台 checkpoint 连接的单一所有者协议保持不变。
-  - `CK_HOLD_MS` 默认 **400 ms**（0 禁用，1..1000 可调）。超时立即允许后续 pass 写入，不取消或并发重入仍在运行的 checkpoint；失败、超时与成功均有 **400 ms** hold 冷却，避免连续暂停。磁盘故障或持续大尾段时 WAL 仍可越过软阈值。事件循环永不执行 checkpoint I/O。
-  - `CK_GATE` 默认 **4,096**；accept depth、2,048 answers/pass 与 20 ms 窗口均未更改。恢复 Held 用独立额度（见上），ready 队列按 FIFO 服务。暂停期结束不代表队列立即排空。
+  - `CK_HOLD_MS` 默认 **250 ms**（0 禁用，1..1000 可调），与 89861f2 / kensac #264 的挂写上限一致。超时立即允许后续 pass 写入，不取消或并发重入仍在运行的 checkpoint；失败、超时与成功均有 **400 ms** hold 冷却，避免连续暂停。磁盘故障或持续大尾段时 WAL 仍可越过软阈值。事件循环永不执行 checkpoint I/O。
+  - `CK_GATE` 默认 **4,096**；accept depth 512/ring、256 answers/pass、每 pass 提交；`COMMIT_WINDOW_MS`、`CK_GATE`、`CK_HOLD_MS` 均可用环境变量对照。恢复 Held 用独立额度（见上），ready 默认 LIFO + 老化（`READY_FIFO=1` 切 FIFO）。暂停期结束不代表队列立即排空。
   - STATS 的 `logical_frames` 是 SQLite WAL hook 报告的最近提交帧号，`limit_frames` 是软阈值，`hold_calls`/`hold_timeouts` 是近界暂停次数/超时次数；`rewinds` 记录观测到的帧号下降（相同大小回绕可能漏计）。`resets` 只是调度估计归零次数，**不是回绕次数**。`wal_mb` 是保留的文件高水位，回绕通常不会缩小它，不能单独用文件大小判断是否回绕。
 
 - 事件循环的等待是有条件的：只要还有待发的读、待写的响应或上一 pass 收到的完成，就 `min_complete=0` 直接 `enter`，**不睡那 1 ms**；只有在完全没事干时才等（1 ms）。这一条是 220k 时 29% CPU 空转的来源。
@@ -153,9 +153,9 @@ SQLite 选项（全部在 `xmake.lua` 中）：`THREADSAFE=2`、`DEFAULT_MEMSTAT
 
 正式评测 `65709b8`：210,000 用户保持五分钟，20,560 req/s、p95 27.8 ms、p99 79.9 ms、61% CPU、848 MB、零错误；220,000 探针 p99 1.34 s，240,000 为 5.65 s，320,000 出现 43.4% 拒连。此结果不能与含已删除缓存的旧 head 混用，也不能据 CPU 61% 单独判断算力或 I/O 的因果。
 
-同机 CPU0 服务、CPU2–7 k6、2,048 VU、新 seed、10k 预热、固定 217,000 请求，256/2048 answers 三对交替共 1,302,000 请求零错误。旧版本中 2048 的 p99 中位数 392.8 ms，256 为 436.4 ms，但配对方向和 CPU 变化不一致；该 A/B 不足以选出可靠赢家。当前默认改为 2,048，主要依据竞品 310k 配置，仍待本实现官方保持验证。CK_GATE=1024 的频繁检查点对照同样没有证明性能收益（候选三轮 p99 更差且出现 hold timeout）；检查点变更依据可复现的旧状态缺陷，不能宣称已改善正式尾延迟。需要新评测同时观察 queue/checkpoint 和真实 ring 容量日志。
+同机 CPU0 服务、CPU2–7 k6、2,048 VU、新 seed、10k 预热、固定 217,000 请求，256/2048 answers 三对交替共 1,302,000 请求零错误。旧版本中 2048 的 p99 中位数 392.8 ms，256 为 436.4 ms，但配对方向和 CPU 变化不一致；该 A/B 不足以选出可靠赢家；其后的正式数据给出了方向：89861f2 用 256 保持 290,000，8392fe2 同时改成 2,048 + FIFO 后只到 250,000（260k 探针 p99 2.73 s）。当前默认回到 256。CK_GATE=1024 的频繁检查点对照同样没有证明性能收益（候选三轮 p99 更差且出现 hold timeout）；检查点变更依据可复现的旧状态缺陷，不能宣称已改善正式尾延迟。需要新评测同时观察 queue/checkpoint 和真实 ring 容量日志。
 
-参考设计：kensac 的密集范围读取、FIFO 答案预算与 jowin 的失败周期退避说明了“有界扫描、避免无进展重试”的方向；本实现按现有 20 ms 事务窗口、SQLite 快照和单所有者线程结构适配。未恢复任何 Rule 5 禁止的表副本。
+参考设计：kensac 的密集范围读取、FIFO 答案预算与 jowin 的失败周期退避说明了“有界扫描、避免无进展重试”的方向；本实现按每 pass 一次提交的事务边界、SQLite 快照和单所有者线程结构适配。未恢复任何 Rule 5 禁止的表副本。
 
 ## 本地验证与数字
 
@@ -184,13 +184,14 @@ bash build.sh
 SQLITE_PATH=/path/to/feed.db JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 PORT=80 bash start.sh
 ```
 
-A/B 用的环境变量（都有默认值，不设就是上面的行为）：`ANSWERS=` 每 pass 答案上限（默认 2,048；
-310,000 那次保持用的是 2,048）、`ZC=1` 启用零拷贝发送（默认普通 send）、`RCVBUF=` 接收缓冲上限、
+A/B 用的环境变量（都有默认值，不设就是上面的行为）：`ANSWERS=` 每 pass 答案上限（默认 256）、
+`READY_FIFO=1` 切到严格 FIFO（默认 LIFO + 8 s 老化）、`COMMIT_WINDOW_MS=` 写准入窗口毫秒（默认 0，
+即每 pass 提交；20 是 8392fe2 的旧行为）、`ZC=1` 启用零拷贝发送（默认普通 send）、`RCVBUF=` 接收缓冲上限、
 `TCP_MEM_GOVERNOR=0` 关掉 PSI 治理、`WAL_COALESCE=0` 关掉 WAL 写合并 VFS、`NO_TABLE=1` 让 feed 走回索引路径、`STATS=1` 打分项统计。
 
 ## 30万以上 p99 的诊断与本地发送对照
 
-ready 队列采用 FIFO、2,048 answers/pass；常规 checkpoint 不挂写、16,384 帧闸门，近界小尾段才允许受控 hold。FIFO 与 2,048 答案预算旨在限制持续积压时的队列饥饿；当前没有针对该组合的官方五分钟对照，不能据此宣称 p99 或容量已改善。
+ready 队列默认 LIFO + 8 s 老化、256 answers/pass，写事务每 pass 提交；常规 checkpoint 不挂写，近界小尾段才允许受控 hold。这组默认对齐 89861f2 的官方 290,000 保持；8392fe2 改成 FIFO + 2,048 + 20 ms 窗口后只到 250,000，因此本版把它改回，但仍需新的官方保持来验证是否恢复容量。
 
 `STATS=1` 每秒增加三类调度与存储诊断行（默认不输出）：
 

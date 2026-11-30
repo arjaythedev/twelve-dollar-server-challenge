@@ -2,19 +2,55 @@
 
 ## Current policy
 
-The scheduler uses a strict FIFO ready queue: requests enqueue at the front and execute from the back. Newly received requests append behind work already queued for that connection instead of bypassing it. The event loop executes queued requests before fresh completions, then continues draining and reaping every ring even when the execution budget is exhausted.
+Ready requests are served **LIFO with aging**. New ready entries are pushed at the
+front; `pop_ready` takes the front entry (newest) unless the queue's oldest entry
+(back) has waited at least 8 s, in which case every other pass takes the oldest
+instead, and once the oldest has waited 16 s it is taken unconditionally.
+`READY_FIFO=1` selects strict oldest-first instead: the queue is then drained from
+the back and newly received bytes are appended rather than executed immediately.
 
-Each pass has a normal execution budget (default 2,048; `ANSWERS` overrides it). Held writes use an independent recovery budget, enabled by default, of up to 4,096 executions with a 1 ms inter-request deadline. Actual held request executions still consume the normal answer budget. The write gate and commit barrier remain authoritative; write responses are published only after successful commit.
+The rationale is the 290,000 run (`89861f2`) and fsharp-uring-delneg #437. A strict
+FIFO makes a delayed VU's request wait behind the whole backlog, and a late reply
+also produces a bare ACK on that VU's next iteration (delneg measured about +20 %
+CPU per request); the 230,000 run with whole-queue FIFO produced a p99 of 3.08 s.
+Aging bounds starvation: the oldest work eventually receives the first half of the
+budget.
 
-FIFO is intended to stop fresh arrivals repeatedly overtaking old ready work during overload. The 2,048 default matches rust-iouring-kensac #264's 310k configuration. Neither change has been validated by an official five-minute hold on this implementation; treat them as candidates, not proven score improvements.
+Each pass has an execution budget (default **256**; `ANSWERS` overrides it).
+`89861f2`, which held 290,000 officially, used 256: at about 27 µs per request a
+pass is about 6.9 ms and COMMIT runs about 98 times per second. 2,048 makes a pass
+about 55 ms and queueing amplifies p99; `8392fe2` combined 2,048 with FIFO and
+scored 250,000.
+
+The event loop executes queued work before harvesting fresh completions, then keeps
+draining and reaping every ring even after the budget is exhausted.
+
+Writes: admission opens every pass by default (`COMMIT_WINDOW_MS=0`), the pass's
+writes commit at its end, and a dirty transaction never survives into the next pass.
+A positive window instead holds new write requests in the global Held FIFO until
+that many milliseconds have passed since the last commit. Held has an independent
+recovery budget (up to 4,096 executions, 1 ms inter-request deadline), but those
+executions still consume the normal answer budget. The write gate and commit
+barrier remain authoritative: write responses are published only after the commit
+succeeds.
 
 ## Competitive context
 
-- delneg #437 uses LIFO plus aging for ready requests and a separate Held FIFO, with up to 4,096 writes released in a pass. This implementation retains independent held recovery but uses FIFO for ready work.
-- kensac #264 and jowinjestine #486 use oldest-first ready scheduling. Their scores do not prove FIFO alone explains capacity; ring layout, read recovery, batching, and checkpoint policy also differ.
+- delneg #437 uses LIFO plus aging for ready requests and a separate Held FIFO,
+  with up to 4,096 writes released in a pass. This implementation follows that
+  shape; held recovery is independent of the normal budget.
+- kensac #264 and jowinjestine #486 use oldest-first ready scheduling and 2,048
+  answers per pass. kensac scored 310,000 with that setting, but their pass cost
+  differs. On this implementation the 290,000 README records 2,048 as harmful, and
+  the official `8392fe2` result moved backwards with it.
+- The closest official evidence for this codebase is `89861f2` (290,000): 256
+  answers, LIFO + aging, per-pass commit, 4,096-frame gate, 250 ms hold.
+
 ## Historical local comparison
 
-The following 60-second, 2,048-VU mixed-load runs used the older scheduler and are retained only as historical noise-floor data. They do not measure the current FIFO/2,048 configuration:
+The following 60-second, 2,048-VU mixed-load runs used older scheduler variants
+(opt-in FIFO, shared versus independent recovery) and are retained only as
+historical noise-floor data. They do not measure the current defaults:
 
 | config | req/s | p95 ms | p99 ms | µs/req |
 |---|---:|---:|---:|---:|
@@ -23,4 +59,7 @@ The following 60-second, 2,048-VU mixed-load runs used the older scheduler and a
 | recovery only | 9,599 | 313.2 | 600.7 | 43.34 |
 | both | 10,224 | 289.9 | 743.9 | 40.04 |
 
-The legacy rerun gave 9,068 and 11,065 req/s (p99 652 and 477 ms); within-configuration variation exceeded the between-configuration differences. One legacy run had 6.94% failed requests, which did not reproduce. No throughput or latency claim is supported by these runs.
+The legacy rerun gave 9,068 and 11,065 req/s (p99 652 and 477 ms); within-configuration
+variation exceeded the between-configuration differences. One legacy run had 6.94 %
+failed requests, which did not reproduce. No throughput or latency claim is
+supported by these runs.

@@ -1349,7 +1349,11 @@ on p99 7.10 s. It beats the merged 290,000 (`656946e`), so #526 is merged and th
 Follow-up #564 (`327ec3a`: lazily opened author cursors, galloping like counts, a commit and checkpoint kick at pass
 start) held **230,000** (22,385 req/s, p95 11.3 / p99 82.3 ms, 0 errors, 61 % CPU, 25 µs/req, 670 MB, 2026-11-30);
 240,000 failed the 2-minute probe on p99 5.12 s and 320,000 on p99 8.17 s. Below the merged 295,000, so #564 isn't
-merged and the row stays at `343346c`.
+merged and the row stays at `343346c`. #564 at `f64ab22` (mostly back to `343346c`, keeping the lazy cursors and an
+escape table) held **257,000** (24,701 req/s, p95 21.1 / p99 236.4 ms, 0 errors, 67 % CPU, 25 µs/req, 978 MB,
+2026-11-30); 270,000 passed the 2-minute probe but failed the 5-minute hold on p99 (6.06 s, 0 errors), 280,000 failed
+the 2-minute probe on p99 7.69 s and 320,000 on p99 5.94 s. Below the merged 295,000, so #564 isn't merged and the row
+stays at `343346c`.
 
 ⁱ **Swift io_uring #314 is scored at `952fd62`**, which spills connections to extra rings when a ring's
 direct-descriptor table nears full: 257,000 held at 76 % CPU (28 µs/req, 675 MB, 0 err); 270,000 passed the 2-minute

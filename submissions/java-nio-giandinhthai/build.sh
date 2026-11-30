@@ -9,11 +9,11 @@ JAVA_HOME="${JAVA_HOME_21:-/usr/lib/jvm/java-21-openjdk-amd64}"
 VER=3460100
 SHA=77823cb110929c2bcb0f5d48e4833b5c59a8a6e40cdea3936b99e199dbbe5784
 mkdir -p lib classes build
-if [ ! -f lib/libsqlite3.so ]; then
+if [ ! -f lib/libsqlite3.so ] || [ csrc/btread.c -nt lib/libsqlite3.so ]; then
   curl -fsSL --retry 3 -o build/sqlite.zip "https://www.sqlite.org/2024/sqlite-amalgamation-$VER.zip"
   echo "$SHA  build/sqlite.zip" | sha256sum -c - >/dev/null
   unzip -q -o build/sqlite.zip -d build
-  gcc -O2 -fPIC -shared -o lib/libsqlite3.so "build/sqlite-amalgamation-$VER/sqlite3.c" \
+  gcc -O2 -fPIC -shared -o lib/libsqlite3.so csrc/btread.c -I"build/sqlite-amalgamation-$VER" \
     -DSQLITE_THREADSAFE=2 -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_DQS=0 \
     -DSQLITE_OMIT_DEPRECATED -DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1 -DSQLITE_MAX_EXPR_DEPTH=0 \
     -DSQLITE_LIKE_DOESNT_MATCH_BLOBS -DSQLITE_USE_ALLOCA -lm -lpthread -ldl

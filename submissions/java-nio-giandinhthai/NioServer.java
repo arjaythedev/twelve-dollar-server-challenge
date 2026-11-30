@@ -15,86 +15,85 @@ public class NioServer {
     static final int MAX_HEAD = 16 * 1024, MAX_BODY = 1024 * 1024;
 
     // shared per-loop scratch (single thread, so no locking)
-    static final MemorySegment rdSeg = Arena.global().allocate(65536, 8);       // read() lands here
     static final byte[] in = new byte[65536];
-    static final int WB = 1 << 20;
-    static final MemorySegment wbSeg = Arena.global().allocate(WB, 8);           // send() reads from here (one copy, no garbage)
+    static final int MAX_SEND = 256 * 1024;                                       // one send never needs more staging than this
+    static int genCounter;
+    static final java.util.ArrayList<Client> retry = new java.util.ArrayList<>();  // sends that found every slab busy
     static byte[] ob = new byte[262144];
     static int ol;
 
     static final class Client {
-        final int fd;
+        final int id;            // ring << 16 | slot in that ring's fixed-file table
+        final int gen;           // tells a stale completion from one that belongs to the slot's new connection
         byte[] left = EMPTY;     // unparsed bytes carried over between reads
-        byte[] pending;          // unsent response bytes, from pendOff
-        int pendOff;
-        boolean closeAfter, wantWrite, closed;
+        byte[] out;              // response bytes waiting for the send in flight to finish
+        boolean sending;         // one send at a time per connection keeps replies in order
+        int sendLen, sendSlab, sendOff;
+        boolean closeAfter, closed;
         boolean blocked;         // a write for this connection is on the writer thread: parse nothing until it is done
-        Client(int fd) { this.fd = fd; }
+        Client(int id, int gen) { this.id = id; this.gen = gen; }
     }
 
-    static Client[] clients = new Client[1 << 16];                               // indexed by fd
+    static final Client[] clients = new Client[Uring.MAX_RINGS << 16];           // indexed by ring << 16 | slot
 
-    // File-descriptor limit handling. The box caps the process at 65,535 fds. Past that, accept4 fails but the listening
-    // socket still reads as ready, so the loop spins at 100% CPU and new users time out in the listen queue. Instead we
-    // stop accepting a little below the limit and, while users are waiting, answer with "Connection: close": the client
-    // reconnects and a waiting user takes the freed slot. Idle keep-alive users are never closed while nobody waits.
-    static int nOpen;                    // connections currently open
-    static int fdCap = Integer.MAX_VALUE;// stop accepting at this many (soft limit minus room for SQLite, epoll, JVM files)
-    static boolean listenOff, pressure;  // listen socket removed from epoll / users are waiting: close after each reply
-    static final int FD_RESERVE = 256, RESUME_GAP = 64;
-
-    static int fdLimit() {
-        try {
-            for (String l : java.nio.file.Files.readAllLines(java.nio.file.Path.of("/proc/self/limits")))
-                if (l.startsWith("Max open files")) {
-                    String v = l.substring(14).trim().split("\\s+")[0];
-                    return v.equals("unlimited") ? Integer.MAX_VALUE : Integer.parseInt(v);
-                }
-        } catch (Exception ignored) { }
-        return Integer.MAX_VALUE;
-    }
 
     public static void main(String[] a) throws Exception {
         openDb();
         int port = a.length > 1 ? Integer.parseInt(a[1]) : Integer.parseInt(System.getenv().getOrDefault("PORT", "3000"));
         String host = System.getenv().getOrDefault("HOST", "127.0.0.1");
         Net.listen(host, port);
-        int lim = fdLimit();
-        if (lim != Integer.MAX_VALUE) fdCap = Math.max(lim - FD_RESERVE, 64);
-        System.out.println("listening on " + host + ":" + port + " threads=1 (epoll)");
+        System.out.println("listening on " + host + ":" + port + " threads=1 (io_uring)");
+        Uring.init(Net.listenFd, Net.wakeFd);
         while (true) {
-            int n = Net.await();
             drainCompletions();
-            for (int i = 0; i < n; i++) {
-                int fd = Net.eventFd(i), ev = Net.eventBits(i);
-                if (fd == Net.listenFd) { acceptAll(); continue; }
-                if (fd == Net.wakeFd) { Net.clearWake(); continue; }
-                Client cl = fd < clients.length ? clients[fd] : null;
-                if (cl == null) continue;
-                try {
-                    if ((ev & Net.EPOLLERR) != 0) { close(cl); continue; }
-                    if ((ev & Net.EPOLLOUT) != 0 && !flush(cl)) continue;
-                    if ((ev & (Net.EPOLLIN | Net.EPOLLHUP)) != 0 && !cl.closed) onReadable(cl, (ev & Net.EPOLLHUP) != 0);
-                } catch (Throwable t) {
-                    close(cl);
-                }
-            }
+            for (int i = retry.size() - 1; i >= 0; i--) { Client c = retry.remove(i); if (!c.closed && !c.sending && c.out != null) queueSend(c, EMPTY, 0, 0); }
+            Uring.submitAndWait();
+            Uring.reap();
             endReadTx();
         }
     }
 
-    static void acceptAll() {
-        int fd;
-        while (nOpen < fdCap && (fd = Net.accept()) >= 0) {
-            if (fd >= clients.length) clients = Arrays.copyOf(clients, Math.max(fd + 1, clients.length * 2));
-            clients[fd] = new Client(fd);
-            Net.ctl(Net.CTL_ADD, fd, Net.EPOLLIN);
-            nOpen++;
+    static void onAccept(int id) {
+        Client cl = new Client(id, ++genCounter & 0xFFFF);
+        clients[id] = cl;
+        Uring.recvMulti(id, cl.gen);
+    }
+
+    /** A receive completion: bytes in the provided buffer (res > 0), end of stream (0) or an error. */
+    static void onRecv(int id, int gen, int res, MemorySegment buf, long off, boolean more) {
+        Client cl = clients[id];
+        if (cl == null || cl.gen != gen) return;                    // the slot belongs to a newer connection
+        try {
+            if (res > 0) {
+                onData(cl, buf, off, res);
+                if (!more && !cl.closed) Uring.recvMulti(id, gen);   // the multishot ended (e.g. the buffer ring ran dry): arm again
+            } else if (res == 0) close(cl);
+            else if (res == -105) Uring.rearmRecvLater(id, gen);     // ENOBUFS: re-arm once buffers are back
+            else if (res != -125) close(cl);                         // anything but "cancelled" ends the connection
+        } catch (Throwable t) {
+            close(cl);
         }
-        if (nOpen >= fdCap) {                                  // full: leave the rest in the listen queue, recycle connections
-            pressure = true;
-            if (!listenOff) { Net.ctl(Net.CTL_DEL, Net.listenFd, 0); listenOff = true; }
-        } else pressure = false;                               // queue drained
+    }
+
+    static void onSend(int id, int gen, int res, MemorySegment slabSeg, int slabIdx) {
+        Client cl = clients[id];
+        if (cl == null || cl.gen != gen) return;
+        try {
+            cl.sending = false;
+            if (res < 0) { close(cl); return; }
+            if (res < cl.sendLen) {                                 // short send: what is left goes out first
+                int rest = cl.sendLen - res;
+                byte[] more = new byte[rest + (cl.out == null ? 0 : cl.out.length)];
+                MemorySegment.copy(slabSeg, JAVA_BYTE, cl.sendOff + res, more, 0, rest);
+                if (cl.out != null) System.arraycopy(cl.out, 0, more, rest, cl.out.length);
+                cl.out = more;
+            }
+            if (cl.out != null && cl.out.length > 0) { queueSend(cl, EMPTY, 0, 0); return; }
+            cl.out = null;
+            afterSend(cl);
+        } catch (Throwable t) {
+            close(cl);
+        }
     }
 
     // One read transaction per loop pass: starting and ending a WAL read lock costs ~2 us per statement, so all reads
@@ -102,6 +101,10 @@ public class NioServer {
     // reply in this pass could depend on (write replies are only sent at the start of a pass).
     static Sqlite.Stmt psBegin, psCommit;
     static boolean rtx;
+    // /feed and /posts/:id are read through SQLite's B-tree cursors (csrc/btread.c); the SQL below is the fallback.
+    static final int BT_CAP = 65536;
+    static final MemorySegment btBuf = Arena.global().allocate(BT_CAP, 8);
+    static boolean btOk, btTx;
 
     static void readTx() {
         if (rtx) return;
@@ -110,6 +113,7 @@ public class NioServer {
     }
 
     static void endReadTx() {
+        if (btTx) { btTx = false; Sqlite.btEnd(); }
         if (!rtx) return;
         rtx = false;
         try { psCommit.step(); } catch (Throwable t) { t.printStackTrace(); }
@@ -119,58 +123,63 @@ public class NioServer {
     static void close(Client cl) {
         if (cl.closed) return;
         cl.closed = true;
-        clients[cl.fd] = null;
-        nOpen--;
-        if (listenOff && nOpen <= fdCap - RESUME_GAP) { Net.ctl(Net.CTL_ADD, Net.listenFd, Net.EPOLLIN); listenOff = false; }
-        Net.close(cl.fd);                                   // also removes it from the epoll set
+        clients[cl.id] = null;
+        Uring.closeConn(cl.id);                              // cancels its receive and closes its slot
     }
 
-    /** Copies up to 1 MB of b[off..off+len) into the native buffer and sends it. Returns the bytes accepted (0 if none). */
-    static int sendBytes(Client cl, byte[] b, int off, int len) {
-        int n = Math.min(len, WB);
-        MemorySegment.copy(b, off, wbSeg, JAVA_BYTE, 0, n);
-        long w = Net.send(cl.fd, wbSeg, n);
-        return w < 0 ? 0 : (int) w;
+    /**
+     * Sends b[off..off+len) on the connection. One send is in flight per connection (so replies keep their order); bytes
+     * that arrive meanwhile wait in cl.out and go out when the send completes. The data is copied once into a staging
+     * slab that stays valid until the completion.
+     */
+    static void queueSend(Client cl, byte[] b, int off, int len) {
+        if (cl.sending) { appendOut(cl, b, off, len); return; }
+        byte[] src = b; int so = off, n = len;
+        if (cl.out != null) {                                        // older bytes first (a failed earlier attempt, or a short send)
+            if (len > 0) appendOut(cl, b, off, len);
+            src = cl.out; so = 0; n = cl.out.length;
+        } else if (len == 0) return;
+        int m = Math.min(n, MAX_SEND);
+        long a = Uring.alloc(m);
+        if (a < 0) { if (cl.out == null) appendOut(cl, b, off, len); retry.add(cl); return; }
+        int slab = (int) (a >>> 32), slabOff = (int) a;
+        MemorySegment.copy(src, so, Uring.slab(slab), JAVA_BYTE, slabOff, m);
+        if (src == cl.out) cl.out = m < n ? Arrays.copyOfRange(src, m, n) : null;
+        else if (m < n) cl.out = Arrays.copyOfRange(src, so + m, so + n);
+        cl.sending = true; cl.sendLen = m; cl.sendOff = slabOff;
+        Uring.send(cl.id, cl.gen, slab, slabOff, m);
     }
 
-    /** Sends pending bytes. Returns true if the connection is ready for more input. */
-    static boolean flush(Client cl) {
-        if (cl.pending != null) {
-            while (cl.pendOff < cl.pending.length) {
-                int w = sendBytes(cl, cl.pending, cl.pendOff, cl.pending.length - cl.pendOff);
-                if (w <= 0) break;
-                cl.pendOff += w;
-            }
-            if (cl.pendOff < cl.pending.length) {
-                if (!cl.wantWrite) { Net.ctl(Net.CTL_MOD, cl.fd, Net.EPOLLOUT); cl.wantWrite = true; }
-                return false;
-            }
-            cl.pending = null;
-        }
-        if (cl.closeAfter && !cl.blocked) { close(cl); return false; }
-        if (cl.wantWrite) { Net.ctl(Net.CTL_MOD, cl.fd, Net.EPOLLIN); cl.wantWrite = false; }
+    static void appendOut(Client cl, byte[] b, int off, int len) {
+        if (len == 0) return;
+        if (cl.out == null) { cl.out = Arrays.copyOfRange(b, off, off + len); return; }
+        byte[] all = Arrays.copyOf(cl.out, cl.out.length + len);
+        System.arraycopy(b, off, all, cl.out.length, len);
+        cl.out = all;
+    }
+
+    /** Nothing is in flight any more: close if asked to, otherwise parse what the client sent meanwhile. */
+    static void afterSend(Client cl) {
+        if (cl.closed || cl.sending || cl.out != null) return;
+        if (cl.closeAfter && !cl.blocked) { close(cl); return; }
         if (cl.left.length > 0 && !cl.blocked) { byte[] l = cl.left; cl.left = EMPTY; handle(cl, l, l.length); }
-        return true;
     }
 
-    static void onReadable(Client cl, boolean hup) {
-        long n = Net.read(cl.fd, rdSeg, 65536);
-        if (n == 0) { close(cl); return; }
-        if (n < 0) { if (hup) close(cl); return; }          // nothing to read (or a dead socket, which HUP/ERR reports)
-        int len = (int) n;
+    /** Bytes received in a provided buffer: src[off..off+len). */
+    static void onData(Client cl, MemorySegment src, long off, int len) {
         if (cl.blocked) {                           // keep the bytes; they are parsed when the write is done
             if (cl.left.length + len > MAX_HEAD + MAX_BODY) { close(cl); return; }
             byte[] all = Arrays.copyOf(cl.left, cl.left.length + len);
-            MemorySegment.copy(rdSeg, JAVA_BYTE, 0, all, cl.left.length, len);
+            MemorySegment.copy(src, JAVA_BYTE, off, all, cl.left.length, len);
             cl.left = all;
             return;
         }
         if (cl.left.length == 0) {                 // fast path: parse straight out of the shared array
-            MemorySegment.copy(rdSeg, JAVA_BYTE, 0, in, 0, len);
+            MemorySegment.copy(src, JAVA_BYTE, off, in, 0, len);
             handle(cl, in, len);
         } else {                                    // a request was split across reads
             byte[] all = Arrays.copyOf(cl.left, cl.left.length + len);
-            MemorySegment.copy(rdSeg, JAVA_BYTE, 0, all, cl.left.length, len);
+            MemorySegment.copy(src, JAVA_BYTE, off, all, cl.left.length, len);
             cl.left = EMPTY;
             if (all.length > MAX_HEAD + MAX_BODY) { close(cl); return; }
             handle(cl, all, all.length);
@@ -219,7 +228,6 @@ public class NioServer {
                 ls = le + 2;
             }
             if (contentLength < 0 || contentLength > MAX_BODY) { close(cl); return; }
-            if (pressure) close = true;                                     // users are waiting for a free fd slot
             int bodyStart = he + 4;
             if (len - bodyStart < contentLength) break;                      // wait for the rest of the body
             int q = indexOf(buf, (byte) '?', sp1 + 1, sp2);
@@ -229,11 +237,8 @@ public class NioServer {
             if (dispatched) { dispatched = false; cl.blocked = true; break; }   // the rest waits for the reply (keeps order)
         }
         if (pos < len) cl.left = Arrays.copyOfRange(buf, pos, len);
-        if (ol > 0) {
-            int w = sendBytes(cl, ob, 0, ol);
-            if (w < ol) { cl.pending = Arrays.copyOfRange(ob, w, ol); cl.pendOff = 0; }
-            flush(cl);
-        } else if (cl.closeAfter && !cl.blocked) close(cl);
+        if (ol > 0) queueSend(cl, ob, 0, ol);
+        else if (cl.closeAfter && !cl.blocked && !cl.sending && cl.out == null) close(cl);
     }
 
     // ------------------------------------------------------------------ writer thread (group commit)
@@ -264,14 +269,8 @@ public class NioServer {
             c.blocked = false;
             if (c.closed) continue;                                     // the client went away meanwhile
             try {
-                if (c.pending != null && c.pendOff < c.pending.length) {
-                    int rest = c.pending.length - c.pendOff;
-                    byte[] both = new byte[rest + d.bytes.length];
-                    System.arraycopy(c.pending, c.pendOff, both, 0, rest);
-                    System.arraycopy(d.bytes, 0, both, rest, d.bytes.length);
-                    c.pending = both; c.pendOff = 0;
-                } else { c.pending = d.bytes; c.pendOff = 0; }
-                flush(c);                                               // also parses what the client sent meanwhile
+                queueSend(c, d.bytes, 0, d.bytes.length);
+                afterSend(c);                                           // also parses what the client sent meanwhile
             } catch (Throwable t) {
                 close(c);
             }
@@ -405,6 +404,7 @@ public class NioServer {
         psOne = db.prepare(ONE_SQL);
         psBegin = db.prepare("BEGIN");
         psCommit = db.prepare("COMMIT");
+        btOk = db.btInit() == 0;
     }
 
     /** Copies the WAL into the main database on its own thread/connection. PASSIVE never blocks readers or the writer. */
@@ -468,6 +468,11 @@ public class NioServer {
     }
 
     static void feed(boolean close) {
+        if (btOk) {
+            btTx = true;
+            int n = Sqlite.btFeed(btBuf, BT_CAP);
+            if (n >= 0) { respond(200, btBuf.asSlice(0, n), close); return; }
+        }
         readTx();
         try {
             psFeed.step();
@@ -477,6 +482,12 @@ public class NioServer {
 
     static void getPost(long id, boolean close) {
         if (id < 0) { error(400, "invalid post id", close); return; }
+        if (btOk) {
+            btTx = true;
+            int n = Sqlite.btPost(id, btBuf, BT_CAP);
+            if (n > 0) { respond(200, btBuf.asSlice(0, n), close); return; }
+            if (n == 0) { error(404, "post not found", close); return; }
+        }
         readTx();
         psOne.bindLong(1, id);
         try {

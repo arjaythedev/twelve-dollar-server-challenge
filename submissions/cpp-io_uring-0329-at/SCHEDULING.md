@@ -38,10 +38,9 @@ recovery instead. The write gate and commit
 barrier remain authoritative: write responses are published only after the commit
 succeeds.
 
-Recovered responses keep the current pass on a zero-timeout ring entry until
-commit/publication, without making the following empty pass busy. Checkpoint
-boundary requests are checked before recovery and again at the end of the pass;
-this releases an old read snapshot sooner but does not bound background I/O time.
+The event loop and checkpoint boundary timing match `343346c`: boundary handling
+remains at the end of the pass. The earlier pass-start boundary/kick and recovered-
+response busy changes from `327ec3a` have been removed.
 
 ## Competitive context
 

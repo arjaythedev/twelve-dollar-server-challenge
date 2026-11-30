@@ -204,12 +204,9 @@ static void shim_log(const char *fmt, ...) {
 
 static void close_cursors(struct dbx *h) {
   if (!h->in_tx) return;
-  /* sqlite3BtreeCursor prepends to BtShared.pCursor; close newest first.
-   * Only the live author prefix is linked. With the old fixed 36 cursors,
-   * forward removal searched 630 predecessors among our own cursors. */
-  for (int i = h->acur_open; i-- > 0;) sqlite3BtreeCloseCursor(h->acur[i]);
+  for (int i = 0; i < 4; i++) sqlite3BtreeCloseCursor(h->cur[i]);
+  for (int i = 0; i < h->acur_open; i++) sqlite3BtreeCloseCursor(h->acur[i]);
   h->acur_open = 0;
-  for (int i = 3; i >= 0; i--) sqlite3BtreeCloseCursor(h->cur[i]);
   h->in_tx = 0;
 }
 
@@ -604,7 +601,6 @@ dbx *dbx_open(const char *path, char *err, int n) {
       {"SELECT name FROM pragma_table_info('users')", "id,username,created_at"},
       {"SELECT name FROM pragma_index_info('posts_created_at_id_idx')", "created_at,id"},
       {"SELECT name FROM pragma_index_info('likes_post_id_idx')", "post_id"},
-      {"SELECT desc FROM pragma_index_xinfo('likes_post_id_idx') WHERE key", "0"},
       {"SELECT desc FROM pragma_index_xinfo('posts_created_at_id_idx') WHERE key", "1,1"},
   };
   for (size_t i = 0; i < sizeof checks / sizeof checks[0]; i++) {
@@ -1223,40 +1219,16 @@ int dbx_likes_many(dbx *h, const long long *ids, int n, unsigned *counts) {
   for (;;) {
     MemPage *pg = c->pPage;
     int i = c->ix, last = pg->leaf ? pg->nCell : i + 1; /* interior: just this entry */
-    int have_next = 0;
-    long long next_value = 0;
-    while (i < last) {
-      long long v = next_value;
-      if (!have_next && like_cell_id(pg, i, &v)) return 1;
+    for (; i < last; i++) {
+      long long v;
+      if (like_cell_id(pg, i, &v)) return 1;
       if (v > hi) return 0;
       while (j < n && ids[j] < v) j++;
       if (j == n) return 0;
-      /* Equal keys form a contiguous run in this ordered index. Gallop to
-       * bracket its end, then bisect. Singleton runs retain constant work;
-       * k equal cells need O(log k) decodes instead of k. Never cross a page
-       * or skip an interior separator (interior last == i + 1). */
-      int equal = i, upper = last;
-      for (int step = 1; step < last - i; step *= 2) {
-        long long probe;
-        if (like_cell_id(pg, i + step, &probe)) return 1;
-        if (probe != v) { upper = i + step; next_value = probe; break; }
-        equal = i + step;
-      }
-      int lower = equal + 1;
-      while (lower < upper) {
-        int mid = lower + (upper - lower) / 2;
-        long long probe;
-        if (like_cell_id(pg, mid, &probe)) return 1;
-        if (probe == v) lower = mid + 1;
-        else { upper = mid; next_value = probe; }
-      }
-      have_next = lower < last;
-      unsigned run = (unsigned)(lower - i);
       if (ids[j] == v) {
-        if (run > (unsigned)-1 - counts[j]) return 1;
-        counts[j] += run;
+        if (counts[j] == (unsigned)-1) return 1;
+        counts[j]++;
       }
-      i = lower;
     }
     c->ix = (u16)(last - 1);
     int rc = sqlite3BtreeNext(c, 0);

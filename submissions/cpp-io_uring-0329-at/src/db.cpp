@@ -460,7 +460,8 @@ bool Db::feed_rows() {
     const size_t n = rows_.size();
     std::array<long long, kFeedLen> uids{};
     std::array<unsigned, kFeedLen> ulens{};
-    std::array<unsigned char, kFeedLen * 256> ubuf{};
+    // The shim fills each returned payload; ulens bounds all subsequent reads.
+    std::array<unsigned char, kFeedLen * 256> ubuf;
     std::array<uint32_t, kFeedLen> uorder{};
     for (size_t k = 0; k < n; k++) uorder[k] = static_cast<uint32_t>(k);
     std::sort(uorder.begin(), uorder.begin() + static_cast<ptrdiff_t>(n),

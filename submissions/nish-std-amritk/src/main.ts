@@ -132,6 +132,7 @@ const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32,
   let rMax: i64 = 0
   let rFail: i64 = 0
   let maxFrames: i64 = 0
+  let sMax: i64 = 0
   let at: i64 = monotonicNanos()
   while (true) {
     pollWait(tick, ready, everyMs)
@@ -150,7 +151,8 @@ const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32,
     if (frames > maxFrames) maxFrames = frames
     if (stats && t1 - at >= toI64(10000) * toI64(1000000)) {
       const ms: i64 = toI64(1000000)
-      console.log(`ckpt passive=${nP} ${pNs / ms}ms max=${pMax / ms}ms restart=${nR} ${rNs / ms}ms max=${rMax / ms}ms fail=${rFail} maxFrames=${maxFrames}`)
+      console.log(`ckpt passive=${nP} ${pNs / ms}ms max=${pMax / ms}ms restart=${nR} ${rNs / ms}ms max=${rMax / ms}ms fail=${rFail} maxFrames=${maxFrames} stepMax=${sMax / ms}ms`)
+      sMax = 0
       nP = 0
       pNs = 0
       pMax = 0
@@ -169,7 +171,9 @@ const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32,
       let tries: i32 = 0
       let finished: boolean = false
       while (!finished && tries < 200) {
+        const ts: i64 = monotonicNanos()
         const q = restart.step()
+        if (monotonicNanos() - ts > sMax) sMax = monotonicNanos() - ts
         finished = q.isOk() && q.value && restart.columnI64(0) === toI64(0)
         const rr = restart.reset()
         finished = finished && rr.isOk()
@@ -205,6 +209,7 @@ export const main = (): i32 => {
   cfg.cursors = (getenv("CURSORS") ?? "1") !== "0"
   cfg.stats = (getenv("STATS") ?? "0") === "1"
   cfg.batchMin = envInt("BATCH_MIN", 64)
+  cfg.exitAfterMs = envInt("EXIT_AFTER_MS", 0)
   cfg.batchMs = (getenv("BATCH_MS") ?? "1") === "0" ? 0 : envInt("BATCH_MS", 1)
   const mmapMib: i32 = envInt("MMAP_MIB", 0)
   // RING=0 keeps the descriptors. Otherwise a child probes for rings; the
@@ -218,12 +223,19 @@ export const main = (): i32 => {
   const prefork = new PreforkConfig()
   prefork.workers = workers + 1
   prefork.restart = false
+  // The checkpointer starts the log again once it holds `restartFrames`. A
+  // serving process's own autocheckpoint is only a backstop, kept well above
+  // that: one that fires runs inside a commit, syncing the log and the
+  // database in the serving loop (measured 100-450 ms a commit when it sat at
+  // RESTART_FRAMES).
+  const restartFrames: i32 = envInt("RESTART_FRAMES", 16384)
+  const autocheckpoint: i32 = envInt("AUTOCHECKPOINT", 4 * restartFrames)
   const index: i32 = preforkWith(process.argv, prefork)
   if (index < 0) {
     return index === PREFORK_STOPPED ? 0 : 1
   }
   if (index === workers) {
-    return checkpointer(cfg.sqlitePath, envInt("CHECKPOINT_MS", 50), toI64(envInt("RESTART_FRAMES", 2048)), envInt("CHECKPOINT_NICE", 0), (getenv("STATS") ?? "0") === "1")
+    return checkpointer(cfg.sqlitePath, envInt("CHECKPOINT_MS", 50), toI64(restartFrames), envInt("CHECKPOINT_NICE", 0), (getenv("STATS") ?? "0") === "1")
   }
   // WAL with synchronous=NORMAL: a commit is in the log before it is
   // answered (rule 6). busy_timeout=0: a group that finds the write lock
@@ -235,7 +247,7 @@ export const main = (): i32 => {
     `PRAGMA cache_size=-${cfg.cacheKib}`,
     "PRAGMA temp_store=MEMORY",
     `PRAGMA mmap_size=${toI64(mmapMib) * 1048576}`,
-    `PRAGMA wal_autocheckpoint=${envInt("AUTOCHECKPOINT", 16384)}`,
+    `PRAGMA wal_autocheckpoint=${autocheckpoint}`,
   ])
   if (db === null) {
     return 1

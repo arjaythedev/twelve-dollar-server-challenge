@@ -91,6 +91,13 @@ export class ServerConfig {
   cursors: boolean = true
   /** Print the loop's pass counters every 10 s (`STATS`, off by default). */
   stats: boolean = false
+  /**
+   * Return from the loop this many ms after it starts, so the process exits
+   * normally (`EXIT_AFTER_MS`; 0, the default, never). Only build.sh's
+   * profile-guided training sets it: an instrumented binary writes its
+   * profile at exit.
+   */
+  exitAfterMs: i32 = 0
 }
 
 /** One request, from its head to its answer. */
@@ -218,6 +225,7 @@ export class FeedServer {
   reading: boolean = false
   batchMin: i32
   batchMs: i32
+  exitAfterMs: i32
   stats: boolean
   /** Read through cursors at all (`ServerConfig.cursors`). */
   useCursors: boolean
@@ -243,6 +251,8 @@ export class FeedServer {
   spare: i32[]
   /** Whether the last group found the write lock taken and waits for the next pass. */
   held: boolean = false
+  heldSince: i64 = 0
+  maxHeldMs: i64 = 0
   /** The answer being written for a read. */
   out: Out
   /** A text column's bytes, between SQLite and `out`. */
@@ -267,6 +277,9 @@ export class FeedServer {
   /** A post's record (id, user_id, body, created_at), then an author's (id, username). */
   postRec: RowRecord
   userRec: RowRecord
+  /** A feed's twenty post records and their authors', read before its answer is written. */
+  feedPostRecs: RowRecord[]
+  feedUserRecs: RowRecord[]
 
   constructor(cfg: ServerConfig, listener: i32, db: Database) {
     this.listener = listener
@@ -285,6 +298,7 @@ export class FeedServer {
     this.useCursors = cfg.cursors
     this.batchMin = cfg.batchMin
     this.batchMs = cfg.batchMs
+    this.exitAfterMs = cfg.exitAfterMs
     this.stats = cfg.stats
     this.feed = db.prepare(`${POST_SQL} ORDER BY p.created_at DESC, p.id DESC LIMIT 20`).expect("feed")
     this.post = db.prepare(`${POST_SQL} WHERE p.id = ?1`).expect("post")
@@ -360,6 +374,12 @@ export class FeedServer {
     this.startedNs = monotonicNanos()
     this.postRec = new RowRecord(4096, 4)
     this.userRec = new RowRecord(256, 2)
+    this.feedPostRecs = []
+    this.feedUserRecs = []
+    for (let k: i32 = 0; k < 20; k++) {
+      this.feedPostRecs.push(new RowRecord(4096, 4))
+      this.feedUserRecs.push(new RowRecord(256, 2))
+    }
   }
 
   // ---- The loop -------------------------------------------------------------------
@@ -377,6 +397,7 @@ export class FeedServer {
     let sWrites: i64 = 0
     let sEmpty: i64 = 0
     let sAt: i64 = toI64(Date.now())
+    const sAt0: i64 = sAt
     let sCommitNs: i64 = 0
     let sMaxCommitNs: i64 = 0
     let sMaxPassNs: i64 = 0
@@ -390,6 +411,9 @@ export class FeedServer {
       // The pass's two clock reads: every activity stamp and the Date header
       // of the pass take them, rather than each request reading both clocks.
       this.passMs = toI64(Date.now())
+      if (this.exitAfterMs > 0 && this.passMs - sAt0 >= toI64(this.exitAfterMs)) {
+        return 0
+      }
       const t0: i64 = this.stats ? monotonicNanos() : toI64(0)
       this.date.pin(this.passMs)
       for (let k: i32 = 0; k < n; k++) {
@@ -437,7 +461,8 @@ export class FeedServer {
         if (this.writes.length > 0) sWrites++
         if (n <= 0) sEmpty++
         if (this.passMs - sAt >= toI64(10000)) {
-          console.log(`stats passes=${sPasses} events=${sEvents} naps=${sNaps} big=${sBig} writesLeft=${sWrites} empty=${sEmpty} busyMs=${sBusyNs / toI64(1000000)} commitMs=${sCommitNs / toI64(1000000)} maxCommitMs=${sMaxCommitNs / toI64(1000000)} maxPassMs=${sMaxPassNs / toI64(1000000)}`)
+          console.log(`stats passes=${sPasses} events=${sEvents} naps=${sNaps} big=${sBig} writesLeft=${sWrites} empty=${sEmpty} busyMs=${sBusyNs / toI64(1000000)} commitMs=${sCommitNs / toI64(1000000)} maxCommitMs=${sMaxCommitNs / toI64(1000000)} maxPassMs=${sMaxPassNs / toI64(1000000)} maxHeldMs=${this.maxHeldMs}`)
+          this.maxHeldMs = 0
           sCommitNs = 0
           sMaxCommitNs = 0
           sMaxPassNs = 0
@@ -964,18 +989,18 @@ export class FeedServer {
   }
 
   /**
-   * Post `id`'s object up to and including `"like_count":`, into `out`, read
-   * through the open cursors: its row by rowid, read as one record
-   * (`Cursor.record`), then its author's. 1 when written, 0 when the post or its author is not there
-   * (the reference JOIN drops a post without its user), -1 when SQLite failed.
+   * Post `id`'s record into `pr`, through the posts cursor: by rowid, read as
+   * one record (`Cursor.record`). `step`: the post is likely the row before
+   * the one just read, so `previous()` is tried before a seek. 1 when read, 0
+   * when the post is not there or its user_id is not an integer (the
+   * reference query, which compares it as SQL does, answers then), -1 when
+   * SQLite failed.
    */
-  postHeadCursor(id: i64, step: boolean, out: Out): i32 {
+  readPostRecord(id: i64, step: boolean, pr: RowRecord): i32 {
     const posts = this.postCur
-    const users = this.userCur
-    if (posts === null || users === null) {
+    if (posts === null) {
       return -1
     }
-    // `step`: the post is likely the row before the one just read.
     let found: boolean = false
     if (step) {
       const q = posts.previous()
@@ -994,14 +1019,21 @@ export class FeedServer {
       }
     }
     // The post's record: its id (NULL, the rowid), user_id, body, created_at.
-    const pr: RowRecord = this.postRec
     if (pr.read(posts).isErr()) {
       return -1
     }
-    // A user_id that is not an integer finds no author here: the reference
-    // query, which compares it as SQL does, answers instead.
-    if (pr.type(1) !== SQLITE_INTEGER) {
-      return 0
+    return pr.type(1) === SQLITE_INTEGER ? 1 : 0
+  }
+
+  /**
+   * The author of the post read into `pr`, into `ur`. 1 when read, 0 when
+   * the user is not there (the reference JOIN drops the post), -1 when SQLite
+   * failed or a column is not the text the schema says.
+   */
+  readAuthorRecord(pr: RowRecord, ur: RowRecord): i32 {
+    const users = this.userCur
+    if (users === null) {
+      return -1
     }
     const u = users.seekRowid(pr.int(1))
     if (u.isErr()) {
@@ -1010,10 +1042,14 @@ export class FeedServer {
     if (!u.value) {
       return 0
     }
-    const ur: RowRecord = this.userRec
     if (ur.read(users).isErr() || pr.type(2) !== SQLITE_TEXT || pr.type(3) !== SQLITE_TEXT || ur.type(1) !== SQLITE_TEXT) {
       return -1
     }
+    return 1
+  }
+
+  /** Post `id`'s object from its record and its author's, into `out`, up to and including `"like_count":`. */
+  writePostHead(id: i64, pr: RowRecord, ur: RowRecord, out: Out): void {
     out.bytes(this.frag[0], 0, 6)
     out.int(id)
     out.bytes(this.frag[1], 0, 8)
@@ -1023,6 +1059,26 @@ export class FeedServer {
     out.bytes(this.frag[3], 0, 10)
     out.string(ur.buf, ur.start(1), ur.size(1))
     out.bytes(this.frag[4], 0, 14)
+  }
+
+  /**
+   * Post `id`'s object up to and including `"like_count":`, into `out`, read
+   * through the open cursors: its record, then its author's. 1 when written,
+   * 0 when the post or its author is not there (the reference JOIN drops a
+   * post without its user), -1 when SQLite failed.
+   */
+  postHeadCursor(id: i64, step: boolean, out: Out): i32 {
+    const pr: RowRecord = this.postRec
+    const ur: RowRecord = this.userRec
+    const a: i32 = this.readPostRecord(id, step, pr)
+    if (a <= 0) {
+      return a
+    }
+    const b: i32 = this.readAuthorRecord(pr, ur)
+    if (b <= 0) {
+      return b
+    }
+    this.writePostHead(id, pr, ur, out)
     return 1
   }
 
@@ -1132,14 +1188,13 @@ export class FeedServer {
       this.fail(r, E_INTERNAL)
       return true
     }
-    const out: Out = this.out
-    out.open()
-    out.bytes(this.feedOpen, 0, 10)
+    // Every post's record, then every author's, then the answer: the
+    // twenty author seeks run back to back, so the users table's upper pages
+    // stay in the CPU's caches between them.
+    const prs: RowRecord[] = this.feedPostRecs
+    const urs: RowRecord[] = this.feedUserRecs
     for (let k: i32 = 0; k < n; k++) {
-      if (k > 0) {
-        out.byte(44)
-      }
-      const w: i32 = this.postHeadCursor(ids[k], k > 0 && ids[k] === ids[k - 1] - 1, out)
+      const w: i32 = this.readPostRecord(ids[k], k > 0 && ids[k] === ids[k - 1] - 1, prs[k])
       if (w < 0) {
         this.fail(r, E_INTERNAL)
         return true
@@ -1148,6 +1203,26 @@ export class FeedServer {
         this.readFeedReference(r)
         return true
       }
+    }
+    for (let k: i32 = 0; k < n; k++) {
+      const w: i32 = this.readAuthorRecord(prs[k], urs[k])
+      if (w < 0) {
+        this.fail(r, E_INTERNAL)
+        return true
+      }
+      if (w === 0) {
+        this.readFeedReference(r)
+        return true
+      }
+    }
+    const out: Out = this.out
+    out.open()
+    out.bytes(this.feedOpen, 0, 10)
+    for (let k: i32 = 0; k < n; k++) {
+      if (k > 0) {
+        out.byte(44)
+      }
+      this.writePostHead(ids[k], prs[k], urs[k], out)
       out.int(this.likes[k])
       out.byte(125)
     }
@@ -1453,10 +1528,16 @@ export class FeedServer {
     let ok: boolean = true
     if (b.isErr()) {
       if ((b.error & 255) === SQLITE_BUSY) {
+        if (!this.held) {
+          this.heldSince = this.passMs
+        }
         this.held = true
         return
       }
       ok = false
+    }
+    if (this.held && this.passMs - this.heldSince > this.maxHeldMs) {
+      this.maxHeldMs = this.passMs - this.heldSince
     }
     this.held = false
     // The batch is swapped out first: answering a slot drives it, and a

@@ -12,13 +12,22 @@ written through prepared statements), `nish/json` and `nish/json-tokenizer`,
 `nish/bytes` and `nish/crypto/hmac`. No third-party package is used, and
 SQLite is unmodified.
 
-**Builds with Nish 0.49.0**: this version reads rows with `Cursor.record`,
+**Builds with Nish 0.53.0**: this version reads rows with `Cursor.record`,
 `RowRecord` and `Database.reopenCursor`, writes JSON strings with
 `jsonPutString`, and relies on that release's io_uring runtime (below),
-whose wide rings (`NET_LISTEN_RING_WIDE`) are new in 0.48.0. In 0.49.0 a
-commit after a B-tree split no longer walks the whole page-cache hash table,
-which was 1.5% of the server's CPU at 250,000 users with this entry's 64 MiB
-cache.
+whose wide rings (`NET_LISTEN_RING_WIDE`) are new in 0.48.0. Two changes
+since the last version of this entry:
+
+- 0.52.0: the page cache that spares a commit after a B-tree split a walk
+  of the whole hash table is now a layer over SQLite's own, installed
+  through the public `SQLITE_CONFIG_PCACHE2` interface. It keeps its own
+  count of the pages it holds and touches no SQLite struct or field (0.49.0
+  wrote `PCache1.iMaxKey`, which ruling 8 forbids).
+- 0.53.0: closing a ring slot cancels its pending receive and send by their
+  tags, not by the descriptor. Cancelling by descriptor made the kernel
+  walk every request on the ring, up to 65,536, for each close, so when the
+  load test's ramp-down closed its connections the server stalled for
+  seconds.
 
 ```sh
 sudo bash install.sh
@@ -77,7 +86,9 @@ SQLITE_PATH=/path/to/feed.db JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 POR
   cursor's previous row, on the leaf the last read left, any other a seek.
   A row is copied out whole with `Cursor.record`, SQLite's record format as
   stored, and decoded by `nish/sqlite`'s `RowRecord`; its author is a seek in
-  `users`.
+  `users`. The feed reads in phases: all twenty posts, then all twenty
+  authors, then the JSON, so each phase's code and B-tree pages stay hot
+  rather than alternating per post (1.5% less CPU a request).
   A post or author that is missing, which the reference query's JOIN would
   drop, hands the request to SPEC.md's reference query. Each cursor open
   checks the table's or index's columns against `sqlite_schema`, so a
@@ -96,15 +107,21 @@ SQLITE_PATH=/path/to/feed.db JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 POR
   already changed.
 - **Checkpoints off the request path.** The checkpointer runs a PASSIVE
   checkpoint every `CHECKPOINT_MS` (50); once the log holds `RESTART_FRAMES`
-  (2,048) frames a RESTART checkpoint holds writers off briefly, copies the
-  rest and syncs. SQLite syncs the database file only at a checkpoint that
+  (16,384) frames a RESTART checkpoint holds writers off briefly, copies the
+  rest and syncs. At 2,048 frames the RESTARTs came every second or so under
+  load, and on the box's disk (2.6 ms a synced 4 KiB write) they held the
+  write lock 2–3 s of every 10, which showed as 1–2 s spikes in the writes'
+  latency; at 16,384 they hold it about a millisecond. SQLite syncs the database file only at a checkpoint that
   copied the whole log, so under steady writes the RESTART would write out
   every page the PASSIVE checkpoints dirtied, holding the write lock
   throughout. The checkpointer syncs the file itself first, without the lock,
   leaving the RESTART only its last frames. Its `busy_timeout` is 0: a
   RESTART that a reader blocks gives up the lock at once and is tried again a
   millisecond later, rather than held through SQLite's backoff. The serving
-  processes' `wal_autocheckpoint` (16,384 pages) is only a backstop.
+  processes' `wal_autocheckpoint` (four times `RESTART_FRAMES`) is only a
+  backstop: an autocheckpoint runs inside a commit and syncs the log and the
+  database there, which at 16,384 pages, level with the RESTART, stalled the
+  serving loop 100–450 ms a commit every few seconds.
 - **Rows straight into JSON.** Text goes from the record into the response
   through `nish/json`'s `jsonPutString`, whose runtime kernel finds the bytes
   to escape and copies the rest in blocks of 16, 8 or 4 bytes. The post
@@ -123,6 +140,18 @@ SQLITE_PATH=/path/to/feed.db JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 POR
 - **A 64 MiB page cache** on rings (16 MiB a process on descriptors), which
   measured 2.4% less CPU a request than 16 MiB.
 
+**Profile-guided build.** `build.sh` first builds the server instrumented
+(`--pgo-generate`), makes a synthetic database with the challenge's schema
+(`train/train.mjs db`: 2,000 users, 20,000 posts, 80,000 likes from a fixed
+generator, with text JSON must escape), serves the load test's request mix
+on loopback for 10 s (`train/train.mjs load`, tokens signed with a throwaway
+secret), and builds `bin/feed` with the profile that run recorded
+(`--pgo-use`); it covers the SQLite amalgamation too. The training never
+opens the seed or any database but its own, and `EXIT_AFTER_MS` (0, never)
+exists only so the instrumented process returns from its loop and writes
+its profile. If any step fails, the server is built without a profile;
+`PGO=0` skips training. Measured 4.5% less CPU a request.
+
 Built with `--allow-panics`: since 0.44.0 Nish refuses by default any index or
 arithmetic it cannot prove in range, and with the flag those sites keep the
 run-time check every earlier release compiled.
@@ -135,7 +164,7 @@ Optional settings, with their defaults: `RING` (1; 0 keeps descriptors),
 (1; 0 never waits), `WORKERS` (1 on rings, 5 on descriptors), `SLOTS`
 (400000 on rings, 60000 on descriptors) per process, `CACHE_KIB` (65536 on
 rings, 16384 on descriptors) SQLite page cache per process, `MMAP_MIB` (0),
-`CHECKPOINT_MS` (50), `RESTART_FRAMES` (2048), `AUTOCHECKPOINT` (16384),
+`CHECKPOINT_MS` (50), `RESTART_FRAMES` (16384), `AUTOCHECKPOINT` (4 × `RESTART_FRAMES`),
 `CHECKPOINT_NICE` (0; the checkpointer's `nice`), `STATS` (0; 1 prints the
 loop's and the checkpointer's counters every 10 s).
 
@@ -195,6 +224,8 @@ code:
   the feed's like counts (and, through SQL, its rows) as one range walk of the
   index when the ids lie close together; one send per response; a 64 MiB page
   cache; and letting a loop pass gather for about a millisecond.
+- [c-iouring-moneebullah25](../c-iouring-moneebullah25): a profile-guided
+  build trained on the box against a synthetic database.
 - [rust-iouring-kensac](../rust-iouring-kensac) and
   [c-iouring-pavlyhalim](../c-iouring-pavlyhalim): retrying a refused
   provided-buffer registration with a nonzero reserved word, for Ubuntu's 6.8

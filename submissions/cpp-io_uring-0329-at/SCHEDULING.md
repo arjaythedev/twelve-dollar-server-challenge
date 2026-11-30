@@ -4,7 +4,7 @@
 
 Ready requests are served **LIFO with aging**. New ready entries are pushed at the
 front; `pop_ready` takes the front entry (newest) unless the queue's oldest entry
-(back) has waited at least 8 s, in which case alternating eligible pops within each pass take the oldest
+(back) has waited at least 8 s, in which case every other pass takes the oldest
 instead, and once the oldest has waited 16 s it is taken unconditionally.
 `READY_FIFO=1` selects strict oldest-first instead: the queue is then drained from
 the back and newly received bytes are appended rather than executed immediately.
@@ -13,8 +13,8 @@ The rationale is the 290,000 run (`89861f2`) and fsharp-uring-delneg #437. A str
 FIFO makes a delayed VU's request wait behind the whole backlog, and a late reply
 also produces a bare ACK on that VU's next iteration (delneg measured about +20 %
 CPU per request); the 230,000 run with whole-queue FIFO produced a p99 of 3.08 s.
-Aging gives old work a share of successful pops; it is not an end-to-end
-latency bound. The alternating-pop counter resets at each pass.
+Aging bounds starvation: the oldest work eventually receives the first half of the
+budget.
 
 Each pass has an execution budget (default **256**; `ANSWERS` overrides it).
 `89861f2`, which held 290,000 officially, used 256: at about 27 µs per request a
@@ -29,18 +29,10 @@ Writes: admission opens every pass by default (`COMMIT_WINDOW_MS=0`), the pass's
 writes commit at its end, and a dirty transaction never survives into the next pass.
 A positive window instead holds new write requests in the global Held FIFO until
 that many milliseconds have passed since the last commit. Held has an independent
-recovery budget (up to 4,096 executions and a 1 ms recovery slice), with at most
-4,096 visited references. Executed recovery requests consume only
-the recovery budget, not the normal 256 answers. The 1 ms slice is checked between
-requests and cannot interrupt a single SQLite call. Pipeline suffixes return to
-Ready and later consume the normal budget. `HELD_RECOVERY=0` selects shared-budget
-recovery instead. The write gate and commit
+recovery budget (up to 4,096 executions, 1 ms inter-request deadline), but those
+executions still consume the normal answer budget. The write gate and commit
 barrier remain authoritative: write responses are published only after the commit
 succeeds.
-
-The event loop and checkpoint boundary timing match `343346c`: boundary handling
-remains at the end of the pass. The earlier pass-start boundary/kick and recovered-
-response busy changes from `327ec3a` have been removed.
 
 ## Competitive context
 
@@ -51,10 +43,8 @@ response busy changes from `327ec3a` have been removed.
   answers per pass. kensac scored 310,000 with that setting, but their pass cost
   differs. On this implementation the 290,000 README records 2,048 as harmful, and
   the official `8392fe2` result moved backwards with it.
-- The current official baseline is `343346c`: 295,000 held for five minutes,
-  p99 178.9 ms and no errors; 310,000 passed two minutes but failed the five-minute
-  hold at p99 3.68 s. It retains 256 answers, LIFO + aging and per-pass commit.
-  The current algorithm candidate has no official capacity result yet.
+- The closest official evidence for this codebase is `89861f2` (290,000): 256
+  answers, LIFO + aging, per-pass commit, 4,096-frame gate, 250 ms hold.
 
 ## Historical local comparison
 

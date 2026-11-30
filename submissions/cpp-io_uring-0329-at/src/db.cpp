@@ -460,8 +460,7 @@ bool Db::feed_rows() {
     const size_t n = rows_.size();
     std::array<long long, kFeedLen> uids{};
     std::array<unsigned, kFeedLen> ulens{};
-    // The shim fills each returned payload; ulens bounds all subsequent reads.
-    std::array<unsigned char, kFeedLen * 256> ubuf;
+    std::array<unsigned char, kFeedLen * 256> ubuf{};
     std::array<uint32_t, kFeedLen> uorder{};
     for (size_t k = 0; k < n; k++) uorder[k] = static_cast<uint32_t>(k);
     std::sort(uorder.begin(), uorder.begin() + static_cast<ptrdiff_t>(n),
@@ -525,9 +524,14 @@ void Db::feed_json(ByteBuf& out) {
   constexpr size_t kRowLiteral =
       sizeof(",{\"id\":,\"body\":\"\",\"created_at\":\"\",\"author\":\"\",\"like_count\":}") - 1;
   constexpr size_t kRow = kRowLiteral + 2 * json::INT_BOUND;
-  const size_t bound = (sizeof("{\"posts\":[]}") - 1) + rows_.size() * kRow +
-                       json::escaped_size(text_buf_.data(), text_len_);
+  const size_t escaped = json::escaped_size(text_buf_.data(), text_len_);
+  const size_t bound =
+      (sizeof("{\"posts\":[]}") - 1) + rows_.size() * kRow + escaped;
   const uint8_t* text = text_buf_.data();
+  // The sizing scan above is already paid for.  Every byte that needs an escape
+  // grows the escaped size, so equality proves the whole body/author text is
+  // clean and can be copied verbatim instead of re-scanning 2*rows_ fields.
+  const bool clean = escaped == text_len_;
   json::fill(out, bound, [&](json::Cur& c) {
     c.lit("{\"posts\":[");
     for (size_t k = 0; k < rows_.size(); k++) {
@@ -536,11 +540,13 @@ void Db::feed_json(ByteBuf& out) {
       c.lit("{\"id\":");
       c.int_(row.id);
       c.lit(",\"body\":\"");
-      c.esc(text + row.body_off, row.body_len);
+      if (clean) c.raw(text + row.body_off, row.body_len);
+      else c.esc(text + row.body_off, row.body_len);
       c.lit("\",\"created_at\":\"");
       c.raw(text + row.created_off, row.created_len);
       c.lit("\",\"author\":\"");
-      c.esc(text + row.author_off, row.author_len);
+      if (clean) c.raw(text + row.author_off, row.author_len);
+      else c.esc(text + row.author_off, row.author_len);
       c.lit("\",\"like_count\":");
       c.int_(row.likes);
       c.byte('}');

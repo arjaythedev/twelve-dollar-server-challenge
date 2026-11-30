@@ -364,15 +364,13 @@ void unescape(const uint8_t* raw, size_t n, std::vector<uint8_t>& out) {
 
 namespace {
 
-constexpr uint8_t esc_table_at(size_t i) {
-  if (i == '"' || i == '\\' || i == '\b' || i == '\f' ||
-      i == '\n' || i == '\r' || i == '\t') return 1;
-  return i < 0x20 ? 5 : 0;
+constexpr bool esc_table_at(size_t i) {
+  return i < 0x20 || i == '"' || i == '\\';
 }
 struct EscTable {
   uint8_t t[256];
   constexpr EscTable() : t() {
-    for (size_t i = 0; i < 256; i++) t[i] = esc_table_at(i);
+    for (size_t i = 0; i < 256; i++) t[i] = esc_table_at(i) ? 1 : 0;
   }
 };
 constexpr EscTable kEsc{};
@@ -451,7 +449,8 @@ size_t escaped_size(const uint8_t* s, size_t n) {
     while (mask) {
       unsigned bit = static_cast<unsigned>(__builtin_ctz(mask));
       const uint8_t c = s[start + bit];
-      extra += kEsc.t[c];
+      extra += c == '"' || c == '\\' || c == '\b' || c == '\f' ||
+               c == '\n' || c == '\r' || c == '\t' ? 1 : 5;
       mask &= mask - 1;
     }
   };
@@ -463,7 +462,9 @@ size_t escaped_size(const uint8_t* s, size_t n) {
 #endif
   for (; i < n; ++i) {
     const uint8_t c = s[i];
-    extra += kEsc.t[c];
+    if (c < 0x20 || c == '"' || c == '\\')
+      extra += c == '"' || c == '\\' || c == '\b' || c == '\f' ||
+               c == '\n' || c == '\r' || c == '\t' ? 1 : 5;
   }
   return n + extra;
 }

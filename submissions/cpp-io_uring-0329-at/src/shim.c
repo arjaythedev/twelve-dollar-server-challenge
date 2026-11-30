@@ -20,7 +20,6 @@ struct dbx {
    * 停在那一行，sqlite3BtreeTableMoveto 直接走 info.nKey==intKey 的快路径返回，不再从根下降。
    * 50 万个请求/5 分钟里绝大多数都吃到这个路径。 */
   BtCursor *acur[32];
-  int acur_open; /* Live author cursors in this transaction; opened on demand. */
   Pgno root[4];
   KeyInfo *ki_feed;
   KeyInfo *ki_likes;
@@ -205,8 +204,7 @@ static void shim_log(const char *fmt, ...) {
 static void close_cursors(struct dbx *h) {
   if (!h->in_tx) return;
   for (int i = 0; i < 4; i++) sqlite3BtreeCloseCursor(h->cur[i]);
-  for (int i = 0; i < h->acur_open; i++) sqlite3BtreeCloseCursor(h->acur[i]);
-  h->acur_open = 0;
+  for (int i = 0; i < 32; i++) sqlite3BtreeCloseCursor(h->acur[i]);
   h->in_tx = 0;
 }
 
@@ -707,7 +705,15 @@ int dbx_begin(dbx *h) {
       return -1;
     }
   }
-  h->acur_open = 0;
+  for (int i = 0; i < 32; i++) {
+    sqlite3BtreeCursorZero(h->acur[i]);
+    if (sqlite3BtreeCursor(h->bt, h->root[DBX_USERS], 0, 0, h->acur[i]) != SQLITE_OK) {
+      for (int j = 0; j < 4; j++) sqlite3BtreeCloseCursor(h->cur[j]);
+      for (int j = 0; j < i; j++) sqlite3BtreeCloseCursor(h->acur[j]);
+      step_reset(h->st_rollback);
+      return -1;
+    }
+  }
   h->in_tx = 1;
   return 0;
 }
@@ -1004,13 +1010,7 @@ long long dbx_wal_bytes(dbx *h) {
  * internal page functions (getAndInitPage/findCell/xParseCell), which is outside the
  * "B-tree cursor reads are fine" ruling; this version only uses the cursor API. */
 int dbx_users_seek_many(dbx *h, const long long *ids, int n, unsigned char *buf, unsigned *lens) {
-  if (n <= 0 || n > 32 || !h->in_tx) return -1;
-  while (h->acur_open < n) {
-    BtCursor *c = h->acur[h->acur_open];
-    sqlite3BtreeCursorZero(c);
-    if (sqlite3BtreeCursor(h->bt, h->root[DBX_USERS], 0, 0, c) != SQLITE_OK) return -1;
-    ++h->acur_open;
-  }
+  if (n <= 0 || n > 32) return -1;
   for (int i = 0; i < n; i++) {
     lens[i] = 0;
     int res = 0;

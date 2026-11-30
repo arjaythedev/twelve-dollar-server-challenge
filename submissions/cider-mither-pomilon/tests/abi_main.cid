@@ -1,0 +1,17 @@
+import abi_smoke;
+
+extern func syscall(number: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64;
+
+func mither_smoke_add(a: u64, b: u64) -> u64 {
+    return a + b;
+}
+
+func sys_exit(code: int) -> void {
+    syscall(60 as i64, code as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64);
+}
+
+func _start() -> void {
+    var r: u64 = abi_smoke.mither_mitherSmokeEntry();
+    if (r == 42 as u64) { sys_exit(0); }
+    sys_exit(1);
+}

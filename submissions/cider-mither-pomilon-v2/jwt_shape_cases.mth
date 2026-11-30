@@ -1,0 +1,14 @@
+import mither.JwtShape
+
+@[export "mither_jwt_shape"]
+@[noalloc]
+def jwtShape : Nat :=
+  let (v : Nat) := verdict :
+  let (d : Nat) := countDigits payloadLen :
+  let (t : Nat) := timeDecision :
+  let (s : Nat) := shapeScore :
+  let (a : Nat) := put2 0 v 1 d :
+  let (b : Nat) := put2 2 s 3 t :
+  let (c : Nat) := put2 4 expValue 5 payloadLen :
+  let (e : Nat) := put2 6 word1 7 word0 :
+  e

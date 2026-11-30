@@ -1,0 +1,14 @@
+import mither.ResponsePlan
+
+@[export "mither_response_plan"]
+@[noalloc]
+def responsePlan : Nat :=
+  let (k : Nat) := word0 :
+  let (s : Nat) := statusOf k :
+  let (m : Nat) := messageOf k :
+  let (f : Nat) := formatOf k :
+  let (e : Nat) := escapeOf k :
+  let (a : Nat) := put2 0 s 1 m :
+  let (b : Nat) := put2 2 f 3 e :
+  let (c : Nat) := put2 4 (add s m) 5 k :
+  c

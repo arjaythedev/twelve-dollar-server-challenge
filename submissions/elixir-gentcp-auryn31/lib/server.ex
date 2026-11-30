@@ -34,6 +34,7 @@ defmodule Server do
     case :socket.accept(l) do
       {:ok, s} ->
         :socket.setopt(s, {:tcp, :nodelay}, true)
+        :socket.setopt(s, {:otp, :rcvbuf}, 2048)
         pid = spawn(fn -> receive do :go -> run(s) end end)
 
         case :socket.setopt(s, {:otp, :controlling_process}, pid) do
@@ -97,11 +98,35 @@ defmodule Server do
 
       case :socket.send(s, [head_line(status), "\r\ncontent-type: application/json\r\ncontent-length: ",
              Integer.to_string(IO.iodata_length(out)), if(close, do: "\r\nconnection: close\r\n\r\n", else: "\r\n\r\n"), out], 30_000) do
-        :ok when not close -> loop(s, rest2)
+        :ok when not close -> next(s, rest2)
         _ -> :socket.close(s)
       end
     else
       more(s, buf0, buf0)
+    end
+  end
+
+  # between requests the client thinks for seconds: park the process with a minimal heap until the socket is readable
+  defp next(s, <<>>) do
+    case :socket.recv(s, 0, :nowait) do
+      {:ok, d} -> loop(s, d)
+      {:select, {:select_info, _, h} = info} ->
+        t = :erlang.send_after(@idle, self(), :idle)
+        :erlang.hibernate(__MODULE__, :wake, [s, info, h, t])
+      {:select, {info, d}} -> :socket.cancel(s, info); loop(s, d)
+      _ -> :socket.close(s)
+    end
+  end
+
+  defp next(s, rest), do: loop(s, rest)
+
+  def wake(s, info, h, t) do
+    receive do
+      {:"$socket", ^s, :select, ^h} ->
+        # the timer may have fired just before we cancel it: drop its message so it cannot close the next request
+        :erlang.cancel_timer(t) || receive do :idle -> :ok after 0 -> :ok end
+        more(s, <<>>, <<>>)
+      :idle -> :socket.cancel(s, info); :socket.close(s)
     end
   end
 

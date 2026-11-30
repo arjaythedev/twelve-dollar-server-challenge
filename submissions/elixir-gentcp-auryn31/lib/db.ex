@@ -23,7 +23,7 @@ defmodule Db do
     :ok =
       :esqlite3.exec(db,
         "PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;" <>
-          "PRAGMA foreign_keys=ON; PRAGMA cache_size=-65536; PRAGMA mmap_size=268435456;")
+          "PRAGMA foreign_keys=ON; PRAGMA cache_size=-65536; PRAGMA mmap_size=268435456; PRAGMA wal_autocheckpoint=10000;")
 
     sql = [
       feed: "SELECT json_object('posts',json_group_array(#{@json})) FROM (#{@post} ORDER BY p.created_at DESC,p.id DESC LIMIT 20)",

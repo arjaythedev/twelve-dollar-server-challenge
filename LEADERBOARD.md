@@ -1354,7 +1354,11 @@ merged and the row stays at `343346c`. #564 at `f64ab22` (mostly back to `343346
 escape table) held **257,000** (24,701 req/s, p95 21.1 / p99 236.4 ms, 0 errors, 67 % CPU, 25 µs/req, 978 MB,
 2026-11-30); 270,000 passed the 2-minute probe but failed the 5-minute hold on p99 (6.06 s, 0 errors), 280,000 failed
 the 2-minute probe on p99 7.69 s and 320,000 on p99 5.94 s. Below the merged 295,000, so #564 isn't merged and the row
-stays at `343346c`.
+stays at `343346c`. #564 at `09500fc` (author cursors opened eagerly again as in `343346c`, feed text copied verbatim
+when nothing needs escaping) held **253,000** (24,365 req/s, p95 18.9 / p99 182.5 ms, 0 errors, 67 % CPU, 25 µs/req,
+1,277 MB, 2026-11-30); 266,000 failed the 5-minute hold on p99 1.22 s, 280,000 passed the 2-minute probe but failed the
+5-minute hold on p99 4.45 s (0 errors), 290,000 failed the 2-minute probe on p99 5.07 s and 300,000 on p99 1.32 s. Below the merged 295,000,
+so #564 isn't merged and the row stays at `343346c`.
 
 ⁱ **Swift io_uring #314 is scored at `952fd62`**, which spills connections to extra rings when a ring's
 direct-descriptor table nears full: 257,000 held at 76 % CPU (28 µs/req, 675 MB, 0 err); 270,000 passed the 2-minute

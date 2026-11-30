@@ -94,9 +94,9 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 | 4 | swift-iouring-akbashev | #376 | Swift (io_uring, SQLite B-tree reads) | **300,000** ᴬ | 28,183 | 112.1 | 942.5 | 0.00 | 92 | 29 | 1,240 | 2026-11-09 |
 | 4 | c-iouring-jowinjestine | #486 | C (io_uring, SQLite B-tree reads) | **300,000** ᴸ | 28,394 | 199.6 | 425.2 | 0.00 | 83 | 26 | 1,503 | 2026-11-17 |
 | 7 | c-iouring-pavlyhalim | #245 | C (io_uring, SQLite B-tree reads) | **295,000** | 28,013 | 28 | 117 | 0.00 | 81 | 26 | 1,536 | 2026-11-01 |
-| 8 | rust-native-scooter1337 | #267 | Rust (io_uring, SQLite B-tree reads) | **290,000** | 27,580 | 26.5 | 514 | 0.00 | 80 | 26 | 1,035 | 2026-11-02 |
-| 8 | objc-uring-delneg | #326 | Objective-C (GNUstep, io_uring, SQLite B-tree reads) | **290,000** ᵋ | 27,547 | 43 | 614 | 0.00 | 81 | 26 | 658 | 2026-11-06 |
-| 8 | cpp-io_uring-0329-at | #522 | C++ (io_uring, SQLite B-tree reads) | **290,000** ᴹ | 27,526 | 79.9 | 678.7 | 0.00 | 79 | 26 | 773 | 2026-11-19 |
+| 7 | cpp-io_uring-0329-at | #526 | C++ (io_uring, SQLite B-tree reads) | **295,000** ᴹ | 28,011 | 21.1 | 178.9 | 0.00 | 74 | 24 | 1,135 | 2026-11-30 |
+| 9 | rust-native-scooter1337 | #267 | Rust (io_uring, SQLite B-tree reads) | **290,000** | 27,580 | 26.5 | 514 | 0.00 | 80 | 26 | 1,035 | 2026-11-02 |
+| 9 | objc-uring-delneg | #326 | Objective-C (GNUstep, io_uring, SQLite B-tree reads) | **290,000** ᵋ | 27,547 | 43 | 614 | 0.00 | 81 | 26 | 658 | 2026-11-06 |
 | 11 | lean-derive-hargup | #153 | Lean 4 (generated C, io_uring) | **280,000** | 26,683 | 141 | 316 | 0.00 | 92 | 31 | 836 | 2026-10-28 |
 | 11 | c-iouring-unorig-username | #290 | C (io_uring, SQLite B-tree reads) | **280,000** ᴺ | 26,688 | 56.4 | 713 | 0.00 | 78 | 26 | 1,357 | 2026-11-03 |
 | 11 | csharp-kestrel-btree-mbobka | #317 | C# (.NET 10 ReadyToRun, Kestrel host, io_uring, SQLite B-tree reads) | **280,000** | 26,686 | 190 | 385 | 0.00 | 83 | 28 | 854 | 2026-11-05 |
@@ -1341,7 +1341,11 @@ errors (connection refused: the server stopped answering mid-probe), 300,000 on 
 Below the merged 290,000, so #526 isn't merged and the row stays at `656946e`. #526 at `8392fe2` (FIFO ready queue,
 2,048 answers per pass) held **250,000** (24,138 req/s, p95 20.4 / p99 152.6 ms, 0 errors, 61 % CPU, 23 µs/req, 683 MB,
 2026-11-29); 260,000 failed the 2-minute probe on p99 2.73 s, 280,000 on p99 3.87 s and 320,000 on p99 24.4 s. Below the
-merged 290,000, so #526 isn't merged and the row stays at `656946e`.
+merged 290,000, so #526 isn't merged and the row stays at `656946e`. **The row is now #526 at `343346c`** (256 answers
+per pass, a commit every pass instead of a 20 ms window, checkpoint hold 250 ms, LIFO ready queue with 8 s aging): it held
+**295,000** (28,011 req/s, p95 21.1 / p99 178.9 ms, 0 errors, 74 % CPU, 24 µs/req, 1,135 MB, 2026-11-30). 310,000
+passed the 2-minute probe but failed the 5-minute hold on p99 (3.68 s, 0 errors) and 320,000 failed the 2-minute probe
+on p99 7.10 s. It beats the merged 290,000 (`656946e`), so #526 is merged and the row moves to `343346c`.
 
 ⁱ **Swift io_uring #314 is scored at `952fd62`**, which spills connections to extra rings when a ring's
 direct-descriptor table nears full: 257,000 held at 76 % CPU (28 µs/req, 675 MB, 0 err); 270,000 passed the 2-minute

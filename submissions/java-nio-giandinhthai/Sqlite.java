@@ -38,11 +38,28 @@ final class Sqlite {
     private static final MethodHandle CHANGES = fn("sqlite3_changes", FunctionDescriptor.of(JAVA_INT, ADDRESS));
     private static final MethodHandle ERRMSG = fn("sqlite3_errmsg", FunctionDescriptor.of(ADDRESS, ADDRESS));
     private static final MethodHandle BUSY_TIMEOUT = fn("sqlite3_busy_timeout", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
+    private static final MethodHandle BT_INIT = fn("bt_init", FunctionDescriptor.of(JAVA_INT, ADDRESS));
+    private static final MethodHandle BT_FEED = fn("bt_feed", FunctionDescriptor.of(JAVA_INT, ADDRESS, JAVA_INT));
+    private static final MethodHandle BT_POST = fn("bt_post", FunctionDescriptor.of(JAVA_INT, JAVA_LONG, ADDRESS, JAVA_INT));
+    private static final MethodHandle BT_END = fn("bt_end", FunctionDescriptor.ofVoid());
     private static final MemorySegment TRANSIENT = MemorySegment.ofAddress(-1);   // SQLITE_TRANSIENT: SQLite copies bound text
 
     private static MethodHandle fn(String name, FunctionDescriptor d) {
         // isTrivial: no thread-state transition (our calls are short, never call back into Java)
         return LINKER.downcallHandle(LIB.find(name).orElseThrow(() -> new IllegalStateException("missing " + name)), d, Linker.Option.isTrivial());
+    }
+
+    /** GET /feed body into buf: its length, or -1 when the caller must run the SQL instead. */
+    static int btFeed(MemorySegment buf, int cap) {
+        try { return (int) BT_FEED.invokeExact(buf, cap); } catch (Throwable t) { return -1; }
+    }
+    /** GET /posts/:id body into buf: its length, 0 when there is no such post, -1 to run the SQL instead. */
+    static int btPost(long id, MemorySegment buf, int cap) {
+        try { return (int) BT_POST.invokeExact(id, buf, cap); } catch (Throwable t) { return -1; }
+    }
+    /** Ends the read transaction the B-tree path started. */
+    static void btEnd() {
+        try { BT_END.invokeExact(); } catch (Throwable t) { throw new SqlException(String.valueOf(t)); }
     }
 
     static final class Db {
@@ -66,6 +83,11 @@ final class Sqlite {
             } catch (Throwable t) {
                 throw new SqlException(String.valueOf(t));
             }
+        }
+
+        /** Prepares the B-tree read path (csrc/btread.c) on this connection. Returns 0 when it is usable. */
+        int btInit() {
+            try { return (int) BT_INIT.invokeExact(db); } catch (Throwable t) { return -1; }
         }
 
         void exec(String sql) {

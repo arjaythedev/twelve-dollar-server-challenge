@@ -20,6 +20,7 @@ struct dbx {
    * 停在那一行，sqlite3BtreeTableMoveto 直接走 info.nKey==intKey 的快路径返回，不再从根下降。
    * 50 万个请求/5 分钟里绝大多数都吃到这个路径。 */
   BtCursor *acur[32];
+  int acur_open; /* Live author cursors in this transaction; opened on demand. */
   Pgno root[4];
   KeyInfo *ki_feed;
   KeyInfo *ki_likes;
@@ -203,8 +204,12 @@ static void shim_log(const char *fmt, ...) {
 
 static void close_cursors(struct dbx *h) {
   if (!h->in_tx) return;
-  for (int i = 0; i < 4; i++) sqlite3BtreeCloseCursor(h->cur[i]);
-  for (int i = 0; i < 32; i++) sqlite3BtreeCloseCursor(h->acur[i]);
+  /* sqlite3BtreeCursor prepends to BtShared.pCursor; close newest first.
+   * Only the live author prefix is linked. With the old fixed 36 cursors,
+   * forward removal searched 630 predecessors among our own cursors. */
+  for (int i = h->acur_open; i-- > 0;) sqlite3BtreeCloseCursor(h->acur[i]);
+  h->acur_open = 0;
+  for (int i = 3; i >= 0; i--) sqlite3BtreeCloseCursor(h->cur[i]);
   h->in_tx = 0;
 }
 
@@ -599,6 +604,7 @@ dbx *dbx_open(const char *path, char *err, int n) {
       {"SELECT name FROM pragma_table_info('users')", "id,username,created_at"},
       {"SELECT name FROM pragma_index_info('posts_created_at_id_idx')", "created_at,id"},
       {"SELECT name FROM pragma_index_info('likes_post_id_idx')", "post_id"},
+      {"SELECT desc FROM pragma_index_xinfo('likes_post_id_idx') WHERE key", "0"},
       {"SELECT desc FROM pragma_index_xinfo('posts_created_at_id_idx') WHERE key", "1,1"},
   };
   for (size_t i = 0; i < sizeof checks / sizeof checks[0]; i++) {
@@ -705,15 +711,7 @@ int dbx_begin(dbx *h) {
       return -1;
     }
   }
-  for (int i = 0; i < 32; i++) {
-    sqlite3BtreeCursorZero(h->acur[i]);
-    if (sqlite3BtreeCursor(h->bt, h->root[DBX_USERS], 0, 0, h->acur[i]) != SQLITE_OK) {
-      for (int j = 0; j < 4; j++) sqlite3BtreeCloseCursor(h->cur[j]);
-      for (int j = 0; j < i; j++) sqlite3BtreeCloseCursor(h->acur[j]);
-      step_reset(h->st_rollback);
-      return -1;
-    }
-  }
+  h->acur_open = 0;
   h->in_tx = 1;
   return 0;
 }
@@ -1010,7 +1008,13 @@ long long dbx_wal_bytes(dbx *h) {
  * internal page functions (getAndInitPage/findCell/xParseCell), which is outside the
  * "B-tree cursor reads are fine" ruling; this version only uses the cursor API. */
 int dbx_users_seek_many(dbx *h, const long long *ids, int n, unsigned char *buf, unsigned *lens) {
-  if (n <= 0 || n > 32) return -1;
+  if (n <= 0 || n > 32 || !h->in_tx) return -1;
+  while (h->acur_open < n) {
+    BtCursor *c = h->acur[h->acur_open];
+    sqlite3BtreeCursorZero(c);
+    if (sqlite3BtreeCursor(h->bt, h->root[DBX_USERS], 0, 0, c) != SQLITE_OK) return -1;
+    ++h->acur_open;
+  }
   for (int i = 0; i < n; i++) {
     lens[i] = 0;
     int res = 0;
@@ -1219,16 +1223,40 @@ int dbx_likes_many(dbx *h, const long long *ids, int n, unsigned *counts) {
   for (;;) {
     MemPage *pg = c->pPage;
     int i = c->ix, last = pg->leaf ? pg->nCell : i + 1; /* interior: just this entry */
-    for (; i < last; i++) {
-      long long v;
-      if (like_cell_id(pg, i, &v)) return 1;
+    int have_next = 0;
+    long long next_value = 0;
+    while (i < last) {
+      long long v = next_value;
+      if (!have_next && like_cell_id(pg, i, &v)) return 1;
       if (v > hi) return 0;
       while (j < n && ids[j] < v) j++;
       if (j == n) return 0;
-      if (ids[j] == v) {
-        if (counts[j] == (unsigned)-1) return 1;
-        counts[j]++;
+      /* Equal keys form a contiguous run in this ordered index. Gallop to
+       * bracket its end, then bisect. Singleton runs retain constant work;
+       * k equal cells need O(log k) decodes instead of k. Never cross a page
+       * or skip an interior separator (interior last == i + 1). */
+      int equal = i, upper = last;
+      for (int step = 1; step < last - i; step *= 2) {
+        long long probe;
+        if (like_cell_id(pg, i + step, &probe)) return 1;
+        if (probe != v) { upper = i + step; next_value = probe; break; }
+        equal = i + step;
       }
+      int lower = equal + 1;
+      while (lower < upper) {
+        int mid = lower + (upper - lower) / 2;
+        long long probe;
+        if (like_cell_id(pg, mid, &probe)) return 1;
+        if (probe == v) lower = mid + 1;
+        else { upper = mid; next_value = probe; }
+      }
+      have_next = lower < last;
+      unsigned run = (unsigned)(lower - i);
+      if (ids[j] == v) {
+        if (run > (unsigned)-1 - counts[j]) return 1;
+        counts[j] += run;
+      }
+      i = lower;
     }
     c->ix = (u16)(last - 1);
     int rc = sqlite3BtreeNext(c, 0);

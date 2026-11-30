@@ -350,6 +350,7 @@ class Server {
   }
 
   void retry_held() {
+    if (scheduler_.held_size() == 0) return;
     const uint32_t saved = scheduler_.remaining();
     const uint32_t reserve = independent_held_ ? 0 :
         (scheduler_.ready_empty() ? 0 : saved / 2);
@@ -386,17 +387,24 @@ class Server {
     now_sec_ = now_sec();
     for (;;) {
       const uint64_t p0 = now_ns();
-      writes_ok_ = !app_->db.writes_held() && batch_.due(p0, true, false);
+      // DONE can arrive after the previous pass's boundary check. Release its
+      // old read snapshot before serving another pass that would pin it again.
+      // The prior pass already released responses; this is not an extra dirty
+      // commit and never publishes an uncommitted response.
+      if (app_->db.checkpoint_needs_boundary()) {
+        commit_and_flush();
+        app_->db.ck_kick();
+      }
+      writes_ok_ = !app_->db.writes_held() && batch_.due(now_ns(), true, false);
       if (app_->db.writes_held()) held_gate++;
       scheduler_.begin(answers_cap_);
       if (writes_ok_) retry_held();
-      // 只在确实没事可做时才阻塞：每个 pass 无条件等 1 ms，正是把循环钉在 ~70% CPU 却永远清不掉
-      // 积压的原因（kensac/mojo 在有工作时都用 min_complete 0 进入）。「有工作」指等待读的 FIFO 和
-      // 等待回答的就绪队列——不包括 dirty()（本 pass 产生、还没提交的响应）。把 dirty() 算进去，会让
-      // 任何答过请求的 pass 都跳过等待、在完成队列为空时立刻返回：20k 连接时循环每秒跑 4,000 个 pass
-      // 却只处理 2,000 个请求，一半是空转，而空转纯属系统调用和缓存开销。
-      // rust-iouring-kensac #264 的 busy 标志就是 rq/ready。
-      bool busy = scheduler_.remaining() != answers_cap_ || last_cqes >= 8 || !scheduler_.ready_empty();
+      // A recovered response exists in this epoch, not merely in the previous
+      // pass. Do not sleep while it still awaits COMMIT/publication. release()
+      // clears the batch, so this cannot keep the next empty pass spinning.
+      const bool recovered = !batch_.empty();
+      bool busy = recovered || scheduler_.remaining() != answers_cap_ ||
+                  last_cqes >= 8 || !scheduler_.ready_empty();
       if (!busy) {
         for (auto& wp : workers_) {
           if (!wp->pending().empty()) {
@@ -408,7 +416,7 @@ class Server {
       for (size_t k = workers_.size(); k-- > 0;) {
         Worker& w = *workers_[k];
         if (k == 0) {
-          if (busy && (last_cqes != 0 || last_reqs != 0)) {
+          if (busy && (recovered || last_cqes != 0 || last_reqs != 0)) {
             w.ring().wait(1, 0);
           } else {
             // 等一批，而不是等下一个完成。min_complete 以前只在上一 pass 看到 8 个以上完成时才取 64，于是
@@ -491,6 +499,8 @@ class Server {
       }
       const uint64_t p5 = now_ns();
       memgov_tick(p5);
+      // Historical label: includes boundary/recovery work before ring entry,
+      // not just time sleeping in the kernel (and not an I/O-wait metric).
       t_wait += p1 - p0;
       t_drain += p2 - p1;
       t_read += p3 - p2;

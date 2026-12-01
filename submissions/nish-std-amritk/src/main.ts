@@ -11,7 +11,7 @@
 // one serving process holds them all, past the 65,535 descriptors a process
 // gets. Where it does not, five processes on descriptors hold SLOTS (60,000)
 // each. README.md lists the other optional variables.
-import { NET_LISTEN_RING, NET_LISTEN_RING_WIDE, netRingState, pollCreate, pollWait, tcpListenFlags } from "nish:net"
+import { NET_LISTEN_RING, NET_LISTEN_RING_SPREAD, NET_LISTEN_RING_WIDE, netRingState, pollCreate, pollWait, tcpListenFlags } from "nish:net"
 import { getenv, monotonicNanos } from "nish:process"
 import { PREFORK_STOPPED, PreforkConfig, preforkWith } from "nish/net/prefork"
 import { Database, OPEN_READWRITE, openDatabase } from "nish/sqlite"
@@ -209,6 +209,7 @@ export const main = (): i32 => {
   cfg.cursors = (getenv("CURSORS") ?? "1") !== "0"
   cfg.stats = (getenv("STATS") ?? "0") === "1"
   cfg.batchMin = envInt("BATCH_MIN", 64)
+  cfg.passRounds = envInt("PASS_ROUNDS", 16)
   cfg.exitAfterMs = envInt("EXIT_AFTER_MS", 0)
   cfg.batchMs = (getenv("BATCH_MS") ?? "1") === "0" ? 0 : envInt("BATCH_MS", 1)
   const mmapMib: i32 = envInt("MMAP_MIB", 0)
@@ -252,7 +253,13 @@ export const main = (): i32 => {
   if (db === null) {
     return 1
   }
-  const listener: i32 = tcpListenFlags(cfg.host, cfg.port, 4096, rings ? LISTEN_FLAGS | NET_LISTEN_RING | NET_LISTEN_RING_WIDE : LISTEN_FLAGS)
+  // NET_LISTEN_RING_SPREAD: each worker accepts from eight SO_REUSEPORT
+  // listeners rather than one, so the kernel spreads a connection burst over
+  // eight accept queues of 4096. With one, the ramp's burst overflowed it
+  // (ListenOverflows 1.2k-4.7k a run on the rig, 0 with eight), and each
+  // dropped handshake ACK cost its client a 1-3 s first request.
+  const ringFlags: i32 = NET_LISTEN_RING | NET_LISTEN_RING_WIDE | NET_LISTEN_RING_SPREAD
+  const listener: i32 = tcpListenFlags(cfg.host, cfg.port, 4096, rings ? LISTEN_FLAGS | ringFlags : LISTEN_FLAGS)
   if (listener < 0) {
     console.log(`feed: cannot listen on ${cfg.host}:${cfg.port} (${listener})`)
     return 1

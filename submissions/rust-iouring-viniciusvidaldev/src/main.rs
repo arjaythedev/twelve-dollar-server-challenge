@@ -3,7 +3,7 @@ use std::{ffi::CString, io, net::TcpListener, os::fd::AsRawFd};
 use crate::{
     app::{App, Auth},
     db::Db,
-    eventfd::new_eventfd,
+    eventfd::EventFd,
     server::Server,
     sys::{cvt, socket},
     uring::IoUring,
@@ -58,7 +58,7 @@ fn main() -> io::Result<()> {
         ring.setup_buf_ring(BUF_ENTRIES, BUF_SIZE)?;
         ring.register_files_sparse(slots)?;
         if i > 0 {
-            let efd = new_eventfd()?;
+            let efd = EventFd::new()?;
             ring.register_eventfd(efd.as_raw_fd())?;
             wakers.push(efd);
         }

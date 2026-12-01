@@ -6,11 +6,12 @@ use std::{
     collections::VecDeque,
     io,
     net::TcpListener,
-    os::fd::{AsRawFd, OwnedFd, RawFd},
+    os::fd::{AsRawFd, RawFd},
 };
 
 use crate::{
     app::App,
+    eventfd::EventFd,
     server::{
         conn::{Conn, Next, Slab},
         token::Token,
@@ -27,18 +28,18 @@ struct Shard {
     starved: VecDeque<u32>,
     // buffers recycled during the current drain
     recycled: usize,
+    // only shard 0 has these; wakers[i] fires when ring i + 1 posts a cqe
+    wakers: Vec<EventFd>,
 }
 
 pub struct Server {
     listener: TcpListener,
     shards: Vec<Shard>,
-    // list of eventfd's
-    wakers: Vec<OwnedFd>,
     app: App,
 }
 
 impl Server {
-    pub fn new(rings: Vec<IoUring>, wakers: Vec<OwnedFd>, listener: TcpListener, app: App) -> Self {
+    pub fn new(rings: Vec<IoUring>, wakers: Vec<EventFd>, listener: TcpListener, app: App) -> Self {
         // run() polls wakers[i] from ring 0 to wake for rings[i + 1]
         assert_eq!(
             wakers.len(),
@@ -46,10 +47,12 @@ impl Server {
             "one waker per ring except ring 0"
         );
 
+        let mut shards: Vec<Shard> = rings.into_iter().map(Shard::new).collect();
+        shards[0].wakers = wakers;
+
         Self {
             listener,
-            shards: rings.into_iter().map(Shard::new).collect(),
-            wakers,
+            shards,
             app,
         }
     }
@@ -61,9 +64,7 @@ impl Server {
         }
 
         // only shard 0 blocks; the others wake it through these polls
-        for waker in &self.wakers {
-            self.shards[0].submit_wake(waker.as_raw_fd());
-        }
+        self.shards[0].arm_wakers();
 
         loop {
             // drain first; handling completions queues new sqes
@@ -94,6 +95,7 @@ impl Shard {
             accept_paused: false,
             starved: VecDeque::new(),
             recycled: 0,
+            wakers: Vec::new(),
         }
     }
 
@@ -127,7 +129,7 @@ impl Shard {
                 Token::Recv(slot) => self.on_recv(slot, c, app),
                 Token::Send(slot) => self.on_send(slot, c, app),
                 Token::Close(slot) => self.on_close(slot, listen_fd),
-                Token::Wake(fd) => self.on_wake(c, fd),
+                Token::Wake(i) => self.on_wake(i),
                 // the slot may already be freed; the recv's own cqe carries the outcome
                 Token::Cancel(_) => {}
             }
@@ -217,10 +219,11 @@ impl Shard {
         self.try_free(slot);
     }
 
-    fn on_wake(&mut self, c: Completion, fd: RawFd) {
-        if !c.armed() {
-            self.submit_wake(fd);
-        }
+    // shards 1.. drain after shard 0 in the same pass, so anything signalled before the reset is
+    // still picked up, and anything after it makes the rearmed poll fire at once
+    fn on_wake(&mut self, i: u32) {
+        self.wakers[i as usize].reset();
+        self.submit_wake(i);
     }
 
     fn advance(&mut self, slot: u32, next: Next) {

@@ -198,7 +198,6 @@ pub const IORING_ACCEPT_MULTISHOT: u16 = 1 << 0;
 pub const IORING_RECV_MULTISHOT: u16 = 1 << 1;
 
 // poll_add: sqe.len, sqe.poll32_events
-pub const IORING_POLL_ADD_MULTI: u32 = 1 << 0;
 pub const POLLIN: u32 = 0x0001;
 
 // sqe.file_index

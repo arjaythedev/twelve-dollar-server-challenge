@@ -1,4 +1,4 @@
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, RawFd};
 
 use crate::{
     server::{Shard, token::Token},
@@ -50,10 +50,15 @@ impl Shard {
         self.push(entry)
     }
 
-    pub(super) fn submit_wake(&mut self, fd: RawFd) {
-        let entry = Op::PollAdd { fd }
-            .encode()
-            .user_data(Token::Wake(fd).pack());
+    pub(super) fn arm_wakers(&mut self) {
+        for i in 0..self.wakers.len() as u32 {
+            self.submit_wake(i);
+        }
+    }
+
+    pub(super) fn submit_wake(&mut self, i: u32) {
+        let fd = self.wakers[i as usize].as_raw_fd();
+        let entry = Op::PollAdd { fd }.encode().user_data(Token::Wake(i).pack());
         self.push(entry);
     }
 

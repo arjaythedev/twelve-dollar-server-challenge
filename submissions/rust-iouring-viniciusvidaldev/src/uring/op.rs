@@ -79,7 +79,8 @@ impl Op {
                 sqe.opcode = io_uring::IORING_OP_POLL_ADD;
                 sqe.fd = fd;
                 sqe.op_flags.poll32_events = io_uring::POLLIN;
-                sqe.len = io_uring::IORING_POLL_ADD_MULTI;
+                // oneshot: some 6.8 kernels drop a multishot poll woken by a ring's eventfd but
+                // still flag the cqe as armed, so later wakes are lost
             }
             Self::AsyncCancel { user_data } => {
                 sqe.opcode = io_uring::IORING_OP_ASYNC_CANCEL;

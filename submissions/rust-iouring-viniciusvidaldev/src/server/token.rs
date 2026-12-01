@@ -1,4 +1,4 @@
-use std::{fmt, os::fd::RawFd};
+use std::fmt;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Token {
@@ -6,7 +6,8 @@ pub enum Token {
     Recv(u32),
     Send(u32),
     Close(u32),
-    Wake(RawFd),
+    // index into shard 0's wakers, instead of the RawFd
+    Wake(u32),
     Cancel(u32),
 }
 
@@ -28,7 +29,7 @@ impl Token {
             Self::Recv(slot) => tagged(RECV, slot),
             Self::Send(slot) => tagged(SEND, slot),
             Self::Close(slot) => tagged(CLOSE, slot),
-            Self::Wake(fd) => tagged(WAKE, fd as u32),
+            Self::Wake(i) => tagged(WAKE, i),
             Self::Cancel(slot) => tagged(CANCEL, slot),
         }
     }
@@ -40,7 +41,7 @@ impl Token {
             RECV => Self::Recv(payload),
             SEND => Self::Send(payload),
             CLOSE => Self::Close(payload),
-            WAKE => Self::Wake(payload as RawFd),
+            WAKE => Self::Wake(payload),
             CANCEL => Self::Cancel(payload),
             tag => unreachable!("unknown token tag {tag}"),
         }
@@ -54,7 +55,7 @@ impl fmt::Display for Token {
             Self::Recv(slot) => write!(f, "recv[{slot}]"),
             Self::Send(slot) => write!(f, "send[{slot}]"),
             Self::Close(slot) => write!(f, "close[{slot}]"),
-            Self::Wake(fd) => write!(f, "wake[{fd}]"),
+            Self::Wake(i) => write!(f, "wake[{i}]"),
             Self::Cancel(slot) => write!(f, "cancel[{slot}]"),
         }
     }

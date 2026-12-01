@@ -137,7 +137,7 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 | 46 | cider-iouring-pomilon-v5 | #273 | Cider (native x86-64, io_uring, SQLite B-tree reads) | **240,000** | 23,198 | 145 | 236 | 0.02 | 92 | 36 | 706 | 2026-11-02 |
 | 46 | c-rawsqlite-larvance | #210 | C (io_uring, SQLite B-tree reads) | **240,000** | 23,237 | 118 | 280 | 0.00 | 84 | 33 | 1,153 | 2026-11-05 |
 | 46 | java-iouring-davidhsv | #393 | Java (FFM, io_uring, SQLite B-tree reads) | **240,000** | 23,198 | 80.7 | 961.5 | 0.00 | 74 | 29 | 1,458 | 2026-11-11 |
-| 46 | nish-std-amritk | #549 | Nish (TypeScript subset → LLVM native, io_uring, SQLite B-tree reads, PGO) | **240,000** | 23,248 | 47.2 | 318.6 | 0.00 | 73 | 29 | 712 | 2026-12-01 |
+| 46 | nish-std-amritk | #549 | Nish (TypeScript subset → LLVM native, io_uring, SQLite B-tree reads, PGO) | **240,000** ᶺ | 23,248 | 47.2 | 318.6 | 0.00 | 73 | 29 | 712 | 2026-12-01 |
 | 51 | c-iouring-meros | #199 | C (io_uring) | **238,000** | 22,796 | 417 | 750 | 0.00 | 78 | 31 | 1,567 | 2026-10-30 |
 | 51 | c-epoll-patrickryankenneth | #289 | C (io_uring, epoll fallback, SQLite B-tree reads) | **238,000** | 23,026 | 163.6 | 508.6 | 0.00 | 81 | 32 | 711 | 2026-11-08 |
 | 53 | zig-iouring-unorig-username | #190 | Zig (io_uring) | **235,000** ᶾ | 22,785 | 34 | 160 | 0.00 | 80 | 32 | 1,019 | 2026-10-29 |
@@ -1698,6 +1698,12 @@ CPU, 0 errors) and 240,000 on connection refusals.
 hibernated between requests, 2 KiB receive buffers, `wal_autocheckpoint=10000`; not merged: it scored below the merged
 row) held **39,000** (3,803 req/s, p95 469.7 / p99 678.7 ms, 0 err, 94 % CPU, 230 µs/req, 470 MB, 2026-11-30), 42/42
 tests: 40,000 failed the 2-minute probe on p95/p99 (1.21 / 4.15 s at 94 % CPU, 0.018 % connection resets).
+
+ᶺ **nish-std-amritk** stays on its merged #549 row. Its follow-up **#566** (`64b01bf`, Nish 0.54.0, eight
+`SO_REUSEPORT` listeners, its own record decoder over `Cursor.record`, up to 16 event polls a pass; not merged: it
+scored below the merged row) held **210,000** (20,542 req/s, p95 44.4 / p99 942.5 ms, 0 err, 67 % CPU, 30 µs/req,
+767 MB, 2026-12-01), 42/42 tests: 220,000 failed the 2-minute probe on p95/p99 (1.60 / 3.17 s at 73 % CPU, 0 errors)
+and 240,000 on p95/p99 (405 ms / 2.24 s at 73 % CPU).
 
 ## Patches (ᵖ) and failures
 

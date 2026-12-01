@@ -1,0 +1,1386 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index bb00dae..051b740 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -13,8 +13,11 @@ dependencies = [
+  "hmac",
+  "http",
+  "http-body-util",
++ "httparse",
++ "httpdate",
+  "hyper",
+  "hyper-util",
++ "io-uring",
+  "itoa",
+  "libc",
+  "matchit",
+@@ -389,8 +392,6 @@ dependencies = [
+ [[package]]
+ name = "pyaio"
+ version = "0.1.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "4b87dc4f355641d38d75efe36ccd55178f9a54780a438430bca1e9ccf648e048"
+ dependencies = [
+  "pyo3",
+  "tokio",
+diff --git a/Cargo.toml b/Cargo.toml
+index d603bc7..f55516e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -37,6 +37,9 @@ ryu = "1"
+ 
+ [target.'cfg(target_os = "linux")'.dependencies]
+ futures-util = { version = "0.3", default-features = false, features = ["std"] }
++httparse = "1.10"
++httpdate = "1"
++io-uring = "0.6.4"
+ libc = "0.2"
+ tokio-uring = "0.5"
+ 
+@@ -48,3 +51,6 @@ lto = "thin"
+ codegen-units = 1
+ opt-level = 3
+ strip = true
++
++[patch.crates-io]
++pyaio = { path = "pyaio" }
+diff --git a/python/alphaapi/_core.pyi b/python/alphaapi/_core.pyi
+index 81f203c..2e3566a 100644
+--- a/python/alphaapi/_core.pyi
++++ b/python/alphaapi/_core.pyi
+@@ -40,7 +40,13 @@ def dumps(value: Any) -> bytes: ...
+ 
+ class JwtPolicy:
+     def __init__(
+-        self, secret: bytes, *, issuer: str | None = ..., audience: str | None = ...
++        self,
++        secret: bytes,
++        *,
++        issuer: str | None = ...,
++        audience: str | None = ...,
++        missing_error: str | None = ...,
++        invalid_error: str | None = ...,
+     ) -> None: ...
+ 
+ class AppCore:
+diff --git a/python/alphaapi/auth.py b/python/alphaapi/auth.py
+index ae00d1a..bd5746a 100644
+--- a/python/alphaapi/auth.py
++++ b/python/alphaapi/auth.py
+@@ -22,10 +22,22 @@ def jwt_required(
+     secret: str | bytes,
+     issuer: str | None = None,
+     audience: str | None = None,
++    missing_error: str | None = None,
++    invalid_error: str | None = None,
+ ) -> Callable[[_View], _View]:
+-    """Require a valid HS256 bearer token on routes that use the decorated view."""
++    """Require a valid HS256 bearer token on routes that use the decorated view.
++
++    Optional error messages customize the JSON ``error`` body returned for a
++    missing bearer token or a present but invalid token.
++    """
+     key = secret.encode("utf-8") if isinstance(secret, str) else secret
+-    policy = JwtPolicy(key, issuer=issuer, audience=audience)
++    policy = JwtPolicy(
++        key,
++        issuer=issuer,
++        audience=audience,
++        missing_error=missing_error,
++        invalid_error=invalid_error,
++    )
+ 
+     def decorate(view: _View) -> _View:
+         view.__alphaapi_jwt__ = policy  # type: ignore[attr-defined]
+diff --git a/src/app.rs b/src/app.rs
+index 0e88a7b..736e391 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -9,10 +9,10 @@ use std::task::{Context, Poll};
+ use std::time::{Duration, Instant};
+ 
+ use bytes::{Bytes, BytesMut};
+-use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, SERVER};
++use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, SERVER};
+ use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+ use http_body_util::{BodyExt, Full};
+-use hyper::body::{Body as _, Frame, Incoming};
++use hyper::body::{Body, Frame};
+ use hyper::service::service_fn;
+ use hyper::{Request as HyperRequest, Response as HyperResponse};
+ use hyper_util::rt::{TokioExecutor, TokioIo};
+@@ -32,6 +32,9 @@ use crate::response::Response;
+ use crate::spec::{ParamKind, ParamSpec, RouteSpec, TypeKind};
+ use crate::util::json_bytes;
+ 
++#[cfg(target_os = "linux")]
++mod registered_http;
++
+ const NOT_FOUND_BODY: &[u8] = b"{\"detail\":\"Not Found\"}";
+ const METHOD_NOT_ALLOWED_BODY: &[u8] = b"{\"detail\":\"Method Not Allowed\"}";
+ const UNAUTHORIZED_BODY: &[u8] = b"{\"detail\":\"Unauthorized\"}";
+@@ -747,13 +750,27 @@ fn run_http(
+     #[cfg(target_os = "linux")]
+     {
+         let transport = std::env::var("ALPHAAPI_TRANSPORT").unwrap_or_else(|_| "auto".into());
++        if transport == "uring-registered" {
++            if workers != 1 || state.config.http2_enabled {
++                return Err(std::io::Error::other(
++                    "uring-registered requires one worker and HTTP2_ENABLED=False",
++                ));
++            }
++            return tokio::runtime::Builder::new_current_thread()
++                .enable_all()
++                .build()?
++                .block_on(
++                    tokio::task::LocalSet::new()
++                        .run_until(registered_http::serve(state, shutdown, address)),
++                );
++        }
+         match transport.as_str() {
+             "auto" | "tokio" => {}
+             "uring" if workers == 1 => {}
+             "uring" => return Err(std::io::Error::other("io_uring requires one HTTP worker")),
+             _ => {
+                 return Err(std::io::Error::other(
+-                    "ALPHAAPI_TRANSPORT must be auto, tokio, or uring",
++                    "ALPHAAPI_TRANSPORT must be auto, tokio, uring, or uring-registered",
+                 ))
+             }
+         }
+@@ -967,8 +984,8 @@ where
+     Ok(())
+ }
+ 
+-async fn serve_request(
+-    request: HyperRequest<Incoming>,
++async fn serve_request<B: Body<Data = Bytes> + Send + Unpin + 'static>(
++    request: HyperRequest<B>,
+     state: Arc<ServerState>,
+     client: IpAddr,
+ ) -> Result<HyperResponse<ResponseBody>, Infallible> {
+@@ -1057,8 +1074,8 @@ impl hyper::body::Body for ResponseBody {
+     }
+ }
+ 
+-async fn handle_request(
+-    request: HyperRequest<Incoming>,
++async fn handle_request<B: Body<Data = Bytes> + Send + Unpin + 'static>(
++    request: HyperRequest<B>,
+     state: &Arc<ServerState>,
+     client: IpAddr,
+ ) -> HyperResponse<ResponseBody> {
+@@ -1092,8 +1109,8 @@ async fn handle_request(
+     response
+ }
+ 
+-async fn route_request(
+-    request: HyperRequest<Incoming>,
++async fn route_request<B: Body<Data = Bytes> + Send + Unpin + 'static>(
++    request: HyperRequest<B>,
+     state: &Arc<ServerState>,
+     client: IpAddr,
+ ) -> BuiltResponse {
+@@ -1145,6 +1162,27 @@ async fn route_request(
+         match policy.authenticate(&parts.headers) {
+             Some(claims) => Some(claims),
+             None => {
++                let missing = parts
++                    .headers
++                    .get(AUTHORIZATION)
++                    .and_then(|value| value.to_str().ok())
++                    .and_then(|value| value.split_once(' '))
++                    .is_none_or(|(scheme, _)| !scheme.eq_ignore_ascii_case("Bearer"));
++                let custom_error = if missing {
++                    policy.missing_error()
++                } else {
++                    policy.invalid_error()
++                };
++                if let Some(message) = custom_error {
++                    let body = serde_json::to_vec(&serde_json::json!({"error": message}))
++                        .unwrap_or_else(|_| b"{\"error\":\"unauthorized\"}".to_vec());
++                    return BuiltResponse::json(
++                        StatusCode::UNAUTHORIZED,
++                        Bytes::from(body),
++                        Vec::new(),
++                    )
++                    .with_header("www-authenticate", "Bearer".to_owned());
++                }
+                 return BuiltResponse::static_json(StatusCode::UNAUTHORIZED, UNAUTHORIZED_BODY)
+                     .with_header("www-authenticate", "Bearer".to_owned());
+             }
+@@ -1354,7 +1392,10 @@ enum BodyError {
+ /// `Bytes` buffer is used directly.  For multiple frames, only the second frame
+ /// is copied once; the remaining frames are appended to a geometrically growing
+ /// `BytesMut`, so total work stays linear in the body size.
+-async fn read_body(mut body: Incoming, max_size: usize) -> Result<Bytes, BodyError> {
++async fn read_body<B: Body<Data = Bytes> + Unpin>(
++    mut body: B,
++    max_size: usize,
++) -> Result<Bytes, BodyError> {
+     let mut first: Option<Bytes> = None;
+     let mut combined: Option<BytesMut> = None;
+     let mut total = 0usize;
+@@ -1400,7 +1441,7 @@ async fn read_body(mut body: Incoming, max_size: usize) -> Result<Bytes, BodyErr
+ /// Consume and discard a request body without buffering it, stopping once the
+ /// configured body limit is exceeded.  Dropping the remaining frame stream lets
+ /// hyper close or reset the connection instead of reading forever.
+-async fn drain_body(mut body: Incoming, max_size: usize) {
++async fn drain_body<B: Body<Data = Bytes> + Unpin>(mut body: B, max_size: usize) {
+     let mut total = 0usize;
+     while let Some(frame) = body.frame().await {
+         let Ok(frame) = frame else {
+@@ -1620,10 +1661,17 @@ async fn dispatch_async(
+     };
+ 
+     let route = &state.routes[route_index];
++    let params = route.spec.params.as_slice();
++    let string_path = |param: &ParamSpec| {
++        param.kind == ParamKind::Path
++            && param.ty == TypeKind::Str
++            && request.params.iter().any(|(name, _)| name == &param.alias)
++    };
+     if event_loop.task_result_preserves_cancellation
+         && route.spec.completes_async_response
+-        && (route.spec.params.is_empty()
+-            || matches!(route.spec.params.as_slice(), [param] if param.kind == ParamKind::Request && param.positional))
++        && (params.is_empty()
++            || matches!(params, [param] if param.kind == ParamKind::Request && param.positional || string_path(param))
++            || matches!(params, [req, path] if req.kind == ParamKind::Request && req.positional && string_path(path)))
+     {
+         // These wrappers can be called without running user code during
+         // parameter binding. Queue the request before acquiring the GIL.
+@@ -1712,6 +1760,16 @@ fn call_handler(
+     completion: Option<Py<PyAny>>,
+ ) -> Result<Py<PyAny>, CallError> {
+     let spec = &route.spec;
++    let string_path = |param: &ParamSpec| {
++        if param.kind != ParamKind::Path || param.ty != TypeKind::Str || !param.positional {
++            return None;
++        }
++        request
++            .params
++            .iter()
++            .find(|(name, _)| name == &param.alias)
++            .map(|(_, raw)| raw.as_str())
++    };
+     match spec.params.as_slice() {
+         [] => {
+             return Ok(match completion {
+@@ -1726,6 +1784,23 @@ fn call_handler(
+                 None => route.handler.call1(py, (request,))?,
+             });
+         }
++        [param] => {
++            if let Some(raw) = string_path(param) {
++                return Ok(match completion {
++                    Some(completion) => route.handler.call1(py, (completion, raw))?,
++                    None => route.handler.call1(py, (raw,))?,
++                });
++            }
++        }
++        [req, param] if req.kind == ParamKind::Request && req.positional => {
++            if let Some(raw) = string_path(param) {
++                let request = Py::new(py, request.to_request())?;
++                return Ok(match completion {
++                    Some(completion) => route.handler.call1(py, (completion, request, raw))?,
++                    None => route.handler.call1(py, (request, raw))?,
++                });
++            }
++        }
+         _ => {}
+     }
+     let request_object = if spec.needs_request {
+@@ -2171,7 +2246,7 @@ fn serialize_result(
+         return BuiltResponse {
+             status,
+             headers: response.headers,
+-            body: Bytes::from(response.body),
++            body: response.body,
+             stream: None,
+             media_type: response.media_type.map(Cow::Owned),
+         };
+diff --git a/src/app/registered_http.rs b/src/app/registered_http.rs
+new file mode 100755
+index 0000000..99c14ce
+--- /dev/null
++++ b/src/app/registered_http.rs
+@@ -0,0 +1,455 @@
++use std::cell::RefCell;
++use std::io::{self, Write};
++use std::os::fd::{AsFd, AsRawFd, OwnedFd};
++use std::rc::Rc;
++use std::time::{SystemTime, UNIX_EPOCH};
++
++use futures_util::FutureExt;
++
++use http::header::{CONNECTION, DATE, EXPECT, TRANSFER_ENCODING};
++use http::Version;
++use tokio::io::{unix::AsyncFd, Interest};
++use tokio::task::JoinSet;
++
++use super::*;
++use crate::uring::registered::{Event, RegisteredRing};
++
++const RINGS: usize = 4;
++const RING_SLOTS: usize = 49_152;
++const ACCEPTS: usize = 32;
++const HEADER_LIMIT: usize = 16_384;
++const ACCEPT: u64 = 0;
++const RECEIVE: u64 = 1;
++const SEND: u64 = 2;
++const CLOSE: u64 = 3;
++
++thread_local! {
++    static DATE_HEADER: RefCell<(u64, String)> = const { RefCell::new((u64::MAX, String::new())) };
++}
++
++fn token(slot: usize, operation: u64) -> u64 {
++    ((slot as u64) << 2) | operation
++}
++
++struct Reply {
++    slot: usize,
++    bytes: Vec<u8>,
++    close: bool,
++}
++
++struct SocketState {
++    peer: IpAddr,
++    close: bool,
++    sent: usize,
++}
++
++pub(super) async fn serve(
++    state: Arc<ServerState>,
++    shutdown: Arc<Notify>,
++    address: String,
++) -> io::Result<()> {
++    let (listener, nodelay) = bind_listener(&address).await?;
++    if !nodelay {
++        return Err(io::Error::other(
++            "registered transport requires inherited TCP_NODELAY",
++        ));
++    }
++    let listener = Rc::new(listener.into_std()?);
++    let mut limit = libc::rlimit {
++        rlim_cur: 0,
++        rlim_max: 0,
++    };
++    // SAFETY: limit is valid writable storage for getrlimit.
++    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
++        return Err(io::Error::last_os_error());
++    }
++    let slots = (limit.rlim_cur as usize).min(RING_SLOTS);
++    if slots < ACCEPTS {
++        return Err(io::Error::other(
++            "descriptor limit too low for registered transport",
++        ));
++    }
++    let mut tasks = JoinSet::new();
++    for _ in 0..RINGS {
++        let ring = RegisteredRing::new(2048, slots as u32)?;
++        let descriptor = ring.as_fd().try_clone_to_owned()?;
++        // SAFETY: AsyncFd takes ownership of a live descriptor and keeps it
++        // open for the duration of the registration.
++        let ready = unsafe { AsyncFd::register_with_interest(descriptor, Interest::READABLE) }
++            .map_err(|error| error.into_parts().1)?;
++        tasks.spawn_local(run_ring(
++            ring,
++            ready,
++            listener.clone(),
++            state.clone(),
++            slots,
++        ));
++    }
++    println!("AlphaAPI running on http://{address} (io_uring registered)");
++    tokio::select! {
++        _ = shutdown.notified() => Ok(()),
++        signal = tokio::signal::ctrl_c() => signal,
++        task = tasks.join_next() => task
++            .ok_or_else(|| io::Error::other("registered rings stopped"))?
++            .map_err(io::Error::other)?,
++    }
++}
++
++async fn run_ring(
++    mut ring: RegisteredRing,
++    ready: AsyncFd<OwnedFd>,
++    listener: Rc<std::net::TcpListener>,
++    state: Arc<ServerState>,
++    slots: usize,
++) -> io::Result<()> {
++    let (replies, mut results) = mpsc::unbounded_channel();
++    let mut sockets: Vec<Option<SocketState>> = (0..slots).map(|_| None).collect();
++    let mut fragments = HashMap::<usize, Vec<u8>>::new();
++    let mut suspended = Vec::new();
++    let mut close_id = 0;
++    for accept in 0..ACCEPTS {
++        ring.accept(token(accept, ACCEPT), listener.as_raw_fd())?;
++    }
++    loop {
++        ring.submit(0)?;
++        tokio::select! {
++            event = ready.readable() => event?.clear_ready(),
++            Some(reply) = results.recv() => {
++                send_reply(&mut ring, &mut sockets, reply)?;
++                while let Ok(reply) = results.try_recv() {
++                    send_reply(&mut ring, &mut sockets, reply)?;
++                }
++            }
++        }
++
++        while let Some((key, result)) = ring.next() {
++            let slot = (key >> 2) as usize;
++            match (key & 3, result) {
++                (
++                    ACCEPT,
++                    Ok(Event::Accepted {
++                        slot: accepted,
++                        peer,
++                    }),
++                ) => {
++                    if let Some(peer) = peer {
++                        sockets[accepted as usize] = Some(SocketState {
++                            peer,
++                            close: false,
++                            sent: 0,
++                        });
++                        ring.receive(token(accepted as usize, RECEIVE), accepted)?;
++                    } else {
++                        close_socket(
++                            &mut ring,
++                            &mut sockets,
++                            &mut fragments,
++                            &mut close_id,
++                            accepted as usize,
++                        )?;
++                    }
++                    ring.accept(key, listener.as_raw_fd())?;
++                }
++                (ACCEPT, Err(error)) if error.raw_os_error() == Some(libc::ENFILE) => {
++                    suspended.push(key)
++                }
++                (ACCEPT, Err(error))
++                    if matches!(
++                        error.raw_os_error(),
++                        Some(libc::ECONNABORTED | libc::ECONNRESET | libc::EINTR | libc::EAGAIN)
++                    ) =>
++                {
++                    ring.accept(key, listener.as_raw_fd())?;
++                }
++                (RECEIVE, Ok(Event::Received(data))) if !data.is_empty() => {
++                    let data = if let Some(mut partial) = fragments.remove(&slot) {
++                        partial.extend_from_slice(&data);
++                        partial
++                    } else {
++                        data
++                    };
++                    dispatch(
++                        &mut ring,
++                        &mut sockets,
++                        &mut fragments,
++                        &state,
++                        &replies,
++                        slot,
++                        data,
++                    )?;
++                }
++                (RECEIVE, Err(error)) if error.raw_os_error() == Some(libc::ENOBUFS) => {
++                    ring.receive(key, slot as u32)?;
++                }
++                (SEND, Ok(Event::Sent { bytes, buffer })) if bytes > 0 => {
++                    let socket = sockets[slot].as_mut().expect("send on vacant slot");
++                    socket.sent += bytes;
++                    if socket.sent < buffer.len() {
++                        ring.send(key, slot as u32, buffer, socket.sent)?;
++                    } else if socket.close {
++                        close_socket(&mut ring, &mut sockets, &mut fragments, &mut close_id, slot)?;
++                    } else if let Some(next) = fragments.remove(&slot) {
++                        dispatch(
++                            &mut ring,
++                            &mut sockets,
++                            &mut fragments,
++                            &state,
++                            &replies,
++                            slot,
++                            next,
++                        )?;
++                    } else {
++                        ring.receive(token(slot, RECEIVE), slot as u32)?;
++                    }
++                }
++                (RECEIVE | SEND, _) => {
++                    close_socket(&mut ring, &mut sockets, &mut fragments, &mut close_id, slot)?;
++                }
++                (CLOSE, Ok(Event::Closed)) => {
++                    if let Some(accept) = suspended.pop() {
++                        ring.accept(accept, listener.as_raw_fd())?;
++                    }
++                }
++                (_, Err(error)) => return Err(error),
++                _ => return Err(io::Error::other("unexpected registered I/O completion")),
++            }
++        }
++    }
++}
++
++fn close_socket(
++    ring: &mut RegisteredRing,
++    sockets: &mut [Option<SocketState>],
++    fragments: &mut HashMap<usize, Vec<u8>>,
++    close_id: &mut u64,
++    slot: usize,
++) -> io::Result<()> {
++    // The kernel can reuse a slot as soon as close executes. Clear the old
++    // connection state before queuing it, and identify close completions
++    // independently of any socket that later occupies the same slot.
++    sockets[slot] = None;
++    fragments.remove(&slot);
++    *close_id = close_id.wrapping_add(1);
++    ring.close(token(*close_id as usize, CLOSE), slot as u32)
++}
++
++fn send_reply(
++    ring: &mut RegisteredRing,
++    sockets: &mut [Option<SocketState>],
++    reply: Reply,
++) -> io::Result<()> {
++    let socket = sockets[reply.slot]
++        .as_mut()
++        .expect("response on vacant slot");
++    socket.close = reply.close;
++    socket.sent = 0;
++    ring.send(token(reply.slot, SEND), reply.slot as u32, reply.bytes, 0)
++}
++
++enum Parsed {
++    More,
++    Error(StatusCode),
++    Request {
++        request: HyperRequest<Full<Bytes>>,
++        consumed: usize,
++        close: bool,
++    },
++}
++
++fn parse(data: &[u8], max_body: usize) -> Parsed {
++    let mut headers = [httparse::EMPTY_HEADER; 64];
++    let mut parsed = httparse::Request::new(&mut headers);
++    let end = match parsed.parse(data) {
++        Ok(httparse::Status::Partial) if data.len() < HEADER_LIMIT => return Parsed::More,
++        Ok(httparse::Status::Partial) | Err(httparse::Error::TooManyHeaders) => {
++            return Parsed::Error(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
++        }
++        Ok(httparse::Status::Complete(end)) if end <= HEADER_LIMIT => end,
++        Ok(httparse::Status::Complete(_)) => {
++            return Parsed::Error(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
++        }
++        Err(_) => return Parsed::Error(StatusCode::BAD_REQUEST),
++    };
++    let version = if parsed.version == Some(1) {
++        Version::HTTP_11
++    } else {
++        Version::HTTP_10
++    };
++    let mut builder = HyperRequest::builder()
++        .method(parsed.method.unwrap())
++        .uri(parsed.path.unwrap())
++        .version(version);
++    let mut length = None;
++    let mut hosts = 0;
++    let mut close = false;
++    let mut keep_alive = false;
++    for header in parsed.headers.iter() {
++        let Ok(name) = HeaderName::from_bytes(header.name.as_bytes()) else {
++            return Parsed::Error(StatusCode::BAD_REQUEST);
++        };
++        let Ok(value) = HeaderValue::from_bytes(header.value) else {
++            return Parsed::Error(StatusCode::BAD_REQUEST);
++        };
++        if name == HOST {
++            hosts += 1;
++            if value.is_empty() {
++                return Parsed::Error(StatusCode::BAD_REQUEST);
++            }
++        } else if name == CONTENT_LENGTH {
++            let bytes = value.as_bytes();
++            if length.is_some() || bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
++                return Parsed::Error(StatusCode::BAD_REQUEST);
++            }
++            length = value
++                .to_str()
++                .ok()
++                .and_then(|text| text.parse::<usize>().ok());
++            if length.is_none() {
++                return Parsed::Error(StatusCode::PAYLOAD_TOO_LARGE);
++            }
++        } else if name == TRANSFER_ENCODING {
++            return Parsed::Error(StatusCode::NOT_IMPLEMENTED);
++        } else if name == EXPECT {
++            return Parsed::Error(StatusCode::EXPECTATION_FAILED);
++        } else if name == CONNECTION {
++            for part in value.as_bytes().split(|byte| *byte == b',') {
++                close |= part.trim_ascii().eq_ignore_ascii_case(b"close");
++                keep_alive |= part.trim_ascii().eq_ignore_ascii_case(b"keep-alive");
++            }
++        }
++        builder = builder.header(name, value);
++    }
++    if hosts > 1 || (hosts == 0 && version == Version::HTTP_11) {
++        return Parsed::Error(StatusCode::BAD_REQUEST);
++    }
++    let length = length.unwrap_or(0);
++    if length > max_body || end.checked_add(length).is_none() {
++        return Parsed::Error(StatusCode::PAYLOAD_TOO_LARGE);
++    }
++    let consumed = end + length;
++    if data.len() < consumed {
++        return Parsed::More;
++    }
++    match builder.body(Full::new(Bytes::copy_from_slice(&data[end..consumed]))) {
++        Ok(request) => Parsed::Request {
++            request,
++            consumed,
++            close: close || (version == Version::HTTP_10 && !keep_alive),
++        },
++        Err(_) => Parsed::Error(StatusCode::BAD_REQUEST),
++    }
++}
++
++fn dispatch(
++    ring: &mut RegisteredRing,
++    sockets: &mut [Option<SocketState>],
++    fragments: &mut HashMap<usize, Vec<u8>>,
++    state: &Arc<ServerState>,
++    replies: &mpsc::UnboundedSender<Reply>,
++    slot: usize,
++    data: Vec<u8>,
++) -> io::Result<()> {
++    match parse(&data, state.max_body_size) {
++        Parsed::More => {
++            fragments.insert(slot, data);
++            ring.receive(token(slot, RECEIVE), slot as u32)
++        }
++        Parsed::Error(status) => send_reply(
++            ring,
++            sockets,
++            Reply {
++                slot,
++                bytes: encode(status, HeaderMap::new(), Bytes::new(), true),
++                close: true,
++            },
++        ),
++        Parsed::Request {
++            request,
++            consumed,
++            close,
++        } => {
++            if !close && consumed < data.len() {
++                fragments.insert(slot, data[consumed..].to_vec());
++            }
++            let peer = sockets[slot].as_ref().expect("request on vacant slot").peer;
++            let state = state.clone();
++            let mut response = Box::pin(async move {
++                let response = serve_request(request, state, peer).await.unwrap();
++                let (parts, body) = response.into_parts();
++                let (bytes, close) = match body {
++                    ResponseBody::Full(body) => {
++                        let close = close
++                            || parts.headers.get(CONNECTION).is_some_and(|value| {
++                                value.as_bytes().eq_ignore_ascii_case(b"close")
++                            });
++                        let body = body.collect().await.unwrap().to_bytes();
++                        (encode(parts.status, parts.headers, body, close), close)
++                    }
++                    ResponseBody::Channel(_) => (
++                        encode(
++                            StatusCode::NOT_IMPLEMENTED,
++                            HeaderMap::new(),
++                            Bytes::new(),
++                            true,
++                        ),
++                        true,
++                    ),
++                };
++                Reply { slot, bytes, close }
++            });
++            // Only views that yield need a separate task and a real waker.
++            if let Some(reply) = response.as_mut().now_or_never() {
++                send_reply(ring, sockets, reply)
++            } else {
++                let replies = replies.clone();
++                tokio::task::spawn_local(async move {
++                    let _ = replies.send(response.await);
++                });
++                Ok(())
++            }
++        }
++    }
++}
++
++fn encode(status: StatusCode, headers: HeaderMap, body: Bytes, close: bool) -> Vec<u8> {
++    let mut out = Vec::with_capacity(body.len() + 512);
++    write!(
++        out,
++        "HTTP/1.1 {} {}\r\n",
++        status.as_u16(),
++        status.canonical_reason().unwrap_or("")
++    )
++    .unwrap();
++    for (name, value) in &headers {
++        if name == CONNECTION || name == TRANSFER_ENCODING {
++            continue;
++        }
++        out.extend_from_slice(name.as_str().as_bytes());
++        out.extend_from_slice(b": ");
++        out.extend_from_slice(value.as_bytes());
++        out.extend_from_slice(b"\r\n");
++    }
++    if !headers.contains_key(CONTENT_LENGTH) {
++        write!(out, "content-length: {}\r\n", body.len()).unwrap();
++    }
++    if !headers.contains_key(DATE) {
++        let now = SystemTime::now();
++        let second = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
++        DATE_HEADER.with(|cache| {
++            let mut cache = cache.borrow_mut();
++            if cache.0 != second {
++                *cache = (
++                    second,
++                    format!("date: {}\r\n", httpdate::fmt_http_date(now)),
++                );
++            }
++            out.extend_from_slice(cache.1.as_bytes());
++        });
++    }
++    if close {
++        out.extend_from_slice(b"connection: close\r\n");
++    }
++    out.extend_from_slice(b"\r\n");
++    out.extend_from_slice(&body);
++    out
++}
+diff --git a/src/jwt.rs b/src/jwt.rs
+index 3079cc3..9c6669a 100644
+--- a/src/jwt.rs
++++ b/src/jwt.rs
+@@ -18,13 +18,21 @@ struct Policy {
+     mac: Hmac<Sha256>,
+     issuer: Option<String>,
+     audience: Option<String>,
++    missing_error: Option<String>,
++    invalid_error: Option<String>,
+ }
+ 
+ #[pymethods]
+ impl JwtPolicy {
+     #[new]
+-    #[pyo3(signature = (secret, *, issuer = None, audience = None))]
+-    fn new(secret: &[u8], issuer: Option<String>, audience: Option<String>) -> PyResult<Self> {
++    #[pyo3(signature = (secret, *, issuer = None, audience = None, missing_error = None, invalid_error = None))]
++    fn new(
++        secret: &[u8],
++        issuer: Option<String>,
++        audience: Option<String>,
++        missing_error: Option<String>,
++        invalid_error: Option<String>,
++    ) -> PyResult<Self> {
+         if secret.is_empty() {
+             return Err(PyValueError::new_err("JWT secret must not be empty"));
+         }
+@@ -34,11 +42,21 @@ impl JwtPolicy {
+             mac,
+             issuer,
+             audience,
++            missing_error,
++            invalid_error,
+         })))
+     }
+ }
+ 
+ impl JwtPolicy {
++    pub fn missing_error(&self) -> Option<&str> {
++        self.0.missing_error.as_deref()
++    }
++
++    pub fn invalid_error(&self) -> Option<&str> {
++        self.0.invalid_error.as_deref()
++    }
++
+     pub fn authenticate(&self, headers: &HeaderMap) -> Option<Claims> {
+         let mut values = headers.get_all(AUTHORIZATION).iter();
+         let (scheme, token) = values.next()?.to_str().ok()?.split_once(' ')?;
+diff --git a/src/response.rs b/src/response.rs
+index 2cac012..aa671c0 100644
+--- a/src/response.rs
++++ b/src/response.rs
+@@ -1,3 +1,4 @@
++use bytes::Bytes;
+ use pyo3::prelude::*;
+ use pyo3::types::{PyBytes, PyDict};
+ 
+@@ -11,7 +12,7 @@ use crate::util::{content_to_bytes, headers_to_vec};
+ #[pyclass(subclass, module = "alphaapi._core")]
+ pub struct Response {
+     pub status_code: u16,
+-    pub body: Vec<u8>,
++    pub body: Bytes,
+     pub headers: Vec<(String, String)>,
+     pub media_type: Option<String>,
+ }
+@@ -42,8 +43,8 @@ impl Response {
+         media_type: Option<String>,
+     ) -> PyResult<Self> {
+         let body = match content {
+-            Some(value) if !value.is_none() => content_to_bytes(py, value)?,
+-            _ => Vec::new(),
++            Some(value) if !value.is_none() => Bytes::from(content_to_bytes(py, value)?),
++            _ => Bytes::new(),
+         };
+         Ok(Self {
+             status_code,
+@@ -124,7 +125,7 @@ impl Response {
+ 
+     #[setter]
+     fn set_body(&mut self, py: Python<'_>, content: &Bound<'_, PyAny>) -> PyResult<()> {
+-        self.body = content_to_bytes(py, content)?;
++        self.body = Bytes::from(content_to_bytes(py, content)?);
+         Ok(())
+     }
+ 
+diff --git a/src/uring.rs b/src/uring.rs
+index 1084f6c..d2c90e8 100644
+--- a/src/uring.rs
++++ b/src/uring.rs
+@@ -9,15 +9,33 @@ use std::task::{ready, Context, Poll};
+ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+ use tokio_uring::net::TcpStream;
+ 
++pub(crate) mod registered;
++
+ const BUFFER_SIZE: usize = 8192;
+ const INITIAL_READ_SIZE: usize = 1024;
+ const RING_ENTRIES: u32 = 2048;
+ const READ_CACHE_SIZE: usize = 128;
++const WRITE_CACHE_SIZE: usize = 128;
+ type ReadOperation = Pin<Box<dyn Future<Output = (io::Result<usize>, Vec<u8>)>>>;
+ type WriteOperation = Pin<Box<dyn Future<Output = (io::Result<()>, Vec<u8>)>>>;
+ 
+ thread_local! {
+     static READ_BUFFERS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
++    static WRITE_BUFFERS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
++}
++
++fn take_write_buffer() -> Vec<u8> {
++    WRITE_BUFFERS.with(|buffers| buffers.borrow_mut().pop().unwrap_or_default())
++}
++
++fn recycle_write_buffer(mut buffer: Vec<u8>) {
++    buffer.clear();
++    WRITE_BUFFERS.with(|buffers| {
++        let mut buffers = buffers.borrow_mut();
++        if buffers.len() < WRITE_CACHE_SIZE {
++            buffers.push(buffer);
++        }
++    });
+ }
+ 
+ pub(crate) fn runtime() -> io::Result<tokio_uring::Runtime> {
+@@ -49,7 +67,6 @@ pub(crate) struct Stream {
+     read_size: usize,
+     eof: bool,
+     write: Option<WriteOperation>,
+-    write_buffer: Vec<u8>,
+ }
+ 
+ impl Stream {
+@@ -62,7 +79,6 @@ impl Stream {
+             read_size: INITIAL_READ_SIZE,
+             eof: false,
+             write: None,
+-            write_buffer: Vec::new(),
+         }
+     }
+ 
+@@ -123,7 +139,7 @@ impl AsyncWrite for Stream {
+         ready!(self.as_mut().poll_flush(cx))?;
+         let count = input.len().min(BUFFER_SIZE);
+         if count != 0 {
+-            let mut buffer = std::mem::take(&mut self.write_buffer);
++            let mut buffer = take_write_buffer();
+             buffer.extend_from_slice(&input[..count]);
+             self.queue_write(buffer);
+         }
+@@ -136,7 +152,7 @@ impl AsyncWrite for Stream {
+         input: &[io::IoSlice<'_>],
+     ) -> Poll<io::Result<usize>> {
+         ready!(self.as_mut().poll_flush(cx))?;
+-        let mut buffer = std::mem::take(&mut self.write_buffer);
++        let mut buffer = take_write_buffer();
+         for slice in input {
+             let count = slice.len().min(BUFFER_SIZE - buffer.len());
+             buffer.extend_from_slice(&slice[..count]);
+@@ -146,7 +162,7 @@ impl AsyncWrite for Stream {
+         }
+         let count = buffer.len();
+         if count == 0 {
+-            self.write_buffer = buffer;
++            recycle_write_buffer(buffer);
+         } else {
+             self.queue_write(buffer);
+         }
+@@ -159,10 +175,11 @@ impl AsyncWrite for Stream {
+ 
+     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+         if let Some(write) = self.write.as_mut() {
+-            let (result, mut buffer) = ready!(write.as_mut().poll(cx));
++            let (result, buffer) = ready!(write.as_mut().poll(cx));
+             self.write = None;
+-            buffer.clear();
+-            self.write_buffer = buffer;
++            // Idle connections need no write storage. Storage stays owned by
++            // the pending operation until the kernel has finished with it.
++            recycle_write_buffer(buffer);
+             result?;
+         }
+         Poll::Ready(Ok(()))
+diff --git a/src/uring/registered.rs b/src/uring/registered.rs
+new file mode 100755
+index 0000000..18782fc
+--- /dev/null
++++ b/src/uring/registered.rs
+@@ -0,0 +1,433 @@
++//! Registered socket I/O for the Linux HTTP transport.
++
++use std::collections::{HashMap, VecDeque};
++use std::io;
++use std::mem::size_of;
++use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
++use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
++use std::ptr::{self, NonNull};
++use std::sync::atomic::{AtomicU16, Ordering};
++
++use io_uring::{cqueue, opcode, squeue, types, IoUring};
++
++const BUFFER_GROUP: u16 = 0;
++const BUFFER_COUNT: u16 = 512;
++const BUFFER_SIZE: usize = 4096;
++const COMPLETION_BATCH: usize = 64;
++const RECEIVE_TAG: u64 = 1 << 63;
++
++struct Mapping {
++    address: NonNull<u8>,
++    length: usize,
++}
++
++impl Mapping {
++    fn new(length: usize) -> io::Result<Self> {
++        // SAFETY: anonymous mmap does not read from a caller-provided address.
++        let address = unsafe {
++            libc::mmap(
++                ptr::null_mut(),
++                length,
++                libc::PROT_READ | libc::PROT_WRITE,
++                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++                -1,
++                0,
++            )
++        };
++        if address == libc::MAP_FAILED {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(Self {
++            address: NonNull::new(address.cast()).expect("kernel returned a null mapping"),
++            length,
++        })
++    }
++}
++
++impl Drop for Mapping {
++    fn drop(&mut self) {
++        // SAFETY: this object owns the full mapping.
++        unsafe { libc::munmap(self.address.as_ptr().cast(), self.length) };
++    }
++}
++
++struct ReceiveBuffers {
++    descriptors: Mapping,
++    bytes: Mapping,
++    tail: u16,
++}
++
++impl ReceiveBuffers {
++    fn new() -> io::Result<Self> {
++        let mut buffers = Self {
++            descriptors: Mapping::new(BUFFER_COUNT as usize * size_of::<types::BufRingEntry>())?,
++            bytes: Mapping::new(BUFFER_COUNT as usize * BUFFER_SIZE)?,
++            tail: 0,
++        };
++        for id in 0..BUFFER_COUNT {
++            buffers.recycle(id);
++        }
++        Ok(buffers)
++    }
++
++    fn recycle(&mut self, id: u16) {
++        let base = self
++            .descriptors
++            .address
++            .as_ptr()
++            .cast::<types::BufRingEntry>();
++        // SAFETY: the mappings are page-aligned and have room for every slot.
++        // The CQE returns ownership before a used buffer is put back in the ring.
++        unsafe {
++            let entry = &mut *base.add((self.tail & (BUFFER_COUNT - 1)) as usize);
++            entry.set_addr(self.bytes.address.as_ptr().add(id as usize * BUFFER_SIZE) as u64);
++            entry.set_len(BUFFER_SIZE as u32);
++            entry.set_bid(id);
++            self.tail = self.tail.wrapping_add(1);
++            // The first descriptor's reserved field is the ring-wide tail.
++            (&*types::BufRingEntry::tail(base).cast::<AtomicU16>())
++                .store(self.tail, Ordering::Release);
++        }
++    }
++
++    fn take(&mut self, id: u16, length: usize) -> io::Result<Vec<u8>> {
++        if id >= BUFFER_COUNT || length > BUFFER_SIZE {
++            return Err(io::Error::other(
++                "invalid registered receive buffer completion",
++            ));
++        }
++        // SAFETY: this completion transfers the selected buffer back to userspace.
++        let bytes = unsafe {
++            std::slice::from_raw_parts(
++                self.bytes.address.as_ptr().add(id as usize * BUFFER_SIZE),
++                length,
++            )
++        }
++        .to_vec();
++        self.recycle(id);
++        Ok(bytes)
++    }
++}
++
++struct PeerAddress {
++    storage: libc::sockaddr_storage,
++    length: libc::socklen_t,
++}
++
++impl PeerAddress {
++    fn new() -> Self {
++        Self {
++            // SAFETY: this is initialized output storage for accept.
++            storage: unsafe { std::mem::zeroed() },
++            length: size_of::<libc::sockaddr_storage>() as libc::socklen_t,
++        }
++    }
++
++    fn ip(&self) -> Option<IpAddr> {
++        let storage = &self.storage as *const libc::sockaddr_storage;
++        match self.storage.ss_family as libc::c_int {
++            libc::AF_INET if self.length as usize >= size_of::<libc::sockaddr_in>() => {
++                // SAFETY: accept reported AF_INET and a complete sockaddr_in.
++                let address = unsafe { &*storage.cast::<libc::sockaddr_in>() };
++                Some(Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes()).into())
++            }
++            libc::AF_INET6 if self.length as usize >= size_of::<libc::sockaddr_in6>() => {
++                // SAFETY: accept reported AF_INET6 and a complete sockaddr_in6.
++                let address = unsafe { &*storage.cast::<libc::sockaddr_in6>() };
++                Some(Ipv6Addr::from(address.sin6_addr.s6_addr).into())
++            }
++            _ => None,
++        }
++    }
++}
++
++enum Pending {
++    Accept(Box<PeerAddress>),
++    Send(Vec<u8>),
++    Close,
++}
++
++pub(crate) enum Event {
++    Accepted { slot: u32, peer: Option<IpAddr> },
++    Received(Vec<u8>),
++    Sent { bytes: usize, buffer: Vec<u8> },
++    Closed,
++}
++
++pub(crate) struct RegisteredRing {
++    ring: IoUring,
++    buffers: Option<ReceiveBuffers>,
++    pending: HashMap<u64, Pending>,
++    completions: VecDeque<cqueue::Entry>,
++}
++
++impl RegisteredRing {
++    pub(crate) fn new(entries: u32, slots: u32) -> io::Result<Self> {
++        let ring = IoUring::builder()
++            .setup_cqsize(entries * 2)
++            .setup_single_issuer()
++            .setup_coop_taskrun()
++            .build(entries)?;
++        ring.submitter().register_files_sparse(slots)?;
++        // Probe synchronous cancellation before installing buffers. Drop uses
++        // this operation to stop the kernel accessing submitted memory.
++        cancel(&ring)?;
++        let buffers = ReceiveBuffers::new()?;
++        // SAFETY: self retains both mappings until successful unregister.
++        unsafe {
++            ring.submitter().register_buf_ring(
++                buffers.descriptors.address.as_ptr() as u64,
++                BUFFER_COUNT,
++                BUFFER_GROUP,
++            )?;
++        }
++        Ok(Self {
++            ring,
++            buffers: Some(buffers),
++            pending: HashMap::new(),
++            completions: VecDeque::with_capacity(COMPLETION_BATCH),
++        })
++    }
++
++    pub(crate) fn accept(&mut self, token: u64, listener: RawFd) -> io::Result<()> {
++        let mut address = Box::new(PeerAddress::new());
++        let entry = opcode::Accept::new(
++            types::Fd(listener),
++            (&mut address.storage as *mut libc::sockaddr_storage).cast(),
++            &mut address.length,
++        )
++        .file_index(Some(types::DestinationSlot::auto_target()))
++        .build();
++        self.enqueue(token, entry, Pending::Accept(address))
++    }
++
++    pub(crate) fn receive(&mut self, token: u64, slot: u32) -> io::Result<()> {
++        debug_assert_eq!(token & RECEIVE_TAG, 0);
++        let entry = opcode::Recv::new(types::Fixed(slot), ptr::null_mut(), BUFFER_SIZE as u32)
++            .buf_group(BUFFER_GROUP)
++            .build()
++            .flags(squeue::Flags::BUFFER_SELECT)
++            .user_data(token | RECEIVE_TAG);
++        // A receive uses the ring's buffer pool and owns no per-operation memory.
++        // The HTTP loop keeps at most one receive in flight for each slot.
++        self.push(&entry)
++    }
++
++    pub(crate) fn send(
++        &mut self,
++        token: u64,
++        slot: u32,
++        buffer: Vec<u8>,
++        start: usize,
++    ) -> io::Result<()> {
++        let data = buffer
++            .get(start..)
++            .ok_or_else(|| io::Error::other("invalid send offset"))?;
++        let length =
++            u32::try_from(data.len()).map_err(|_| io::Error::other("send buffer too large"))?;
++        let entry = opcode::Send::new(types::Fixed(slot), data.as_ptr(), length)
++            .flags(libc::MSG_NOSIGNAL)
++            .build();
++        self.enqueue(token, entry, Pending::Send(buffer))
++    }
++
++    pub(crate) fn close(&mut self, token: u64, slot: u32) -> io::Result<()> {
++        self.enqueue(
++            token,
++            opcode::Close::new(types::Fixed(slot)).build(),
++            Pending::Close,
++        )
++    }
++
++    fn enqueue(&mut self, token: u64, entry: squeue::Entry, pending: Pending) -> io::Result<()> {
++        debug_assert_eq!(token & RECEIVE_TAG, 0);
++        if self.pending.contains_key(&token) {
++            return Err(io::Error::other("duplicate registered I/O token"));
++        }
++        let entry = entry.user_data(token);
++        self.push(&entry)?;
++        self.pending.insert(token, pending);
++        Ok(())
++    }
++
++    fn push(&mut self, entry: &squeue::Entry) -> io::Result<()> {
++        // SAFETY: pending owns everything referenced by this SQE. It is
++        // retained until its CQE is consumed, or until synchronous cancellation.
++        // Receives reference only the ring's registered buffer pool.
++        if unsafe { self.ring.submission().push(entry) }.is_err() {
++            self.submit(0)?;
++            unsafe { self.ring.submission().push(entry) }
++                .map_err(|_| io::Error::other("registered submission queue is full"))?;
++        }
++        Ok(())
++    }
++
++    pub(crate) fn submit(&self, wait: usize) -> io::Result<usize> {
++        loop {
++            match self.ring.submit_and_wait(wait) {
++                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
++                result => return result,
++            }
++        }
++    }
++
++    pub(crate) fn next(&mut self) -> Option<(u64, io::Result<Event>)> {
++        if self.completions.is_empty() {
++            self.completions
++                .extend(self.ring.completion().take(COMPLETION_BATCH));
++        }
++        let completion = self.completions.pop_front()?;
++        let token = completion.user_data();
++        let result = completion.result();
++        let selected = cqueue::buffer_select(completion.flags());
++        if token & RECEIVE_TAG != 0 {
++            let event = if result < 0 {
++                if let Some(id) = selected {
++                    let _ = self.buffers.as_mut().unwrap().take(id, 0);
++                }
++                Err(io::Error::from_raw_os_error(-result))
++            } else if let Some(id) = selected {
++                self.buffers
++                    .as_mut()
++                    .unwrap()
++                    .take(id, result as usize)
++                    .map(Event::Received)
++            } else if result == 0 {
++                Ok(Event::Received(Vec::new()))
++            } else {
++                Err(io::Error::other(
++                    "registered receive finished without a buffer",
++                ))
++            };
++            return Some((token & !RECEIVE_TAG, event));
++        }
++        let pending = self
++            .pending
++            .remove(&token)
++            .expect("unknown registered I/O token");
++        if result < 0 {
++            return Some((token, Err(io::Error::from_raw_os_error(-result))));
++        }
++        let event = match pending {
++            Pending::Accept(address) => Ok(Event::Accepted {
++                slot: result as u32,
++                peer: address.ip(),
++            }),
++            Pending::Send(buffer) => Ok(Event::Sent {
++                bytes: result as usize,
++                buffer,
++            }),
++            Pending::Close => Ok(Event::Closed),
++        };
++        Some((token, event))
++    }
++}
++
++impl AsRawFd for RegisteredRing {
++    fn as_raw_fd(&self) -> RawFd {
++        self.ring.as_raw_fd()
++    }
++}
++
++impl AsFd for RegisteredRing {
++    fn as_fd(&self) -> BorrowedFd<'_> {
++        // SAFETY: the ring owns this descriptor for the lifetime of self.
++        unsafe { BorrowedFd::borrow_raw(self.ring.as_raw_fd()) }
++    }
++}
++
++fn cancel(ring: &IoUring) -> io::Result<()> {
++    loop {
++        match ring
++            .submitter()
++            .register_sync_cancel(None, types::CancelBuilder::any())
++        {
++            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
++            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
++            result => return result,
++        }
++    }
++}
++
++impl Drop for RegisteredRing {
++    fn drop(&mut self) {
++        // Without SQPOLL the kernel cannot see unsubmitted entries. Cancel
++        // submitted work before dropping memory referenced by its operations.
++        if cancel(&self.ring).is_err() {
++            // If cancellation itself failed, the kernel may still touch the
++            // buffers. Preserve them while closing the ring rather than risk UAF.
++            std::mem::forget(std::mem::take(&mut self.pending));
++            std::mem::forget(self.buffers.take());
++        } else if self
++            .ring
++            .submitter()
++            .unregister_buf_ring(BUFFER_GROUP)
++            .is_err()
++        {
++            std::mem::forget(self.buffers.take());
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::io::{Read, Write};
++    use std::net::{TcpListener, TcpStream};
++
++    fn complete(ring: &mut RegisteredRing, token: u64) -> Event {
++        ring.submit(1).unwrap();
++        let (completed, result) = ring.next().expect("missing completion");
++        assert_eq!(completed, token);
++        result.unwrap()
++    }
++
++    #[test]
++    fn registered_socket_recycles_receive_buffers_and_closes() {
++        let mut ring = match RegisteredRing::new(8, 1) {
++            Ok(ring) => ring,
++            Err(error)
++                if matches!(
++                    error.raw_os_error(),
++                    Some(libc::ENOSYS | libc::EPERM | libc::EINVAL | libc::EOPNOTSUPP)
++                ) =>
++            {
++                eprintln!("registered io_uring unavailable: {error}");
++                return;
++            }
++            Err(error) => panic!("{error}"),
++        };
++        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
++        ring.accept(1, listener.as_raw_fd()).unwrap();
++        let Event::Accepted { slot, peer } = complete(&mut ring, 1) else {
++            panic!("expected accepted socket");
++        };
++        assert_eq!(peer, Some(Ipv4Addr::LOCALHOST.into()));
++        for _ in 0..BUFFER_COUNT * 2 {
++            client.write_all(b"x").unwrap();
++            ring.receive(2, slot).unwrap();
++            let Event::Received(bytes) = complete(&mut ring, 2) else {
++                panic!("expected receive");
++            };
++            assert_eq!(bytes, b"x");
++        }
++        ring.send(3, slot, b"abc".to_vec(), 1).unwrap();
++        let Event::Sent { bytes, buffer } = complete(&mut ring, 3) else {
++            panic!("expected send");
++        };
++        assert_eq!(bytes, 2);
++        assert_eq!(buffer, b"abc");
++        let mut response = [0; 2];
++        client.read_exact(&mut response).unwrap();
++        assert_eq!(&response, b"bc");
++        ring.close(4, slot).unwrap();
++        assert!(matches!(complete(&mut ring, 4), Event::Closed));
++        assert_eq!(client.read(&mut response).unwrap(), 0);
++
++        // Drop must cancel in-flight accept before releasing its output memory.
++        ring.accept(5, listener.as_raw_fd()).unwrap();
++        ring.submit(0).unwrap();
++        drop(ring);
++    }
++}

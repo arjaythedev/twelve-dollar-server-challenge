@@ -333,19 +333,7 @@ static int count_likes(Reader *reader, i64 first, i64 last, unsigned *counts) {
     return rc == SQLITE_OK || rc == SQLITE_DONE;
 }
 
-typedef struct {
-    i64 id;
-    int start, length;
-} FeedPost;
-
-typedef struct {
-    FeedPost posts[FEED_COUNT];
-    int count;
-} FeedOffsets;
-
-static int feed_json(Reader *reader, sqlite3_str *out,
-                     const unsigned *shared_counts, i64 shared_first, i64 shared_last,
-                     FeedOffsets *offsets) {
+static int feed_json(Reader *reader, sqlite3_str *out) {
     BtCursor *cursor = reader->cursor[RECENT];
     i64 ids[FEED_COUNT];
     i64 first = INT64_MAX, last = 0;
@@ -365,28 +353,19 @@ static int feed_json(Reader *reader, sqlite3_str *out,
             if (rc != SQLITE_OK) return 0;
         }
     }
-    unsigned local_counts[256] = {0};
-    const unsigned *counts = local_counts;
-    if (n) {
-        if (shared_counts && shared_first <= first && shared_last >= last) {
-            counts = shared_counts + (first - shared_first);
-        } else if (last - first >= 256 || !count_likes(reader, first, last, local_counts)) {
-            return 0;
-        }
-    }
+    unsigned counts[256] = {0};
+    if (n && (last - first >= 256 || !count_likes(reader, first, last, counts)))
+        return 0;
     sqlite3_str_appendall(out, "{\"posts\":[");
     BtCursor *posts = reader->cursor[POSTS];
     for (int i = 0; i < n; i++) {
         if (i) sqlite3_str_appendchar(out, 1, ',');
-        int start = offsets ? sqlite3_str_length(out) : 0;
         int positioned = i && ids[i] == ids[i - 1] - 1
             && sqlite3BtreePrevious(posts, 0) == SQLITE_OK
             && sqlite3BtreeIntegerKey(posts) == ids[i];
         if (!append_post(reader, out, ids[i], counts[ids[i] - first], positioned)) return 0;
-        if (offsets) offsets->posts[i] = (FeedPost){ids[i], start, sqlite3_str_length(out) - start};
     }
     sqlite3_str_appendall(out, "]}");
-    if (offsets) offsets->count = n;
     return 1;
 }
 
@@ -394,13 +373,11 @@ static int feed_json(Reader *reader, sqlite3_str *out,
    Ownership of out->data (if any) passes to the caller, to be freed with
    sqlite3_free(). Returns 1 on a valid result (which may be empty for a
    missing row), 0 on a hard read error. */
-static int read_current_raw(Reader *reader, i64 id,
-                            const unsigned *shared_counts, i64 shared_first, i64 shared_last,
-                            FeedOffsets *offsets, RawResult *out) {
+static int read_current_raw(Reader *reader, i64 id, RawResult *out) {
     sqlite3_str *str = sqlite3_str_new(NULL);
     int success = 0;
     if (id == 0) {
-        success = feed_json(reader, str, shared_counts, shared_first, shared_last, offsets);
+        success = feed_json(reader, str);
     } else {
         int comparison = 0;
         unsigned count = 0;
@@ -408,12 +385,7 @@ static int read_current_raw(Reader *reader, i64 id,
         if (rc == SQLITE_OK && comparison) {
             success = 1;
         } else if (rc == SQLITE_OK) {
-            if (shared_counts && id >= shared_first && id <= shared_last) {
-                count = shared_counts[id - shared_first];
-                success = 1;
-            } else {
-                success = count_likes(reader, id, id, &count);
-            }
+            success = count_likes(reader, id, id, &count);
             if (success) {
                 sqlite3_str_appendall(str, "{\"post\":");
                 success = append_post(reader, str, id, count, 1);
@@ -437,11 +409,9 @@ static int read_current_raw(Reader *reader, i64 id,
     return 0;
 }
 
-static PyObject *read_current(Reader *reader, i64 id,
-                              const unsigned *shared_counts, i64 shared_first, i64 shared_last,
-                              FeedOffsets *offsets) {
+static PyObject *read_current(Reader *reader, i64 id) {
     RawResult raw = {0};
-    if (!read_current_raw(reader, id, shared_counts, shared_first, shared_last, offsets, &raw))
+    if (!read_current_raw(reader, id, &raw))
         Py_RETURN_NONE;
     PyObject *result;
     if (raw.valid) {
@@ -496,7 +466,7 @@ static PyObject *read_json(PyObject *self, PyObject *args) {
         end_read(reader, opened);
         Py_RETURN_NONE;
     }
-    PyObject *result = read_current(reader, id, NULL, 0, 0, NULL);
+    PyObject *result = read_current(reader, id);
     rc = end_read(reader, opened);
     if (!result) return NULL;
     if (rc != SQLITE_OK) {
@@ -529,8 +499,7 @@ static PyObject *read_many(PyObject *self, PyObject *args) {
     }
     memset(raw, 0, count * sizeof(RawResult));
 
-    i64 first = INT64_MAX, last = 0;
-    int has_posts = 0, has_feed = 0;
+    int needed = NEED_POSTS | NEED_USERS | NEED_LIKES;
     for (Py_ssize_t i = 0; i < count; i++) {
         id_values[i] = PyLong_AsLongLong(PySequence_Fast_GET_ITEM(ids, i));
         if (PyErr_Occurred()) {
@@ -539,19 +508,11 @@ static PyObject *read_many(PyObject *self, PyObject *args) {
             Py_DECREF(ids);
             return NULL;
         }
-        if (id_values[i] > 0) {
-            if (id_values[i] < first) first = id_values[i];
-            if (id_values[i] > last) last = id_values[i];
-            has_posts = 1;
-        } else if (id_values[i] == 0) has_feed = 1;
+        if (id_values[i] == 0) needed |= NEED_RECENT;
     }
     Py_DECREF(ids);
 
-    int needed = NEED_POSTS | NEED_USERS;
-    if (has_posts || has_feed) needed |= NEED_LIKES;
-    if (has_feed) needed |= NEED_RECENT;
-
-    int failed = 0;   /* 0 = ok, 1 = transaction/read failure, 2 = OOM */
+    int failed = 0;
 
     /* Release the GIL for all B-tree and JSON-encoding work. The Rust
        event loop can keep dispatching view coroutines meanwhile. */
@@ -563,53 +524,9 @@ static PyObject *read_many(PyObject *self, PyObject *args) {
         end_read(reader, opened);
         failed = 1;
     } else {
-        unsigned shared_counts[256] = {0};
-        const unsigned *shared = NULL;
-        if (has_posts && last - first < 256 && count_likes(reader, first, last, shared_counts))
-            shared = shared_counts;
-
-        RawResult feed_raw = {0};
-        FeedOffsets offsets = { .count = 0 };
-        if (has_feed) {
-            if (!read_current_raw(reader, 0, shared, first, last, &offsets, &feed_raw))
-                failed = 1;
+        for (Py_ssize_t i = 0; i < count; i++) {
+            read_current_raw(reader, id_values[i], &raw[i]);
         }
-
-        if (!failed) {
-            for (Py_ssize_t i = 0; i < count; i++) {
-                i64 id = id_values[i];
-                if (id == 0) {
-                    raw[i] = feed_raw;
-                    feed_raw.data = NULL;
-                    feed_raw.length = 0;
-                    feed_raw.valid = 0;
-                    continue;
-                }
-                const FeedPost *match = NULL;
-                if (feed_raw.valid && feed_raw.data) {
-                    for (int j = 0; j < offsets.count; j++) {
-                        if (offsets.posts[j].id == id) { match = &offsets.posts[j]; break; }
-                    }
-                }
-                if (match) {
-                    static const char prefix[] = "{\"post\":";
-                    const int plen = 8;
-                    int total = plen + match->length + 1;
-                    char *buf = sqlite3_malloc(total);
-                    if (!buf) { failed = 2; break; }
-                    memcpy(buf, prefix, plen);
-                    memcpy(buf + plen, feed_raw.data + match->start, match->length);
-                    buf[plen + match->length] = '}';
-                    raw[i].data = buf;
-                    raw[i].length = total;
-                    raw[i].valid = 1;
-                } else {
-                    read_current_raw(reader, id, shared, first, last, NULL, &raw[i]);
-                }
-            }
-        }
-
-        sqlite3_free(feed_raw.data);
         rc = end_read(reader, opened);
         if (rc != SQLITE_OK) failed = 1;
     }
@@ -621,7 +538,6 @@ static PyObject *read_many(PyObject *self, PyObject *args) {
     if (failed) {
         for (Py_ssize_t i = 0; i < count; i++) sqlite3_free(raw[i].data);
         sqlite3_free(raw);
-        if (failed == 2) return PyErr_NoMemory();
         Py_RETURN_NONE;
     }
 

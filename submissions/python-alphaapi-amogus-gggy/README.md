@@ -12,15 +12,13 @@ single-vCPU VM. The Linux transport uses io_uring registered descriptors to
 serve more connections than the process descriptor limit allows. AlphaAPI's
 native JWT policy verifies write requests and emits the challenge's 401 bodies.
 
-Reads enter a transient batch, capped at 256 requests or 50 ms. Identical
-feed/post IDs in that batch share one B-tree lookup and response object; all
-unique IDs use one SQLite read transaction and one cursor setup. The batch is
-discarded after responses are built. The feed reads the 20 newest IDs from the
-ordering index and counts likes in one range scan when the IDs are close
-together. When a post from that feed is also requested in the same batch, both
-responses use the row already serialized from that snapshot. The extension
-serializes directly into compact JSON. Unsupported records and wide ID ranges
-fall back to prepared SQL on the same connection.
+Reads batch up to 256 requests or 50 ms. Each request performs its own
+SQLite lookup and builds its own response. The B-tree fast path shares a read
+transaction and cursor setup across the batch. Each feed lookup reads the 20
+newest IDs from the ordering index and counts their likes in one range scan
+when the IDs are close together. The extension serializes directly into compact
+JSON. Unsupported records and wide ID ranges fall back to prepared SQL on the
+same connection.
 
 Writes also batch up to 256 requests or 50 ms and commit together. Each write
 response waits for that batch's SQLite commit. The single HTTP worker reuses

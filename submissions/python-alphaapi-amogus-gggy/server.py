@@ -61,15 +61,12 @@ class ReadBatcher:
     def __init__(self, connection, loop):
         self.connection = connection
         self.loop = loop
-        self.pending = {}
+        self.pending = []
         self.timer = None
 
     def submit(self, key):
-        existing = self.pending.get(key)
-        if existing is not None:
-            return existing
         future = self.loop.create_future()
-        self.pending[key] = future
+        self.pending.append((key, future))
         count = len(self.pending)
         if count == 1:
             self.timer = self.loop.call_later(self.DELAY, self.flush)
@@ -81,16 +78,16 @@ class ReadBatcher:
         return future
 
     def flush(self):
-        pending, self.pending = self.pending, {}
+        pending, self.pending = self.pending, []
         self.timer = None
         if not pending:
             return
-        keys = tuple(pending)
+        keys = tuple(key for key, _ in pending)
         try:
             values = _btree.read_many(self.connection, keys)
             if values is None:
                 values = [None] * len(keys)
-            for index, key in enumerate(keys):
+            for index, (key, future) in enumerate(pending):
                 value = values[index]
                 if value is None:
                     if key == 0:
@@ -102,11 +99,10 @@ class ReadBatcher:
                     response = Response(b'{"error":"post not found"}', 404, None, "application/json")
                 else:
                     response = Response(value, 200, None, "application/json")
-                future = pending[key]
                 if not future.done():
                     future.set_result(response)
         except Exception as error:
-            for future in pending.values():
+            for _, future in pending:
                 if not future.done():
                     future.set_exception(error)
 

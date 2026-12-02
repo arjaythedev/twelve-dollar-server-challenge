@@ -428,47 +428,57 @@ mod tests {
     }
 
     #[test]
-    fn reader_and_fallback_agree() {
+    fn shim_and_sql_agree() {
         let (conn, mut store, _dir) = setup();
         store.refresh_snapshot();
+        assert!(store.shim_active(), "shim must be active after begin_pass");
         for id in 1..=50i64 {
-            let via_reader = reader_post(&store, id).unwrap();
-            let via_fallback = fallback_post(&conn, id);
-            assert_eq!(via_reader.is_some(), via_fallback.is_some(), "seek id {id}");
-            if let (Some(a), Some(b)) = (&via_reader, &via_fallback) {
-                assert_eq!(a.user_id, b.user_id, "id {id}");
-                assert_eq!(a.body, b.body, "id {id}");
+            let mut out = Vec::new();
+            let found = crate::shim_reader::post_get_emit(
+                &mut store.shim.as_ref().unwrap().borrow_mut(),
+                id,
+                &mut out,
+            )
+            .unwrap();
+            let row = fallback_post(&conn, id);
+            assert_eq!(found, row.is_some(), "seek id {id}");
+            if let Some(row) = row {
+                let username = fallback_username(&conn, row.user_id).unwrap_or_default();
+                let lc = fallback_like_count(&conn, id).unwrap();
+                let want = format!(
+                    "{{\"post\":{{\"id\":{},\"body\":\"{}\",\"created_at\":\"{}\",\"author\":\"{}\",\"like_count\":{}}}}}",
+                    id,
+                    String::from_utf8_lossy(&row.body),
+                    String::from_utf8_lossy(&row.created_at),
+                    String::from_utf8_lossy(&username),
+                    lc,
+                );
+                assert_eq!(String::from_utf8_lossy(&out), want, "post id {id}");
             }
-            let rc = reader_like_count(&store, id).unwrap();
-            let fc = fallback_like_count(&conn, id).unwrap();
-            assert_eq!(rc, fc, "like count id {id}");
-            if let Some(p) = &via_reader {
-                let ru = reader_username(&store, p.user_id).unwrap();
-                let fu = fallback_username(&conn, p.user_id);
-                assert_eq!(ru, fu, "username for user {}", p.user_id);
-            }
-        }
-        let rf = reader_feed(&store, 20).unwrap();
-        let ff = fallback_feed(&conn, 20);
-        assert_eq!(rf.len(), ff.len(), "feed len");
-        for (a, b) in rf.iter().zip(ff.iter()) {
-            assert_eq!(a.id, b.id, "feed order");
-            assert_eq!(a.author, b.author, "feed author");
-            assert_eq!(a.like_count, b.like_count, "feed like_count");
-            assert_eq!(a.body, b.body, "feed body");
         }
         // write path: insert a post, refresh, it appears at the feed head
         let (id, _created) = insert_post(&conn, 3, b"new head post").unwrap();
         store.refresh_snapshot();
-        let head = reader_feed(&store, 1).unwrap();
-        assert_eq!(head.len(), 1);
-        assert_eq!(head[0].id, id, "new post at feed head after commit+refresh");
-        assert_eq!(head[0].body, b"new head post");
+        let mut out = Vec::new();
+        crate::shim_reader::feed_emit(&mut store.shim.as_ref().unwrap().borrow_mut(), 1, &mut out)
+            .unwrap();
+        let head = String::from_utf8_lossy(&out).into_owned();
+        assert!(head.contains("\"new head post\""), "feed head body: {head}");
+        assert!(head.contains(&format!("\"id\":{id}")), "feed head id: {head}");
         // like it via writer, refresh, count updates
         insert_like(&conn, 5, id).unwrap();
         store.refresh_snapshot();
-        let lc = reader_like_count(&store, id).unwrap();
+        let lc = fallback_like_count(&conn, id).unwrap();
         assert_eq!(lc, 1, "fresh like visible after commit+refresh");
+        let mut out = Vec::new();
+        crate::shim_reader::post_get_emit(
+            &mut store.shim.as_ref().unwrap().borrow_mut(),
+            id,
+            &mut out,
+        )
+        .unwrap();
+        let body = String::from_utf8_lossy(&out).into_owned();
+        assert!(body.contains("\"like_count\":1"), "like_count after like: {body}");
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("handlers-{}", std::process::id())));
     }
 }

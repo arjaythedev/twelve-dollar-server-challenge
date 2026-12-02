@@ -107,7 +107,11 @@ impl Store {
             return Err("rootpage lookup failed".into());
         }
 
-        let reader = Store::open_reader(path).ok();
+        // The mmap reader (sqlite-btree's own file-format engine) is NOT
+        // opened in the server: rule 2 keeps it off the read path and the
+        // benchmark box's 2 GB RAM has no room for a second pager. It
+        // lives on as the published oracle-validated crate + its own tests.
+        let reader: Option<ReaderStore> = None;
         let shim = match crate::shim_reader::ShimReader::open(path, &roots) {
             Ok(s) => Some(std::cell::RefCell::new(s)),
             Err(e) => {
@@ -158,8 +162,8 @@ impl Store {
         self.fallback_reads.set(self.fallback_reads.get() + 1);
     }
 
-    /// Advance the reader snapshot to the WAL end after write batches
-    /// committed through the writer connection.
+    /// Advance the shim snapshot after write batches committed through
+    /// the writer connection.
     pub fn refresh_snapshot(&mut self) {
         // shim per-pass snapshot: end the previous read txn, start a
         // fresh one (rule 5: reads as-of the serving pass). TRANSIENT
@@ -170,17 +174,6 @@ impl Store {
         if let Some(shim) = &self.shim {
             if let Err(e) = shim.borrow_mut().begin_pass() {
                 eprintln!("store: shim begin_pass failed ({e}); reads fall back to SQL this pass");
-            }
-        }
-        if let Some(r) = self.reader.as_mut() {
-            let before = r.snapshot();
-            if let Err(e) = r.refresh() {
-                eprintln!("store: reader refresh failed ({e:?}); disabling reader");
-                self.reader = None;
-                return;
-            }
-            if std::env::var_os("LOOP_DEBUG").is_some() {
-                eprintln!("refresh: snapshot {} -> {}", before, r.snapshot());
             }
         }
     }

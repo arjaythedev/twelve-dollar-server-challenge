@@ -46,6 +46,8 @@ unsafe extern "C" {
         vfs: *const c_char,
     ) -> c_int;
     pub fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char;
+    pub fn sqlite3_errstr(c_int_code: c_int) -> *const c_char;
+    pub fn sqlite3_libversion() -> *const c_char;
     pub fn sqlite3_close_v2(db: *mut sqlite3) -> c_int;
 
     // internal B-tree API (exported symbols of the amalgamation)
@@ -103,6 +105,7 @@ unsafe extern "C" {
     pub fn sqlite3_ffi_table_seek_rowid(cur: *mut BtCursor, rowid: i64) -> c_int;
     pub fn sqlite3_ffi_index_first(cur: *mut BtCursor) -> c_int;
     pub fn sqlite3_ffi_index_next(cur: *mut BtCursor) -> c_int;
+    pub fn sqlite3_ffi_index_prev(cur: *mut BtCursor) -> c_int;
     pub fn sqlite3_ffi_index_eof(cur: *mut BtCursor) -> c_int;
     pub fn sqlite3_ffi_index_moveto_i64(
         cur: *mut BtCursor,
@@ -294,6 +297,10 @@ impl IndexCursor {
         unsafe { sqlite3_ffi_index_next(self.cur) }
     }
 
+    pub fn prev(&self) -> i32 {
+        unsafe { sqlite3_ffi_index_prev(self.cur) }
+    }
+
     pub fn eof(&self) -> bool {
         unsafe { sqlite3_ffi_index_eof(self.cur) != 0 }
     }
@@ -466,6 +473,20 @@ impl BtreeConn {
         unsafe {
             let e = sqlite3_errmsg(self.db);
             if e.is_null() { "unknown".into() } else { std::ffi::CStr::from_ptr(e).to_string_lossy().into_owned() }
+        }
+    }
+
+    /// Message for a raw btree-layer result code. Internal calls never
+    /// set the connection's error slot (errmsg says "not an error"
+    /// even for failures), so diagnostics go through errstr.
+    pub fn err_str(&self, rc: c_int) -> String {
+        unsafe {
+            let e = sqlite3_errstr(rc);
+            if e.is_null() {
+                format!("rc={rc}")
+            } else {
+                format!("{} (rc={rc})", std::ffi::CStr::from_ptr(e).to_string_lossy())
+            }
         }
     }
 

@@ -16,5 +16,6 @@ fn main() {
     build.compile("sqlite3_ffi");
 
     println!("cargo:rerun-if-changed=csrc/sqlite3_ffi_unit.c");
+    println!("cargo:rerun-if-changed=csrc/sqlite3.c");
     println!("cargo:rerun-if-changed=csrc/sqlite3.h");
 }

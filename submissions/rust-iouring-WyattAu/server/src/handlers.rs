@@ -170,13 +170,15 @@ pub fn reader_username(store: &Store, user_id: i64) -> Result<Option<Vec<u8>>, R
 pub fn reader_feed_emit(store: &Store, max: usize, out: &mut Vec<u8>) -> Result<(), ReaderError> {
     // rule-2-compliant path first: SQLite's own B-tree API (the shim).
     // A shim fault falls through to the mmap reader, then bundled (R7).
-    if let Some(shim) = &store.shim {
-        // rule 2 (arjay's ruling + agent request): reads go through
-        // SQLite's own B-tree API. A shim fault degrades to plain SQL
-        // through SQLite (the caller's fallback) — NEVER to the mmap
-        // reader (rule 2 bans our own file-format engine on the path).
-        if crate::shim_reader::feed_emit(&mut shim.borrow_mut(), max, out).is_ok() {
-            return Ok(());
+    // shim first (rule 2 path) — but ONLY with an open read txn; a
+    // failed begin_pass leaves the shim inactive and the reads go to
+    // plain SQL through SQLite (never raw cursors without a txn,
+    // never the mmap reader)
+    if store.shim_active() {
+        if let Some(shim) = &store.shim {
+            if crate::shim_reader::feed_emit(&mut shim.borrow_mut(), max, out).is_ok() {
+                return Ok(());
+            }
         }
         out.clear();
         return Err(ReaderError::OutOfRange);
@@ -221,60 +223,41 @@ pub fn reader_post_get_emit(
     id: i64,
     out: &mut Vec<u8>,
 ) -> Result<bool, ReaderError> {
-    // shim first (rule 2 path); mmap reader as the fallback
-    if let Some(shim) = &store.shim {
-        let mut buf = Vec::with_capacity(2048);
-        if let Ok(found) = crate::shim_reader::post_get_emit(&mut shim.borrow_mut(), id, &mut buf) {
-            out.extend_from_slice(&buf);
-            return Ok(found);
+    // shim first (rule 2 path), only with an open read txn; otherwise
+    // plain SQL through the writer connection — the mmap reader is
+    // off the path entirely (rule 2)
+    if store.shim_active() {
+        if let Some(shim) = &store.shim {
+            let mut buf = Vec::with_capacity(2048);
+            if let Ok(found) = crate::shim_reader::post_get_emit(&mut shim.borrow_mut(), id, &mut buf) {
+                out.extend_from_slice(&buf);
+                return Ok(found);
+            }
         }
         out.clear();
         return Err(ReaderError::OutOfRange);
     }
-    let r = store.reader().ok_or(ReaderError::OutOfRange)?;
-    let mut cur = Cursor::table(r, store.roots.posts)?;
-    if cur.table_seek(id)? != TableSeek::Found {
+    // SQL composite (rule-2 legal: SQLite is the database). JOIN
+    // semantics: a post without a user row 404s.
+    let Some(row) = fallback_post(&store.writer, id) else {
         return Ok(false);
-    }
-    let payload = cur.payload()?;
-    let (f, nf) = decode_fields(payload)?;
-    if nf < 4 || f[0].serial_type != 0 {
-        return Err(ReaderError::Corrupt("unexpected posts record shape"));
-    }
-    let user_id = field_int(payload, &f[1]).ok_or(ReaderError::Corrupt("user_id type"))?;
-    let body = &payload[f[2].offset..f[2].offset + f[2].len];
-    let created = &payload[f[3].offset..f[3].offset + f[3].len];
-    // author resolve (JOIN semantics: author-less posts 404 like the feed drop)
-    let mut ucur = Cursor::table(r, store.roots.users)?;
-    if ucur.table_seek(user_id)? != TableSeek::Found {
-        return Ok(false);
-    }
-    let up = ucur.payload()?;
-    let (uf, unf) = {
-        let mut ub = [Field { serial_type: 0, offset: 0, len: 0 }; 4];
-        let (_, un) = decode_header(up, &mut ub)
-            .map_err(|_| ReaderError::Corrupt("users record"))?;
-        (ub, un)
     };
-    if unf < 2 {
-        return Err(ReaderError::Corrupt("users record short"));
-    }
-    let username = &up[uf[1].offset..uf[1].offset + uf[1].len];
-    let mut scan = IndexScan::new(r, store.roots.likes_idx)?;
-    let like_count = scan.count_prefix(id)?;
-    // emit {"post":{...}} — write_post_json byte format
+    let Some(username) = fallback_username(&store.writer, row.user_id) else {
+        return Ok(false);
+    };
+    let like_count = fallback_like_count(&store.writer, id).unwrap_or(0);
     out.extend_from_slice(b"{\"post\":{\"id\":");
     let mut num = [0u8; 20];
     let mut nd = uring_http::json::write_decimal(&mut num, 0, id);
     out.extend_from_slice(&num[..nd]);
     out.extend_from_slice(b",\"body\":\"");
     let mut esc = [0u8; 2048];
-    let nesc = uring_http::json::write_escaped(&mut esc, body);
+    let nesc = uring_http::json::write_escaped(&mut esc, &row.body);
     out.extend_from_slice(&esc[..nesc]);
     out.extend_from_slice(b"\",\"created_at\":\"");
-    out.extend_from_slice(created);
+    out.extend_from_slice(&row.created_at);
     out.extend_from_slice(b"\",\"author\":\"");
-    let na = uring_http::json::write_escaped(&mut esc, username);
+    let na = uring_http::json::write_escaped(&mut esc, &username);
     out.extend_from_slice(&esc[..na]);
     out.extend_from_slice(b"\",\"like_count\":");
     nd = uring_http::json::write_decimal(&mut num, 0, like_count);
@@ -378,45 +361,28 @@ pub fn insert_like(conn: &Connection, user_id: i64, post_id: i64) -> Result<bool
 }
 
 // ---- unified read surface with the degradation ladder -----------------------
+// Rule 2 (arjay's ruling): the mmap reader is OFF the read path. The
+// composite reads go plain SQL through the writer connection — SQLite
+// is the database. (The shim serves the hot emit paths only.)
 
 pub fn read_post(store: &Store, conn: &Connection, id: i64) -> Option<PostRow> {
-    match reader_post(store, id) {
-        Ok(v) => v,
-        Err(_) => {
-            store.note_fallback();
-            fallback_post(conn, id)
-        }
-    }
+    let _ = store;
+    fallback_post(conn, id)
 }
 
 pub fn read_like_count(store: &Store, conn: &Connection, post_id: i64) -> Option<i64> {
-    match reader_like_count(store, post_id) {
-        Ok(v) => Some(v),
-        Err(_) => {
-            store.note_fallback();
-            fallback_like_count(conn, post_id)
-        }
-    }
+    let _ = store;
+    fallback_like_count(conn, post_id)
 }
 
 pub fn read_username(store: &Store, conn: &Connection, user_id: i64) -> Option<Vec<u8>> {
-    match reader_username(store, user_id) {
-        Ok(v) => v,
-        Err(_) => {
-            store.note_fallback();
-            fallback_username(conn, user_id)
-        }
-    }
+    let _ = store;
+    fallback_username(conn, user_id)
 }
 
 pub fn read_feed(store: &Store, conn: &Connection, max: usize) -> Vec<PostFull> {
-    match reader_feed(store, max) {
-        Ok(v) => v,
-        Err(_) => {
-            store.note_fallback();
-            fallback_feed(conn, max)
-        }
-    }
+    let _ = store;
+    fallback_feed(conn, max)
 }
 
 #[cfg(test)]

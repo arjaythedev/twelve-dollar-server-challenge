@@ -143,6 +143,17 @@ impl Store {
         eprintln!("store: reader disabled; all reads via bundled sqlite (fallback)");
     }
 
+    /// True only when the shim holds an open read txn with bound
+    /// cursors. When false, the handlers MUST use the SQL fallback —
+    /// reading through raw cursors without a txn is the undefined
+    /// snapshot that produced the wrong like_counts (2026-12-02).
+    pub fn shim_active(&self) -> bool {
+        self.shim
+            .as_ref()
+            .map(|s| s.borrow().active())
+            .unwrap_or(false)
+    }
+
     pub fn note_fallback(&self) {
         self.fallback_reads.set(self.fallback_reads.get() + 1);
     }

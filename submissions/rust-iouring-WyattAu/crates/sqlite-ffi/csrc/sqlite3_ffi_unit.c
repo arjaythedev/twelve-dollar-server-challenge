@@ -65,8 +65,15 @@ BtCursor *sqlite3_ffi_cursor_new(Btree *bt, Pgno root, KeyInfo *ki) {
     return cur;
 }
 
+/* Close a cursor the sqlite way: release its pinned pages and remove it
+ * from the BtShared cursor list, then free the struct. Freeing without
+ * CloseCursor leaks the page pins and leaves a dangling list entry
+ * (the pcache corruption behind the begin_read rc=26 signature). */
 void sqlite3_ffi_cursor_free(BtCursor *cur) {
-    if (cur) sqlite3_free(cur);
+    if (cur) {
+        sqlite3BtreeCloseCursor(cur);
+        sqlite3_free(cur);
+    }
 }
 
 int sqlite3_ffi_table_last(BtCursor *cur) {
@@ -110,6 +117,12 @@ int sqlite3_ffi_index_first(BtCursor *cur) {
 int sqlite3_ffi_index_next(BtCursor *cur) {
     int res = 0;
     if (sqlite3BtreeNext(cur, 0) != SQLITE_OK) return -1;
+    return res == 0 ? 1 : 0;
+}
+
+int sqlite3_ffi_index_prev(BtCursor *cur) {
+    int res = 0;
+    if (sqlite3BtreePrevious(cur, 0) != SQLITE_OK) return -1;
     return res == 0 ? 1 : 0;
 }
 

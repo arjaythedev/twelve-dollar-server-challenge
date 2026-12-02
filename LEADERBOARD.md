@@ -332,7 +332,7 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 | 242 | octave-sockets-unorig-username | #458 | GNU Octave (interpreted server.m, C++ oct-file for epoll sockets + SQLite) | **18,500** | 1,806 | 352.0 | 639.4 | 0.00 | 95 | 488 | 117 | 2026-11-15 |
 | 243 | kotlin-springboot-Mindstorm1750 | #66 | Kotlin (Spring Boot, Tomcat, virtual threads) | **18,000** | 1,760 | 397 | 870 | 0.00 | 61 | 323 | 792 | 2026-10-27 |
 | 244 | python-litestar-przwr | #23 | Python (Litestar) | **16,000** | 1,569 | 259 | 788 | 0.00 | 66 | 391 | 256 | 2026-10-26 |
-| 244 | rust-iouring-WyattAu | #547 | Rust (io_uring, SQLite B-tree reads) | **16,000** | 1,577 | 0.7 | 1.0 | 0.00 | 36 | 212 | 668 | 2026-12-02 |
+| 244 | rust-iouring-WyattAu | #547 | Rust (io_uring, SQLite B-tree reads) | **16,000** | 1,576 | 0.6 | 0.8 | 0.00 | 30 | 177 | 665 | 2026-12-02 |
 | 246 | python-fastapi-still-rollin | #461 | Python (FastAPI, uvicorn), behind Nginx | **15,000** | 1,473 | 49.1 | 692.4 | 0.00 | 93 | 587 | 112 | 2026-11-15 |
 | 247 | kotlin-ktor-jvm-syorito-hatsuki | #36 | Kotlin (Ktor, JVM) | **14,000** | 1,370 | 370 | 728 | 0.00 | 79 | 536 | 603 | 2026-10-26 |
 | 248 | kotlin-ktor-graalvm-noamm9 | #53 | Kotlin (Ktor, GraalVM native) | **10,500** | 1,027 | 356 | 906 | 0.00 | 79 | 715 | 314 | 2026-10-26 |
@@ -1781,9 +1781,9 @@ committed in this repo.
   its socket, both at ~0 % CPU for over an hour, so the client was waiting for a reply the server never sent. The build
   hit the rig's 90-minute timeout (exit 124) and the app never ran (1/42 tests). Not patched. The author's `c3fdb10`
   fixes the training client and was re-run unpatched: 270,000 (the row above).
-- **Rust #547 — tests failed, now scored 16,000 at `47ceca2`** (direct; the head moved to `376aea4` during the run, which
-  is queued for its own run; not merged until then). `47ceca2` fixed the shim and passed 42/42 with no shim fallback in
-  the log (row above); from 17,500 users connections were reset on `/feed` at ~40–53 % CPU. Earlier: tests failed 39/42 (`f5449a7`, again at `69d252a` and `d5f6e5f`, direct): built and started, but logged `store: shim begin_pass
+- **Rust #547 — tests failed, now scored 16,000 at `376aea4`** (direct). `47ceca2` fixed the shim and passed 42/42 with
+  no shim fallback in the log (16,000); `376aea4` no longer opens the mmap reader at all and scored the same 16,000 (row
+  above). From 16,500 users connections are reset on `/feed` at only ~30–50 % CPU. Earlier: tests failed 39/42 (`f5449a7`, again at `69d252a` and `d5f6e5f`, direct): built and started, but logged `store: shim begin_pass
   failed; disabling shim` at startup, so reads fell back to its own mmap reader of the SQLite file (not allowed under
   ruling 2). `GET /feed`, `/posts/1` and `/posts/500000` failed the golden check: every `like_count` came back 0. Not
   load tested. At `5beea12` (tests 36/42) the shim still didn't start (`begin_read rc=26`, SQLITE_NOTADB) and reads went

@@ -37,8 +37,22 @@ use crate::router::{self, errors, Dispatch, Route};
 use crate::store::Store;
 
 const RECV_BUF_SIZE: usize = 2048;
-const RING_ENTRIES: u32 = 4096;
-const POOL_CAPACITY: usize = 16_384; // max concurrent connections (F55 budget)
+/// Ring: 32k SQ (kernel max for a plain ring; SQPOLL clamps lower).
+/// The SQ only holds queued-but-unsubmitted SQEs — a burst drain of a
+/// 16k-connection pass re-arms that many recvs in ONE batch, which a
+/// 4096 ring cannot hold (push degrades to mid-batch submits). CQ is
+/// auto-sized 2x. The PR #547 benchmark (16,000 users, arjay
+/// 2026-12-02) reset connections past ~16.5k with CPU at 30% —
+/// headroom everywhere except the queue depth.
+const RING_ENTRIES: u32 = 32_768;
+/// Max concurrent connections. PR #547's 16,384 hard cap was the
+/// benchmark wall: admit() closed beyond it and k6 reconnects surfaced
+/// as resets/EOFs from 16,500 users. The real budget is RAM: ~4KB of
+/// userspace per connection (recv buf + state + graveyard overlap) is
+/// ~260MB at 65k, plus SQLite caches and transient outboxes — fits the
+/// 2 GB box with the LimitNOFILE=65535 systemd ceiling (leave a few
+/// fds for listener/db/ring).
+const POOL_CAPACITY: usize = 65_000;
 /// hard cap on request head+body bytes (SPEC bodies <= 500 chars)
 const MAX_REQUEST: usize = 64 * 1024;
 /// pipelined requests drained per read burst
@@ -52,6 +66,16 @@ struct OutFrame {
     body: Vec<u8>,
     head_off: usize,
     body_off: usize,
+}
+
+/// A conn moved off the live table at close: its buffers stay valid
+/// until the close CQE AND every op that was in flight at close time
+/// has completed (see the `graveyard` field comment).
+struct GraveEntry {
+    token: Token,
+    conn: Conn,
+    pending_ops: u8,
+    close_landed: bool,
 }
 
 impl OutFrame {
@@ -73,6 +97,10 @@ struct Conn {
     /// sent as separate iovecs — no body memcpy into the frame buffer.
     outbox: VecDeque<OutFrame>,
     last_active: u64,
+    /// a recv or write SQE is in flight on this fd (the ping-pong keeps
+    /// at most one). Counted by the graveyard: the kernel writes into
+    /// the recv buffer until the op's CQE lands even after close(2).
+    op_in_flight: bool,
 }
 
 struct Queued {
@@ -104,7 +132,14 @@ pub struct Server {
     next_generation: u16,
     /// closed conns awaiting their close(2) CQE; buffers stay alive so an
     /// in-flight kernel write/read can never touch freed memory
-    graveyard: Vec<(Token, Conn)>,
+    /// closed conns awaiting kernel-side completion of close(2) AND any
+    /// op in flight at close time. io_uring holds the file across
+    /// close(2): a pending recv keeps writing incoming data into the
+    /// conn's recv buffer until ITS CQE lands — which can be after the
+    /// close CQE. Freeing on the close CQE alone put kernel writes into
+    /// freed heap ("corrupted double-linked list", glibc abort at k6
+    /// churn scale; the PR #547 follow-up fix, 2026-12-03).
+    graveyard: Vec<GraveEntry>,
     queue: Vec<Queued>,
     now_ms: u64,
     /// per-pass byte arena: JWT usernames + PostCreate bodies as (start,end)
@@ -124,9 +159,35 @@ impl Server {
             single_issuer: on("URING_ISSUER"),
             defer_taskrun: on("URING_DEFER"),
         };
-        let engine =
-            uring_kit::uring::UringEngine::new_with_flags(RING_ENTRIES, None, flags)
-                .map_err(|e| format!("ring setup: {e}"))?;
+        let engine = {
+            // SQPOLL historically caps usable entries lower; keep the
+            // clamp when it is on (the plain ring takes the full 32k).
+            let cap = if flags.sqpoll { 16_384u32.min(RING_ENTRIES) } else { RING_ENTRIES };
+            // Ladder on ENOMEM/EPERM: big rings exceed the box's memlock
+            // accounting on stock units (observed: 32k-entry ENOMEM with
+            // an 8MB RLIMIT_MEMLOCK). Any of these sizes clears the
+            // 16k-connection band; the largest that fits wins.
+            let ladder = [cap, 16_384u32.min(cap), 8_192, 4_096];
+            let mut built = None;
+            let mut last_err = String::new();
+            for entries in ladder {
+                match uring_kit::uring::UringEngine::new_with_flags(entries, None, flags) {
+                    Ok(e) => {
+                        eprintln!("loop: ring entries = {entries}");
+                        built = Some(e);
+                        break;
+                    }
+                    Err(e)
+                        if e.raw_os_error() == Some(libc::ENOMEM)
+                            || e.raw_os_error() == Some(libc::EPERM) =>
+                    {
+                        last_err = e.to_string();
+                    }
+                    Err(e) => return Err(format!("ring setup: {e}")),
+                }
+            }
+            built.ok_or_else(|| format!("ring setup: {last_err}"))?
+        };
         let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port)
             .parse()
             .map_err(|e| format!("bind addr: {e}"))?;
@@ -184,6 +245,12 @@ impl Server {
             }
             Op::Read => {
                 let generation = cqe.token.generation();
+                if !self.gen_conn.contains_key(&generation) {
+                    // graveyard conn: the in-flight recv completed after
+                    // close — its kernel-side buffer write is now done
+                    self.grave_complete(generation, false);
+                    return;
+                }
                 let n = match cqe.result {
                     Ok(n) => n as usize,
                     Err(_) => {
@@ -191,6 +258,13 @@ impl Server {
                         return;
                     }
                 };
+                if let Some(&fd) = self.gen_conn.get(&generation) {
+                    if let Some(c) = self.conns.get_mut(&fd) {
+                        if c.generation == generation {
+                            c.op_in_flight = false;
+                        }
+                    }
+                }
                 let Some(&fd) = self.gen_conn.get(&generation) else {
                     return;
                 };
@@ -217,15 +291,22 @@ impl Server {
             }
             Op::Write => {
                 let generation = cqe.token.generation();
+                if !self.gen_conn.contains_key(&generation) {
+                    // graveyard conn: the in-flight write completed after
+                    // close
+                    self.grave_complete(generation, false);
+                    return;
+                }
+                let Some(&fd) = self.gen_conn.get(&generation) else { return };
                 let Ok(n) = cqe.result else {
                     self.close_conn(generation);
                     return;
                 };
-                let Some(&fd) = self.gen_conn.get(&generation) else { return };
                 let Some(conn) = self.conns.get_mut(&fd) else { return };
                 if conn.generation != generation {
                     return;
                 }
+                conn.op_in_flight = false;
                 // advance past the flushed bytes; a partial write keeps its
                 // frame in front and resends the remainder (the old path
                 // popped unconditionally — silent truncation on backpressure)
@@ -251,14 +332,9 @@ impl Server {
                 }
             }
             Op::Close => {
-                // close(2) landed: free the graveyard entry now
-                if let Some(pos) = self
-                    .graveyard
-                    .iter()
-                    .position(|(t, _)| *t == cqe.token)
-                {
-                    self.graveyard.swap_remove(pos);
-                }
+                // close(2) landed: the graveyard entry frees once its
+                // in-flight op (if any) has also completed
+                self.grave_complete(cqe.token.generation(), true);
             }
             Op::Connect | Op::Splice => {}
         }
@@ -392,6 +468,11 @@ impl Server {
             iov_len: RECV_BUF_SIZE,
         }]);
         let token = Token::new(Op::Read, 0, generation, 0);
+        if let Some(c) = self.conns.get_mut(&fd) {
+            if c.generation == generation {
+                c.op_in_flight = true;
+            }
+        }
         if self.engine.read_vectored(token, fd, iov).is_err() {
             self.close_conn(generation);
         }
@@ -428,6 +509,11 @@ impl Server {
         ]);
         let _ = conn; // borrow ends here; iov points at outbox-owned memory
         let token = Token::new(Op::Write, 0, generation, 0);
+        if let Some(c) = self.conns.get_mut(&fd) {
+            if c.generation == generation {
+                c.op_in_flight = true;
+            }
+        }
         if self.engine.write_vectored(token, fd, iov).is_err() {
             self.close_conn(generation);
         }
@@ -453,6 +539,7 @@ impl Server {
                 consumed: 0,
                 outbox: VecDeque::new(),
                 last_active: self.now_ms,
+                op_in_flight: false,
             },
         );
         self.gen_conn.insert(generation, fd);
@@ -461,15 +548,43 @@ impl Server {
 
     fn close_conn(&mut self, generation: u16) {
         let Some(&fd) = self.gen_conn.get(&generation) else { return };
-        let Some(conn) = self.conns.remove(&fd) else { return };
+        let Some(mut conn) = self.conns.remove(&fd) else { return };
         self.gen_conn.remove(&generation);
         // DEFERRED FREE: the conn (and its recv_buf) stays alive in the
-        // graveyard until the close CQE lands; any in-flight kernel op on
-        // this fd then completes into memory we still own, or fails EBADF
-        // if close(2) executed first. Either way: no use-after-free.
+        // graveyard until the close CQE lands AND any op in flight at
+        // close time has completed. Either way: no kernel write into
+        // freed heap.
+        let pending_ops = u8::from(conn.op_in_flight);
+        conn.op_in_flight = false;
         let token = Token::new(Op::Close, 0, generation, 0);
-        self.graveyard.push((token, conn));
+        self.graveyard.push(GraveEntry {
+            token,
+            conn,
+            pending_ops,
+            close_landed: false,
+        });
         let _ = self.engine.close(token, fd);
+    }
+
+    /// A graveyard conn's op CQE (or close CQE) landed: account for it
+    /// and free the entry when nothing kernel-side references the
+    /// buffers any more.
+    fn grave_complete(&mut self, generation: u16, close_landed: bool) {
+        let Some(pos) = self
+            .graveyard
+            .iter()
+            .position(|g| g.token.generation() == generation)
+        else {
+            return;
+        };
+        if close_landed {
+            self.graveyard[pos].close_landed = true;
+        } else {
+            self.graveyard[pos].pending_ops = self.graveyard[pos].pending_ops.saturating_sub(1);
+        }
+        if self.graveyard[pos].close_landed && self.graveyard[pos].pending_ops == 0 {
+            self.graveyard.swap_remove(pos);
+        }
     }
 
     /// One pass. Reads run at the current snapshot; writes batch in one
@@ -750,11 +865,20 @@ impl Server {
             .map(|(fd, _)| *fd)
             .collect();
         for fd in stale {
-            if let Some(c) = self.conns.remove(&fd) {
+            if let Some(mut c) = self.conns.remove(&fd) {
                 self.gen_conn.remove(&c.generation);
                 // DEFERRED FREE: keep the conn alive until the close CQE
+                // AND its in-flight recv (an idle keep-alive conn always
+                // has one armed) complete
+                let pending_ops = u8::from(c.op_in_flight);
+                c.op_in_flight = false;
                 let token = Token::new(Op::Close, 0, c.generation, 0);
-                self.graveyard.push((token, c));
+                self.graveyard.push(GraveEntry {
+                    token,
+                    conn: c,
+                    pending_ops,
+                    close_landed: false,
+                });
                 let _ = self.engine.close(token, fd);
             }
         }

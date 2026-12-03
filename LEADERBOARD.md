@@ -277,7 +277,7 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 | 178 | java-raw-agrison | #101 | Java (raw NIO, FFM SQLite) | **65,000** | 6,387 | 99 | 443 | 0.00 | 81 | 118 | 731 | 2026-10-27 |
 | 178 | lean-c-iouring-loafecho | #239 | C (io_uring, SQLite B-tree reads) | **65,000** ᶜ | 6,399 | 32 | 56 | 0.00 | 28 | 41 | 605 | 2026-11-01 |
 | 178 | go-fasthttp-savak1990 | #106 | Go (fasthttp, cgo SQLite) | **65,000** ⁿ | 6,397 | 45 | 66 | 0.00 | 66 | 96 | 875 | 2026-11-05 |
-| 178 | rust-iouring-WyattAu | #569 | Rust (io_uring, SQLite B-tree reads) | **65,000** | 6,400 | 2.6 | 6.1 | 0.00 | 100 | 145 | 1,436 | 2026-12-03 |
+| 178 | rust-iouring-WyattAu | #569 | Rust (io_uring, SQLite B-tree reads) | **65,000** ᶧ | 6,400 | 2.6 | 6.1 | 0.00 | 100 | 145 | 1,436 | 2026-12-03 |
 | 191 | bun-elysia-shashishsoni | #59 | Bun (Elysia) | **64,000** | 6,300 | 14 | 75 | 0.00 | 89 | 131 | 1,507 | 2026-10-27 |
 | 192 | csharp-aspnetcore-maks-march | #27 | C# (ASP.NET Core) | **63,000** | 6,136 | 417 | 757 | 0.00 | 87 | 131 | 925 | 2026-10-27 |
 | 192 | csharp-aspnetcore-devv-guru | #195 | C# (ASP.NET Core, Native AOT) | **63,000** | 6,156 | 202 | 679 | 0.00 | 79 | 119 | 1,081 | 2026-10-29 |
@@ -1705,6 +1705,12 @@ tests: 40,000 failed the 2-minute probe on p95/p99 (1.21 / 4.15 s at 94 % CPU, 0
 scored below the merged row) held **210,000** (20,542 req/s, p95 44.4 / p99 942.5 ms, 0 err, 67 % CPU, 30 µs/req,
 767 MB, 2026-12-01), 42/42 tests: 220,000 failed the 2-minute probe on p95/p99 (1.60 / 3.17 s at 73 % CPU, 0 errors)
 and 240,000 on p95/p99 (405 ms / 2.24 s at 73 % CPU).
+
+ᶧ **rust-iouring-WyattAu** stays on its merged #569 row. Its follow-up **#570** (`0532183`, SWAR JSON escaping,
+uninitialised scratch buffers, 2-digit itoa; not merged: it tied the merged row) held **65,000** (6,398 req/s, p95 3.2 /
+p99 7.2 ms, 0 err, 100 % CPU, 145 µs/req, 1,453 MB, 2026-12-03), 42/42 tests: 68,000 failed the 2-minute probe with
+6.3 % connection resets and 70,000 with 7.5 % (both at 100 % CPU). #570's head moved to `852cf15` during the run; that
+commit is queued for its own run.
 
 ## Patches (ᵖ) and failures
 

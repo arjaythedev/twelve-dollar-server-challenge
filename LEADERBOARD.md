@@ -1709,8 +1709,9 @@ and 240,000 on p95/p99 (405 ms / 2.24 s at 73 % CPU).
 ᶧ **rust-iouring-WyattAu** stays on its merged #569 row. Its follow-up **#570** (`0532183`, SWAR JSON escaping,
 uninitialised scratch buffers, 2-digit itoa; not merged: it tied the merged row) held **65,000** (6,398 req/s, p95 3.2 /
 p99 7.2 ms, 0 err, 100 % CPU, 145 µs/req, 1,453 MB, 2026-12-03), 42/42 tests: 68,000 failed the 2-minute probe with
-6.3 % connection resets and 70,000 with 7.5 % (both at 100 % CPU). #570's head moved to `852cf15` during the run; that
-commit is queued for its own run.
+6.3 % connection resets and 70,000 with 7.5 % (both at 100 % CPU). Re-run at #570's new head `852cf15` (2026-12-03):
+**65,000** again (6,399 req/s, p95 2.7 / p99 6.4 ms, 0.001 % err, 100 % CPU, 145 µs/req, 1,454 MB), 42/42 tests; 68,000
+failed with 6.3 % connection resets and 70,000 with 7.5 %, so it still ties the merged row and isn't merged.
 
 ## Patches (ᵖ) and failures
 

@@ -305,7 +305,7 @@ new file mode 100755
 index 0000000..99c14ce
 --- /dev/null
 +++ b/src/app/registered_http.rs
-@@ -0,0 +1,455 @@
+@@ -0,0 +1,456 @@
 +use std::cell::RefCell;
 +use std::io::{self, Write};
 +use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -424,7 +424,8 @@ index 0000000..99c14ce
 +            event = ready.readable() => event?.clear_ready(),
 +            Some(reply) = results.recv() => {
 +                send_reply(&mut ring, &mut sockets, reply)?;
-+                while let Ok(reply) = results.try_recv() {
++                for _ in 1..128 {
++                    let Ok(reply) = results.try_recv() else { break };
 +                    send_reply(&mut ring, &mut sockets, reply)?;
 +                }
 +            }

@@ -12,7 +12,7 @@ export PATH="/usr/local/bin:$HOME/.cargo/bin:$PATH"
 
 # -O3 via the release profile; target-cpu=native (built on the box, rule 10)
 export RUSTFLAGS="-C target-cpu=native"
-cargo build --release --locked -p feed-server
+cargo build --release --locked --features mimalloc -p feed-server
 
 test -x target/release/feed-server
 echo "build ok"

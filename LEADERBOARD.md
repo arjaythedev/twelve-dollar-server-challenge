@@ -1640,6 +1640,10 @@ Re-run at `b51ffb3` (profile-guided SQLite build recorded by `build.sh` on a scr
 the merged row): **199,000** (19,560 req/s, p95 17.1 / p99 590.5 ms, 0 err, 78 % CPU, 37 µs/req, 659 MB, 2026-11-28), 42/42
 tests: 209,000 and 220,000 failed the 5-minute hold on p95/p99 (633 ms / 1.34 s at 83 % CPU; 261 ms / 1.15 s at 85 % CPU,
 0 errors) and 230,000 the 2-minute probe (p95/p99 3.24 / 8.33 s at 91 % CPU).
+Re-run at `70e14b0` (each pass waits for up to 64 completions or 1 ms, SWAR JSON escaping; not merged: it scored below the
+merged row): **208,000** (20,390 req/s, p95 11.4 / p99 58.1 ms, 0 err, 71 % CPU, 32 µs/req, 651 MB, 2026-12-03), 42/42
+tests: 230,000 and 219,000 failed the 5-minute hold on p99 (1.95 s at 79 % CPU; 3.40 s at 77 % CPU, 0 errors) and 240,000
+the 2-minute probe on p95/p99 (567 ms / 1.23 s at 80 % CPU).
 
 ᵉ **go-iouring-DblD** stays on its merged #498 row. Its follow-up **#523** (`a0a8a72`, profile-guided build recorded by
 `build.sh` on a scratch database, a look ahead at connections, faster JSON writers; not merged: it scored below the merged

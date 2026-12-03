@@ -1714,7 +1714,11 @@ p99 7.2 ms, 0 err, 100 % CPU, 145 µs/req, 1,453 MB, 2026-12-03), 42/42 tests: 6
 failed with 6.3 % connection resets and 70,000 with 7.5 %, so it still ties the merged row and isn't merged. Re-run at
 `1b6ea51` (idle-scan throttle, 2026-12-03): **65,000** again (6,400 req/s, p95 1.3 / p99 3.5 ms, 0 err, 57 % CPU,
 83 µs/req, 1,433 MB), 42/42 tests; 68,000 failed with 6.3 % connection resets and 70,000 with 10.1 % (CPU well below
-100 %), so it ties again and isn't merged. #570's head has since moved to `36ba5f5`, which is queued for a re-run.
+100 %), so it ties again and isn't merged. Re-run at `36ba5f5` (cached write statements, cache/mmap pragmas,
+`wal_autocheckpoint` 4000, 2026-12-03): **60,000** (5,898 req/s, p95 14.9 / p99 62.3 ms, 0 err, 38 % CPU, 60 µs/req,
+1,401 MB), 42/42 tests; 63,000 and 65,000 failed the 2-minute probe on p99 (1.09 / 1.42 s) and 70,000 with 3.9 %
+connection resets, so it scores below the merged row and isn't merged. #570's head has since moved to `23b5654`, which
+is queued for a re-run.
 
 ## Patches (ᵖ) and failures
 

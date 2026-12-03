@@ -338,7 +338,7 @@ parameter or another process (rule 11):
 2. `feed_lock_code()` locks the executable's read-only mappings and then the shared libraries' executable ones, while
    `RLIMIT_MEMLOCK` has room (systemd gives a service 8 MB), so reclaim cannot take code pages back and stall the loop.
 3. `FEEDBT_WAL_GATE` 1,000 to 8,192 frames: fewer waits for the checkpointer.
-4. The checkpoint thread runs at nice 10 (`setpriority` on its own thread id).
+4. The checkpoint thread runs at nice 1 (`setpriority` on its own thread id).
 
 Method: kali (i7-6820HK under WSL2; slower than the box: 56 us per request against 31), the server alone on CPU 1
 in a systemd unit with CPUQuota 100%, MemoryMax 2G, no swap, LimitNOFILE 65535; this folder's load generator on CPUs

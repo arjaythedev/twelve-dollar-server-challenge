@@ -204,9 +204,9 @@ static int ck_hook(void *arg, sqlite3 *db, const char *name, int frames) {
 static void *ck_run(void *arg) {
   (void)arg;
 #ifdef __linux__
-  /* Nice 10 for this thread alone (Linux takes a thread id here): on one vCPU it gets about a tenth of the CPU while the
-   * loop is busy, and all of it while the loop waits. */
-  setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
+  /* Nice 1 for this thread alone (Linux takes a thread id here): it is nearly the loop's own priority, so the
+   * checkpointer gets CPU whenever it has copy work, and the WAL does not grow under writers. */
+  setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 1);
 #endif
   struct timespec slow = { ck_ms / 1000, (long)(ck_ms % 1000) * 1000000L }, fast = { 0, 1000000L };
   for (;;) {

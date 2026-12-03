@@ -60,7 +60,7 @@ with the io_uring rings in `feedc.def`.
   (this process alone opens the file: no fcntl locks, and the wal-index lives in process memory, with no `-shm` file),
   `mmap_size=0`, `cache_size` 48 MiB (SQLite's own page cache: process memory, which reclaim cannot take back without swap,
   instead of mapped file pages, which the kernel drops first near the memory limit), `temp_store=MEMORY`. A second
-  connection on its own thread, at nice 10, runs a PASSIVE checkpoint every 100 ms (`feedbt_checkpointer`), so no
+  connection on its own thread, at nice 1, runs a PASSIVE checkpoint every 100 ms (`feedbt_checkpointer`), so no
   checkpoint and no fsync runs on the loop thread. The WAL gate waits past 8,192 frames (STUDIES.md S19). At start the
   process `mlock`s its own code pages within the `RLIMIT_MEMLOCK` it was given (`feed_lock_code`; it raises no limit). Statements are
   prepared once with `SQLITE_PREPARE_PERSISTENT` and reused. They cache plans, not data (rule 5).

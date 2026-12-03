@@ -333,18 +333,18 @@ pub fn fallback_feed(conn: &Connection, max: usize) -> Vec<PostFull> {
 // ---- writes (bundled SQLite; group commit is the pass layer's job) ----------
 
 pub fn insert_post(conn: &Connection, user_id: i64, body: &[u8]) -> Result<(i64, Vec<u8>), String> {
-    conn.execute(
-        "INSERT INTO posts (user_id, body) VALUES (?1, ?2)",
-        rusqlite::params![user_id, body],
-    )
-    .map_err(|e| e.to_string())?;
+    // prepared statements cache the query plan, not the data (rule 5
+    // explicitly allows them) — re-parsing the SQL per write showed as
+    // sqlite3RunParser+yy_reduce in the live profile
+    conn.prepare_cached("INSERT INTO posts (user_id, body) VALUES (?1, ?2)")
+        .map_err(|e| e.to_string())?
+        .execute(rusqlite::params![user_id, body])
+        .map_err(|e| e.to_string())?;
     let id = conn.last_insert_rowid();
     let created: Vec<u8> = conn
-        .query_row(
-            "SELECT created_at FROM posts WHERE id = ?1",
-            [id],
-            |r| r.get::<_, String>(0),
-        )
+        .prepare_cached("SELECT created_at FROM posts WHERE id = ?1")
+        .map_err(|e| e.to_string())?
+        .query_row([id], |r| r.get::<_, String>(0))
         .map(|s| s.into_bytes())
         .map_err(|e| e.to_string())?;
     Ok((id, created))
@@ -352,10 +352,11 @@ pub fn insert_post(conn: &Connection, user_id: i64, body: &[u8]) -> Result<(i64,
 
 /// true = first like (201), false = already liked (200).
 pub fn insert_like(conn: &Connection, user_id: i64, post_id: i64) -> Result<bool, String> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO likes (user_id, post_id) VALUES (?1, ?2) ON CONFLICT (user_id, post_id) DO NOTHING",
-        rusqlite::params![user_id, post_id],
     )
+    .map_err(|e| e.to_string())?
+    .execute(rusqlite::params![user_id, post_id])
     .map_err(|e| e.to_string())?;
     Ok(conn.changes() > 0)
 }

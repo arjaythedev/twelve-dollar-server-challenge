@@ -1711,7 +1711,10 @@ uninitialised scratch buffers, 2-digit itoa; not merged: it tied the merged row)
 p99 7.2 ms, 0 err, 100 % CPU, 145 µs/req, 1,453 MB, 2026-12-03), 42/42 tests: 68,000 failed the 2-minute probe with
 6.3 % connection resets and 70,000 with 7.5 % (both at 100 % CPU). Re-run at #570's new head `852cf15` (2026-12-03):
 **65,000** again (6,399 req/s, p95 2.7 / p99 6.4 ms, 0.001 % err, 100 % CPU, 145 µs/req, 1,454 MB), 42/42 tests; 68,000
-failed with 6.3 % connection resets and 70,000 with 7.5 %, so it still ties the merged row and isn't merged.
+failed with 6.3 % connection resets and 70,000 with 7.5 %, so it still ties the merged row and isn't merged. Re-run at
+`1b6ea51` (idle-scan throttle, 2026-12-03): **65,000** again (6,400 req/s, p95 1.3 / p99 3.5 ms, 0 err, 57 % CPU,
+83 µs/req, 1,433 MB), 42/42 tests; 68,000 failed with 6.3 % connection resets and 70,000 with 10.1 % (CPU well below
+100 %), so it ties again and isn't merged. #570's head has since moved to `36ba5f5`, which is queued for a re-run.
 
 ## Patches (ᵖ) and failures
 

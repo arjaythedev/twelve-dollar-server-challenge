@@ -1697,7 +1697,10 @@ merged: it scored below the merged row) held **155,000** (15,257 req/s, p95 33.3
 Its second follow-up **#556** (`5d3b404`, build-time GCC PGO of feedbt.c/SQLite trained on a scratch database; not
 merged: it scored below the merged row) held **195,000** (19,179 req/s, p95 53.7 / p99 151.1 ms, 0 err, 62 % CPU,
 30 µs/req, 1,023 MB, 2026-11-28), 42/42 tests: 200,000 failed the 2-minute probe on p95/p99 (1.38 / 4.07 s at 72 %
-CPU, 0 errors) and 240,000 on connection refusals.
+CPU, 0 errors) and 240,000 on connection refusals. #554 re-run at **`b50b1db`** (checkpoint thread at nice 1 instead
+of 10; not merged: it scored below the merged row) held **195,000** (19,178 req/s, p95 55.3 / p99 139.5 ms, 0 err,
+63 % CPU, 31 µs/req, 801 MB, 2026-12-03), 42/42 tests: 200,000 failed the 2-minute probe on p95/p99 (567 ms / 1.53 s
+at 69 % CPU, 0 errors) and 240,000 on connection refusals.
 
 ᶥ **elixir-gentcp-auryn31** stays on its merged #555 row. Its follow-up **#563** (`6cf4442`, idle connections
 hibernated between requests, 2 KiB receive buffers, `wal_autocheckpoint=10000`; not merged: it scored below the merged

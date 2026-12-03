@@ -587,10 +587,26 @@ impl Server {
     /// One pass. Reads run at the current snapshot; writes batch in one
     /// transaction; COMMIT precedes response flushes; the reader snapshot
     /// advances at the NEXT pass's start (ADR 0003).
+    /// One pass. Reads run at the current snapshot; writes batch in one
+    /// transaction; COMMIT precedes response flushes; the reader snapshot
+    /// advances at the NEXT pass's start (ADR 0003).
+    ///
+    /// Bounded: at most MAX_PASS_BATCH requests per pass. Under
+    /// saturation the leftover queue waits for the next cycles — this
+    /// bounds the transient response memory per pass (the #569 run's
+    /// 1,436MB peak at 65k users was pass bodies + write backlog at
+    /// saturation, not the per-connection state).
     fn work_pass(&mut self) {
-        let queue = std::mem::take(&mut self.queue);
+        const MAX_PASS_BATCH: usize = 512;
+        let queue = if self.queue.len() > MAX_PASS_BATCH {
+            let rest = self.queue.split_off(MAX_PASS_BATCH);
+            std::mem::replace(&mut self.queue, rest)
+        } else {
+            std::mem::take(&mut self.queue)
+        };
+        let n = queue.len();
         // (status, body) per queued request, filled in three phases
-        let mut results: Vec<(u16, Vec<u8>)> = vec![(200, Vec::new()); queue.len()];
+        let mut results: Vec<(u16, Vec<u8>)> = vec![(200, Vec::new()); n];
 
         // phase 1: reads (pre-write snapshot)
         for (i, q) in queue.iter().enumerate() {
@@ -797,12 +813,14 @@ impl Server {
             }
         }
 
-        // phase 4: COMMIT landed -> flush responses
-        for ((i, q), (status, body)) in queue.iter().enumerate().zip(results.iter()) {
+        // phase 4: COMMIT landed -> flush responses. Bodies MOVE into
+        // the outbox frames (the old path copied every body — at
+        // saturation that was a second live copy of every response).
+        for (q, (status, body)) in queue.into_iter().zip(results.into_iter()) {
             if std::env::var_os("LOOP_DEBUG").is_some() {
                 eprintln!("send fd={} status={} len={}", q.fd, status, body.len());
             }
-            self.send_response(q.fd, q.generation, *status, body);
+            self.send_response(q.fd, q.generation, status, body);
         }
 
         // snapshot advances AFTER commit for the next pass (ADR 0003)
@@ -816,7 +834,7 @@ impl Server {
         fd: RawFd,
         generation: u16,
         status: u16,
-        body: &[u8],
+        body: Vec<u8>,
     ) {
         if status >= 400 && std::env::var_os("RESP_LOG").is_some() {
             eprintln!("resp: status={status} bytes={}", body.len());
@@ -833,7 +851,7 @@ impl Server {
         head.extend_from_slice(b"\r\nConnection: keep-alive\r\n\r\n");
         let frame = OutFrame {
             head,
-            body: body.to_vec(),
+            body,
             head_off: 0,
             body_off: 0,
         };

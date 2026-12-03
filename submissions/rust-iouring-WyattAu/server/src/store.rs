@@ -1,0 +1,194 @@
+//! Server-side store: the rusqlite writer, the pure-Rust mmap reader, and
+//! the degradation ladder (REQ-URIK-R7): any reader fault falls back to the
+//! bundled-SQLite path for that request; the server never returns wrong
+//! data and never dies on reader faults.
+//!
+//! Pass protocol (ADR 0003/0004): reads go through the reader at the current
+//! snapshot; writes batch through rusqlite in one transaction; COMMIT lands
+//! before the pass's responses flush; reader.refresh() advances the snapshot
+//! at the start of the NEXT pass.
+
+use crate::jwt::KeyedMac;
+use rusqlite::Connection;
+use sqlite_btree::store::Store as ReaderStore;
+
+pub struct Roots {
+    pub users: u32,
+    pub posts: u32,
+    pub likes_idx: u32,
+    pub posts_created_idx: u32,
+    pub posts_user_idx: u32,
+}
+
+pub struct Store {
+    pub writer: Connection,
+    pub reader: Option<ReaderStore>,
+    /// Rule-2-compliant read path: SQLite's own B-tree cursor API via
+    /// the unmodified amalgamation. Tried first; falls back to the mmap
+    /// reader, then bundled SQLite (the degradation ladder, R7).
+    pub shim: Option<std::cell::RefCell<crate::shim_reader::ShimReader>>,
+    pub roots: Roots,
+    pub started: std::time::Instant,
+    /// Keyed once at startup (P3: midstate reuse); cloned per request.
+    pub keyed_mac: crate::jwt::KeyedMac,
+    pub jwt_secret: String,
+    pub fallback_reads: std::cell::Cell<u64>,
+}
+
+/// One decoded post row (reader path or fallback path — same shape).
+#[derive(Debug, Clone)]
+pub struct PostRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub body: Vec<u8>,
+    pub created_at: Vec<u8>,
+}
+
+fn io_or_corrupt(_e: std::io::Error) -> sqlite_btree::ReaderError {
+    sqlite_btree::ReaderError::Corrupt("io error")
+}
+
+impl Store {
+    /// Open writer + reader; verify the exact schema layout (refuse to start
+    /// on mismatch — the reader decodes fixed column orders).
+    pub fn open(path: &str, jwt_secret: &str) -> Result<Self, String> {
+        let writer = Connection::open(path).map_err(|e| e.to_string())?;
+        writer.pragma_update(None, "journal_mode", "WAL").map_err(|e| e.to_string())?;
+        writer.pragma_update(None, "synchronous", "NORMAL").map_err(|e| e.to_string())?;
+        writer.pragma_update(None, "wal_autocheckpoint", 0).map_err(|e| e.to_string())?;
+        // the shim's read txn holds a WAL read-mark across passes; the
+        // writer's lock attempts must retry (not insta-BUSY) — the 500s
+        // under load were exactly this
+        writer.pragma_update(None, "busy_timeout", 5000).map_err(|e| e.to_string())?;
+        writer.pragma_update(None, "temp_store", "MEMORY").map_err(|e| e.to_string())?;
+
+        // layout verification: column order must match what the reader decodes
+        let expect: &[(&str, &str)] = &[
+            ("users", ",id,username,created_at"),
+            ("posts", ",id,user_id,body,created_at"),
+            ("likes", ",user_id,post_id,created_at"),
+        ];
+        for (table, want) in expect {
+            let mut st = writer
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .map_err(|e| e.to_string())?;
+            let mut got = String::new();
+            let mut rows = st.query([]).map_err(|e| e.to_string())?;
+            while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+                let name: String = r.get(1).map_err(|e| e.to_string())?;
+                got.push(',');
+                got.push_str(&name);
+            }
+            if got != *want {
+                return Err(format!("layout mismatch for {table}: got [{got}] want [{want}]"));
+            }
+        }
+
+        let mut roots = Roots { users: 0, posts: 0, likes_idx: 0, posts_created_idx: 0, posts_user_idx: 0 };
+        {
+            let mut st = writer
+                .prepare("SELECT name, rootpage FROM sqlite_schema WHERE name IN ('users','posts','likes_post_id_idx','posts_created_at_id_idx','posts_user_id_idx')")
+                .map_err(|e| e.to_string())?;
+            let mut rows = st.query([]).map_err(|e| e.to_string())?;
+            while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+                let name: String = r.get(0).map_err(|e| e.to_string())?;
+                let page: i64 = r.get(1).map_err(|e| e.to_string())?;
+                match name.as_str() {
+                    "users" => roots.users = page as u32,
+                    "posts" => roots.posts = page as u32,
+                    "likes_post_id_idx" => roots.likes_idx = page as u32,
+                    "posts_created_at_id_idx" => roots.posts_created_idx = page as u32,
+                    "posts_user_id_idx" => roots.posts_user_idx = page as u32,
+                    _ => {}
+                }
+            }
+        }
+        if roots.users == 0 || roots.posts == 0 || roots.likes_idx == 0 {
+            return Err("rootpage lookup failed".into());
+        }
+
+        // The mmap reader (sqlite-btree's own file-format engine) is NOT
+        // opened in the server: rule 2 keeps it off the read path and the
+        // benchmark box's 2 GB RAM has no room for a second pager. It
+        // lives on as the published oracle-validated crate + its own tests.
+        let reader: Option<ReaderStore> = None;
+        let shim = match crate::shim_reader::ShimReader::open(path, &roots) {
+            Ok(s) => Some(std::cell::RefCell::new(s)),
+            Err(e) => {
+                eprintln!("store: shim reader unavailable ({e}); reads fall back");
+                None
+            }
+        };
+        Ok(Self {
+            writer,
+            reader,
+            shim,
+            roots,
+            started: std::time::Instant::now(),
+            keyed_mac: KeyedMac::new(jwt_secret.as_bytes()),
+            jwt_secret: jwt_secret.to_string(),
+            fallback_reads: std::cell::Cell::new(0),
+        })
+    }
+
+    fn open_reader(path: &str) -> Result<ReaderStore, sqlite_btree::ReaderError> {
+        sqlite_btree::store::Store::open(path)
+    }
+
+    /// Reader access; None once a fatal reader fault switched the store to
+    /// full-fallback mode (all reads via rusqlite for the rest of the run).
+    pub fn reader(&self) -> Option<&ReaderStore> {
+        self.reader.as_ref()
+    }
+
+    /// Fatal reader fault: drop the reader permanently.
+    pub fn disable_reader(&mut self) {
+        self.reader = None;
+        eprintln!("store: reader disabled; all reads via bundled sqlite (fallback)");
+    }
+
+    /// True only when the shim holds an open read txn with bound
+    /// cursors. When false, the handlers MUST use the SQL fallback —
+    /// reading through raw cursors without a txn is the undefined
+    /// snapshot that produced the wrong like_counts (2026-12-02).
+    pub fn shim_active(&self) -> bool {
+        self.shim
+            .as_ref()
+            .map(|s| s.borrow().active())
+            .unwrap_or(false)
+    }
+
+    pub fn note_fallback(&self) {
+        self.fallback_reads.set(self.fallback_reads.get() + 1);
+    }
+
+    /// Advance the shim snapshot after write batches committed through
+    /// the writer connection.
+    pub fn refresh_snapshot(&mut self) {
+        // shim per-pass snapshot: end the previous read txn, start a
+        // fresh one (rule 5: reads as-of the serving pass). TRANSIENT
+        // faults retry next pass (the shim stays enabled); only the
+        // OPEN failure (at startup) removes it. The read path degrades
+        // to plain SQL through SQLite — never to the mmap reader
+        // (rule 2: our own file-format engine is off the path).
+        if let Some(shim) = &self.shim {
+            if let Err(e) = shim.borrow_mut().begin_pass() {
+                eprintln!("store: shim begin_pass failed ({e}); reads fall back to SQL this pass");
+            }
+        }
+    }
+
+    pub fn writer_conn(&self) -> &Connection {
+        &self.writer
+    }
+
+    pub fn health_db(&self) -> bool {
+        self.writer
+            .query_row("SELECT 1", [], |_| Ok(()))
+            .is_ok()
+    }
+
+    pub fn uptime_s(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+}

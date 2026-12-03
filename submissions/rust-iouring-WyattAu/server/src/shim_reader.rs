@@ -69,6 +69,14 @@ impl ShimReader {
     /// opened here — begin_pass owns the cursor lifecycle.
     pub fn open(path: &str, roots: &Roots) -> Result<Self, String> {
         let conn = BtreeConn::open_readonly(path)?;
+        // The feed's working set is scattered (users/likes pages spread
+        // across the whole DB) — the default 2MB page cache thrashes and
+        // every miss is a 4KB pread copy (8% of CPU in rep_movs at 16k
+        // conns, the 2026-12-03 perf run). 64MB holds the hot pages;
+        // mmap lets fully-covered DB pages be read in place, zero-copy
+        // (rule 5: SQLite's own page cache and mmap are fine).
+        conn.exec("PRAGMA cache_size = -65536").map_err(|e| format!("shim: cache_size: {e}"))?;
+        conn.exec("PRAGMA mmap_size = 1073741824").map_err(|e| format!("shim: mmap_size: {e}"))?;
         Ok(ShimReader {
             conn,
             posts: None,

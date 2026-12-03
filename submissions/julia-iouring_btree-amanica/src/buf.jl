@@ -55,16 +55,34 @@ end
 
 const HEXDIGITS = b"0123456789abcdef"
 
+# Does any of the 8 bytes of w need escaping: < 0x20, '"' or '\'? (SWAR: the high bit of a byte of the
+# result is set for such a byte; a borrow can flag bytes after a real one, never without one.)
+@inline function needs_escape(w::UInt64)
+    lo = 0x0101010101010101
+    hi = 0x8080808080808080
+    ctl = (w - 0x20 * lo) & ~w                      # bytes < 0x20 (bytes >= 0x80 are excluded by ~w)
+    q = w ⊻ (0x22 * lo); q = (q - lo) & ~q         # bytes == '"'
+    s = w ⊻ (0x5c * lo); s = (s - lo) & ~s         # bytes == '\'
+    (ctl | q | s) & hi != 0
+end
+
 # JSON string with JSON.stringify escaping (", \, control chars); non-ASCII passes through raw.
+# 8 bytes at a time while none needs escaping (PLAN 9.1: the byte loop was ~10% of user cycles).
 function putjsonstr!(b::Buf, p::Ptr{UInt8}, n::Int)
     reserve!(b, n + 2)
     pushb!(b, UInt8('"'))
     run = 0                       # start offset of the pending run of plain bytes
-    for i in 0:n-1
+    i = 0
+    while i < n
+        if i + 8 <= n && !needs_escape(unsafe_load(Ptr{UInt64}(p + i)))
+            i += 8
+            continue
+        end
         c = unsafe_load(p + i)
+        i += 1
         (c >= 0x20 && c != 0x22 && c != 0x5c) && continue
-        putraw!(b, p + run, i - run)
-        run = i + 1
+        putraw!(b, p + run, i - 1 - run)
+        run = i
         pushb!(b, UInt8('\\'))
         if c == 0x22
             pushb!(b, UInt8('"'))

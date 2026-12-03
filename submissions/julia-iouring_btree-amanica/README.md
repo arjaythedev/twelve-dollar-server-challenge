@@ -5,6 +5,15 @@ GET /feed, GET /posts/:id and the post check before a like read through SQLite's
 instead of prepared statements. Everything else (transport, HTTP, JWT, group commit, checkpoints) is
 unchanged; the sections below that say "public C API only" describe the original entry.
 
+Box result of the first version (#543, `570c189`): 200,000 users, against 210,000 for the original at the
+same base (#518, `a19d62f`). This version also carries the original's later changes (#518 `e4b4d12` to
+`6378581`):
+- `PRAGMA mmap_size=0`: pages through SQLite's own cache, not a memory map (the original: 210k → 219k on the box).
+- SQLite compiled with `-fno-semantic-interposition`, and profile-guided. Here SQLite is compiled inside
+  `csrc/btree.c`, so the training run (`csrc/sqlite-train.c`, built with `-DJR_TRAIN_BTREE`) links that
+  object and does its feed, post and like-check reads through the B-tree functions, as this server does.
+- The loop waits for 64 completions (or 1 ms) before a pass, and JSON strings are escaped 8 bytes at a time.
+
 Julia 1.13.3, compiled ahead of time (`juliac --trim`) · no framework · SQLite 3.54.1 (amalgamation compiled from source, called with `ccall`) ·
 JWT HMAC from Ubuntu's OpenSSL 3 (`libssl3t64`) · **direct** (no Nginx: serves `0.0.0.0:80`)
 
@@ -93,6 +102,10 @@ Same local harness, both backends alternating (2026-11-19): blast (1,024 connect
 300,000 run failed once on a memory stall at the end of ramp-up (the 2 GB cgroup limit), as the
 original also does at 300k about half the time. A 5-minute hold at 300,000 (2026-11-22, host freshly
 rebooted) passed: 31.1k req/s, p95 54 / p99 174 ms, 0 errors, 92% CPU, cgroup memory peak 1.4 GB.
+Further 5-minute holds: 300,000 passed twice more (p95 43 and 36 ms) and failed once at p95 561 ms
+(94% CPU); 330,000 failed on CPU (p95 1.03 s at 93%). So on this harness the ceiling is about 300,000 and
+CPU-bound, no longer memory. A smaller page cache (`cache_size` 8 MB instead of 64 MB) lowered the container's
+memory peak by 150-350 MB at the same req/s; with no throughput gain it stays at 64 MB.
 btreediff also passes on a database grown by a stress run (with its 62 MB WAL not yet checkpointed).
 
 ## Credits
@@ -325,4 +338,6 @@ wrk users (`GEN=users`, think time per connection) are cheap, so they reach the 
 | btree probe | – | 330,000 (282 MB) | – |
 | btree hold 5m | – | 300,000 (273 MB) | – |
 | grow db for btreediff | – | 100,000 (146 MB) | – |
+| cache A/B: 64MB | – | 300,000 (272 MB) | – |
+| cache A/B: 8MB | – | 300,000 (240 MB) | – |
 <!-- results:end -->

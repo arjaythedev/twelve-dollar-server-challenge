@@ -1720,8 +1720,10 @@ failed with 6.3 % connection resets and 70,000 with 7.5 %, so it still ties the 
 connection resets, so it scores below the merged row and isn't merged. Re-run at `23b5654` (fd in the io_uring token,
 24-bit generations, uring-kit 0.1.4, 2026-12-03): **60,000** (5,899 req/s, p95 14.4 / p99 70.2 ms, 0 err, 36 % CPU,
 57 µs/req, 1,401 MB), 42/42 tests; 63,000 and 65,000 failed the 2-minute probe on p99 (1.28 / 2.01 s, `GET /feed`
-stalls) and 70,000 with 3.6 % connection resets, so it's below the merged row and isn't merged. #570's head has since
-moved to `2eeac93`, which is queued for a re-run.
+stalls) and 70,000 with 3.6 % connection resets, so it's below the merged row and isn't merged. Re-run at `2eeac93`
+(`wal_autocheckpoint` 1000, 2026-12-03): **60,000** (5,900 req/s, p95 14.3 / p99 59.3 ms, 0 err, 36 % CPU, 57 µs/req,
+1,410 MB), 42/42 tests; 63,000 and 65,000 failed the 2-minute probe on p99 (1.30 / 2.35 s, `GET /feed` stalls) and
+70,000 with 4.4 % connection resets, so it's below the merged row and isn't merged.
 
 ## Patches (ᵖ) and failures
 

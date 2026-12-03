@@ -1,0 +1,11 @@
+import mither.Runtime
+import mither.Http
+import mither.Router
+import mither.Db
+
+@[noalloc] def serverStepImpl (ctx : Nat) (inputPtr : Nat) (inputLen : Nat) (outputPtr : Nat) (outputCap : Nat) : Nat :=
+  let (first : Nat) := mitherInputByte inputPtr :
+  let (method : Nat) := parseMethod first :
+  let (route : Nat) := routeKind (parsePathLen inputPtr inputLen) :
+  let (isArticles : Nat) := aluEq01 route routeArticles :
+  aluAdd (aluMul isArticles actionSend) (aluMul (aluSub 1 isArticles) actionContinue)

@@ -1,0 +1,44 @@
+inductive Nat : Type
+| zero : Nat
+| succ : Nat -> Nat
+
+@[extern "mither_alu"] axiom mitherAlu : Nat -> Nat -> Nat -> Nat -> Nat
+@[extern "mither_word"] axiom mitherWord : Nat -> Nat
+@[extern "mither_emit"] axiom mitherEmit : Nat -> Nat -> Nat -> Nat -> Nat
+@[extern "mither_byte"] axiom mitherByte : Nat -> Nat
+@[extern "mither_scan"] axiom mitherScan : Nat -> Nat -> Nat -> Nat -> Nat
+@[extern "mither_json"] axiom mitherJson : Nat -> Nat -> Nat -> Nat
+@[extern "mither_jwt"] axiom mitherJwt : Nat -> Nat -> Nat -> Nat
+@[extern "mither_now_ms"] axiom mitherNowMs : Nat -> Nat
+@[extern "mither_diag"] axiom mitherDiag : Nat -> Nat -> Nat
+
+@[noalloc] def add (a : Nat) (b : Nat) : Nat := mitherAlu 0 a b 0
+@[noalloc] def sub (a : Nat) (b : Nat) : Nat := mitherAlu 1 a b 0
+@[noalloc] def mul (a : Nat) (b : Nat) : Nat := mitherAlu 2 a b 0
+@[noalloc] def eq01 (a : Nat) (b : Nat) : Nat := mitherAlu 3 a b 0
+@[noalloc] def lt01 (a : Nat) (b : Nat) : Nat := mitherAlu 4 a b 0
+@[noalloc] def le01 (a : Nat) (b : Nat) : Nat := mitherAlu 5 a b 0
+@[noalloc] def min2 (a : Nat) (b : Nat) : Nat := mitherAlu 6 a b 0
+@[noalloc] def max2 (a : Nat) (b : Nat) : Nat := mitherAlu 7 a b 0
+@[noalloc] def sel (c : Nat) (x : Nat) (y : Nat) : Nat := mitherAlu 8 c x y
+@[noalloc] def and01 (a : Nat) (b : Nat) : Nat := mitherAlu 9 a b 0
+@[noalloc] def or01 (a : Nat) (b : Nat) : Nat := mitherAlu 10 a b 0
+@[noalloc] def band (a : Nat) (b : Nat) : Nat := mitherAlu 11 a b 0
+
+@[noalloc] def word0 : Nat := mitherWord 0
+@[noalloc] def word1 : Nat := mitherWord 1
+@[noalloc] def word2 : Nat := mitherWord 2
+@[noalloc] def word3 : Nat := mitherWord 3
+@[noalloc] def word4 : Nat := mitherWord 4
+@[noalloc] def word5 : Nat := mitherWord 5
+@[noalloc] def word6 : Nat := mitherWord 6
+@[noalloc] def word7 : Nat := mitherWord 7
+
+@[noalloc] def put (slot : Nat) (val : Nat) : Nat := mitherEmit slot val slot val
+@[noalloc] def put2 (s1 : Nat) (v1 : Nat) (s2 : Nat) (v2 : Nat) : Nat := mitherEmit s1 v1 s2 v2
+@[noalloc] def byteAt (p : Nat) : Nat := mitherByte p
+@[noalloc] def scanOp (op : Nat) (p : Nat) (n : Nat) (arg : Nat) : Nat := mitherScan op p n arg
+@[noalloc] def jsonFact (op : Nat) (p : Nat) (n : Nat) : Nat := mitherJson op p n
+@[noalloc] def jwtFact (op : Nat) (p : Nat) (n : Nat) : Nat := mitherJwt op p n
+@[noalloc] def nowMs : Nat := mitherNowMs 0
+@[noalloc] def tick (code : Nat) (arg : Nat) : Nat := mitherDiag code arg

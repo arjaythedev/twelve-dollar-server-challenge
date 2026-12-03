@@ -1,0 +1,39 @@
+inductive Nat : Type
+| zero : Nat
+| succ : Nat -> Nat
+
+inductive Unit : Type
+| unit : Unit
+
+@[extern "mither_alu"]
+axiom mitherAlu : Nat -> Nat -> Nat -> Nat -> Nat
+
+@[extern "mither_input_byte"]
+axiom mitherInputByte : Nat -> Nat
+
+@[extern "mither_output_set"]
+axiom mitherOutputSet : Nat -> Nat -> Nat -> Nat -> Nat
+
+@[extern "mither_now_ms"]
+axiom mitherNowMs : Unit -> Nat
+
+@[extern "mither_jwt_verify"]
+axiom mitherJwtVerify : Nat -> Nat -> Nat -> Nat
+
+@[extern "mither_bcrypt_verify"]
+axiom mitherBcryptVerify : Nat -> Nat -> Nat -> Nat
+
+@[extern "mither_sql_enqueue"]
+axiom mitherSqlEnqueue : Nat -> Nat -> Nat -> Nat -> Nat
+
+@[extern "mither_sql_param"]
+axiom mitherSqlParam : Nat -> Nat -> Nat -> Nat
+
+@[extern "mither_sql_result_rows"]
+axiom mitherSqlResultRows : Unit -> Nat
+
+@[extern "mither_sql_result_col"]
+axiom mitherSqlResultCol : Nat -> Nat -> Nat -> Nat
+
+@[extern "mither_diag"]
+axiom mitherDiag : Nat -> Nat

@@ -32,6 +32,8 @@ bool valid_utf8(const uint8_t* s, size_t n);
 void unescape(const uint8_t* raw, size_t n, std::vector<uint8_t>& out);
 
 constexpr size_t esc_bound(size_t n) { return 6 * n; }
+// Exact escaped byte count, excluding surrounding quotes.
+size_t escaped_size(const uint8_t* s, size_t n);
 
 inline constexpr size_t INT_BOUND = 20;
 

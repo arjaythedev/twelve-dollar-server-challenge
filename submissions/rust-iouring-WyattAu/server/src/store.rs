@@ -61,6 +61,13 @@ impl Store {
         // under load were exactly this
         writer.pragma_update(None, "busy_timeout", 5000).map_err(|e| e.to_string())?;
         writer.pragma_update(None, "temp_store", "MEMORY").map_err(|e| e.to_string())?;
+        // Bound the WAL: at 0 the log grows unbounded across a hold and
+        // every read pays wal-index lookups over an ever-larger frame
+        // set (walFindFrame 6.6% of the live profile, growing). Native
+        // PASSIVE checkpointing at 16MB is cooperative with the shim's
+        // short per-pass read txns — pages fold in as the reader mark
+        // advances; rule 6 unaffected (checkpoints, not fsyncs).
+        writer.pragma_update(None, "wal_autocheckpoint", 4000).map_err(|e| e.to_string())?;
         // the writer re-reads its own recent pages for the fallback
         // queries and the created_at read-backs — 16MB is plenty and
         // mmap'd DB pages avoid a copy on the read side

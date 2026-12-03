@@ -197,7 +197,7 @@ pub fn reader_feed_emit(store: &Store, max: usize, out: &mut Vec<u8>) -> Result<
         let nd = uring_http::json::write_decimal(&mut num, 0, p.id);
         out.extend_from_slice(&num[..nd]);
         out.extend_from_slice(b",\"body\":\"");
-        let mut esc = [0u8; 2048];
+        let mut esc = [0u8; 3072]; // 500-char body worst case: 500x6
         let nesc = uring_http::json::write_escaped(&mut esc, &p.body);
         out.extend_from_slice(&esc[..nesc]);
         out.extend_from_slice(b"\",\"created_at\":\"");
@@ -251,7 +251,7 @@ pub fn reader_post_get_emit(
     let mut nd = uring_http::json::write_decimal(&mut num, 0, id);
     out.extend_from_slice(&num[..nd]);
     out.extend_from_slice(b",\"body\":\"");
-    let mut esc = [0u8; 2048];
+    let mut esc = [0u8; 3072]; // 500-char body worst case: 500x6
     let nesc = uring_http::json::write_escaped(&mut esc, &row.body);
     out.extend_from_slice(&esc[..nesc]);
     out.extend_from_slice(b"\",\"created_at\":\"");
@@ -495,10 +495,15 @@ mod ranking {
     fn ranking_driver() {
         let db = std::env::var("RANKING_DB")
             .unwrap_or_else(|_| "/home/wyatt/.cache/calib/seed.db".to_string());
-        let Ok(store) = Store::open(&db, "calib-secret") else {
+        let Ok(mut store) = Store::open(&db, "calib-secret") else {
             eprintln!("ranking driver: no seed DB — skipping");
             return;
         };
+        // the shim reads only run inside a pass: open the read txn the
+        // way the event loop does (otherwise this driver silently
+        // profiles the SQL fallback — the 2026-12-03 profile lesson)
+        store.refresh_snapshot();
+        assert!(store.shim_active(), "shim must be active for the ranking driver");
         let mut out = Vec::with_capacity(1 << 16);
         let req_bytes: &[u8] =
             b"GET /posts/42 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer abc\r\n\r\n";

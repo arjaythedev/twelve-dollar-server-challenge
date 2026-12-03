@@ -636,7 +636,7 @@ impl Server {
                                     author: &p.author,
                                     like_count: p.like_count,
                                 };
-                                let mut tmp = [0u8; 2048];
+                                let mut tmp = [0u8; 3072]; // escaped-body worst case
                                 let n = json::write_post_json(&mut tmp, &pref);
                                 b.extend_from_slice(&tmp[..n]);
                             }
@@ -681,7 +681,7 @@ impl Server {
                                         author: &author,
                                         like_count: lc,
                                     };
-                                    let mut tmp = [0u8; 2048];
+                                    let mut tmp = [0u8; 3072]; // escaped-body worst case
                                     let n = json::write_post_json(&mut tmp, &pref);
                                     let mut wrapped = Vec::with_capacity(n + 10);
                                     wrapped.extend_from_slice(b"{\"post\":");
@@ -732,7 +732,7 @@ impl Server {
                                 author: username,
                                 like_count: 0,
                             };
-                            let mut tmp = [0u8; 2048];
+                            let mut tmp = [0u8; 3072]; // escaped-body worst case
                             let n = json::write_post_json(&mut tmp, &pref);
                             // SPEC: POST /posts responds {"post":{...}}
                             let mut wrapped = Vec::with_capacity(n + 10);

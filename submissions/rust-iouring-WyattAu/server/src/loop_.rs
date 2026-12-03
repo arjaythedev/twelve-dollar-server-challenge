@@ -142,6 +142,8 @@ pub struct Server {
     graveyard: Vec<GraveEntry>,
     queue: Vec<Queued>,
     now_ms: u64,
+    /// last time idle_close scanned the connection table (1 Hz throttle)
+    last_idle_scan_ms: u64,
     /// per-pass byte arena: JWT usernames + PostCreate bodies as (start,end)
     /// ranges into this buffer; cleared after each work_pass drains the queue
     scratch: Vec<u8>,
@@ -206,6 +208,7 @@ impl Server {
             graveyard: Vec::new(),
             queue: Vec::new(),
             now_ms: 0,
+            last_idle_scan_ms: 0,
             scratch: Vec::new(),
         })
     }
@@ -873,6 +876,16 @@ impl Server {
 
     fn idle_close(&mut self) {
         const IDLE_MS: u64 = 65_000;
+        // throttle: scanning ALL connections is O(conns) cache-miss-bound
+        // work — every cycle at 65k connections burned more CPU than the
+        // read path (the #569 benchmark's unexplained 145 µs/req vs the
+        // ~10-15 µs measured read cost). A 65-second idle timeout needs
+        // at most a 1s scan granularity; 0.65% CPU instead of the
+        // previous 30-130%.
+        if self.now_ms.saturating_sub(self.last_idle_scan_ms) < 1_000 {
+            return;
+        }
+        self.last_idle_scan_ms = self.now_ms;
         let stale: Vec<RawFd> = self
             .conns
             .iter()

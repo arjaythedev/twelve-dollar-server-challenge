@@ -703,9 +703,9 @@ dependencies = [
 
 [[package]]
 name = "uring-kit"
-version = "0.1.3"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0fb674deb29a18fe886b23a26f970bb922685e8361ffd71fce699d05ef1c6d5"
+checksum = "c844f3e64f62e60255a50a6108d8152ba2abaeda787ded970aa66d26d051cead"
 dependencies = [
  "io-uring",
  "libc",

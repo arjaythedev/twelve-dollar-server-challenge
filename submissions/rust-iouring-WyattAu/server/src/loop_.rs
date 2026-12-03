@@ -86,7 +86,7 @@ impl OutFrame {
 
 struct Conn {
     fd: RawFd,
-    generation: u16,
+    generation: u32,
     /// fixed per-connection receive buffer (unregistered; stable address)
     recv_buf: Vec<u8>,
     /// request-stream accumulation
@@ -105,7 +105,7 @@ struct Conn {
 
 struct Queued {
     fd: RawFd,
-    generation: u16,
+    generation: u32,
     kind: QueuedKind,
 }
 
@@ -128,8 +128,7 @@ pub struct Server {
     accept_fd: RawFd,
     conns: HashMap<RawFd, Conn>,
     /// generation -> fd; generations are monotonic per admitted conn
-    gen_conn: HashMap<u16, RawFd>,
-    next_generation: u16,
+    next_generation: u32,
     /// closed conns awaiting their close(2) CQE; buffers stay alive so an
     /// in-flight kernel write/read can never touch freed memory
     /// closed conns awaiting kernel-side completion of close(2) AND any
@@ -203,7 +202,6 @@ impl Server {
             listener,
             accept_fd,
             conns: HashMap::new(),
-            gen_conn: HashMap::new(),
             next_generation: 1,
             graveyard: Vec::new(),
             queue: Vec::new(),
@@ -247,33 +245,34 @@ impl Server {
                 // the engine re-arms the listener itself (drain path)
             }
             Op::Read => {
+                // the fd rides in the token slot — no generation->fd map
+                let fd = cqe.token.slot() as RawFd;
                 let generation = cqe.token.generation();
-                if !self.gen_conn.contains_key(&generation) {
-                    // graveyard conn: the in-flight recv completed after
-                    // close — its kernel-side buffer write is now done
+                let live = matches!(
+                    self.conns.get(&fd),
+                    Some(c) if c.generation == generation
+                );
+                if !live {
+                    // closed (graveyard) or a stale generation: an
+                    // in-flight recv just completed — account for it
                     self.grave_complete(generation, false);
                     return;
+                }
+                if let Some(c) = self.conns.get_mut(&fd) {
+                    // THIS CQE is the in-flight op landing: clear before
+                    // any close so the graveyard pending count stays 0
+                    c.op_in_flight = false;
                 }
                 let n = match cqe.result {
                     Ok(n) => n as usize,
                     Err(_) => {
-                        self.close_conn(generation);
+                        self.close_conn(fd, generation);
                         return;
                     }
                 };
-                if let Some(&fd) = self.gen_conn.get(&generation) {
-                    if let Some(c) = self.conns.get_mut(&fd) {
-                        if c.generation == generation {
-                            c.op_in_flight = false;
-                        }
-                    }
-                }
-                let Some(&fd) = self.gen_conn.get(&generation) else {
-                    return;
-                };
                 if n == 0 {
                     // peer closed
-                    self.close_conn(generation);
+                    self.close_conn(fd, generation);
                     return;
                 }
                 {
@@ -290,23 +289,24 @@ impl Server {
                 self.consume(fd, generation);
             }
             Op::Write => {
+                let fd = cqe.token.slot() as RawFd;
                 let generation = cqe.token.generation();
-                if !self.gen_conn.contains_key(&generation) {
+                let live = matches!(
+                    self.conns.get(&fd),
+                    Some(c) if c.generation == generation
+                );
+                if !live {
                     // graveyard conn: the in-flight write completed after
                     // close
                     self.grave_complete(generation, false);
                     return;
                 }
-                let Some(&fd) = self.gen_conn.get(&generation) else { return };
+                let Some(mut conn) = self.conns.get_mut(&fd) else { return };
+                conn.op_in_flight = false;
                 let Ok(n) = cqe.result else {
-                    self.close_conn(generation);
+                    self.close_conn(fd, generation);
                     return;
                 };
-                let Some(conn) = self.conns.get_mut(&fd) else { return };
-                if conn.generation != generation {
-                    return;
-                }
-                conn.op_in_flight = false;
                 // advance past the flushed bytes; a partial write keeps its
                 // frame in front and resends the remainder (the old path
                 // popped unconditionally — silent truncation on backpressure)
@@ -342,7 +342,7 @@ impl Server {
 
     /// Parse accumulated bytes; queue every complete request. Unconsumed
     /// bytes stay in `conn.buf` (compacted periodically).
-    fn consume(&mut self, fd: RawFd, generation: u16) {
+    fn consume(&mut self, fd: RawFd, generation: u32) {
         for _ in 0..MAX_PIPELINED {
             // ---- phase A: parse + validate + route against conn.buf IN
             // PLACE (immutable borrow; zero copies). `total` is computed
@@ -439,7 +439,7 @@ impl Server {
                 }
                 Outcome::Fatal(err) => {
                     self.queue_error(fd, generation, err);
-                    self.close_conn(generation);
+                    self.close_conn(fd, generation);
                     return;
                 }
                 Outcome::Ready { total, kind } => {
@@ -457,24 +457,26 @@ impl Server {
     }
 
 
-    fn queue_error(&mut self, fd: RawFd, generation: u16, err: (u16, &'static str)) {
+    fn queue_error(&mut self, fd: RawFd, generation: u32, err: (u16, &'static str)) {
         self.queue.push(Queued { fd, generation, kind: QueuedKind::Error(err) });
     }
 
-    fn submit_read(&mut self, fd: RawFd, generation: u16) {
+    fn submit_read(&mut self, fd: RawFd, generation: u32) {
         // unregistered vectored read into the connection's own stable buffer
         let iov = Box::new([libc::iovec {
             iov_base: self.recv_ptr(fd),
             iov_len: RECV_BUF_SIZE,
         }]);
-        let token = Token::new(Op::Read, 0, generation, 0);
+        // the fd rides in the token's 16-bit slot: the CQE routes
+        // straight back to the connection, no generation->fd map
+        let token = Token::new(Op::Read, fd as u16, generation, 0);
         if let Some(c) = self.conns.get_mut(&fd) {
             if c.generation == generation {
                 c.op_in_flight = true;
             }
         }
         if self.engine.read_vectored(token, fd, iov).is_err() {
-            self.close_conn(generation);
+            self.close_conn(fd, generation);
         }
     }
 
@@ -492,7 +494,7 @@ impl Server {
     /// Submit the outbox front. SAFETY (uring-kit contract): the frame is
     /// owned by the outbox and stays at a stable address until its write
     /// CQE pops it — the iov must not outlive that.
-    fn submit_write_front(&mut self, fd: RawFd, generation: u16) {
+    fn submit_write_front(&mut self, fd: RawFd, generation: u32) {
         let Some(conn) = self.conns.get(&fd) else { return };
         let Some(front) = conn.outbox.front() else { return };
         let iov = Box::new([
@@ -508,14 +510,14 @@ impl Server {
             },
         ]);
         let _ = conn; // borrow ends here; iov points at outbox-owned memory
-        let token = Token::new(Op::Write, 0, generation, 0);
+        let token = Token::new(Op::Write, fd as u16, generation, 0);
         if let Some(c) = self.conns.get_mut(&fd) {
             if c.generation == generation {
                 c.op_in_flight = true;
             }
         }
         if self.engine.write_vectored(token, fd, iov).is_err() {
-            self.close_conn(generation);
+            self.close_conn(fd, generation);
         }
     }
 
@@ -528,7 +530,10 @@ impl Server {
         self.engine
             .add_stream(fd, Token::new(Op::Read, 0, 0, 0));
         let generation = self.next_generation;
-        self.next_generation = self.next_generation.wrapping_add(1);
+        // 24-bit generation (the token field width): wraps every
+        // 16.7M admits instead of every 65,536 — a stale CQE can no
+        // longer collide with a live connection's generation
+        self.next_generation = (self.next_generation + 1) & 0x00FF_FFFF;
         self.conns.insert(
             fd,
             Conn {
@@ -542,21 +547,22 @@ impl Server {
                 op_in_flight: false,
             },
         );
-        self.gen_conn.insert(generation, fd);
         self.submit_read(fd, generation);
     }
 
-    fn close_conn(&mut self, generation: u16) {
-        let Some(&fd) = self.gen_conn.get(&generation) else { return };
+    fn close_conn(&mut self, fd: RawFd, generation: u32) {
+        let Some(mut conn) = self.conns.get_mut(&fd) else { return };
+        if conn.generation != generation {
+            return;
+        }
         let Some(mut conn) = self.conns.remove(&fd) else { return };
-        self.gen_conn.remove(&generation);
         // DEFERRED FREE: the conn (and its recv_buf) stays alive in the
         // graveyard until the close CQE lands AND any op in flight at
         // close time has completed. Either way: no kernel write into
         // freed heap.
         let pending_ops = u8::from(conn.op_in_flight);
         conn.op_in_flight = false;
-        let token = Token::new(Op::Close, 0, generation, 0);
+        let token = Token::new(Op::Close, fd as u16, generation, 0);
         self.graveyard.push(GraveEntry {
             token,
             conn,
@@ -569,7 +575,7 @@ impl Server {
     /// A graveyard conn's op CQE (or close CQE) landed: account for it
     /// and free the entry when nothing kernel-side references the
     /// buffers any more.
-    fn grave_complete(&mut self, generation: u16, close_landed: bool) {
+    fn grave_complete(&mut self, generation: u32, close_landed: bool) {
         let Some(pos) = self
             .graveyard
             .iter()
@@ -835,7 +841,7 @@ impl Server {
     fn send_response(
         &mut self,
         fd: RawFd,
-        generation: u16,
+        generation: u32,
         status: u16,
         body: Vec<u8>,
     ) {
@@ -865,7 +871,7 @@ impl Server {
                 was_idle
             }
             None => {
-                self.close_conn(generation);
+                self.close_conn(fd, generation);
                 return;
             }
         };
@@ -894,13 +900,12 @@ impl Server {
             .collect();
         for fd in stale {
             if let Some(mut c) = self.conns.remove(&fd) {
-                self.gen_conn.remove(&c.generation);
                 // DEFERRED FREE: keep the conn alive until the close CQE
                 // AND its in-flight recv (an idle keep-alive conn always
                 // has one armed) complete
                 let pending_ops = u8::from(c.op_in_flight);
                 c.op_in_flight = false;
-                let token = Token::new(Op::Close, 0, c.generation, 0);
+                let token = Token::new(Op::Close, fd as u16, c.generation, 0);
                 self.graveyard.push(GraveEntry {
                     token,
                     conn: c,

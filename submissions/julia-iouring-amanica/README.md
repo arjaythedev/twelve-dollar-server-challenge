@@ -52,6 +52,11 @@ roughly 250–290k on the benchmark box. See "Running locally" for how that was 
   synthetic database (`csrc/sqlite-train.c`, made and deleted during the build; no benchmark data), and
   compiles again with the profile. At 200k users, user-mode cycles per request 73–76k → 68–69k, p99
   88–92 → 58–64 ms (2 alternating pairs, lower in each).
+- The loop waits for 64 completions (or 1 ms) before a pass, not for the first one: fewer, bigger passes, so
+  caches and branch predictors stay warm (same instructions per request, IPC 1.10 → 1.27). At 200k users,
+  user-mode cycles per request 66–68k → 56–57k; at 240k, CPU 78% → 75% (2 alternating pairs each).
+- JSON strings are escaped 8 bytes at a time (a SWAR test for `"`, `\` and control bytes): 11% fewer
+  user-mode instructions per request.
 - GET /feed: when the 20 newest posts have consecutive ids (the usual case), their like counts come from
   one range scan instead of 20 lookups; otherwise the plain query. Same JSON, live data on every request.
   Blast ~+12% req/s; at 200k users p95 fell from 12–43 ms to 4–18 ms.
@@ -69,7 +74,8 @@ The code is our own, in Julia, but most of the design follows what other entries
   the header `fsync` stays off the loop, and the Ubuntu 6.8.0-147 workaround for
   `IORING_REGISTER_PBUF_RING` (retry with `resv[0]=1`). Also `mmap_size=0`: SQLite reads pages through
   its own cache, not a memory map. And for the SQLite build: `-fno-semantic-interposition`, and the profile-guided build with a training
-  run of the server's statements (their `sqlite-train.c`; ours is `csrc/sqlite-train.c`).
+  run of the server's statements (their `sqlite-train.c`; ours is `csrc/sqlite-train.c`). And waiting for
+  a batch of completions before a pass (they wait for 32; we use 64).
 - **[rust-epoll-scooter1337](../rust-epoll-scooter1337/)**: the feed range scan: find the 20 newest ids,
   fetch rows and like counts with range scans when they are close together, and fall back to the plain
   query otherwise. Ours is a narrower variant (only consecutive ids; the counts come from one scan).
@@ -297,4 +303,38 @@ wrk users (`GEN=users`, think time per connection) are cheap, so they reach the 
 | perf pgo1 | – | 200,000 (180 MB) | – |
 | perf nopgo2 | – | 200,000 (175 MB) | – |
 | perf pgo2 | – | 200,000 (181 MB) | – |
+| perf cg1 | – | 200,000 (198 MB) | – |
+| perf jsonold1 | – | 200,000 (188 MB) | – |
+| perf jsonnew1 | – | 200,000 (184 MB) | – |
+| perf jsonold2 | – | 200,000 (194 MB) | – |
+| perf jsonnew2 | – | 200,000 (184 MB) | – |
+| perf intold1 | – | 200,000 (178 MB) | – |
+| perf intnew1 | – | 200,000 (178 MB) | – |
+| perf intold2 | – | 200,000 (173 MB) | – |
+| perf intnew2 | – | 200,000 (180 MB) | – |
+| perf progold1 | – | 200,000 (172 MB) | – |
+| perf prognew1 | – | 200,000 (180 MB) | – |
+| perf progold2 | – | 200,000 (180 MB) | – |
+| perf prognew2 | – | 200,000 (177 MB) | – |
+| perf progold3 | – | 200,000 (174 MB) | – |
+| perf prognew3 | – | 200,000 (184 MB) | – |
+| perf stallours | – | 200,000 (180 MB) | – |
+| perf fe1ours | – | 200,000 (178 MB) | – |
+| perf fe2ours | – | 200,000 (174 MB) | – |
+| perf waitnold1 | – | 200,000 (181 MB) | – |
+| perf waitnnew1 | – | 200,000 (179 MB) | – |
+| perf waitnold2 | – | 200,000 (177 MB) | – |
+| perf waitnnew2 | – | 200,000 (179 MB) | – |
+| perf w64old1 | – | 200,000 (184 MB) | – |
+| perf w64new1 | – | 200,000 (176 MB) | – |
+| perf w64old2 | – | 200,000 (182 MB) | – |
+| perf w64new2 | – | 200,000 (189 MB) | – |
+| perf w64hold1 | – | 240,000 (177 MB) | – |
+| perf w64hnew1 | – | 240,000 (193 MB) | – |
+| perf w64hold2 | – | 240,000 (182 MB) | – |
+| perf w64hnew2 | – | 240,000 (187 MB) | – |
+| perf t2hold1 | – | 240,000 (175 MB) | – |
+| perf t2hnew1 | – | 240,000 (184 MB) | – |
+| perf t2hold2 | – | 240,000 (182 MB) | – |
+| perf t2hnew2 | – | 240,000 (188 MB) | – |
 <!-- results:end -->

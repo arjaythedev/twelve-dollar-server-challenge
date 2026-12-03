@@ -37,3 +37,6 @@ timestamp,commit,label,gen,debug,julia,backend,transport,cpus,mem,vus,ramp,durat
 2026-11-21T22:47:43Z,e4b4d12+dirty,perf litefs,users,0,,,,1,2g,200000,30s,2m,2751028,20362.5,,7.282,37.119,649.5,0.000,1,,52,96,0,0,0,0,0,,155,1258,,,,,3826MB,1151,DATA=volume; ENTRY=fsharp-kestrel-delneg
 2026-11-21T22:53:01Z,e4b4d12+dirty,plain fsharp,users,0,,,,1,2g,200000,30s,2m,2752207,20371.0,,10.631,21.774,643.9,0.000,1,,57,88,0,0,0,0,0,,155,1415,,,,,3814MB,136,DATA=volume; ENTRY=fsharp-kestrel-delneg
 2026-11-21T23:06:54Z,e4b4d12+dirty,perf recfs,users,0,,,,1,2g,200000,30s,2m,2749953,20354.3,,9.600,35.398,601.1,0.000,1,,55,98,0,0,0,0,0,,155,1394,,,,,3822MB,138,DATA=volume; ENTRY=fsharp-kestrel-delneg
+2026-11-22T01:24:43Z,b51ffb3+dirty,perf stallfs,users,0,,,,1,2g,200000,30s,2m,2749444,20349.8,,8.303,22.825,682.0,0.000,1,,59,87,0,0,0,0,0,,156,1246,,,,,3825MB,633,DATA=volume; ENTRY=fsharp-kestrel-delneg
+2026-11-22T01:35:27Z,b51ffb3+dirty,perf fe1fs,users,0,,,,1,2g,200000,30s,2m,2749957,20354.8,,8.116,14.151,716.1,0.000,1,,60,83,0,0,0,0,1,,154,1452,,,,,3814MB,140,DATA=volume; ENTRY=fsharp-kestrel-delneg
+2026-11-22T01:45:39Z,b51ffb3+dirty,perf fe2fs,users,0,,,,1,2g,200000,30s,2m,2751339,20364.9,,8.313,18.137,574.4,0.000,1,,59,98,0,0,0,0,0,,154,1397,,,,,3817MB,140,DATA=volume; ENTRY=fsharp-kestrel-delneg

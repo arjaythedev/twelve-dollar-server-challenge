@@ -273,20 +273,17 @@ impl Server {
                     self.close_conn(generation);
                     return;
                 }
-                let bytes: &[u8] = {
-                    let conn = match self.conns.get(&fd) {
+                {
+                    // zero-copy: append straight out of the recv buffer
+                    // (the old path staged a temp Vec per request)
+                    let conn = match self.conns.get_mut(&fd) {
                         Some(c) if c.generation == generation => c,
                         _ => return,
                     };
-                    &conn.recv_buf[..n.min(conn.recv_buf.len())]
-                };
-                let bytes = bytes.to_vec();
-                let conn = match self.conns.get_mut(&fd) {
-                    Some(c) if c.generation == generation => c,
-                    _ => return,
-                };
-                conn.last_active = self.now_ms;
-                conn.buf.extend_from_slice(&bytes);
+                    conn.last_active = self.now_ms;
+                    let n = n.min(conn.recv_buf.len());
+                    conn.buf.extend_from_slice(&conn.recv_buf[..n]);
+                }
                 self.consume(fd, generation);
             }
             Op::Write => {

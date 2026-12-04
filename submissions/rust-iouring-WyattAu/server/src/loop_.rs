@@ -67,6 +67,13 @@ const MAX_PIPELINED: usize = 8;
 /// latency per request is bounded by the window (~20ms, vs the 500ms
 /// gate). LOOP_STATS logs the resulting batch sizes.
 const BATCH_WINDOW_US: u64 = 20_000;
+/// A connection idle at least this long gets `Connection: close` on
+/// its next response and the server closes it after the write — the
+/// graceful churn that multiplexes the fd budget past the NOFILE
+/// wall at high VU counts (the VU model idles 5-15s between cycles:
+/// ~18% of the VUs hold a connection at any instant -> ~55k conns at
+/// 300k users, under NOFILE=65535).
+const CLOSE_IDLE_MS: u64 = 2_000;
 
 /// One queued response: header block + body as two owned pieces, plus
 /// partial-write progress (a writev may flush less than the frame; the
@@ -111,6 +118,10 @@ struct Conn {
     /// at most one). Counted by the graveyard: the kernel writes into
     /// the recv buffer until the op's CQE lands even after close(2).
     op_in_flight: bool,
+    /// the next response carries `Connection: close` (the graceful
+    /// fd-multiplexing churn — see CLOSE_IDLE_MS); the server closes
+    /// after the write completes
+    close_after_write: bool,
 }
 
 struct Queued {
@@ -421,6 +432,11 @@ impl Server {
                 let spent_frame = conn.outbox.pop_front();
                 if conn.outbox.front().is_some() {
                     self.submit_write_front(fd, generation);
+                } else if conn.close_after_write {
+                    // the graceful churn: the stale-idle conn's response
+                    // went out with `Connection: close` — close the fd
+                    // (the client reconnects cleanly on its next request)
+                    self.close_conn(fd, generation);
                 } else {
                     self.submit_read(fd, generation);
                 }
@@ -642,6 +658,7 @@ impl Server {
                 outbox: VecDeque::new(),
                 last_active: self.now_ms,
                 op_in_flight: false,
+                close_after_write: false,
             },
         );
         self.submit_read(fd, generation);
@@ -970,12 +987,27 @@ impl Server {
         }
         // E06: head and body stay separate pieces (writev sends both; the
         // body memcpy into a single frame buffer is gone)
-        let mut head = Vec::with_capacity(112);
+        let mut head = Vec::with_capacity(128);
         head.extend_from_slice(status_line(status));
         head.extend_from_slice(b"Content-Type: application/json\r\nContent-Length: ");
         push_decimal(&mut head, body.len());
-        head.extend_from_slice(b"\r\nConnection: keep-alive\r\n\r\n");
-        let frame = OutFrame {
+        // the graceful fd-multiplexing churn: a conn that has idled past
+        // CLOSE_IDLE_MS gets `Connection: close` on its response (the
+        // client expects the close — reconnects cleanly on its next
+        // request) and the server closes after the write; the active
+        // conns keep alive. The fd budget multiplexes past the NOFILE
+        // wall at high VU counts.
+        let stale_idle = self
+            .conns
+            .get(&fd)
+            .map(|c| self.now_ms.saturating_sub(c.last_active) >= CLOSE_IDLE_MS)
+            .unwrap_or(false);
+        if stale_idle {
+            head.extend_from_slice(b"Connection: close\r\n\r\n");
+        } else {
+            head.extend_from_slice(b"Connection: keep-alive\r\n\r\n");
+        }
+        let mut frame = OutFrame {
             head,
             body,
             head_off: 0,
@@ -984,6 +1016,9 @@ impl Server {
         let was_idle = match self.conns.get_mut(&fd) {
             Some(conn) => {
                 let was_idle = conn.outbox.is_empty();
+                if stale_idle {
+                    conn.close_after_write = true;
+                }
                 conn.outbox.push_back(frame);
                 was_idle
             }

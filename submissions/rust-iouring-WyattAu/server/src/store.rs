@@ -33,6 +33,8 @@ pub struct Store {
     pub keyed_mac: crate::jwt::KeyedMac,
     pub jwt_secret: String,
     pub fallback_reads: std::cell::Cell<u64>,
+    /// the database path (the WAL-truncate gate stats "<path>-wal")
+    db_path: String,
 }
 
 /// One decoded post row (reader path or fallback path — same shape).
@@ -146,6 +148,7 @@ impl Store {
             keyed_mac: KeyedMac::new(jwt_secret.as_bytes()),
             jwt_secret: jwt_secret.to_string(),
             fallback_reads: std::cell::Cell::new(0),
+            db_path: path.to_string(),
         })
     }
 
@@ -183,12 +186,28 @@ impl Store {
     /// Advance the shim snapshot after write batches committed through
     /// the writer connection.
     pub fn refresh_snapshot(&mut self) {
-        // shim per-pass snapshot: end the previous read txn, start a
-        // fresh one (rule 5: reads as-of the serving pass). TRANSIENT
-        // faults retry next pass (the shim stays enabled); only the
-        // OPEN failure (at startup) removes it. The read path degrades
-        // to plain SQL through SQLite — never to the mmap reader
-        // (rule 2: our own file-format engine is off the path).
+        // shim: close the previous pass's read txn first — this opens
+        // the READER-FREE WINDOW for the WAL TRUNCATE checkpoint below
+        // (rule 5: reads as-of the serving pass; failures fall back to
+        // plain SQL — never the mmap reader, rule 2)
+        if let Some(shim) = &self.shim {
+            if let Err(e) = shim.borrow_mut().end_pass() {
+                eprintln!("store: shim end_pass failed ({e}); reads fall back to SQL this pass");
+            }
+        }
+        // bound the WAL: TRUNCATE in the reader-free window (a PASSIVE
+        // fold against the shim's open read mark never progresses — the
+        // 30,993-page WAL, 2026-12-03); 16MB threshold
+        let wal = format!("{}-wal", self.db_path);
+        let wal_bytes = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        if wal_bytes > 16 * 1024 * 1024 {
+            let _ = self.writer.query_row(
+                "PRAGMA wal_checkpoint(TRUNCATE)",
+                [],
+                |r| Ok(()),
+            );
+        }
+        // reopen the shim's read txn + cursors for the new pass
         if let Some(shim) = &self.shim {
             if let Err(e) = shim.borrow_mut().begin_pass() {
                 eprintln!("store: shim begin_pass failed ({e}); reads fall back to SQL this pass");

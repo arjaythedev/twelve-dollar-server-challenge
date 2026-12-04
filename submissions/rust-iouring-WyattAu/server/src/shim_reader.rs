@@ -126,30 +126,35 @@ impl ShimReader {
         Ok(())
     }
 
-    /// Per-pass snapshot: end the previous read transaction and start
-    /// a fresh one — every request reads the database as of its pass
-    /// (rule 5's "reads its data from SQLite while it is being served").
-    ///
-    /// On failure the shim stays enabled but inactive: reads fall back
+    /// Ends the current pass's read transaction: close cursors FIRST
+    /// (no cursor spans a commit), then commit the read txn. After this
+    /// returns Ok, the connection holds NO read txn — the reader-free
+    /// window the WAL TRUNCATE checkpoint needs (see store.rs).
+    pub fn end_pass(&mut self) -> Result<(), String> {
+        if !self.txn_open {
+            return Ok(());
+        }
+        self.close_cursors();
+        let rc = unsafe { sqlite_ffi::sqlite3_ffi_end_read(self.conn.btree) };
+        self.txn_open = false;
+        if rc != 0 {
+            let msg = self.conn.err_str(rc);
+            // self-heal: a failed end leaves the pager in a state sqlite
+            // never exercises with raw-btree readers; reopen fresh
+            self.reconnect()?;
+            return Err(format!("end_read rc={rc}: {msg}"));
+        }
+        Ok(())
+    }
+
+    /// Starts a pass's read transaction and binds the cursors. On
+    /// failure the shim stays enabled but inactive: reads fall back
     /// to SQL this pass, and the next begin_pass reopens the whole
     /// connection first (a fresh pager/WAL view — self-healing without
     /// ever serving data outside a txn).
     pub fn begin_pass(&mut self) -> Result<(), String> {
-        // a failed pass leaves the pager in a state sqlite never
-        // exercises with raw-btree readers; reconnect before retrying
         if !self.txn_open {
             self.reconnect()?;
-        } else {
-            // end the previous pass: close cursors FIRST (no cursor
-            // spans a commit), then commit the read txn
-            self.close_cursors();
-            let rc = unsafe { sqlite_ffi::sqlite3_ffi_end_read(self.conn.btree) };
-            self.txn_open = false;
-            if rc != 0 {
-                let msg = self.conn.err_str(rc);
-                eprintln!("shim: end_read rc={rc}: {msg}; reconnecting");
-                self.reconnect()?;
-            }
         }
         let rc = unsafe { sqlite_ffi::sqlite3_ffi_begin_read(self.conn.btree) };
         if rc != 0 {

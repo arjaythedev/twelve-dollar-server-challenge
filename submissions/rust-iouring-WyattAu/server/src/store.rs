@@ -66,16 +66,35 @@ impl Store {
         // under load were exactly this
         writer.pragma_update(None, "busy_timeout", 5000).map_err(|e| e.to_string())?;
         writer.pragma_update(None, "temp_store", "MEMORY").map_err(|e| e.to_string())?;
-        // Checkpoint policy: NO checkpointing. The 2026-12-03 rigs runs
-        // corrupted the database file (page-1-level "malformed" that
-        // killed every new connection) with the native autocheckpoint
-        // active, and both side-thread checkpoint designs starved the
-        // writer (7% write failures). With no checkpoint the WAL grows
-        // across a hold (reads pay wal-index lookups over its frame
-        // set — bounded, correctness unaffected); the checkpoint
-        // mechanism gets redesigned before it comes back. Rule 6 is a
-        // durability rule and unaffected: synchronous=NORMAL commits
-        // stand.
+        // Checkpoint policy (design v3 — the third attempt, informed by
+        // the two failed designs in CL-014b): a side thread runs
+        // PRAGMA wal_checkpoint(TRUNCATE) every 2s with busy_timeout 0.
+        // - No gate: TRUNCATE resets the WAL FILE to zero on success, so
+        //   a file-size gate could never close (the v2 failure — a
+        //   PASSIVE fold never shrinks the file).
+        // - busy_timeout 0: if the loop holds locks (a pass mid-write,
+        //   the shim's read txn open), the checkpoint is SKIPPED — it
+        //   never stalls the loop (the v1 failure: unconditional 3.3Hz
+        //   PASSIVE checkpoints + fsyncs starved the writer, 7% like
+        //   failures).
+        // - The TRUNCATE only completes in reader-free windows (the
+        //   shim's read txn closes at each pass boundary), so the WAL
+        //   stays bounded at ~2s of writes and every fold is
+        //   sqlite-native from a single connection — no torn pages.
+        writer.pragma_update(None, "wal_autocheckpoint", 0).map_err(|e| e.to_string())?;
+        let ckpt_path = path.to_string();
+        std::thread::Builder::new()
+            .name("wal-ckpt".into())
+            .spawn(move || {
+                let Ok(conn) = Connection::open(&ckpt_path) else { return };
+                let _ = conn.pragma_update(None, "busy_timeout", 0);
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(2_000));
+                    let _ = conn
+                        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok(()));
+                }
+            })
+            .map_err(|e| format!("checkpoint thread: {e}"))?;
         // the writer re-reads its own recent pages for the fallback
         // queries and the created_at read-backs — 16MB is plenty and
         // mmap'd DB pages avoid a copy on the read side

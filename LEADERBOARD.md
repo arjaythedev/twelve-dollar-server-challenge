@@ -1760,7 +1760,11 @@ with 10.1 %, so it ties the merged row and isn't merged. The head moved to `9d54
 queued. Re-run at `9d54994` (checkpoint thread v3, `wal_checkpoint(TRUNCATE)` every 2 s, 2026-12-04): **65,000**
 (6,395 req/s, p95 63.6 / p99 158.8 ms, 0.086 % err (1,985 HTTP 500s on `POST /posts/:id/like` and `POST /posts`),
 57 % CPU, 83 µs/req, 411 MB), 42/42 tests; 68,000 failed the 2-minute probe with 6.4 % connection resets and 70,000
-with 10.2 %, so it ties the merged row again and isn't merged.
+with 10.2 %, so it ties the merged row again and isn't merged. Re-run at `71a547a` (checkpoint sidecar reading
+`$SQLITE_PATH`, 2026-12-04): **65,000** (6,392 req/s, p95 77.6 / p99 188.0 ms, 0.109 % err (2,504 HTTP 500s on
+`POST /posts/:id/like` and `POST /posts`), 57 % CPU, 83 µs/req, 414 MB), 42/42 tests; 68,000 failed the 2-minute probe
+with 6.4 % connection resets and 70,000 with 10.2 %, so it ties the merged row again and isn't merged. The head moved
+to `1352319` during this run; that commit is queued.
 
 ## Patches (ᵖ) and failures
 

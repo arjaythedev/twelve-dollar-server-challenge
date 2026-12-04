@@ -57,6 +57,16 @@ const POOL_CAPACITY: usize = 65_000;
 const MAX_REQUEST: usize = 64 * 1024;
 /// pipelined requests drained per read burst
 const MAX_PIPELINED: usize = 8;
+/// The pass-batching window: after the first completion of a burst,
+/// keep draining (non-blocking polls, ≤5ms slices) until this many
+/// microseconds have passed, then run ONE pass for the whole batch.
+/// The pass boundary (BEGIN/COMMIT + the shim's read-mark cycle +
+/// the cursor churn) costs ~400µs; at 2.2 requests per pass that was
+/// ~175µs/req — the dominant term in arjay's 145µs/req measurement.
+/// Batching to ~64 requests/pass amortizes it to ~6µs/req. The added
+/// latency per request is bounded by the window (~20ms, vs the 500ms
+/// gate). LOOP_STATS logs the resulting batch sizes.
+const BATCH_WINDOW_US: u64 = 20_000;
 
 /// One queued response: header block + body as two owned pieces, plus
 /// partial-write progress (a writev may flush less than the frame; the
@@ -249,12 +259,42 @@ impl Server {
                 eprintln!("poll returned: {} cqes", cqes.len());
             }
             let pass_start_us = if stats_on { now_us() } else { 0 };
+            let first_poll_count = cqes.len();
             for cqe in &cqes {
                 self.on_cqe(cqe);
             }
+            // THE BATCH WINDOW: keep draining completions (short
+            // non-blocking polls, ≤5ms slices) until the window closes,
+            // so ONE pass amortizes its boundary cost over the whole
+            // batch. The completions arriving during the window wake
+            // each slice early; a quiet slice ends it.
+            // THE BATCH WINDOW: drain completions for ~20ms (short
+            // non-blocking polls) so ONE pass amortizes its boundary
+            // cost over the whole burst instead of 1-2 requests
+            if first_poll_count > 0 {
+                let deadline = now_us() + BATCH_WINDOW_US;
+                loop {
+                    if now_us() >= deadline {
+                        break;
+                    }
+                    let remain_us = deadline - now_us();
+                    let slice = Duration::from_micros(remain_us.min(5_000));
+                    cqes.clear();
+                    self.engine.poll(Some(slice), &mut cqes)?;
+                    let n = cqes.len();
+                    for cqe in &cqes {
+                        self.on_cqe(cqe);
+                    }
+                    if stats_on {
+                        self.stats_cqes += n as u64;
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }
             if stats_on {
                 self.stats_cycles += 1;
-                self.stats_cqes += cqes.len() as u64;
                 self.stats_queue_max = self.stats_queue_max.max(self.queue.len());
             }
             if !self.queue.is_empty() {

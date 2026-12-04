@@ -10,6 +10,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/resource.h>
@@ -32,6 +33,10 @@ static int ck_nice;
  * a long one when the WAL reaches HOLD_PAGES, which then waited for the whole backlog. Until the tail is that
  * small the thread keeps copying with writes going on. HOLD_PAGES stays as the bound. */
 static int ck_tail;
+/* JR_CKLOOP=on (dev A/B; the julia-iouring-amanica session's idea): with no hold, keep checkpointing every 1 ms
+ * until every frame is copied, so a checkpoint lands in a write-free gap (the write window) and the next write
+ * restarts the WAL, instead of one checkpoint per wake. */
+static int ck_loop;
 static pthread_t ck_thread;
 static pthread_mutex_t ck_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ck_cv = PTHREAD_COND_INITIALIZER;
@@ -74,7 +79,12 @@ static void *ck_main(void *arg) {
             if (rc != SQLITE_OK && rc != SQLITE_BUSY)
                 fprintf(stderr, "checkpoint failed: %s\n", sqlite3_errmsg(ck_db));
             if (!atomic_load(&ck_hold)) {
-                if (ck_tail <= 0 || rc != SQLITE_OK || done >= log) break;    /* all copied: the next write restarts */
+                if (rc != SQLITE_OK || done >= log) break;                   /* all copied: the next write restarts */
+                if (ck_tail <= 0) {
+                    if (!ck_loop) break;
+                    usleep(1000);
+                    continue;
+                }
                 if (log - done > ck_tail) {                 /* still a backlog: copy more, writes go on */
                     if (done <= prev_done) { if (++stuck >= 3) break; usleep(1000); }   /* a reader pins frames */
                     else stuck = 0;
@@ -142,6 +152,8 @@ int jr_ckpt_start(sqlite3 *main_db, const char *path, int threshold_pages, int h
                   int tail_pages) {
     ck_nice = nice;
     ck_tail = tail_pages;
+    const char *cl = getenv("JR_CKLOOP");
+    ck_loop = cl && cl[0] == 'o' && cl[1] == 'n';
     ck_restart = restart;
     ck_threshold = threshold_pages;
     ck_hold_base = hold_pages;

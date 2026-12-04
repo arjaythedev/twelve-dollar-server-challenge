@@ -14,6 +14,14 @@ same base (#518, `a19d62f`). This version also carries the original's later chan
   object and does its feed, post and like-check reads through the B-tree functions, as this server does.
 - The loop waits for 64 completions (or 1 ms) before a pass, and JSON strings are escaped 8 bytes at a time.
 
+Since #572 (210,000 on the box): a **write window**. A POST waits, like during a checkpoint hold, until the last
+commit that wrote is 20 ms old; the waiting POSTs then run in one pass and share one commit, so a page several of
+them change goes to the WAL once. Reads don't wait. The box failed on p99 at only 72% CPU, and locally with the
+server's disk writes capped at 20 MB/s (`IO_WBPS=20mb`, 220k users) the long waits came from write holds when the
+WAL reached 15,000 pages. With the window: WAL bytes per request ~690 → ~578 (-16%), time held 30-34 → 21-22 s per
+2.5 min, p99 677-681 → 334-412 ms (2 runs each); at 300k without the cap p99 48 ms. Also tried, no gain: holding
+only the last 1,000 frames after a checkpoint (`TAIL_PAGES`), and checkpointing nonstop (`CKLOOP=on`).
+
 Julia 1.13.3, compiled ahead of time (`juliac --trim`) · no framework · SQLite 3.54.1 (amalgamation compiled from source, called with `ccall`) ·
 JWT HMAC from Ubuntu's OpenSSL 3 (`libssl3t64`) · **direct** (no Nginx: serves `0.0.0.0:80`)
 
@@ -122,8 +130,8 @@ The code is our own, in Julia, but most of the design follows what other entries
   `IORING_REGISTER_PBUF_RING` (retry with `resv[0]=1`). Via the original entry's later commits:
   `mmap_size=0`, SQLite built with `-fno-semantic-interposition` and profile-guided (their
   `sqlite-train.c` structure), and waiting for a batch of completions before a pass.
-- **[fsharp-uring-delneg](../fsharp-uring-delneg/)** (#437) and **[rust-iouring-kensac](../rust-iouring-kensac/)**
-  (#264): the checkpoint thread at nice 19, and every connection opened with SQLite's `unix-excl` VFS
+- **[fsharp-uring-delneg](../fsharp-uring-delneg/)** (#437): the write window (writes commit at most once per
+  20 ms). With **[rust-iouring-kensac](../rust-iouring-kensac/)** (#264): the checkpoint thread at nice 19, and every connection opened with SQLite's `unix-excl` VFS
   (the WAL index in process memory, no `-shm` file, no file locks per transaction).
 - **[rust-epoll-scooter1337](../rust-epoll-scooter1337/)**: the feed range scan: find the 20 newest ids,
   fetch rows and like counts with range scans when they are close together, and fall back to the plain
@@ -360,4 +368,10 @@ wrk users (`GEN=users`, think time per connection) are cheap, so they reach the 
 | tail A/B w20: 1000 | – | 220,000 (238 MB) | – |
 | tail A/B: off | – | 300,000 (216 MB) | – |
 | tail A/B: 1000 | – | 300,000 (222 MB) | – |
+| wwin A/B w20: 0 | – | 220,000 (228 MB) | – |
+| wwin A/B w20: 20 | – | 220,000 (223 MB) | – |
+| wwin A/B w20: 20+ckloop | – | 220,000 (193 MB) | – |
+| wwin A/B: 0 | – | – | – |
+| wwin A/B: 20 | – | 300,000 (210 MB) | – |
+| wwin A/B: 20+ckloop | – | 300,000 (225 MB) | – |
 <!-- results:end -->

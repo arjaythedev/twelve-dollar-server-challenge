@@ -164,6 +164,7 @@ function txn_commit!()
     rc = step(ST_COMMIT[])
     reset(ST_COMMIT[])
     rc == SQLITE_DONE || error("group commit failed: $(db_errmsg())")
+    LAST_WCOMMIT[] = time_ns()
     @dbg MAX_WRITE_NS[] = max(MAX_WRITE_NS[], time_ns() - t0)
     nothing
 end
@@ -178,7 +179,14 @@ function ckpt_start(path::String)
     rc == 0 || error("checkpoint thread: sqlite error $rc")
     true
 end
-@inline write_hold() = ccall((:jr_ckpt_hold, LIBJR), Cint, ()) != 0
+@inline ckpt_hold() = ccall((:jr_ckpt_hold, LIBJR), Cint, ()) != 0
+# Write window (fsharp-uring-delneg #437: writes commit at most once per 20 ms): a POST waits, as in a
+# checkpoint hold, until the last commit that wrote is WWIN_NS old; the waiting POSTs then run in one pass and
+# share one commit. A page that several of them change goes to the WAL once, not once per pass, so the
+# checkpoint has fewer bytes to copy. Reads don't wait. JR_WWIN_MS: dev A/B only (dev/ct.sh WWIN_MS=0: off).
+const WWIN_NS = let v = get(ENV, "JR_WWIN_MS", ""); (isempty(v) ? 20 : parse(Int, v)) * 1_000_000 end
+const LAST_WCOMMIT = Ref{UInt64}(0)
+@inline write_hold() = ckpt_hold() || (WWIN_NS > 0 && time_ns() - LAST_WCOMMIT[] < UInt64(WWIN_NS))
 
 @inline step(st::Ptr{Cvoid}) = ccall((:sqlite3_step, LIBJR), Cint, (Ptr{Cvoid},), st)
 @inline reset(st::Ptr{Cvoid}) = ccall((:sqlite3_reset, LIBJR), Cint, (Ptr{Cvoid},), st)

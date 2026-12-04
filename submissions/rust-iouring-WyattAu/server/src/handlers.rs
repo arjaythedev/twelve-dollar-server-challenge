@@ -495,7 +495,7 @@ mod ranking {
     #[test]
     fn ranking_driver() {
         let db = std::env::var("RANKING_DB")
-            .unwrap_or_else(|_| "/home/wyatt/.cache/calib/seed.db".to_string());
+            .unwrap_or_else(|_| format!("{}/.cache/calib/seed.db", std::env::var("HOME").unwrap_or_else(|_| "/home".into())));
         let Ok(mut store) = Store::open(&db, "calib-secret") else {
             eprintln!("ranking driver: no seed DB — skipping");
             return;

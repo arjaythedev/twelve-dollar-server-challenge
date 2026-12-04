@@ -13,9 +13,13 @@ into the database file, and a fold that races THIS server's raw-B-tree
 read transactions corrupted pages (torn reads through the mmap'd page
 cache) — the fold is safe from outside the process.
 """
-import sqlite3, time
+import os, sqlite3, time
 
-c = sqlite3.connect("file:/home/wyatt/calib/seed.db", timeout=0, uri=True)
+db = os.environ.get("SQLITE_PATH")
+if not db:
+    raise SystemExit("ckpt_sidecar: SQLITE_PATH must be set (start.sh exports it)")
+
+c = sqlite3.connect(f"file:{db}", timeout=0, uri=True)
 while True:
     try:
         c.execute("PRAGMA wal_checkpoint(TRUNCATE)")

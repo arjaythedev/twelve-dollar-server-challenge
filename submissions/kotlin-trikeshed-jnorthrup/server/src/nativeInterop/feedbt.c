@@ -175,12 +175,38 @@ static int fb_open(int *began) {
   return fb_cursors();
 }
 
+/* The page cache moves against what it serves: SQLite's own hit and miss counters decide one step every ADAPT_WAKES
+ * wakes - grow while misses cost, shrink while the kernel needs the memory. The hot set is a few tens of MB and the
+ * box has 2 GB, most of it sockets: a constant cannot be right for both ends of a run. */
+#define ADAPT_WAKES 256
+#define CACHE_MIN_KB 8192
+#define CACHE_MAX_KB 65536
+static int adapt_tick, cache_kb = 49152;
+
+static void fb_adapt(void) {
+  if (++adapt_tick < ADAPT_WAKES) return;
+  adapt_tick = 0;
+  int hit = 0, miss = 0;
+  sqlite3_db_status(B.db, SQLITE_DBSTATUS_CACHE_HIT, &hit, 0, 0);
+  sqlite3_db_status(B.db, SQLITE_DBSTATUS_CACHE_MISS, &miss, 0, 0);
+  int total = hit + miss;
+  if (total < 1000) return; /* too few reads to judge */
+  int next = cache_kb;
+  if (miss * 100 > total * 2 && cache_kb < CACHE_MAX_KB) next = cache_kb + 8192;  /* over 2% miss: grow */
+  else if (miss * 100 < total && cache_kb > CACHE_MIN_KB) next = cache_kb - 4096; /* under 1% miss: give it back */
+  if (next == cache_kb) return;
+  char sql[48];
+  snprintf(sql, sizeof sql, "PRAGMA cache_size=-%d", next);
+  if (sqlite3_exec(B.db, sql, 0, 0, 0) == SQLITE_OK) cache_kb = next;
+}
+
 void feedbt_release(void) {
   if (!B.held) return;
   B.held = 0;
   sqlite3BtreeCloseCursor(B.posts); sqlite3BtreeCloseCursor(B.users);
   sqlite3BtreeCloseCursor(B.likes); sqlite3BtreeCloseCursor(B.postsIdx);
   sqlite3BtreeCommit(B.bt);
+  fb_adapt();
 }
 
 /* The checkpoint thread (feedbt.h). Its connection only ever checkpoints; SQLite is built multi-thread

@@ -211,9 +211,13 @@ static void *ck_run(void *arg) {
   struct timespec slow = { ck_ms / 1000, (long)(ck_ms % 1000) * 1000000L }, fast = { 0, 1000000L };
   for (;;) {
     nanosleep(__atomic_load_n(&ck_hurry, __ATOMIC_ACQUIRE) ? &fast : &slow, NULL);
-    int log = 0, done = 0;
-    if (sqlite3_wal_checkpoint_v2(ck_db, "main", SQLITE_CHECKPOINT_PASSIVE, &log, &done) == SQLITE_OK)
+    int log = 0, done = 0, was = -1;
+    for (;;) {
+      if (sqlite3_wal_checkpoint_v2(ck_db, "main", SQLITE_CHECKPOINT_PASSIVE, &log, &done) != SQLITE_OK) break;
       __atomic_store_n(&ck_state, (long long)log << 32 | (unsigned)done, __ATOMIC_RELEASE);
+      if (done >= log || done == was) break;
+      was = done;
+    }
   }
   return NULL;
 }

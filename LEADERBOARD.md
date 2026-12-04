@@ -1771,7 +1771,11 @@ to `1352319` during this run; that commit is queued. Re-run at `1352319` (20 ms 
 `a4d88f8` (keep-alive idle close 65 s → 3 s, uring-kit 0.1.5, 2026-12-04): **0**, 42/42 tests; every 2-minute probe from
 20,000 down to 500 users failed with a steady ~6.7 % errors (`EOF` on `POST /posts/:id/like` and `POST /posts`, which
 the client sends on kept-alive connections the server had already closed after 3 s idle), so it's below the merged row
-and isn't merged. The head moved to `24e767d` during this run; that commit is queued.
+and isn't merged. The head moved to `24e767d` during this run; that commit is queued. Re-run at `24e767d`
+(`Connection: close` on a connection idle ≥ 2 s, 2026-12-04): **0**, 42/42 tests; every 2-minute probe from 20,000 down
+to 500 users failed with ~52.9 % errors (every `GET /posts/:id` answered HTTP 400, plus `EOF` and "bad status line" on
+`POST /posts/:id/like` and `POST /posts`), so it's below the merged row and isn't merged. The head moved to `39993e2`
+during this run; that commit is queued.
 
 ## Patches (ᵖ) and failures
 

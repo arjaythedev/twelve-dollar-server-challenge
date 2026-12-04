@@ -1767,7 +1767,11 @@ with 6.4 % connection resets and 70,000 with 10.2 %, so it ties the merged row a
 to `1352319` during this run; that commit is queued. Re-run at `1352319` (20 ms pass-batching window, 2026-12-04):
 **65,000** (6,383 req/s, p95 64.2 / p99 162.0 ms, 0.358 % err (8,230 HTTP 500s on `POST /posts/:id/like` and
 `POST /posts`), 27 % CPU, 39 µs/req, 418 MB), 42/42 tests; 68,000 failed the 2-minute probe with 6.7 % errors
-(connection resets / EOF) and 70,000 with 10.5 %, so it ties the merged row again and isn't merged.
+(connection resets / EOF) and 70,000 with 10.5 %, so it ties the merged row again and isn't merged. Re-run at
+`a4d88f8` (keep-alive idle close 65 s → 3 s, uring-kit 0.1.5, 2026-12-04): **0**, 42/42 tests; every 2-minute probe from
+20,000 down to 500 users failed with a steady ~6.7 % errors (`EOF` on `POST /posts/:id/like` and `POST /posts`, which
+the client sends on kept-alive connections the server had already closed after 3 s idle), so it's below the merged row
+and isn't merged. The head moved to `24e767d` during this run; that commit is queued.
 
 ## Patches (ᵖ) and failures
 

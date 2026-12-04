@@ -998,7 +998,15 @@ impl Server {
     }
 
     fn idle_close(&mut self) {
-        const IDLE_MS: u64 = 65_000;
+        // 3s: the fd multiplexing. NOFILE=65535 (arjay's unit) caps the
+        // concurrent connections; the VU model idles 5-15s between
+        // cycles, so holding every connection pins ~1 fd per VU — the
+        // fd wall at ~65k users (the #569/#570 ceiling). A 3s idle
+        // close multiplexes: the conns = the VUs within 3s of a
+        // request (~27%) -> ~55k conns at 300k users ✓ under the
+        // ceiling. The cost: the reconnect churn per cycle (~9k/s at
+        // 300k), covered by ACCEPT_CONCURRENCY.
+        const IDLE_MS: u64 = 3_000;
         // throttle: scanning ALL connections is O(conns) cache-miss-bound
         // work — every cycle at 65k connections burned more CPU than the
         // read path (the #569 benchmark's unexplained 145 µs/req vs the

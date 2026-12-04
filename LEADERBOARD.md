@@ -1733,7 +1733,10 @@ connection resets, so it scores below the merged row and isn't merged. Re-run at
 stalls) and 70,000 with 3.6 % connection resets, so it's below the merged row and isn't merged. Re-run at `2eeac93`
 (`wal_autocheckpoint` 1000, 2026-12-03): **60,000** (5,900 req/s, p95 14.3 / p99 59.3 ms, 0 err, 36 % CPU, 57 µs/req,
 1,410 MB), 42/42 tests; 63,000 and 65,000 failed the 2-minute probe on p99 (1.30 / 2.35 s, `GET /feed` stalls) and
-70,000 with 4.4 % connection resets, so it's below the merged row and isn't merged.
+70,000 with 4.4 % connection resets, so it's below the merged row and isn't merged. Re-run at `c8e2b8d` (writer mmap
+off, body-buffer free-list, 2026-12-04): **60,000** (5,877 req/s, p95 16.8 / p99 222.7 ms, 0.001 % err, 40 % CPU,
+63 µs/req, 1,445 MB), 42/42 tests; 63,000 and 65,000 failed the 2-minute probe on p99 (1.91 / 4.07 s, `GET /feed`
+stalls) and 70,000 with 3.4 % connection resets, so it's below the merged row and isn't merged.
 
 ## Patches (ᵖ) and failures
 

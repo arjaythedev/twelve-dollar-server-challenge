@@ -76,6 +76,11 @@ impl ShimReader {
         // mmap lets fully-covered DB pages be read in place, zero-copy
         // (rule 5: SQLite's own page cache and mmap are fine).
         conn.exec("PRAGMA cache_size = -65536").map_err(|e| format!("shim: cache_size: {e}"))?;
+        // mmap: zero-copy reads (the scattered users/likes pages). The
+        // torn-read hazard is eliminated structurally: checkpoints run
+        // ONLY in the reader-free window (store.refresh_snapshot closes
+        // this connection's read txn before the writer's TRUNCATE and
+        // reopens after — the mmap sees no writes mid-read-txn).
         conn.exec("PRAGMA mmap_size = 1073741824").map_err(|e| format!("shim: mmap_size: {e}"))?;
         Ok(ShimReader {
             conn,

@@ -215,7 +215,7 @@ void feedbt_release(void) {
  * much of the log its last checkpoint copied. Past FEEDBT_WAL_GATE frames the loop holds its next write batch (reads go
  * on) until the whole log is copied, so that batch's BEGIN starts the log over from its beginning (walRestartLog) and the
  * WAL stays small. While the loop waits, the thread checks every millisecond. */
-#define FEEDBT_WAL_GATE 16384
+#define FEEDBT_WAL_GATE 65536
 static sqlite3 *ck_db;
 static char ck_path[4096];   /* the loop's database file: its cached pages are dropped, they are not the hot set */
 static int ck_ms;

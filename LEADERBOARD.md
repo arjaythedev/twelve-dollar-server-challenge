@@ -1708,7 +1708,11 @@ on p95/p99 (991 ms / 2.60 s at 70 % CPU, 0 errors) and 320,000 on connection ref
 (per-wake body memo removed, in-place request parsing, page cache sized at run time; not merged: it scored below the
 merged row) held **189,000** (18,559 req/s, p95 130.1 / p99 408.6 ms, 0 err, 63 % CPU, 32 µs/req, 1,030 MB,
 2026-12-04), 42/42 tests: 230,000 failed the 2-minute probe on p95/p99 (971 ms / 1.93 s at 74 % CPU, 0 errors), and
-the 5-minute holds at 220,000, 209,000 and 199,000 failed on p95/p99.
+the 5-minute holds at 220,000, 209,000 and 199,000 failed on p95/p99. #554 re-run at **`3a71f0e`** (WAL gate 65536, a
+PCACHE2 wrapper over the default page cache that skips no-op truncate scans, mmap off and a 48 MiB cache; not merged:
+it scored below the merged row) held **147,000** (14,351 req/s, p95 318.6 / p99 720.5 ms, 0 err, 51 % CPU, 33 µs/req,
+427 MB, 2026-12-04), 42/42 tests: 160,000 failed the 2-minute probe on p95/p99 (962 ms / 11.9 s at 56 % CPU, 0
+errors), and the 5-minute hold at 155,000 failed on p99 (1.46 s).
 
 ᶥ **elixir-gentcp-auryn31** stays on its merged #555 row. Its follow-up **#563** (`6cf4442`, idle connections
 hibernated between requests, 2 KiB receive buffers, `wal_autocheckpoint=10000`; not merged: it scored below the merged

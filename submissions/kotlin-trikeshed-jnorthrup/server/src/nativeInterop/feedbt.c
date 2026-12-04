@@ -186,9 +186,9 @@ static int adapt_tick, cache_kb = 49152;
 static void fb_adapt(void) {
   if (++adapt_tick < ADAPT_WAKES) return;
   adapt_tick = 0;
-  int hit = 0, miss = 0;
-  sqlite3_db_status(B.db, SQLITE_DBSTATUS_CACHE_HIT, &hit, 0, 0);
-  sqlite3_db_status(B.db, SQLITE_DBSTATUS_CACHE_MISS, &miss, 0, 0);
+  int hit = 0, miss = 0, hi = 0;
+  sqlite3_db_status(B.db, SQLITE_DBSTATUS_CACHE_HIT, &hit, &hi, 0);
+  sqlite3_db_status(B.db, SQLITE_DBSTATUS_CACHE_MISS, &miss, &hi, 0);
   int total = hit + miss;
   if (total < 1000) return; /* too few reads to judge */
   int next = cache_kb;

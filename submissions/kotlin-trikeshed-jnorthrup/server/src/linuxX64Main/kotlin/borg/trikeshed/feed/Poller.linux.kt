@@ -247,6 +247,15 @@ actual class Poller actual constructor(host: String, port: Int) {
         writes.addLast(w)
     }
 
+    actual fun view(h: Handle, out: IntArray): ByteArray? {
+        if (h.to <= h.from) return null
+        out[0] = h.from
+        out[1] = h.to
+        return h.input
+    }
+
+    actual fun consumed(h: Handle, n: Int) { h.from += n }
+
     actual fun read(h: Handle, dst: ByteArray, off: Int, len: Int): Int {
         val n = minOf(len, h.to - h.from)
         if (n <= 0) return if (h.eof) -1 else 0

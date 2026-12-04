@@ -1764,7 +1764,10 @@ with 10.2 %, so it ties the merged row again and isn't merged. Re-run at `71a547
 `$SQLITE_PATH`, 2026-12-04): **65,000** (6,392 req/s, p95 77.6 / p99 188.0 ms, 0.109 % err (2,504 HTTP 500s on
 `POST /posts/:id/like` and `POST /posts`), 57 % CPU, 83 µs/req, 414 MB), 42/42 tests; 68,000 failed the 2-minute probe
 with 6.4 % connection resets and 70,000 with 10.2 %, so it ties the merged row again and isn't merged. The head moved
-to `1352319` during this run; that commit is queued.
+to `1352319` during this run; that commit is queued. Re-run at `1352319` (20 ms pass-batching window, 2026-12-04):
+**65,000** (6,383 req/s, p95 64.2 / p99 162.0 ms, 0.358 % err (8,230 HTTP 500s on `POST /posts/:id/like` and
+`POST /posts`), 27 % CPU, 39 µs/req, 418 MB), 42/42 tests; 68,000 failed the 2-minute probe with 6.7 % errors
+(connection resets / EOF) and 70,000 with 10.5 %, so it ties the merged row again and isn't merged.
 
 ## Patches (ᵖ) and failures
 

@@ -55,9 +55,10 @@ impl Store {
         let writer = Connection::open(path).map_err(|e| e.to_string())?;
         writer.pragma_update(None, "journal_mode", "WAL").map_err(|e| e.to_string())?;
         writer.pragma_update(None, "synchronous", "NORMAL").map_err(|e| e.to_string())?;
-        // CORRUPTION BISECT: checkpoint ON at 1000 pages (the corrupting
-        // configuration — integrity sampling every 10s during the hold)
-        writer.pragma_update(None, "wal_autocheckpoint", 1000).map_err(|e| e.to_string())?;
+        // CORRUPTION BISECT RESULT: checkpointing OFF (see the policy
+        // comment below — with checkpointing ON the WAL reached 30,993
+        // pages unfolded and the database file corrupted).
+        writer.pragma_update(None, "wal_autocheckpoint", 0).map_err(|e| e.to_string())?;
         // the shim's read txn holds a WAL read-mark across passes; the
         // writer's lock attempts must retry (not insta-BUSY) — the 500s
         // under load were exactly this

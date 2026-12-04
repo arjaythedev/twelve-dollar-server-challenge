@@ -152,6 +152,10 @@ pub struct Server {
     stats_pass_us_sum: u64,
     stats_passes: u64,
     stats_next_log_ms: u64,
+    /// recycled response-body buffers (single-threaded free-list): the
+    /// 6KB feed bodies were ~40% of the allocation volume under load
+    /// (_mi_page_malloc_zero 3.3% + mi_free 1.3% in the live profile)
+    body_pool: Vec<Vec<u8>>,
     /// per-pass byte arena: JWT usernames + PostCreate bodies as (start,end)
     /// ranges into this buffer; cleared after each work_pass drains the queue
     scratch: Vec<u8>,
@@ -223,6 +227,7 @@ impl Server {
             stats_pass_us_sum: 0,
             stats_passes: 0,
             stats_next_log_ms: 0,
+            body_pool: Vec::new(),
             scratch: Vec::new(),
         })
     }
@@ -373,11 +378,14 @@ impl Server {
                     self.submit_write_front(fd, generation);
                     return;
                 }
-                conn.outbox.pop_front();
+                let spent_frame = conn.outbox.pop_front();
                 if conn.outbox.front().is_some() {
                     self.submit_write_front(fd, generation);
                 } else {
                     self.submit_read(fd, generation);
+                }
+                if let Some(frame) = spent_frame {
+                    self.return_body(frame.body);
                 }
             }
             Op::Close => {
@@ -690,7 +698,7 @@ impl Server {
                 QueuedKind::Feed => {
                     // E18 zero-copy emission: rows streamed from the mmap
                     // during the backward walk (no PostFull intermediates)
-                    let mut body = Vec::with_capacity(6144);
+                    let mut body = self.take_body();
                     match handlers::reader_feed_emit(&self.store, 20, &mut body) {
                         Ok(()) => (200u16, body),
                         Err(_) => {
@@ -885,6 +893,26 @@ impl Server {
         self.store.refresh_snapshot();
         // pass arena retired: all queued ranges were consumed above
         self.scratch.clear();
+    }
+
+    /// Takes a response-body buffer from the recycle pool (or a fresh
+    /// 6KB one). `feed_emit` streams straight into it.
+    fn take_body(&mut self) -> Vec<u8> {
+        match self.body_pool.pop() {
+            Some(mut v) => {
+                v.clear();
+                v
+            }
+            None => Vec::with_capacity(6144),
+        }
+    }
+
+    /// Returns a spent body buffer to the pool (capacity preserved).
+    fn return_body(&mut self, mut v: Vec<u8>) {
+        if self.body_pool.len() < 4_096 {
+            v.clear();
+            self.body_pool.push(v);
+        }
     }
 
     fn send_response(

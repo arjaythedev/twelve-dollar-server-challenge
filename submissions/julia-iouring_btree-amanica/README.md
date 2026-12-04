@@ -119,7 +119,12 @@ The code is our own, in Julia, but most of the design follows what other entries
 - **[fsharp-kestrel-delneg](../fsharp-kestrel-delneg/)**: checkpoints on their own thread and connection,
   holding writes (reads go on) once the WAL reaches 15,000 frames, letting that thread restart the WAL so
   the header `fsync` stays off the loop, and the Ubuntu 6.8.0-147 workaround for
-  `IORING_REGISTER_PBUF_RING` (retry with `resv[0]=1`).
+  `IORING_REGISTER_PBUF_RING` (retry with `resv[0]=1`). Via the original entry's later commits:
+  `mmap_size=0`, SQLite built with `-fno-semantic-interposition` and profile-guided (their
+  `sqlite-train.c` structure), and waiting for a batch of completions before a pass.
+- **[fsharp-uring-delneg](../fsharp-uring-delneg/)** (#437) and **[rust-iouring-kensac](../rust-iouring-kensac/)**
+  (#264): the checkpoint thread at nice 19, and every connection opened with SQLite's `unix-excl` VFS
+  (the WAL index in process memory, no `-shm` file, no file locks per transaction).
 - **[rust-epoll-scooter1337](../rust-epoll-scooter1337/)**: the feed range scan: find the 20 newest ids,
   fetch rows and like counts with range scans when they are close together, and fall back to the plain
   query otherwise. Ours is a narrower variant (only consecutive ids; the counts come from one scan).
@@ -340,4 +345,19 @@ wrk users (`GEN=users`, think time per connection) are cheap, so they reach the 
 | grow db for btreediff | – | 100,000 (146 MB) | – |
 | cache A/B: 64MB | – | 300,000 (272 MB) | – |
 | cache A/B: 8MB | – | 300,000 (240 MB) | – |
+| io calib: none | – | 220,000 (195 MB) | – |
+| io calib: wbps20 | – | 220,000 (195 MB) | – |
+| io calib: wbps10 | – | – | – |
+| io calib: wiops300 | – | – | – |
+| io calib: cpus0.65 | – | 220,000 (176 MB) | – |
+| io calib: wbps15 | – | 220,000 (232 MB) | – |
+| calib c65w20: new | – | 220,000 (201 MB) | – |
+| excl A/B w20: old | – | 220,000 (192 MB) | – |
+| excl A/B w20: new | – | 220,000 (243 MB) | – |
+| excl A/B: old | – | 300,000 (218 MB) | – |
+| excl A/B: new | – | 300,000 (214 MB) | – |
+| tail A/B w20: off | – | 220,000 (227 MB) | – |
+| tail A/B w20: 1000 | – | 220,000 (238 MB) | – |
+| tail A/B: off | – | 300,000 (216 MB) | – |
+| tail A/B: 1000 | – | 300,000 (222 MB) | – |
 <!-- results:end -->

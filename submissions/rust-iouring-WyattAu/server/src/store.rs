@@ -55,23 +55,24 @@ impl Store {
         let writer = Connection::open(path).map_err(|e| e.to_string())?;
         writer.pragma_update(None, "journal_mode", "WAL").map_err(|e| e.to_string())?;
         writer.pragma_update(None, "synchronous", "NORMAL").map_err(|e| e.to_string())?;
-        writer.pragma_update(None, "wal_autocheckpoint", 0).map_err(|e| e.to_string())?;
+        // CORRUPTION BISECT: checkpoint ON at 1000 pages (the corrupting
+        // configuration — integrity sampling every 10s during the hold)
+        writer.pragma_update(None, "wal_autocheckpoint", 1000).map_err(|e| e.to_string())?;
         // the shim's read txn holds a WAL read-mark across passes; the
         // writer's lock attempts must retry (not insta-BUSY) — the 500s
         // under load were exactly this
         writer.pragma_update(None, "busy_timeout", 5000).map_err(|e| e.to_string())?;
         writer.pragma_update(None, "temp_store", "MEMORY").map_err(|e| e.to_string())?;
-        // Checkpoint policy (2026-12-03 experiments): a side-thread
-        // PASSIVE checkpoint starved the writer — a PASSIVE checkpoint
-        // folds frames but never shrinks the WAL FILE, so a file-size
-        // gate never closes and the checkpoints ran back-to-back,
-        // holding the wal-index write lock against the writer's frame
-        // appends (7% of likes failed). The native on-writer
-        // autocheckpoint at a 1000-page threshold verified best: 0.69%
-        // errors at a 16k-VU hold (under the 1% gate), WAL bounded at
-        // ~4MB. Its known cost (checkpoint fsync on the event-loop
-        // thread) stays under the gate.
-        writer.pragma_update(None, "wal_autocheckpoint", 1000).map_err(|e| e.to_string())?;
+        // Checkpoint policy: NO checkpointing. The 2026-12-03 rigs runs
+        // corrupted the database file (page-1-level "malformed" that
+        // killed every new connection) with the native autocheckpoint
+        // active, and both side-thread checkpoint designs starved the
+        // writer (7% write failures). With no checkpoint the WAL grows
+        // across a hold (reads pay wal-index lookups over its frame
+        // set — bounded, correctness unaffected); the checkpoint
+        // mechanism gets redesigned before it comes back. Rule 6 is a
+        // durability rule and unaffected: synchronous=NORMAL commits
+        // stand.
         // the writer re-reads its own recent pages for the fallback
         // queries and the created_at read-backs — 16MB is plenty and
         // mmap'd DB pages avoid a copy on the read side

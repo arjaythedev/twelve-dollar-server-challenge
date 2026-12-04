@@ -20,6 +20,12 @@ const val REAP = 4096
 const val REAP_BYTES = 8 shl 20
 
 /**
+ * How long one pass answers before the rest waits for the next: latency is queueing, so the bound on a pass is time,
+ * not a count. A pass that runs long puts every request behind it in the tail.
+ */
+const val PASS_BUDGET_NS = 4_000_000L
+
+/**
  * A connection's io_uring direct descriptor ([ring], [slot]) of generation [gen], with the bytes received and not yet
  * read, and the response bytes waiting behind the SEND in flight. [input] is the poller's reap buffer while this
  * wake's bytes are read in place there; whatever is left at the end of the wake moves to an array of its own.
@@ -179,21 +185,25 @@ actual class Poller actual constructor(host: String, port: Int) {
     /** The accept, data and write queues' dispatch loops, until none has work; the commit deadline after each visit. */
     fun dispatch(xio: Xio) {
         while (accepted.isNotEmpty()) { xio.onAccept(listen); xio.tick() }
+        val deadline = monoNanos() + PASS_BUDGET_NS
         do {
             var i = 0
-            while (i < data.size) {
+            val n = data.size
+            while (i < n) {
+                if ((i and 31) == 0 && monoNanos() > deadline) break
                 val h = data[i++]
                 h.flagged = false
                 visit(h, xio)
             }
-            data.clear()
+            if (i < n) data.subList(0, i).clear() else data.clear()
             while (writes.isNotEmpty()) {
+                if (monoNanos() > deadline) break
                 val w = writes.removeFirst()
                 w.queued = false
                 xio.onWrite(w)
                 xio.tick()
             }
-        } while (data.isNotEmpty())
+        } while (data.isNotEmpty() && monoNanos() <= deadline)
     }
 
     fun visit(h: Handle, xio: Xio) {

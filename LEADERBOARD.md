@@ -1748,7 +1748,11 @@ off, body-buffer free-list, 2026-12-04): **60,000** (5,877 req/s, p95 16.8 / p99
 stalls) and 70,000 with 3.4 % connection resets, so it's below the merged row and isn't merged. Re-run at `bdd569f`
 (`wal_autocheckpoint` 0, 2026-12-04): **65,000** (6,399 req/s, p95 1.3 / p99 3.5 ms, 0 err, 57 % CPU, 83 µs/req,
 1,494 MB), 42/42 tests; 68,000 failed the 2-minute probe with 6.3 % connection resets and 70,000 with 10.2 %, so it
-ties the merged row and isn't merged.
+ties the merged row and isn't merged. Re-run at `306f4f0` (reader-free `wal_checkpoint(TRUNCATE)` window, 16 MB WAL
+gate, 2026-12-04): **65,000** (6,392 req/s, p95 100.5 / p99 207.7 ms, 0.041 % err (949 HTTP 500s on `POST /posts`),
+56 % CPU, 81 µs/req, 405 MB), 42/42 tests; 68,000 failed the 2-minute probe with 6.4 % connection resets and 70,000
+with 10.1 %, so it ties the merged row and isn't merged. The head moved to `9d54994` during this run; that commit is
+queued.
 
 ## Patches (ᵖ) and failures
 

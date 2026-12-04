@@ -22,6 +22,81 @@
 #include <sys/syscall.h>
 #endif
 
+/* The page cache with one decision changed: at commit, when no page past the end of the file can be in the cache, the
+ * truncate does not walk the whole hash table. pcache1 remembers the largest page number it ever held and never lowers
+ * it; a B-tree page split briefly renames a page to the lock-byte page's number (1 GiB / page size + 1), after which
+ * every commit's truncate scans every slot to find nothing. This tracks the largest real key and the pages parked at
+ * that number, so the scan is skipped when it can find nothing. Install before sqlite3_initialize (feedbt_preinit). */
+#define LOCK_BYTE_OFFSET 0x40000000u
+struct wcache {
+  sqlite3_pcache *base;
+  unsigned max_key, lock_page, n_parked;
+};
+static sqlite3_pcache_methods2 pcache_base;
+static int wc_init(void *arg) { (void)arg; return pcache_base.xInit(pcache_base.pArg); }
+static void wc_shutdown(void *arg) { (void)arg; pcache_base.xShutdown(pcache_base.pArg); }
+static sqlite3_pcache *wc_create(int szPage, int szExtra, int purgeable) {
+  struct wcache *w = sqlite3_malloc(sizeof *w);
+  if (!w) return NULL;
+  w->base = pcache_base.xCreate(szPage, szExtra, purgeable);
+  if (!w->base) { sqlite3_free(w); return NULL; }
+  w->max_key = 0;
+  w->lock_page = LOCK_BYTE_OFFSET / (unsigned)szPage + 1;
+  w->n_parked = 0;
+  return (sqlite3_pcache *)w;
+}
+static void wc_cachesize(sqlite3_pcache *p, int n) { pcache_base.xCachesize(((struct wcache *)p)->base, n); }
+static int wc_pagecount(sqlite3_pcache *p) { return pcache_base.xPagecount(((struct wcache *)p)->base); }
+static sqlite3_pcache_page *wc_fetch(sqlite3_pcache *p, unsigned key, int create) {
+  struct wcache *w = (struct wcache *)p;
+  sqlite3_pcache_page *pg = pcache_base.xFetch(w->base, key, create);
+  if (pg && create) {
+    if (key == w->lock_page) w->n_parked++;
+    else if (key > w->max_key) w->max_key = key;
+  }
+  return pg;
+}
+static void wc_unpin(sqlite3_pcache *p, sqlite3_pcache_page *pg, int discard) { pcache_base.xUnpin(((struct wcache *)p)->base, pg, discard); }
+static void wc_rekey(sqlite3_pcache *p, sqlite3_pcache_page *pg, unsigned old_key, unsigned new_key) {
+  struct wcache *w = (struct wcache *)p;
+  pcache_base.xRekey(w->base, pg, old_key, new_key);
+  if (old_key == w->lock_page && w->n_parked) w->n_parked--;
+  if (new_key == w->lock_page) w->n_parked++;
+  else if (new_key > w->max_key) w->max_key = new_key;
+}
+static void wc_truncate(sqlite3_pcache *p, unsigned limit) {
+  struct wcache *w = (struct wcache *)p;
+  if (w->n_parked == 0 && w->max_key < limit) return; /* nothing to drop: skip the hash scan */
+  pcache_base.xTruncate(w->base, limit);
+  if (limit > 0 && w->max_key >= limit) w->max_key = limit - 1;
+  if (w->lock_page >= limit) w->n_parked = 0;
+}
+static void wc_destroy(sqlite3_pcache *p) {
+  struct wcache *w = (struct wcache *)p;
+  pcache_base.xDestroy(w->base);
+  sqlite3_free(w);
+}
+static void wc_shrink(sqlite3_pcache *p) { pcache_base.xShrink(((struct wcache *)p)->base); }
+/* Installs the wrapper. Must run before sqlite3_initialize (the first open). 0 on success. */
+int feedbt_preinit(void) {
+  if (sqlite3_config(SQLITE_CONFIG_GETPCACHE2, &pcache_base) != SQLITE_OK) return -1;
+  static sqlite3_pcache_methods2 m;
+  m = pcache_base;
+  m.pArg = NULL;
+  m.xInit = wc_init;
+  m.xShutdown = wc_shutdown;
+  m.xCreate = wc_create;
+  m.xCachesize = wc_cachesize;
+  m.xPagecount = wc_pagecount;
+  m.xFetch = wc_fetch;
+  m.xUnpin = wc_unpin;
+  m.xRekey = wc_rekey;
+  m.xTruncate = wc_truncate;
+  m.xDestroy = wc_destroy;
+  m.xShrink = wc_shrink;
+  return sqlite3_config(SQLITE_CONFIG_PCACHE2, &m) == SQLITE_OK ? 0 : -1;
+}
+
 /* BEGIN feed_json_text */
 /*
  * One text column as the body of a JSON string: quote and backslash get a backslash, \b \f \n \r \t keep their letters, the

@@ -53,6 +53,7 @@ class SqliteStore(path: String) : FeedStore {
     init {
         db = memScoped {
             val pp = alloc<CPointerVar<sqlite3>>()
+            feedbt_preinit() /* the page-cache wrapper must be in place before SQLite initializes */
             val rc = sqlite3_open_v2(path, pp.ptr, SQLITE_OPEN_READWRITE or SQLITE_OPEN_NOMUTEX, "unix-excl")
             val d = pp.value ?: error("sqlite3_open_v2($path): rc $rc")
             check(rc == 0) { "sqlite3_open_v2($path): ${sqlite3_errmsg(d)?.toKString()}" }

@@ -1703,7 +1703,11 @@ of 10; not merged: it scored below the merged row) held **195,000** (19,178 req/
 at 69 % CPU, 0 errors) and 240,000 on connection refusals. #554 re-run at **`e9308a7`** (the checkpoint thread repeats
 its passive checkpoint while it makes progress; not merged: it tied the merged row) held **210,000** (20,561 req/s, p95
 52.6 / p99 584.6 ms, 0 err, 65 % CPU, 29 µs/req, 643 MB, 2026-12-04), 42/42 tests: 220,000 failed the 2-minute probe
-on p95/p99 (991 ms / 2.60 s at 70 % CPU, 0 errors) and 320,000 on connection refusals.
+on p95/p99 (991 ms / 2.60 s at 70 % CPU, 0 errors) and 320,000 on connection refusals. #554 re-run at **`dddd6af`**
+(per-wake body memo removed, in-place request parsing, page cache sized at run time; not merged: it scored below the
+merged row) held **189,000** (18,559 req/s, p95 130.1 / p99 408.6 ms, 0 err, 63 % CPU, 32 µs/req, 1,030 MB,
+2026-12-04), 42/42 tests: 230,000 failed the 2-minute probe on p95/p99 (971 ms / 1.93 s at 74 % CPU, 0 errors), and
+the 5-minute holds at 220,000, 209,000 and 199,000 failed on p95/p99.
 
 ᶥ **elixir-gentcp-auryn31** stays on its merged #555 row. Its follow-up **#563** (`6cf4442`, idle connections
 hibernated between requests, 2 KiB receive buffers, `wal_autocheckpoint=10000`; not merged: it scored below the merged

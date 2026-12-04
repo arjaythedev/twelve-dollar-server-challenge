@@ -15,6 +15,7 @@
 #include "sqlite3.c"
 #include "feedbt.h"
 #include <pthread.h>
+#include <fcntl.h>
 #include <time.h>
 #ifdef __linux__
 #include <sys/resource.h>
@@ -190,10 +191,12 @@ void feedbt_release(void) {
  * WAL stays small. While the loop waits, the thread checks every millisecond. */
 #define FEEDBT_WAL_GATE 8192
 static sqlite3 *ck_db;
+static char ck_path[4096];   /* the loop's database file: its cached pages are dropped, they are not the hot set */
 static int ck_ms;
 static int ck_frames;          /* frames in the log after the loop's last commit: the loop writes, both read */
 static long long ck_state;     /* the thread's last checkpoint: frames in the log << 32 | frames copied */
-static int ck_hurry;           /* the loop waits for a full copy */
+static int ck_hurry;
+static int ck_tick;           /* the loop waits for a full copy */
 
 static int ck_hook(void *arg, sqlite3 *db, const char *name, int frames) {
   (void)arg; (void)db; (void)name;
@@ -211,6 +214,10 @@ static void *ck_run(void *arg) {
   struct timespec slow = { ck_ms / 1000, (long)(ck_ms % 1000) * 1000000L }, fast = { 0, 1000000L };
   for (;;) {
     nanosleep(__atomic_load_n(&ck_hurry, __ATOMIC_ACQUIRE) ? &fast : &slow, NULL);
+    if (++ck_tick % 20 == 0) {   /* every 2 s */
+      int fd = open(ck_path, O_RDONLY);
+      if (fd >= 0) { posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); close(fd); }
+    }
     int log = 0, done = 0, was = -1;
     for (;;) {
       if (sqlite3_wal_checkpoint_v2(ck_db, "main", SQLITE_CHECKPOINT_PASSIVE, &log, &done) != SQLITE_OK) break;
@@ -227,6 +234,7 @@ int feedbt_checkpointer(sqlite3 *db, const char *path, int ms) {
   /* A connection that has not read yet has no WAL open, and its checkpoints do nothing (sqlite3PagerCheckpoint). */
   if (sqlite3_exec(ck_db, "SELECT count(*) FROM sqlite_schema", NULL, NULL, NULL) != SQLITE_OK) return -3;
   ck_ms = ms;
+  snprintf(ck_path, sizeof ck_path, "%s", path);
   sqlite3_wal_hook(db, ck_hook, NULL);
   pthread_t t;
   if (pthread_create(&t, NULL, ck_run, NULL) != 0) return -2;

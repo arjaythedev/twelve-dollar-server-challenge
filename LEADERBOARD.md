@@ -1736,7 +1736,10 @@ stalls) and 70,000 with 3.6 % connection resets, so it's below the merged row an
 70,000 with 4.4 % connection resets, so it's below the merged row and isn't merged. Re-run at `c8e2b8d` (writer mmap
 off, body-buffer free-list, 2026-12-04): **60,000** (5,877 req/s, p95 16.8 / p99 222.7 ms, 0.001 % err, 40 % CPU,
 63 µs/req, 1,445 MB), 42/42 tests; 63,000 and 65,000 failed the 2-minute probe on p99 (1.91 / 4.07 s, `GET /feed`
-stalls) and 70,000 with 3.4 % connection resets, so it's below the merged row and isn't merged.
+stalls) and 70,000 with 3.4 % connection resets, so it's below the merged row and isn't merged. Re-run at `bdd569f`
+(`wal_autocheckpoint` 0, 2026-12-04): **65,000** (6,399 req/s, p95 1.3 / p99 3.5 ms, 0 err, 57 % CPU, 83 µs/req,
+1,494 MB), 42/42 tests; 68,000 failed the 2-minute probe with 6.3 % connection resets and 70,000 with 10.2 %, so it
+ties the merged row and isn't merged.
 
 ## Patches (ᵖ) and failures
 

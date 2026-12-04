@@ -76,7 +76,7 @@ impl Store {
         // queries and the created_at read-backs — 16MB is plenty and
         // mmap'd DB pages avoid a copy on the read side
         writer.pragma_update(None, "cache_size", -16384).map_err(|e| e.to_string())?;
-        writer.pragma_update(None, "mmap_size", 1073741824i64).map_err(|e| e.to_string())?;
+        writer.pragma_update(None, "mmap_size", 0i64).map_err(|e| e.to_string())?;
 
         // layout verification: column order must match what the reader decodes
         let expect: &[(&str, &str)] = &[

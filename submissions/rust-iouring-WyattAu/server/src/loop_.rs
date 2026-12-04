@@ -143,6 +143,15 @@ pub struct Server {
     now_ms: u64,
     /// last time idle_close scanned the connection table (1 Hz throttle)
     last_idle_scan_ms: u64,
+    /// LOOP_STATS=1: rolling cycle/pass accounting (the tail-latency
+    /// instrument — queue depth and pass duration under load)
+    stats_cycles: u64,
+    stats_cqes: u64,
+    stats_queue_max: usize,
+    stats_pass_us_max: u64,
+    stats_pass_us_sum: u64,
+    stats_passes: u64,
+    stats_next_log_ms: u64,
     /// per-pass byte arena: JWT usernames + PostCreate bodies as (start,end)
     /// ranges into this buffer; cleared after each work_pass drains the queue
     scratch: Vec<u8>,
@@ -207,6 +216,13 @@ impl Server {
             queue: Vec::new(),
             now_ms: 0,
             last_idle_scan_ms: 0,
+            stats_cycles: 0,
+            stats_cqes: 0,
+            stats_queue_max: 0,
+            stats_pass_us_max: 0,
+            stats_pass_us_sum: 0,
+            stats_passes: 0,
+            stats_next_log_ms: 0,
             scratch: Vec::new(),
         })
     }
@@ -216,6 +232,7 @@ impl Server {
         self.engine.add_listener(self.accept_fd, accept_token)?;
         let mut cqes: Vec<Cqe> = Vec::with_capacity(256);
         let dbg = std::env::var_os("LOOP_DEBUG").is_some();
+        let stats_on = std::env::var_os("LOOP_STATS").is_some();
         loop {
             self.now_ms = now_ms();
             cqes.clear();
@@ -226,11 +243,43 @@ impl Server {
             if dbg {
                 eprintln!("poll returned: {} cqes", cqes.len());
             }
+            let pass_start_us = if stats_on { now_us() } else { 0 };
             for cqe in &cqes {
                 self.on_cqe(cqe);
             }
+            if stats_on {
+                self.stats_cycles += 1;
+                self.stats_cqes += cqes.len() as u64;
+                self.stats_queue_max = self.stats_queue_max.max(self.queue.len());
+            }
             if !self.queue.is_empty() {
                 self.work_pass();
+                if stats_on {
+                    self.stats_passes += 1;
+                    let du = now_us().saturating_sub(pass_start_us);
+                    self.stats_pass_us_max = self.stats_pass_us_max.max(du);
+                    self.stats_pass_us_sum += du;
+                }
+            }
+            if stats_on && self.now_ms >= self.stats_next_log_ms {
+                self.stats_next_log_ms = self.now_ms + 5_000;
+                let n = self.stats_passes.max(1);
+                eprintln!(
+                    "STATS conns={} queue_max={} cycles/5s={} cqes/5s={} passes/5s={} pass_avg_us={} pass_max_us={}",
+                    self.conns.len(),
+                    self.stats_queue_max,
+                    self.stats_cycles,
+                    self.stats_cqes,
+                    self.stats_passes,
+                    self.stats_pass_us_sum / n,
+                    self.stats_pass_us_max
+                );
+                self.stats_cycles = 0;
+                self.stats_cqes = 0;
+                self.stats_passes = 0;
+                self.stats_pass_us_sum = 0;
+                self.stats_pass_us_max = 0;
+                self.stats_queue_max = 0;
             }
             self.idle_close();
         }
@@ -1138,6 +1187,13 @@ fn trim_ascii(b: &[u8]) -> &[u8] {
         end -= 1;
     }
     &b[start..end]
+}
+
+fn now_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
 }
 
 fn now_ms() -> u64 {

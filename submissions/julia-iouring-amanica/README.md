@@ -57,6 +57,11 @@ roughly 250–290k on the benchmark box. See "Running locally" for how that was 
   user-mode cycles per request 66–68k → 56–57k; at 240k, CPU 78% → 75% (2 alternating pairs each).
 - JSON strings are escaped 8 bytes at a time (a SWAR test for `"`, `\` and control bytes): 11% fewer
   user-mode instructions per request.
+- Writes come in 20 ms windows: a POST waits while the last write commit is under 20 ms old, so the
+  waiting ones run in one pass with one commit (each 201 still waits for its commit; reads never wait).
+  Pages many writes touch then reach the WAL once per window, so checkpoints have less to copy and the
+  write holds end sooner. At 220k users with the disk capped at 20 MB/s: WAL bytes −10–15%, hold time
+  −30%, p99 614–3,596 → 364–470 ms, CPU 59–80% → 57% (2 alternating pairs, better in each).
 - GET /feed: when the 20 newest posts have consecutive ids (the usual case), their like counts come from
   one range scan instead of 20 lookups; otherwise the plain query. Same JSON, live data on every request.
   Blast ~+12% req/s; at 200k users p95 fell from 12–43 ms to 4–18 ms.
@@ -75,7 +80,8 @@ The code is our own, in Julia, but most of the design follows what other entries
   `IORING_REGISTER_PBUF_RING` (retry with `resv[0]=1`). Also `mmap_size=0`: SQLite reads pages through
   its own cache, not a memory map. And for the SQLite build: `-fno-semantic-interposition`, and the profile-guided build with a training
   run of the server's statements (their `sqlite-train.c`; ours is `csrc/sqlite-train.c`). And waiting for
-  a batch of completions before a pass (they wait for 32; we use 64).
+  a batch of completions before a pass (they wait for 32; we use 64). And the write window (their #437:
+  writes wait up to 20 ms so they share one commit).
 - **[rust-epoll-scooter1337](../rust-epoll-scooter1337/)**: the feed range scan: find the 20 newest ids,
   fetch rows and like counts with range scans when they are close together, and fall back to the plain
   query otherwise. Ours is a narrower variant (only consecutive ids; the counts come from one scan).
@@ -337,4 +343,9 @@ wrk users (`GEN=users`, think time per connection) are cheap, so they reach the 
 | perf t2hnew1 | – | 240,000 (184 MB) | – |
 | perf t2hold2 | – | 240,000 (182 MB) | – |
 | perf t2hnew2 | – | 240,000 (188 MB) | – |
+| perf c256old1 | – | – | – |
+| perf c256new1 | – | 200,000 (186 MB) | – |
+| perf c256old2 | – | 200,000 (177 MB) | – |
+| perf c256new2 | – | 200,000 (174 MB) | – |
+| dev | – | 300,000 (215 MB) | – |
 <!-- results:end -->

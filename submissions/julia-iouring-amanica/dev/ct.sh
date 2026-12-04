@@ -32,6 +32,8 @@
 #      NBUF (provided receive buffers per ring, power of two, A/B; default 16384),
 #      WAITN (completions ring 0 waits for before a pass, or 1 ms, A/B; default 64),
 #      WAIT_NS (that wait's timeout in ns, A/B; default 1000000),
+#      IO_RBPS, IO_WBPS, IO_RIOPS, IO_WIOPS (throttle the server's disk to mimic the box: bytes/s like 50mb, or ops/s;
+#      DATA=volume only; IO_DEV: the disk, default /dev/nvme0n1),
 #      READTXN (off: one autocommit read transaction per statement, for A/B; default: reads share the pass's transaction),
 #      PROFILE ("<start s>,<seconds>": sample the event loop then, table in server.log; src/prof.jl),
 #      SQLITE_OPT (C flags for SQLite, A/B), PGO (0: no profile-guided SQLite build, A/B), PRAGMAS (extra SQLite statements at open, A/B),
@@ -174,7 +176,16 @@ stress_run() { # stress_run <n> <duration>
   trap "podman rm -f $name $gname >/dev/null 2>&1; podman volume rm -f $vol >/dev/null 2>&1 || true" EXIT
   trap "podman rm -f $name $gname >/dev/null 2>&1; podman volume rm -f $vol >/dev/null 2>&1; exit 130" INT TERM HUP PIPE
   BOX_RM=()    # keep the server container until we have its log, also when it dies at startup
-  box -d --name "$name" "${dataopt[@]}" -e JR_DEBUG="$DEBUG" -e JR_TRANSPORT="${TRANSPORT:-}" -e JR_CKPT="${CKPT:-}" -e JR_HOLD_PAGES="${HOLD_PAGES:-}" -e JR_RESTART="${RESTART:-}" -e JR_GROUP="${GROUP:-}" -e JR_READTXN="${READTXN:-}" -e JR_NBUF="${NBUF:-}" -e JR_WAITN="${WAITN:-}" -e JR_WAIT_NS="${WAIT_NS:-}" -e JR_WRITER="${WRITER:-}" -e JR_HMAC="${HMAC:-}" -e JR_AOT="${AOT:-}" -e JR_PROFILE="${PROFILE:-}" -e JR_FEED="${FEED:-}" -e JR_ENTRY="$ENTRY" -e JR_SQLITE_OPT="${SQLITE_OPT:-}" -e JR_PGO="${PGO:-}" -e JR_PRAGMAS="${PRAGMAS:-}" --sysctl net.ipv4.ip_local_port_range="1024 65535" \
+  # IO_RBPS/IO_WBPS (bytes/s, e.g. 50mb) and IO_RIOPS/IO_WIOPS: throttle the server's disk (cgroup io.max on
+  # IO_DEV, the disk holding podman's volumes), to mimic the box's slower disk. From the julia-iouring_btree-amanica
+  # harness. Needs the io controller delegated to the user (systemd user@.service Delegate=... io ...).
+  # Only DATA=volume: writes to the container's own overlay come from fuse-overlayfs, outside the cgroup.
+  local io=() dev="${IO_DEV:-/dev/nvme0n1}"
+  [ -n "${IO_RBPS:-}" ] && io+=(--device-read-bps "$dev:$IO_RBPS")
+  [ -n "${IO_WBPS:-}" ] && io+=(--device-write-bps "$dev:$IO_WBPS")
+  [ -n "${IO_RIOPS:-}" ] && io+=(--device-read-iops "$dev:$IO_RIOPS")
+  [ -n "${IO_WIOPS:-}" ] && io+=(--device-write-iops "$dev:$IO_WIOPS")
+  box -d --name "$name" "${dataopt[@]}" "${io[@]}" -e JR_DEBUG="$DEBUG" -e JR_TRANSPORT="${TRANSPORT:-}" -e JR_CKPT="${CKPT:-}" -e JR_HOLD_PAGES="${HOLD_PAGES:-}" -e JR_RESTART="${RESTART:-}" -e JR_WWIN_MS="${WWIN_MS:-}" -e JR_GROUP="${GROUP:-}" -e JR_READTXN="${READTXN:-}" -e JR_NBUF="${NBUF:-}" -e JR_WAITN="${WAITN:-}" -e JR_WAIT_NS="${WAIT_NS:-}" -e JR_WRITER="${WRITER:-}" -e JR_HMAC="${HMAC:-}" -e JR_AOT="${AOT:-}" -e JR_PROFILE="${PROFILE:-}" -e JR_FEED="${FEED:-}" -e JR_ENTRY="$ENTRY" -e JR_SQLITE_OPT="${SQLITE_OPT:-}" -e JR_PGO="${PGO:-}" -e JR_PRAGMAS="${PRAGMAS:-}" --sysctl net.ipv4.ip_local_port_range="1024 65535" \
     "$IMAGE" bash /src/submissions/julia-iouring-amanica/dev/in-container.sh serve >/dev/null
   for _ in $(seq 600); do
     podman exec "$name" curl -sf http://127.0.0.1:3000/health >/dev/null 2>&1 && break
@@ -191,6 +202,7 @@ stress_run() { # stress_run <n> <duration>
   statpid=$!
   "run_$GEN" "$name" "$gname" "$n" "$dur" "$out" || rc=$?
   podman logs "$name" > "$out/server.log" 2>&1 || true
+  podman exec "$name" cat /sys/fs/cgroup/io.stat > "$out/io.stat" 2>/dev/null || true   # bytes/ops the server did
   podman rm -f "$name" >/dev/null 2>&1 || true
   podman volume rm -f "$vol" >/dev/null 2>&1 || true
   wait "$statpid" 2>/dev/null || true
@@ -198,7 +210,7 @@ stress_run() { # stress_run <n> <duration>
   commit="$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo none)"
   git -C "$HERE" status --porcelain -- . 2>/dev/null | grep -q . && commit="$commit+dirty"
   RUN_PASS=0
-  local notes="${NOTES:+$NOTES; }DATA=$DATA${CKPT:+; CKPT=$CKPT}${HOLD_PAGES:+; HOLD_PAGES=$HOLD_PAGES}${RESTART:+; RESTART=$RESTART}${GROUP:+; GROUP=$GROUP}${WRITER:+; WRITER=$WRITER}${HMAC:+; HMAC=$HMAC}${AOT:+; AOT=$AOT}${PROFILE:+; PROFILE=$PROFILE}${FEED:+; FEED=$FEED}${ENTRY:+; ENTRY=$ENTRY}${SQLITE_OPT:+; SQLITE_OPT=$SQLITE_OPT}${PGO:+; PGO=$PGO}${WAITN:+; WAITN=$WAITN}${WAIT_NS:+; WAIT_NS=$WAIT_NS}${WAIT_NS:+; WAIT_NS=$WAIT_NS}${WAITN:+; WAITN=$WAITN}${PRAGMAS:+; PRAGMAS=$PRAGMAS}"
+  local notes="${NOTES:+$NOTES; }DATA=$DATA${CKPT:+; CKPT=$CKPT}${HOLD_PAGES:+; HOLD_PAGES=$HOLD_PAGES}${RESTART:+; RESTART=$RESTART}${WWIN_MS:+; WWIN_MS=$WWIN_MS}${GROUP:+; GROUP=$GROUP}${WRITER:+; WRITER=$WRITER}${HMAC:+; HMAC=$HMAC}${AOT:+; AOT=$AOT}${PROFILE:+; PROFILE=$PROFILE}${FEED:+; FEED=$FEED}${ENTRY:+; ENTRY=$ENTRY}${SQLITE_OPT:+; SQLITE_OPT=$SQLITE_OPT}${PGO:+; PGO=$PGO}${WAITN:+; WAITN=$WAITN}${WAIT_NS:+; WAIT_NS=$WAIT_NS}${PRAGMAS:+; PRAGMAS=$PRAGMAS}${IO_RBPS:+; IO_RBPS=$IO_RBPS}${IO_WBPS:+; IO_WBPS=$IO_WBPS}${IO_RIOPS:+; IO_RIOPS=$IO_RIOPS}${IO_WIOPS:+; IO_WIOPS=$IO_WIOPS}"
   DEBUG="$DEBUG" GEN="$GEN" LABEL="${LABEL//,/;}" NOTES="${notes//,/;}" CPUS="$CPUS" MEM="$MEM" VUS="$n" RAMP="$RAMP_UP" \
     DUR="$dur" COMMIT="$commit" tools record "$out" "$rc" "$CSV" && RUN_PASS=1
   true

@@ -143,6 +143,7 @@ function txn_commit!()
     rc = step(ST_COMMIT[])
     reset(ST_COMMIT[])
     rc == SQLITE_DONE || error("group commit failed: $(db_errmsg())")
+    WWIN_NS > 0 && (LAST_WCOMMIT[] = time_ns())
     @dbg MAX_WRITE_NS[] = max(MAX_WRITE_NS[], time_ns() - t0)
     nothing
 end
@@ -157,7 +158,14 @@ function ckpt_start(path::String)
     rc == 0 || error("checkpoint thread: sqlite error $rc")
     true
 end
-@inline write_hold() = ccall((:jr_ckpt_hold, LIBJR), Cint, ()) != 0
+# Write window (idea: fsharp-kestrel-delneg #437): POSTs also wait while the last write commit is under
+# WWIN_NS old, so the waiting ones share one commit: hot pages reach the WAL once per window, not once per
+# pass. Under a 20 MB/s disk cap at 220k: WAL bytes -10-15%, hold time -30%, p99 614-3596 -> 364-470 ms,
+# CPU 59-80 -> 57% (PLAN 9.8). Reads never wait. JR_WWIN_MS: dev A/B only (dev/ct.sh WWIN_MS=; 0: off).
+const WWIN_NS = let v = get(ENV, "JR_WWIN_MS", ""); isempty(v) ? 20_000_000 : 1_000_000 * parse(Int, v) end
+const LAST_WCOMMIT = Ref{UInt64}(0)
+@inline write_hold() = ccall((:jr_ckpt_hold, LIBJR), Cint, ()) != 0 ||
+    (WWIN_NS > 0 && time_ns() - LAST_WCOMMIT[] < WWIN_NS)
 
 @inline step(st::Ptr{Cvoid}) = ccall((:sqlite3_step, LIBJR), Cint, (Ptr{Cvoid},), st)
 @inline reset(st::Ptr{Cvoid}) = ccall((:sqlite3_reset, LIBJR), Cint, (Ptr{Cvoid},), st)

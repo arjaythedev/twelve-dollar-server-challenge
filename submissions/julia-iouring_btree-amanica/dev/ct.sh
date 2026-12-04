@@ -42,6 +42,7 @@
 #      fuse-overlayfs, as before 2026-11-08, which blocks the loop on every write),
 #      KEEPDB (1: stress keeps the grown DB in its results/ folder), BTDB (that folder, relative to the
 #      submission: btreediff runs on its DB instead of the seed),
+#      VFS (default: SQLite's default VFS, for A/B; default unix-excl), CKNICE (checkpoint thread nice, default 19),
 #      LABEL (free text for the CSV row), NOTES, CPUS (1), MEM (2g), RAMP_UP (30s, k6 only),
 #      WARMUP (5s, blast only), WRK_THREADS (4, per wrk process), SHARDS (parallel wrk processes;
 #      default N / CONNS_PER_SHARD), CONNS_PER_SHARD (5000), SECCOMP (unconfined; "default" to test without io_uring).
@@ -179,7 +180,15 @@ stress_run() { # stress_run <n> <duration>
   trap "podman rm -f $name $gname >/dev/null 2>&1; podman volume rm -f $vol >/dev/null 2>&1 || true" EXIT
   trap "podman rm -f $name $gname >/dev/null 2>&1; podman volume rm -f $vol >/dev/null 2>&1; exit 130" INT TERM HUP PIPE
   BOX_RM=()    # keep the server container until we have its log, also when it dies at startup
-  box -d --name "$name" "${dataopt[@]}" -e JR_DEBUG="$DEBUG" -e JR_TRANSPORT="${TRANSPORT:-}" -e JR_CKPT="${CKPT:-}" -e JR_HOLD_PAGES="${HOLD_PAGES:-}" -e JR_RESTART="${RESTART:-}" -e JR_GROUP="${GROUP:-}" -e JR_READTXN="${READTXN:-}" -e JR_NBUF="${NBUF:-}" -e JR_WAITN="${WAITN:-}" -e JR_WAIT_NS="${WAIT_NS:-}" -e JR_WRITER="${WRITER:-}" -e JR_HMAC="${HMAC:-}" -e JR_AOT="${AOT:-}" -e JR_PROFILE="${PROFILE:-}" -e JR_FEED="${FEED:-}" -e JR_BACKEND="${BACKEND:-}" -e JR_ENTRY="$ENTRY" -e JR_SQLITE_OPT="${SQLITE_OPT:-}" -e JR_PGO="${PGO:-}" -e JR_PRAGMAS="${PRAGMAS:-}" --sysctl net.ipv4.ip_local_port_range="1024 65535" \
+  # IO_RBPS/IO_WBPS (bytes/s, e.g. 50mb) and IO_RIOPS/IO_WIOPS: throttle the server's disk (cgroup io.max on
+  # IO_DEV, the disk holding podman's volumes), to mimic a slower disk than this laptop's NVMe. Needs the io
+  # controller delegated to the user (systemd user@.service Delegate=... io ...). Applies to DATA=volume.
+  local io=() dev="${IO_DEV:-/dev/nvme0n1}"
+  [ -n "${IO_RBPS:-}" ] && io+=(--device-read-bps "$dev:$IO_RBPS")
+  [ -n "${IO_WBPS:-}" ] && io+=(--device-write-bps "$dev:$IO_WBPS")
+  [ -n "${IO_RIOPS:-}" ] && io+=(--device-read-iops "$dev:$IO_RIOPS")
+  [ -n "${IO_WIOPS:-}" ] && io+=(--device-write-iops "$dev:$IO_WIOPS")
+  box -d --name "$name" "${dataopt[@]}" "${io[@]}" -e JR_DEBUG="$DEBUG" -e JR_TRANSPORT="${TRANSPORT:-}" -e JR_CKPT="${CKPT:-}" -e JR_HOLD_PAGES="${HOLD_PAGES:-}" -e JR_RESTART="${RESTART:-}" -e JR_GROUP="${GROUP:-}" -e JR_READTXN="${READTXN:-}" -e JR_NBUF="${NBUF:-}" -e JR_WAITN="${WAITN:-}" -e JR_WAIT_NS="${WAIT_NS:-}" -e JR_WRITER="${WRITER:-}" -e JR_HMAC="${HMAC:-}" -e JR_AOT="${AOT:-}" -e JR_PROFILE="${PROFILE:-}" -e JR_FEED="${FEED:-}" -e JR_BACKEND="${BACKEND:-}" -e JR_ENTRY="$ENTRY" -e JR_SQLITE_OPT="${SQLITE_OPT:-}" -e JR_VFS="${VFS:-}" -e JR_CKNICE="${CKNICE:-}" -e JR_TAIL_PAGES="${TAIL_PAGES:-}" -e JR_PGO="${PGO:-}" -e JR_PRAGMAS="${PRAGMAS:-}" --sysctl net.ipv4.ip_local_port_range="1024 65535" \
     "$IMAGE" bash /src/submissions/$SELF/dev/in-container.sh serve >/dev/null
   for _ in $(seq 600); do
     podman exec "$name" curl -sf http://127.0.0.1:3000/health >/dev/null 2>&1 && break
@@ -196,6 +205,7 @@ stress_run() { # stress_run <n> <duration>
   statpid=$!
   "run_$GEN" "$name" "$gname" "$n" "$dur" "$out" || rc=$?
   podman logs "$name" > "$out/server.log" 2>&1 || true
+  podman exec "$name" cat /sys/fs/cgroup/io.stat > "$out/io.stat" 2>/dev/null || true   # bytes/ops the server did
   if [ -n "${KEEPDB:-}" ] && [ "$DATA" = volume ]; then   # the grown DB, for BTDB= dev/ct.sh btreediff
     podman stop -t 10 "$name" >/dev/null 2>&1 || true
     podman run --rm --user 0 -v "$vol:/data" -v "$out:/out" "$IMAGE" sh -c 'cp /data/feed.db* /out/' || true
@@ -207,7 +217,7 @@ stress_run() { # stress_run <n> <duration>
   commit="$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo none)"
   git -C "$HERE" status --porcelain -- . 2>/dev/null | grep -q . && commit="$commit+dirty"
   RUN_PASS=0
-  local notes="${NOTES:+$NOTES; }DATA=$DATA${CKPT:+; CKPT=$CKPT}${HOLD_PAGES:+; HOLD_PAGES=$HOLD_PAGES}${RESTART:+; RESTART=$RESTART}${GROUP:+; GROUP=$GROUP}${WRITER:+; WRITER=$WRITER}${HMAC:+; HMAC=$HMAC}${AOT:+; AOT=$AOT}${PROFILE:+; PROFILE=$PROFILE}${FEED:+; FEED=$FEED}${ENTRY:+; ENTRY=$ENTRY}${SQLITE_OPT:+; SQLITE_OPT=$SQLITE_OPT}${PGO:+; PGO=$PGO}${WAITN:+; WAITN=$WAITN}${WAIT_NS:+; WAIT_NS=$WAIT_NS}${WAIT_NS:+; WAIT_NS=$WAIT_NS}${WAITN:+; WAITN=$WAITN}${PRAGMAS:+; PRAGMAS=$PRAGMAS}"
+  local notes="${NOTES:+$NOTES; }DATA=$DATA${CKPT:+; CKPT=$CKPT}${HOLD_PAGES:+; HOLD_PAGES=$HOLD_PAGES}${RESTART:+; RESTART=$RESTART}${GROUP:+; GROUP=$GROUP}${WRITER:+; WRITER=$WRITER}${HMAC:+; HMAC=$HMAC}${AOT:+; AOT=$AOT}${PROFILE:+; PROFILE=$PROFILE}${FEED:+; FEED=$FEED}${ENTRY:+; ENTRY=$ENTRY}${SQLITE_OPT:+; SQLITE_OPT=$SQLITE_OPT}${PGO:+; PGO=$PGO}${VFS:+; VFS=$VFS}${CKNICE:+; CKNICE=$CKNICE}${TAIL_PAGES:+; TAIL_PAGES=$TAIL_PAGES}${WAITN:+; WAITN=$WAITN}${WAIT_NS:+; WAIT_NS=$WAIT_NS}${PRAGMAS:+; PRAGMAS=$PRAGMAS}${io[*]:+; IO=${IO_RBPS:-}/${IO_WBPS:-}/${IO_RIOPS:-}/${IO_WIOPS:-}}"
   DEBUG="$DEBUG" GEN="$GEN" LABEL="${LABEL//,/;}" NOTES="${notes//,/;}" CPUS="$CPUS" MEM="$MEM" VUS="$n" RAMP="$RAMP_UP" \
     DUR="$dur" COMMIT="$commit" tools record "$out" "$rc" "$CSV" && RUN_PASS=1
   true
@@ -248,7 +258,7 @@ elif [ "$GEN" = users ]; then def_n=20000 def_start=10000 def_max=320000 def_dur
 else def_n=1000 def_start=2500 def_max=320000 def_dur=1m; fi
 case "$cmd" in
   image) image; echo "$IMAGE" ;;
-  build|test|feedbench|feedbench-pgo|jwtbench|btreediff) image; box -e JR_SQLITE_OPT="${SQLITE_OPT:-}" -e JR_PGO="${PGO:-}" -e JR_READTXN="${READTXN:-}" -e JR_PRAGMAS="${PRAGMAS:-}" -e JR_WRITER="${WRITER:-}" -e JR_HMAC="${HMAC:-}" -e JR_AOT="${AOT:-}" -e JR_BACKEND="${BACKEND:-}" -e JR_BTDB="${BTDB:-}" "$IMAGE" bash /src/submissions/$SELF/dev/in-container.sh "$cmd" ;;
+  build|test|feedbench|feedbench-pgo|jwtbench|btreediff) image; box -e JR_SQLITE_OPT="${SQLITE_OPT:-}" -e JR_PGO="${PGO:-}" -e JR_READTXN="${READTXN:-}" -e JR_PRAGMAS="${PRAGMAS:-}" -e JR_WRITER="${WRITER:-}" -e JR_HMAC="${HMAC:-}" -e JR_AOT="${AOT:-}" -e JR_BACKEND="${BACKEND:-}" -e JR_VFS="${VFS:-}" -e JR_CKNICE="${CKNICE:-}" -e JR_TAIL_PAGES="${TAIL_PAGES:-}" -e JR_BTDB="${BTDB:-}" "$IMAGE" bash /src/submissions/$SELF/dev/in-container.sh "$cmd" ;;
   shell) image; box -it "$IMAGE" bash ;;
   stress) only_run; image; stress_run "${1:-$def_n}" "${2:-$def_dur}"; report >/dev/null; [ "$RUN_PASS" = 1 ] ;;
   ladder) only_run; image; ladder "${1:-$def_start}" "${2:-$def_max}" "${3:-$def_dur}"; report ;;

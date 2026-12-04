@@ -122,6 +122,12 @@ struct Conn {
     /// fd-multiplexing churn — see CLOSE_IDLE_MS); the server closes
     /// after the write completes
     close_after_write: bool,
+    /// the connection's idle duration when this conn's last request
+    /// ARRIVED (captured in the recv path before last_active updates):
+    /// the close decision at send time reads this — computing the idle
+    /// at send time always reads fresh (the arrival just refreshed it)
+    /// and the close never fires
+    idle_at_arrival_ms: u64,
 }
 
 struct Queued {
@@ -367,6 +373,14 @@ impl Server {
                     // THIS CQE is the in-flight op landing: clear before
                     // any close so the graveyard pending count stays 0
                     c.op_in_flight = false;
+                    // capture the PRE-arrival idle (how long the conn
+                    // sat before this request landed) — the close
+                    // decision at send time reads this; computing the
+                    // idle at send time always reads fresh (the arrival
+                    // just refreshed it) and the close never fires
+                    c.idle_at_arrival_ms = self
+                        .now_ms
+                        .saturating_sub(c.last_active);
                 }
                 let n = match cqe.result {
                     Ok(n) => n as usize,
@@ -659,6 +673,7 @@ impl Server {
                 last_active: self.now_ms,
                 op_in_flight: false,
                 close_after_write: false,
+                idle_at_arrival_ms: 0,
             },
         );
         self.submit_read(fd, generation);
@@ -1000,7 +1015,7 @@ impl Server {
         let stale_idle = self
             .conns
             .get(&fd)
-            .map(|c| self.now_ms.saturating_sub(c.last_active) >= CLOSE_IDLE_MS)
+            .map(|c| c.idle_at_arrival_ms >= CLOSE_IDLE_MS)
             .unwrap_or(false);
         if stale_idle {
             head.extend_from_slice(b"Connection: close\r\n\r\n");

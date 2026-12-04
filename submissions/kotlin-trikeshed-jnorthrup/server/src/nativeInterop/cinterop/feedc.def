@@ -337,6 +337,7 @@ static int feed_reap(int r, long long *ud, int *res, int *flags, int *off, int m
 static int feed_bind_text(sqlite3_stmt *s, int i, const char *p, int n) { return sqlite3_bind_text(s, i, p, n, SQLITE_TRANSIENT); }
 
 /* The B-tree read plans (feedbt.c, compiled with the amalgamation into libsqlite3.a; contract in feedbt.h). */
+int feedbt_preinit(void);
 int feedbt_init(sqlite3 *db);
 int feedbt_feed(char *dst, int cap);
 int feedbt_post(long long id, char *dst, int cap);

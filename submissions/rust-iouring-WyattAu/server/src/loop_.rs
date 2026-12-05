@@ -994,6 +994,27 @@ impl Server {
         }
     }
 
+    /// Builds the response head. The framing is load-bearing: the Go
+    /// http transport (k6) rejects a response whose Content-Length value
+    /// runs into the next header ("bad Content-Length
+    /// \"5102Connection: keep-alive\"") — curl and python leniently
+    /// prefix-parse the value and pass, which is why the golden suite
+    /// could not catch the CRLF-drop merge (the 2026-12-03
+    /// 100%-failure run).
+    fn build_head(status: u16, body_len: usize, close: bool) -> Vec<u8> {
+        let mut head = Vec::with_capacity(128);
+        head.extend_from_slice(status_line(status));
+        head.extend_from_slice(b"Content-Type: application/json\r\nContent-Length: ");
+        push_decimal(&mut head, body_len);
+        head.extend_from_slice(b"\r\n");
+        if close {
+            head.extend_from_slice(b"Connection: close\r\n\r\n");
+        } else {
+            head.extend_from_slice(b"Connection: keep-alive\r\n\r\n");
+        }
+        head
+    }
+
     fn send_response(
         &mut self,
         fd: RawFd,
@@ -1009,28 +1030,13 @@ impl Server {
         }
         // E06: head and body stay separate pieces (writev sends both; the
         // body memcpy into a single frame buffer is gone)
-        let mut head = Vec::with_capacity(128);
-        head.extend_from_slice(status_line(status));
-        head.extend_from_slice(b"Content-Type: application/json\r\nContent-Length: ");
-        push_decimal(&mut head, body.len());
-        // the graceful fd-multiplexing churn: a conn that has idled past
-        // CLOSE_IDLE_MS gets `Connection: close` on its response (the
-        // client expects the close — reconnects cleanly on its next
-        // request) and the server closes after the write; the active
-        // conns keep alive. The fd budget multiplexes past the NOFILE
-        // wall at high VU counts.
         let stale_idle = self
             .conns
             .get(&fd)
             .map(|c| c.idle_at_arrival_ms >= CLOSE_IDLE_MS)
             .unwrap_or(false);
-        if stale_idle {
-            head.extend_from_slice(b"Connection: close\r\n\r\n");
-        } else {
-            head.extend_from_slice(b"Connection: keep-alive\r\n\r\n");
-        }
         let mut frame = OutFrame {
-            head,
+            head: Self::build_head(status, body.len(), stale_idle),
             body,
             head_off: 0,
             body_off: 0,
@@ -1376,3 +1382,4 @@ mod scratch_tests {
         assert_eq!(&scratch[s2 as usize..e2 as usize], b"second");
     }
 }
+

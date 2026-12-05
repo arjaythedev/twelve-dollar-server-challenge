@@ -213,11 +213,11 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 | 121 | kotlin-nio-3x3xX3N0N | #83 | Kotlin (NIO, 2 JVMs) | **120,000** ᴷ | 11,759 | 246 | 524 | 0.00 | 100 | 79 | 1,380 | 2026-10-21 |
 | 121 | rust-iouring-unorig-username | #188 | Rust (io_uring) | **120,000** | 11,799 | 12 | 144 | 0.00 | 46 | 36 | 543 | 2026-10-29 |
 | 123 | cpp-uwebsockets-tbsvttr | #6 | C++ (uWebSockets) | **115,000** | 10,940 | 261 | 652 | 0.00 | 87 | 74 | 215 | 2026-10-26 |
-| 124 | d-iouring-cyrusmsk | #163 | D (io_uring, during) | **114,000** | 11,158 | 248 | 567 | 0.00 | 87 | 73 | 475 | 2026-11-01 |
-| 125 | zig-usockets-tbsvttr | #25 | Zig (uSockets) | **110,000** | 10,442 | 335 | 721 | 0.00 | 90 | 80 | 188 | 2026-10-26 |
-| 125 | lua-neovim-unorig-username | #443 | Lua (Neovim, libuv, LuaJIT FFI SQLite) | **110,000** ⱽ | 10,785 | 68.1 | 154.1 | 0.00 | 89 | 77 | 425 | 2026-11-14 |
-| 127 | c-epoll-TheFirstIstari | #64 | C (epoll) | **107,000** | 10,493 | 212 | 409 | 0.94 | 78 | 69 | 169 | 2026-10-21 |
-| 128 | rust-iouring-WyattAu | #570 | Rust (io_uring, SQLite B-tree reads) | **103,000** ᶧ | 10,118 | 40.2 | 140.9 | 0.88 | 65 | 60 | 135 | 2026-12-05 |
+| 123 | rust-iouring-WyattAu | #570 | Rust (io_uring, SQLite B-tree reads) | **115,000** ᶧ | 11,284 | 56.4 | 315.5 | 0.99 | 73 | 60 | 145 | 2026-12-05 |
+| 125 | d-iouring-cyrusmsk | #163 | D (io_uring, during) | **114,000** | 11,158 | 248 | 567 | 0.00 | 87 | 73 | 475 | 2026-11-01 |
+| 126 | zig-usockets-tbsvttr | #25 | Zig (uSockets) | **110,000** | 10,442 | 335 | 721 | 0.00 | 90 | 80 | 188 | 2026-10-26 |
+| 126 | lua-neovim-unorig-username | #443 | Lua (Neovim, libuv, LuaJIT FFI SQLite) | **110,000** ⱽ | 10,785 | 68.1 | 154.1 | 0.00 | 89 | 77 | 425 | 2026-11-14 |
+| 128 | c-epoll-TheFirstIstari | #64 | C (epoll) | **107,000** | 10,493 | 212 | 409 | 0.94 | 78 | 69 | 169 | 2026-10-21 |
 | 129 | java-nio-stohirov | #88 | Java (FFM epoll) | **102,000** | 10,023 | 86 | 128 | 0.85 | 66 | 61 | 555 | 2026-10-21 |
 | 130 | saad-web-jakobsaadbye | #389 | Saad (native via LLVM, 4 SO_REUSEPORT processes) | **100,000** ᴶ | 9,838 | 35.0 | 160.4 | 0.00 | 93 | 88 | 703 | 2026-11-10 |
 | 130 | c-iouring-Pranjay-kumar | #424 | C (io_uring) | **100,000** | 9,843 | 19.6 | 91.9 | 0.00 | 93 | 88 | 591 | 2026-11-13 |
@@ -1731,12 +1731,15 @@ scored below the merged row) held **210,000** (20,542 req/s, p95 44.4 / p99 942.
 767 MB, 2026-12-01), 42/42 tests: 220,000 failed the 2-minute probe on p95/p99 (1.60 / 3.17 s at 73 % CPU, 0 errors)
 and 240,000 on p95/p99 (405 ms / 2.24 s at 73 % CPU).
 
-ᶧ **rust-iouring-WyattAu: the row is now #570 at `ccc6e3d`** (`Connection: close` on every response, 2026-12-05): it
-held **103,000** (10,118 req/s, p95 40.2 / p99 140.9 ms, 0.88 % err, all HTTP 500s on `POST /posts/:id/like` and
+ᶧ **rust-iouring-WyattAu: the row is now #570 at `6e658da`** (idle-connection timeout cut from 3 s to 500 ms,
+2026-12-05): it held **115,000** (11,284 req/s, p95 56.4 / p99 315.5 ms, 0.99 % err, all HTTP 500s on
+`POST /posts/:id/like` and `POST /posts` (about 1 in 7 writes), 73 % CPU, 60 µs/req, 145 MB), 42/42 tests; 120,000
+failed the 2-minute probe on p95 (201.6 ms) and errors (1.01 %), 160,000 on p95 and errors. It beats the merged #569
+(`3b801a1`, 65,000), so #570 is merged at `6e658da`. Before that, #570 at `ccc6e3d` (`Connection: close` on every
+response, 2026-12-05) held **103,000** (10,118 req/s, p95 40.2 / p99 140.9 ms, 0.88 % err, all HTTP 500s on `POST /posts/:id/like` and
 `POST /posts` (about 1 in 9 writes), 65 % CPU, 60 µs/req, 135 MB), 42/42 tests; 108,000, 114,000 and 120,000 failed the
 5-minute hold on errors (1.00–1.04 % HTTP 500s) and 125,000–160,000 the 2-minute probe on p95 and errors. It beats the
-merged #569 (`3b801a1`, 65,000), but the head moved during the run (to `6e658da`), so `ccc6e3d` isn't merged; `6e658da`
-is queued. Earlier history: rust-iouring-WyattAu stayed on its merged #569 row. Its follow-up **#570** (`0532183`, SWAR JSON escaping,
+merged #569 (`3b801a1`, 65,000), but the head moved during the run (to `6e658da`), so `ccc6e3d` wasn't merged. Earlier history: rust-iouring-WyattAu stayed on its merged #569 row. Its follow-up **#570** (`0532183`, SWAR JSON escaping,
 uninitialised scratch buffers, 2-digit itoa; not merged: it tied the merged row) held **65,000** (6,398 req/s, p95 3.2 /
 p99 7.2 ms, 0 err, 100 % CPU, 145 µs/req, 1,453 MB, 2026-12-03), 42/42 tests: 68,000 failed the 2-minute probe with
 6.3 % connection resets and 70,000 with 7.5 % (both at 100 % CPU). Re-run at #570's new head `852cf15` (2026-12-03):

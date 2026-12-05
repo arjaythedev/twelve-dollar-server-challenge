@@ -11,7 +11,13 @@ fn main() {
         .flag_if_supported("-std=gnu11")
         .flag_if_supported("-DSQLITE_THREADSAFE=1")
         .flag_if_supported("-DSQLITE_OMIT_LOAD_EXTENSION")
-        .flag_if_supported("-O2")
+        // -O3 + the target CPU: kensac's #1-ranked build compiles the
+        // amalgamation with -O3 -march=native; the sqlite hot path
+        // (rep_movs, pcache1Fetch, Btree* seeks, GetVarint, the payload
+        // copies) is ~12-15% of the profile — the largest single
+        // legal cut we had left on the table.
+        .flag_if_supported("-O3")
+        .flag_if_supported("-march=native")
         .warnings(false);
     build.compile("sqlite3_ffi");
 

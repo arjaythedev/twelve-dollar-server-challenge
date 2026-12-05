@@ -179,6 +179,11 @@ pub struct Server {
     stats_pass_us_sum: u64,
     stats_passes: u64,
     stats_next_log_ms: u64,
+    /// the per-op CQE counts since the last periodic log
+    stats_read_cqes: u64,
+    stats_write_cqes: u64,
+    stats_close_cqes: u64,
+    stats_accept_cqes: u64,
     /// recycled response-body buffers (single-threaded free-list): the
     /// 6KB feed bodies were ~40% of the allocation volume under load
     /// (_mi_page_malloc_zero 3.3% + mi_free 1.3% in the live profile)
@@ -260,6 +265,10 @@ impl Server {
             stats_pass_us_sum: 0,
             stats_passes: 0,
             stats_next_log_ms: 0,
+            stats_read_cqes: 0,
+            stats_write_cqes: 0,
+            stats_close_cqes: 0,
+            stats_accept_cqes: 0,
             body_pool: Vec::new(),
             head_pool: Vec::new(),
             results_scratch: Vec::new(),
@@ -335,11 +344,15 @@ impl Server {
                 self.stats_next_log_ms = self.now_ms + 5_000;
                 let n = self.stats_passes.max(1);
                 eprintln!(
-                    "STATS conns={} queue_max={} cycles/5s={} cqes/5s={} passes/5s={} pass_avg_us={} pass_max_us={}",
+                    "STATS conns={} queue_max={} cycles/5s={} cqes/5s={} (read={} write={} close={} accept={}) passes/5s={} pass_avg_us={} pass_max_us={}",
                     self.conns.len(),
                     self.stats_queue_max,
                     self.stats_cycles,
                     self.stats_cqes,
+                    self.stats_read_cqes,
+                    self.stats_write_cqes,
+                    self.stats_close_cqes,
+                    self.stats_accept_cqes,
                     self.stats_passes,
                     self.stats_pass_us_sum / n,
                     self.stats_pass_us_max
@@ -350,6 +363,10 @@ impl Server {
                 self.stats_pass_us_sum = 0;
                 self.stats_pass_us_max = 0;
                 self.stats_queue_max = 0;
+                self.stats_read_cqes = 0;
+                self.stats_write_cqes = 0;
+                self.stats_close_cqes = 0;
+                self.stats_accept_cqes = 0;
             }
             self.idle_close();
         }
@@ -358,12 +375,14 @@ impl Server {
     fn on_cqe(&mut self, cqe: &Cqe) {
         match cqe.token.op() {
             Op::Accept => {
+                self.stats_accept_cqes += 1;
                 if let Ok(fd32) = cqe.result {
                     self.admit(fd32 as RawFd);
                 }
                 // the engine re-arms the listener itself (drain path)
             }
             Op::Read => {
+                self.stats_read_cqes += 1;
                 // the fd rides in the token slot — no generation->fd map
                 let fd = cqe.token.slot() as RawFd;
                 let generation = cqe.token.generation();
@@ -416,6 +435,7 @@ impl Server {
                 self.consume(fd, generation);
             }
             Op::Write => {
+                self.stats_write_cqes += 1;
                 let fd = cqe.token.slot() as RawFd;
                 let generation = cqe.token.generation();
                 let live = matches!(
@@ -468,6 +488,7 @@ impl Server {
                 }
             }
             Op::Close => {
+                self.stats_close_cqes += 1;
                 // close(2) landed: the graveyard entry frees once its
                 // in-flight op (if any) has also completed
                 self.grave_complete(cqe.token.generation(), true);
@@ -1033,14 +1054,13 @@ impl Server {
         head.clear();
         head.extend_from_slice(status_line(status));
         head.extend_from_slice(b"Content-Type: application/json\r\nContent-Length: ");
-        push_decimal(&mut head, body_len);
+        push_decimal(head, body_len);
         head.extend_from_slice(b"\r\n");
         if close {
             head.extend_from_slice(b"Connection: close\r\n\r\n");
         } else {
             head.extend_from_slice(b"Connection: keep-alive\r\n\r\n");
         }
-        head
     }
 
     fn send_response(

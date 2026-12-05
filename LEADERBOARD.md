@@ -1786,7 +1786,10 @@ HTTP 400, plus `EOF` and "bad status line" on the POSTs; 500 users: 45 req/s, p9
 so it's below the merged row and isn't merged. Re-run at `f9170f8` (`\r\n` after Content-Length restored, 2026-12-05):
 **0**, 42/42 tests; the HTTP 400s are gone, but every 2-minute probe from 20,000 down to 500 users still failed with
 ~5.7 % errors (`EOF` on `POST /posts/:id/like` and `POST /posts`, a few HTTP 500s; 500 users: 45 req/s, p95 10.3 / p99
-13.7 ms, 4 % CPU, 48 MB), so it's below the merged row and isn't merged.
+13.7 ms, 4 % CPU, 48 MB), so it's below the merged row and isn't merged. Re-run at `b420cc2` (profiled hot path, buffer
+pools, 2026-12-05): **0**, 42/42 tests; every 2-minute probe from 20,000 down to 500 users still failed with ~5.6 %
+errors (`EOF` on `POST /posts/:id/like` and `POST /posts`, a few HTTP 500s; 500 users: 45 req/s, p95 10.1 / p99 13.6 ms,
+3 % CPU, 48 MB), so it's below the merged row and isn't merged.
 
 ## Patches (ᵖ) and failures
 

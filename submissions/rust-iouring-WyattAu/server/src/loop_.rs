@@ -183,6 +183,12 @@ pub struct Server {
     /// 6KB feed bodies were ~40% of the allocation volume under load
     /// (_mi_page_malloc_zero 3.3% + mi_free 1.3% in the live profile)
     body_pool: Vec<Vec<u8>>,
+    /// recycled response-head buffers (the ~130B heads: one per
+    /// response)
+    head_pool: Vec<Vec<u8>>,
+    /// the per-pass results vector, reused across passes (clear +
+    /// resize instead of realloc per pass)
+    results_scratch: Vec<(u16, Vec<u8>)>,
     /// per-pass byte arena: JWT usernames + PostCreate bodies as (start,end)
     /// ranges into this buffer; cleared after each work_pass drains the queue
     scratch: Vec<u8>,
@@ -255,6 +261,8 @@ impl Server {
             stats_passes: 0,
             stats_next_log_ms: 0,
             body_pool: Vec::new(),
+            head_pool: Vec::new(),
+            results_scratch: Vec::new(),
             scratch: Vec::new(),
         })
     }
@@ -456,6 +464,7 @@ impl Server {
                 }
                 if let Some(frame) = spent_frame {
                     self.return_body(frame.body);
+                    self.return_head(frame.head);
                 }
             }
             Op::Close => {
@@ -974,6 +983,25 @@ impl Server {
         self.scratch.clear();
     }
 
+    /// Takes a response-head buffer from the recycle pool (or a fresh
+    /// 128B one).
+    fn take_head(&mut self) -> Vec<u8> {
+        match self.head_pool.pop() {
+            Some(mut v) => {
+                v.clear();
+                v
+            }
+            None => Vec::with_capacity(128),
+        }
+    }
+
+    /// Returns a spent head buffer to the pool (capacity preserved).
+    fn return_head(&mut self, v: Vec<u8>) {
+        if self.head_pool.len() < 8_192 {
+            self.head_pool.push(v);
+        }
+    }
+
     /// Takes a response-body buffer from the recycle pool (or a fresh
     /// 6KB one). `feed_emit` streams straight into it.
     fn take_body(&mut self) -> Vec<u8> {
@@ -1001,8 +1029,8 @@ impl Server {
     /// prefix-parse the value and pass, which is why the golden suite
     /// could not catch the CRLF-drop merge (the 2026-12-03
     /// 100%-failure run).
-    fn build_head(status: u16, body_len: usize, close: bool) -> Vec<u8> {
-        let mut head = Vec::with_capacity(128);
+    fn build_head_into(status: u16, body_len: usize, close: bool, head: &mut Vec<u8>) {
+        head.clear();
         head.extend_from_slice(status_line(status));
         head.extend_from_slice(b"Content-Type: application/json\r\nContent-Length: ");
         push_decimal(&mut head, body_len);
@@ -1035,8 +1063,10 @@ impl Server {
             .get(&fd)
             .map(|c| c.idle_at_arrival_ms >= CLOSE_IDLE_MS)
             .unwrap_or(false);
+        let mut head = self.take_head();
+        Self::build_head_into(status, body.len(), stale_idle, &mut head);
         let mut frame = OutFrame {
-            head: Self::build_head(status, body.len(), stale_idle),
+            head,
             body,
             head_off: 0,
             body_off: 0,

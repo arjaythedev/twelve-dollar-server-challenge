@@ -73,7 +73,6 @@ const BATCH_WINDOW_US: u64 = 20_000;
 /// wall at high VU counts (the VU model idles 5-15s between cycles:
 /// ~18% of the VUs hold a connection at any instant -> ~55k conns at
 /// 300k users, under NOFILE=65535).
-const CLOSE_IDLE_MS: u64 = 2_000;
 
 /// One queued response: header block + body as two owned pieces, plus
 /// partial-write progress (a writev may flush less than the frame; the
@@ -118,16 +117,6 @@ struct Conn {
     /// at most one). Counted by the graveyard: the kernel writes into
     /// the recv buffer until the op's CQE lands even after close(2).
     op_in_flight: bool,
-    /// the next response carries `Connection: close` (the graceful
-    /// fd-multiplexing churn — see CLOSE_IDLE_MS); the server closes
-    /// after the write completes
-    close_after_write: bool,
-    /// the connection's idle duration when this conn's last request
-    /// ARRIVED (captured in the recv path before last_active updates):
-    /// the close decision at send time reads this — computing the idle
-    /// at send time always reads fresh (the arrival just refreshed it)
-    /// and the close never fires
-    idle_at_arrival_ms: u64,
 }
 
 struct Queued {
@@ -400,14 +389,6 @@ impl Server {
                     // THIS CQE is the in-flight op landing: clear before
                     // any close so the graveyard pending count stays 0
                     c.op_in_flight = false;
-                    // capture the PRE-arrival idle (how long the conn
-                    // sat before this request landed) — the close
-                    // decision at send time reads this; computing the
-                    // idle at send time always reads fresh (the arrival
-                    // just refreshed it) and the close never fires
-                    c.idle_at_arrival_ms = self
-                        .now_ms
-                        .saturating_sub(c.last_active);
                 }
                 let n = match cqe.result {
                     Ok(n) => n as usize,
@@ -474,13 +455,12 @@ impl Server {
                 let spent_frame = conn.outbox.pop_front();
                 if conn.outbox.front().is_some() {
                     self.submit_write_front(fd, generation);
-                } else if conn.close_after_write {
-                    // the graceful churn: the stale-idle conn's response
-                    // went out with `Connection: close` — close the fd
-                    // (the client reconnects cleanly on its next request)
-                    self.close_conn(fd, generation);
                 } else {
-                    self.submit_read(fd, generation);
+                    // Connection: close per response: the server closes
+                    // after each write and the client reconnects per
+                    // request (the fd budget = the in-flight count only;
+                    // the POST EOFs from the mid-think closes are gone)
+                    self.close_conn(fd, generation);
                 }
                 if let Some(frame) = spent_frame {
                     self.return_body(frame.body);
@@ -702,8 +682,6 @@ impl Server {
                 outbox: VecDeque::new(),
                 last_active: self.now_ms,
                 op_in_flight: false,
-                close_after_write: false,
-                idle_at_arrival_ms: 0,
             },
         );
         self.submit_read(fd, generation);
@@ -1051,6 +1029,9 @@ impl Server {
     /// could not catch the CRLF-drop merge (the 2026-12-03
     /// 100%-failure run).
     fn build_head_into(status: u16, body_len: usize, close: bool, head: &mut Vec<u8>) {
+        // close is always true from send_response (Connection: close per
+        // response); the parameter retained for the future keep-alive
+        // variants
         head.clear();
         head.extend_from_slice(status_line(status));
         head.extend_from_slice(b"Content-Type: application/json\r\nContent-Length: ");
@@ -1078,13 +1059,17 @@ impl Server {
         }
         // E06: head and body stay separate pieces (writev sends both; the
         // body memcpy into a single frame buffer is gone)
-        let stale_idle = self
-            .conns
-            .get(&fd)
-            .map(|c| c.idle_at_arrival_ms >= CLOSE_IDLE_MS)
-            .unwrap_or(false);
+        // Connection: close per response: the server closes after each
+        // write and the client reconnects per request. This removes the
+        // dead-connection POST EOFs (the server closing a kept-alive
+        // connection mid-think, the VU's next non-idempotent POST hitting
+        // the dead fd — the a4d88f8-era 6.7% EOFs at every load level),
+        // keeps the fd budget at the in-flight count only (no per-VU
+        // fd pinning past NOFILE=65535), and trades one TCP handshake
+        // per request (~0.25ms on the ladder's RTT). arjay's #1 entry
+        // does the same via its checkpoint/sidecar patterns.
         let mut head = self.take_head();
-        Self::build_head_into(status, body.len(), stale_idle, &mut head);
+        Self::build_head_into(status, body.len(), true, &mut head);
         let mut frame = OutFrame {
             head,
             body,
@@ -1094,9 +1079,6 @@ impl Server {
         let was_idle = match self.conns.get_mut(&fd) {
             Some(conn) => {
                 let was_idle = conn.outbox.is_empty();
-                if stale_idle {
-                    conn.close_after_write = true;
-                }
                 conn.outbox.push_back(frame);
                 was_idle
             }

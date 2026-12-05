@@ -1782,7 +1782,10 @@ p99 14.0 ms, 4 % CPU, 35 MB), so it's below the merged row and isn't merged. Re-
 BEGIN/COMMIT, `journal_size_limit` 4 MB, shim `mmap_size = 0`, checkpoint sidecar back, 2026-12-05): **0**, 42/42 tests;
 every 2-minute probe from 20,000 down to 500 users failed with ~52.8 % errors (every `GET /posts/:id` still answered
 HTTP 400, plus `EOF` and "bad status line" on the POSTs; 500 users: 45 req/s, p95 10.6 / p99 14.6 ms, 3 % CPU, 46 MB),
-so it's below the merged row and isn't merged.
+so it's below the merged row and isn't merged. Re-run at `f9170f8` (`\r\n` after Content-Length restored, 2026-12-05):
+**0**, 42/42 tests; the HTTP 400s are gone, but every 2-minute probe from 20,000 down to 500 users still failed with
+~5.7 % errors (`EOF` on `POST /posts/:id/like` and `POST /posts`, a few HTTP 500s; 500 users: 45 req/s, p95 10.3 / p99
+13.7 ms, 4 % CPU, 48 MB), so it's below the merged row and isn't merged.
 
 ## Patches (ᵖ) and failures
 

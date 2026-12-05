@@ -76,12 +76,14 @@ impl ShimReader {
         // mmap lets fully-covered DB pages be read in place, zero-copy
         // (rule 5: SQLite's own page cache and mmap are fine).
         conn.exec("PRAGMA cache_size = -65536").map_err(|e| format!("shim: cache_size: {e}"))?;
-        // mmap: zero-copy reads (the scattered users/likes pages). The
-        // torn-read hazard is eliminated structurally: checkpoints run
-        // ONLY in the reader-free window (store.refresh_snapshot closes
-        // this connection's read txn before the writer's TRUNCATE and
-        // reopens after — the mmap sees no writes mid-read-txn).
-        conn.exec("PRAGMA mmap_size = 1073741824").map_err(|e| format!("shim: mmap_size: {e}"))?;
+        // mmap OFF: mmap page reads bypass the kernel page lock — a
+        // concurrent checkpoint fold's pwrite to the same page shows
+        // torn bytes to the mmap reader (the pread path takes the page
+        // lock and is atomic per page). The torn pages poisoned the
+        // pcache and surfaced as SQLITE_CORRUPT on the writer's inserts
+        // (the 2026-12-03 rig runs). The 64MB pcache covers the hot set;
+        // the pread path is kernel-atomic.
+        conn.exec("PRAGMA mmap_size = 0").map_err(|e| format!("shim: mmap_size: {e}"))?;
         Ok(ShimReader {
             conn,
             posts: None,

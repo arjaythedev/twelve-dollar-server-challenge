@@ -11,10 +11,10 @@ the database), writes through SQL. Direct — serves `HOST:PORT` itself.
 | SQLite | vendored UNMODIFIED amalgamation 3.46.0, compiled by build.rs (`-O2`, gnu11); reads bind its internal B-tree cursor API, writes go through SQL |
 | SQLite reads | **shim**: SQLite's own B-tree cursors via `sqlite-ffi` (a ~130-line C wrapper over the SQLITE_PRIVATE internals: the `Btree*` handle, `KeyInfo` flags, and the begin/end-read + cursor ops). Record payloads are copied with `sqlite3BtreePayload` and decoded in Rust |
 | SQLite writes | rusqlite (SQL INSERTs, prepared statements), one group-commit transaction per event-loop pass; `synchronous=NORMAL`, `busy_timeout` 5000 |
-| Checkpointing | none by default; the event loop runs `PRAGMA wal_checkpoint(TRUNCATE)` in the reader-free window at the pass boundary when the WAL file exceeds 16MB (bounded WAL, no fold ever races a reader) |
+| Checkpointing | the WAL checkpoint sidecar (`ckpt_sidecar.py`, started by `start.sh`): TRUNCATE-checkpoints the WAL when it exceeds 1MB, from OUTSIDE the server process (busy_timeout 0 — never waits on the server). No in-process checkpointing: a fold inside this process raced the raw-B-tree read transactions and corrupted pages |
 | Fallback | any shim fault degrades that pass to plain SQL through SQLite; the shim never serves a request outside an open read txn; the SQL path is always available |
 | Nginx or direct | **Direct** |
-| Needs | Linux 6.1+ (io_uring DEFER_TASKRUN-era features). HMAC-SHA256 uses SHA-NI when present (runtime-detected), portable kernel otherwise |
+| Needs | Linux 6.1+ (io_uring DEFER_TASKRUN-era features). python3 for the checkpoint sidecar. HMAC-SHA256 uses SHA-NI when present (runtime-detected), portable kernel otherwise |
 
 ## The read path (rule 2: SQLite is the database)
 
@@ -44,12 +44,9 @@ over the whole burst) → work_pass → flush responses.
 
 The work_pass: the shim's read txn closes (`end_pass`), the writer's
 transaction commits the pass's writes (rule 6: COMMIT precedes response
-flushes), a TRUNCATE checkpoint runs on the writer if the WAL file
-exceeds 16MB (the reader-free window — no reader txn is open, so the
-fold cannot race anything and the WAL file resets to zero), then the
-shim's read txn reopens with fresh cursors. Rule 5 honored: every
-request's rows are read from SQLite while served (the shim's read txn
-held per pass, refreshed at the boundary).
+flushes), then the shim's read txn reopens with fresh cursors. Rule 5
+honored: every request's rows are read from SQLite while served (the
+shim's read txn held per pass, refreshed at the boundary).
 
 The cursor lifecycle: the shim's cursors open at `begin_pass` and close
 at `end_pass` — no cursor spans a transaction boundary (a cursor left
@@ -59,13 +56,14 @@ close-before-commit order is verified by the corruption reproducer,
 
 ## The graceful connection churn
 
-A connection idle past 2s gets `Connection: close` on its next response
-and the server closes it after the write: the fd budget multiplexes past
-NOFILE=65535 at high VU counts (the VU model idles 5-15s between
-cycles, so ~18% of the VUs hold a connection at any instant → ~55k
-connections at 300k users). The cost: a reconnect per cycle (~1 RTT),
-negligible. The client expects the close (it announced it in the
-response), so no request fails on the churn.
+A connection whose request arrives after a ≥2s idle gap gets
+`Connection: close` on its response and the server closes it after the
+write: the fd budget multiplexes past NOFILE=65535 at high VU counts
+(the VU model idles 5-15s between cycles, so ~18% of the VUs hold a
+connection at any instant → ~55k connections at 300k users). The cost:
+a reconnect per cycle (~1 RTT), negligible. The client expects the
+close (it announced it in the response), so no request fails on the
+churn.
 
 ## The hot path
 
@@ -90,9 +88,7 @@ verification uses the SHA-NI instructions when the CPU has them
   SPEC-exact JSON writers
 - `server` — the five endpoints, rusqlite writer, pass scheduler
 - `proof/` — Lean 4 specs (varint model)
-- `ckpt_sidecar.py` — NOT part of the server (an external-checkpoint
-  experiment; the shipping policy is the reader-free TRUNCATE window
-  above)
+- `ckpt_sidecar.py` — the WAL checkpoint sidecar (started by start.sh)
 
 ## Verification
 

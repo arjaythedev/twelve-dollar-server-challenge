@@ -61,6 +61,11 @@ impl Store {
         // comment below — with checkpointing ON the WAL reached 30,993
         // pages unfolded and the database file corrupted).
         writer.pragma_update(None, "wal_autocheckpoint", 0).map_err(|e| e.to_string())?;
+        // after the sidecar's TRUNCATE checkpoints, the WAL file resets
+        // to zero; this bound keeps the file small even when
+        // checkpointing is disabled (the corruption-bisect configs)
+        writer.pragma_update(None, "journal_size_limit", 4 * 1024 * 1024)
+            .map_err(|e| e.to_string())?;
         // the shim's read txn holds a WAL read-mark across passes; the
         // writer's lock attempts must retry (not insta-BUSY) — the 500s
         // under load were exactly this
@@ -82,6 +87,11 @@ impl Store {
         //   stays bounded at ~2s of writes and every fold is
         //   sqlite-native from a single connection — no torn pages.
         writer.pragma_update(None, "wal_autocheckpoint", 0).map_err(|e| e.to_string())?;
+        // after the sidecar's TRUNCATE checkpoints, the WAL file resets
+        // to zero; this bound keeps the file small even when
+        // checkpointing is disabled (the corruption-bisect configs)
+        writer.pragma_update(None, "journal_size_limit", 4 * 1024 * 1024)
+            .map_err(|e| e.to_string())?;
         let ckpt_path = path.to_string();
         std::thread::Builder::new()
             .name("wal-ckpt".into())

@@ -856,7 +856,12 @@ impl Server {
         }
 
         // phase 2: writes batched in one transaction (COMMIT before flushes)
-        let _ = self.store.writer.execute_batch("BEGIN DEFERRED");
+        // prepared statements cache the query plan, not the data
+        // (rule 5 explicitly allows them) — the per-call SQL parse
+        // showed as sqlite3RunParser+yy_reduce in the live profile
+        let _ = self.store.writer.prepare_cached("BEGIN DEFERRED").map(|mut s| {
+            let _ = s.execute([]);
+        });
         for (i, q) in queue.iter().enumerate() {
             match &q.kind {
                 QueuedKind::PostCreate { user, username: (us, ue), body: (bs, be) } => {
@@ -935,7 +940,9 @@ impl Server {
                 _ => {}
             }
         }
-        let commit_ok = self.store.writer.execute_batch("COMMIT").is_ok();
+        let commit_ok = self.store.writer.prepare_cached("COMMIT").map(|mut s| {
+            s.execute([]).is_ok()
+        }).unwrap_or(false);
         if !commit_ok {
             for (i, q) in queue.iter().enumerate() {
                 if matches!(q.kind, QueuedKind::PostCreate { .. } | QueuedKind::PostLike { .. }) {

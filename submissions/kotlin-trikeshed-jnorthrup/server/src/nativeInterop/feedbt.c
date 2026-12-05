@@ -15,7 +15,87 @@
 #include "sqlite3.c"
 #include "feedbt.h"
 #include <pthread.h>
+#include <fcntl.h>
 #include <time.h>
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#endif
+
+/* The page cache with one decision changed: at commit, when no page past the end of the file can be in the cache, the
+ * truncate does not walk the whole hash table. pcache1 remembers the largest page number it ever held and never lowers
+ * it; a B-tree page split briefly renames a page to the lock-byte page's number (1 GiB / page size + 1), after which
+ * every commit's truncate scans every slot to find nothing. This tracks the largest real key and the pages parked at
+ * that number, so the scan is skipped when it can find nothing. Install before sqlite3_initialize (feedbt_preinit). */
+#define LOCK_BYTE_OFFSET 0x40000000u
+struct wcache {
+  sqlite3_pcache *base;
+  unsigned max_key, lock_page, n_parked;
+};
+static sqlite3_pcache_methods2 pcache_base;
+static int wc_init(void *arg) { (void)arg; return pcache_base.xInit(pcache_base.pArg); }
+static void wc_shutdown(void *arg) { (void)arg; pcache_base.xShutdown(pcache_base.pArg); }
+static sqlite3_pcache *wc_create(int szPage, int szExtra, int purgeable) {
+  struct wcache *w = sqlite3_malloc(sizeof *w);
+  if (!w) return NULL;
+  w->base = pcache_base.xCreate(szPage, szExtra, purgeable);
+  if (!w->base) { sqlite3_free(w); return NULL; }
+  w->max_key = 0;
+  w->lock_page = LOCK_BYTE_OFFSET / (unsigned)szPage + 1;
+  w->n_parked = 0;
+  return (sqlite3_pcache *)w;
+}
+static void wc_cachesize(sqlite3_pcache *p, int n) { pcache_base.xCachesize(((struct wcache *)p)->base, n); }
+static int wc_pagecount(sqlite3_pcache *p) { return pcache_base.xPagecount(((struct wcache *)p)->base); }
+static sqlite3_pcache_page *wc_fetch(sqlite3_pcache *p, unsigned key, int create) {
+  struct wcache *w = (struct wcache *)p;
+  sqlite3_pcache_page *pg = pcache_base.xFetch(w->base, key, create);
+  if (pg && create) {
+    if (key == w->lock_page) w->n_parked++;
+    else if (key > w->max_key) w->max_key = key;
+  }
+  return pg;
+}
+static void wc_unpin(sqlite3_pcache *p, sqlite3_pcache_page *pg, int discard) { pcache_base.xUnpin(((struct wcache *)p)->base, pg, discard); }
+static void wc_rekey(sqlite3_pcache *p, sqlite3_pcache_page *pg, unsigned old_key, unsigned new_key) {
+  struct wcache *w = (struct wcache *)p;
+  pcache_base.xRekey(w->base, pg, old_key, new_key);
+  if (old_key == w->lock_page && w->n_parked) w->n_parked--;
+  if (new_key == w->lock_page) w->n_parked++;
+  else if (new_key > w->max_key) w->max_key = new_key;
+}
+static void wc_truncate(sqlite3_pcache *p, unsigned limit) {
+  struct wcache *w = (struct wcache *)p;
+  if (w->n_parked == 0 && w->max_key < limit) return; /* nothing to drop: skip the hash scan */
+  pcache_base.xTruncate(w->base, limit);
+  if (limit > 0 && w->max_key >= limit) w->max_key = limit - 1;
+  if (w->lock_page >= limit) w->n_parked = 0;
+}
+static void wc_destroy(sqlite3_pcache *p) {
+  struct wcache *w = (struct wcache *)p;
+  pcache_base.xDestroy(w->base);
+  sqlite3_free(w);
+}
+static void wc_shrink(sqlite3_pcache *p) { pcache_base.xShrink(((struct wcache *)p)->base); }
+/* Installs the wrapper. Must run before sqlite3_initialize (the first open). 0 on success. */
+int feedbt_preinit(void) {
+  if (sqlite3_config(SQLITE_CONFIG_GETPCACHE2, &pcache_base) != SQLITE_OK) return -1;
+  static sqlite3_pcache_methods2 m;
+  m = pcache_base;
+  m.pArg = NULL;
+  m.xInit = wc_init;
+  m.xShutdown = wc_shutdown;
+  m.xCreate = wc_create;
+  m.xCachesize = wc_cachesize;
+  m.xPagecount = wc_pagecount;
+  m.xFetch = wc_fetch;
+  m.xUnpin = wc_unpin;
+  m.xRekey = wc_rekey;
+  m.xTruncate = wc_truncate;
+  m.xDestroy = wc_destroy;
+  m.xShrink = wc_shrink;
+  return sqlite3_config(SQLITE_CONFIG_PCACHE2, &m) == SQLITE_OK ? 0 : -1;
+}
 
 /* BEGIN feed_json_text */
 /*
@@ -170,12 +250,38 @@ static int fb_open(int *began) {
   return fb_cursors();
 }
 
+/* The page cache moves against what it serves: SQLite's own hit and miss counters decide one step every ADAPT_WAKES
+ * wakes - grow while misses cost, shrink while the kernel needs the memory. The hot set is a few tens of MB and the
+ * box has 2 GB, most of it sockets: a constant cannot be right for both ends of a run. */
+#define ADAPT_WAKES 256
+#define CACHE_MIN_KB 8192
+#define CACHE_MAX_KB 65536
+static int adapt_tick, cache_kb = 49152;
+
+static void fb_adapt(void) {
+  if (++adapt_tick < ADAPT_WAKES) return;
+  adapt_tick = 0;
+  int hit = 0, miss = 0, hi = 0;
+  sqlite3_db_status(B.db, SQLITE_DBSTATUS_CACHE_HIT, &hit, &hi, 0);
+  sqlite3_db_status(B.db, SQLITE_DBSTATUS_CACHE_MISS, &miss, &hi, 0);
+  int total = hit + miss;
+  if (total < 1000) return; /* too few reads to judge */
+  int next = cache_kb;
+  if (miss * 100 > total * 2 && cache_kb < CACHE_MAX_KB) next = cache_kb + 8192;  /* over 2% miss: grow */
+  else if (miss * 100 < total && cache_kb > CACHE_MIN_KB) next = cache_kb - 4096; /* under 1% miss: give it back */
+  if (next == cache_kb) return;
+  char sql[48];
+  snprintf(sql, sizeof sql, "PRAGMA cache_size=-%d", next);
+  if (sqlite3_exec(B.db, sql, 0, 0, 0) == SQLITE_OK) cache_kb = next;
+}
+
 void feedbt_release(void) {
   if (!B.held) return;
   B.held = 0;
   sqlite3BtreeCloseCursor(B.posts); sqlite3BtreeCloseCursor(B.users);
   sqlite3BtreeCloseCursor(B.likes); sqlite3BtreeCloseCursor(B.postsIdx);
   sqlite3BtreeCommit(B.bt);
+  fb_adapt();
 }
 
 /* The checkpoint thread (feedbt.h). Its connection only ever checkpoints; SQLite is built multi-thread
@@ -184,12 +290,14 @@ void feedbt_release(void) {
  * much of the log its last checkpoint copied. Past FEEDBT_WAL_GATE frames the loop holds its next write batch (reads go
  * on) until the whole log is copied, so that batch's BEGIN starts the log over from its beginning (walRestartLog) and the
  * WAL stays small. While the loop waits, the thread checks every millisecond. */
-#define FEEDBT_WAL_GATE 1000
+#define FEEDBT_WAL_GATE 65536
 static sqlite3 *ck_db;
+static char ck_path[4096];   /* the loop's database file: its cached pages are dropped, they are not the hot set */
 static int ck_ms;
 static int ck_frames;          /* frames in the log after the loop's last commit: the loop writes, both read */
 static long long ck_state;     /* the thread's last checkpoint: frames in the log << 32 | frames copied */
-static int ck_hurry;           /* the loop waits for a full copy */
+static int ck_hurry;
+static int ck_tick;           /* the loop waits for a full copy */
 
 static int ck_hook(void *arg, sqlite3 *db, const char *name, int frames) {
   (void)arg; (void)db; (void)name;
@@ -199,12 +307,25 @@ static int ck_hook(void *arg, sqlite3 *db, const char *name, int frames) {
 
 static void *ck_run(void *arg) {
   (void)arg;
+#ifdef __linux__
+  /* Nice 1 for this thread alone (Linux takes a thread id here): it is nearly the loop's own priority, so the
+   * checkpointer gets CPU whenever it has copy work, and the WAL does not grow under writers. */
+  setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 1);
+#endif
   struct timespec slow = { ck_ms / 1000, (long)(ck_ms % 1000) * 1000000L }, fast = { 0, 1000000L };
   for (;;) {
     nanosleep(__atomic_load_n(&ck_hurry, __ATOMIC_ACQUIRE) ? &fast : &slow, NULL);
-    int log = 0, done = 0;
-    if (sqlite3_wal_checkpoint_v2(ck_db, "main", SQLITE_CHECKPOINT_PASSIVE, &log, &done) == SQLITE_OK)
+    if (++ck_tick % 20 == 0) {   /* every 2 s */
+      int fd = open(ck_path, O_RDONLY);
+      if (fd >= 0) { posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); close(fd); }
+    }
+    int log = 0, done = 0, was = -1;
+    for (;;) {
+      if (sqlite3_wal_checkpoint_v2(ck_db, "main", SQLITE_CHECKPOINT_PASSIVE, &log, &done) != SQLITE_OK) break;
       __atomic_store_n(&ck_state, (long long)log << 32 | (unsigned)done, __ATOMIC_RELEASE);
+      if (done >= log || done == was) break;
+      was = done;
+    }
   }
   return NULL;
 }
@@ -214,6 +335,7 @@ int feedbt_checkpointer(sqlite3 *db, const char *path, int ms) {
   /* A connection that has not read yet has no WAL open, and its checkpoints do nothing (sqlite3PagerCheckpoint). */
   if (sqlite3_exec(ck_db, "SELECT count(*) FROM sqlite_schema", NULL, NULL, NULL) != SQLITE_OK) return -3;
   ck_ms = ms;
+  snprintf(ck_path, sizeof ck_path, "%s", path);
   sqlite3_wal_hook(db, ck_hook, NULL);
   pthread_t t;
   if (pthread_create(&t, NULL, ck_run, NULL) != 0) return -2;

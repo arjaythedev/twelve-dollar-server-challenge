@@ -53,6 +53,7 @@ class SqliteStore(path: String) : FeedStore {
     init {
         db = memScoped {
             val pp = alloc<CPointerVar<sqlite3>>()
+            feedbt_preinit() /* the page-cache wrapper must be in place before SQLite initializes */
             val rc = sqlite3_open_v2(path, pp.ptr, SQLITE_OPEN_READWRITE or SQLITE_OPEN_NOMUTEX, "unix-excl")
             val d = pp.value ?: error("sqlite3_open_v2($path): rc $rc")
             check(rc == 0) { "sqlite3_open_v2($path): ${sqlite3_errmsg(d)?.toKString()}" }
@@ -63,8 +64,11 @@ class SqliteStore(path: String) : FeedStore {
         exec("PRAGMA journal_mode=WAL")
         exec("PRAGMA synchronous=NORMAL")
         exec("PRAGMA wal_autocheckpoint=0")
-        exec("PRAGMA mmap_size=1073741824")
-        exec("PRAGMA cache_size=-16384")
+        // No memory map, and a 48 MiB page cache: reads hit SQLite's own cache (process memory, which reclaim cannot take
+        // back without swap) instead of mapped page-cache pages, which the kernel drops first near the memory limit and
+        // the loop then reads back from disk. The hot set fits (the likes primary-key index is 29.5 MB in the seed).
+        exec("PRAGMA mmap_size=0")
+        exec("PRAGMA cache_size=-49152")
         exec("PRAGMA temp_store=MEMORY")
         feedStmt = prepare("$POST_SELECT ORDER BY p.created_at DESC, p.id DESC LIMIT 20")
         postStmt = prepare("$POST_SELECT WHERE p.id = ?1")

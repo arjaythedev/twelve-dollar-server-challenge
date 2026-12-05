@@ -74,7 +74,8 @@ profile recorded on the box; that step fell back to the plain Zig build on the b
 its earlier `122da96` held 260,000 and `7c2ebfb` 219,000); its first merged #454 code (`ede8d01`) held 65,000
 (connection-capped, see ᶜ). Its later follow-up #488 (`4b2fc29`; held, not merged: it didn't beat the merged row)
 scored 219,000, its next commit `68c90b7` 270,000 and `4ba3152` 257,000 (see ᶜ). java-nio-giandinhthai is scored at its
-follow-up PR #565 (`3f673cd`, merged: raw io_uring with fixed-file slots, SQLite B-tree cursor reads); its merged #561
+follow-up PR #574 (`e14f105`, merged: writer-thread passive checkpoints, rings set up at start); its merged #565 code
+(`3f673cd`, raw io_uring with fixed-file slots, SQLite B-tree cursor reads) held 172,000, its merged #561
 code (`b796c05`, stops accepting just below the fd limit) held 100,000 and its #560 code (`dba62f1`) 71,000 at the fd
 limit (0.93 % connect timeouts, see ᶠ). julia-iouring_btree-amanica is scored at its follow-up PR #573 (`064cade`, not
 merged yet: it needs a rebase onto `main`); its merged #572 code (`416ac19`) held 210,000.
@@ -181,8 +182,8 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 | 89 | c-modular-ascendnoosphere | #333 | C (io_uring, SQLite B-tree reads) | **185,000** | 18,127 | 178.9 | 294.2 | 0.00 | 79 | 41 | 397 | 2026-11-06 |
 | 91 | cpp-iouring-smolblackhole | #318 | C++ (io_uring, SQLite B-tree reads) | **181,000** | 17,809 | 18.0 | 51.1 | 0.00 | 73 | 38 | 437 | 2026-11-05 |
 | 92 | go-epoll-kaikegm | #151 | Go (raw epoll, cgo SQLite) | **175,000** | 16,616 | 37 | 253 | 0.61 | 98 | 55 | 749 | 2026-10-28 |
-| 93 | c-iouring-raoz | #26 | C (io_uring) | **172,000** | 16,875 | 98 | 125 | 0.00 | 69 | 38 | 419 | 2026-10-27 |
-| 93 | java-nio-giandinhthai | #565 | Java 21 (FFM io_uring, SQLite B-tree reads) | **172,000** | 16,919 | 15.6 | 222.7 | 0.00 | 80 | 44 | 1,254 | 2026-11-30 |
+| 92 | java-nio-giandinhthai | #574 | Java 21 (FFM io_uring, SQLite B-tree reads) | **175,000** | 17,210 | 26.7 | 271.7 | 0.00 | 77 | 42 | 1,028 | 2026-12-05 |
+| 94 | c-iouring-raoz | #26 | C (io_uring) | **172,000** | 16,875 | 98 | 125 | 0.00 | 69 | 38 | 419 | 2026-10-27 |
 | 95 | asm-nasm-melroy89 | #86 | x86-64 asm (io_uring) | **171,000** | 16,777 | 87 | 142 | 0.00 | 78 | 43 | 358 | 2026-10-21 |
 | 96 | go-epoll-unorig-username | #186 | Go (raw epoll, cgo SQLite) | **165,000** | 16,020 | 479 | 952 | 0.00 | 97 | 56 | 665 | 2026-10-29 |
 | 97 | asm-epoll-HauLTCE | #207 | x86-64 asm (epoll, forked workers) | **160,000** ᵃ | 15,682 | 291 | 757 | 0.61 | 95 | 56 | 1,307 | 2026-10-30 |

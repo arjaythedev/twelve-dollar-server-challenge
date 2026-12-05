@@ -36,33 +36,69 @@ pub fn escaped_len(bytes: &[u8]) -> usize {
 /// Write `bytes` as a JSON string body (no surrounding quotes) into `out`.
 /// Returns bytes written; caller sized `out` via [`escaped_len`].
 pub fn write_escaped(out: &mut [u8], bytes: &[u8]) -> usize {
-    let mut n = 0;
-    for &b in bytes {
-        match b {
-            b'"' => {
-                out[n..n + 2].copy_from_slice(b"\\\"");
-                n += 2;
-            }
-            b'\\' => {
-                out[n..n + 2].copy_from_slice(b"\\\\");
-                n += 2;
-            }
-            b if b < 0x20 => {
-                out[n] = b'\\';
-                out[n + 1] = b'u';
-                out[n + 2] = b'0';
-                out[n + 3] = b'0';
-                out[n + 4] = HEX[(b >> 4) as usize];
-                out[n + 5] = HEX[(b & 0xf) as usize];
-                n += 6;
-            }
-            _ => {
-                out[n] = b;
-                n += 1;
-            }
+    let mut n = 0usize;
+    let mut i = 0usize;
+    // SWAR bulk path: ASCII-text bodies (the seed's ~99%) have no
+    // escapes — scan 8 bytes at a time and memcpy the clean chunks.
+    // A byte is "special" iff < 0x20, == '"', or == '\\'.
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    while i + 8 <= bytes.len() && n + 8 <= out.len() {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&bytes[i..i + 8]);
+        let x = u64::from_le_bytes(w);
+        // hasless(x, 0x20): any byte < 0x20 (0x20 = space is NOT special;
+        // using 0x21 here flagged every space and defeated the bulk path)
+        let has_less = (x.wrapping_sub(ONES * 0x20)) & !x & HIGH;
+        let zero_eq = |c: u8| -> u64 {
+            let y = x ^ (ONES * c as u64);
+            y.wrapping_sub(ONES) & !y & HIGH
+        };
+        let special = has_less | zero_eq(b'"') | zero_eq(b'\\');
+        if special == 0 {
+            out[n..n + 8].copy_from_slice(&w);
+            n += 8;
+            i += 8;
+            continue;
+        }
+        let end = (i + 8).min(bytes.len());
+        while i < end && n < out.len() {
+            esc_byte(out, &mut n, bytes[i]);
+            i += 1;
         }
     }
+    while i < bytes.len() && n < out.len() {
+        esc_byte(out, &mut n, bytes[i]);
+        i += 1;
+    }
     n
+}
+
+#[inline]
+fn esc_byte(out: &mut [u8], n: &mut usize, b: u8) {
+    match b {
+        b'"' => {
+            out[*n..*n + 2].copy_from_slice(b"\\\"");
+            *n += 2;
+        }
+        b'\\' => {
+            out[*n..*n + 2].copy_from_slice(b"\\\\");
+            *n += 2;
+        }
+        b if b < 0x20 => {
+            out[*n] = b'\\';
+            out[*n + 1] = b'u';
+            out[*n + 2] = b'0';
+            out[*n + 3] = b'0';
+            out[*n + 4] = HEX[(b >> 4) as usize];
+            out[*n + 5] = HEX[(b & 0xf) as usize];
+            *n += 6;
+        }
+        _ => {
+            out[*n] = b;
+            *n += 1;
+        }
+    }
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -133,12 +169,36 @@ pub fn write_decimal(out: &mut [u8], off: usize, v: i64) -> usize {
     let neg = v < 0;
     // i64::MIN magnitude overflows i64; do unsigned magnitude via i128.
     let mut mag = (v as i128).unsigned_abs();
+    // two-digits-at-a-time: one div by 100 + a table load per digit pair
+    // (the naive per-digit div/mod showed 3.5% of hot-path instructions,
+    // the 2026-12-03 callgrind run)
+    static DIGITS: [u8; 200] = {
+        let mut t = [0u8; 200];
+        let mut i = 0;
+        while i < 100 {
+            t[i * 2] = b'0' + (i / 10) as u8;
+            t[i * 2 + 1] = b'0' + (i % 10) as u8;
+            i += 1;
+        }
+        t
+    };
     let mut tmp = [0u8; 20];
     let mut i = tmp.len();
-    while mag > 0 {
+    while mag >= 100 {
+        let pair = (mag % 100) as usize;
+        i -= 2;
+        tmp[i] = DIGITS[pair * 2];
+        tmp[i + 1] = DIGITS[pair * 2 + 1];
+        mag /= 100;
+    }
+    if mag >= 10 {
+        let pair = mag as usize;
+        i -= 2;
+        tmp[i] = DIGITS[pair * 2];
+        tmp[i + 1] = DIGITS[pair * 2 + 1];
+    } else {
         i -= 1;
-        tmp[i] = b'0' + (mag % 10) as u8;
-        mag /= 10;
+        tmp[i] = b'0' + mag as u8;
     }
     let mut n = 0;
     if neg {
@@ -277,5 +337,55 @@ mod tests {
         let n = write_feed_json(&mut buf, &[]);
         assert_eq!(n, len);
         assert_eq!(String::from_utf8(buf).unwrap(), r#"{"posts":[]}"#);
+    }
+}
+
+#[cfg(test)]
+mod esc_tests {
+    use super::{write_escaped, HEX};
+
+    #[test]
+    fn esc_byte_parity() {
+        // the SWAR fast path must produce byte-identical output to the
+        // per-byte reference for every input class
+        let cases: Vec<Vec<u8>> = vec![
+            b"plain ascii body".to_vec(),
+            b"TIL So keepalive the an watch".to_vec(),
+            b"quote \" and backslash \\".to_vec(),
+            vec![0x00, 0x01, 0x1f, 0x20, 0x21, 0x22, 0x7f, 0xff],
+            vec![b' '; 8],          // spaces only (the 0x21 threshold bug)
+            vec![b'a'; 8],          // clean chunk
+            b"a\"bcdefghij".to_vec(), // escape inside a chunk
+            b"\t\t\t\t\t\t\t\t".to_vec(),
+            Vec::new(),
+            (0..=255u8).collect(),  // all bytes
+            (0..=255u8).rev().collect(),
+        ];
+        for body in &cases {
+            let mut got = vec![0u8; body.len() * 6 + 8];
+            let n = write_escaped(&mut got, body);
+            let mut want = Vec::with_capacity(body.len() * 6);
+            for &b in body {
+                match b {
+                    b'"' => want.extend_from_slice(b"\\\""),
+                    b'\\' => want.extend_from_slice(b"\\\\"),
+                    b if b < 0x20 => {
+                        want.extend_from_slice(b"\\u00");
+                        want.push(HEX[(b >> 4) as usize]);
+                        want.push(HEX[(b & 0xf) as usize]);
+                    }
+                    _ => want.push(b),
+                }
+            }
+            assert_eq!(&got[..n], &want[..], "body: {body:?}");
+        }
+    }
+
+    #[test]
+    fn esc_respects_out_bound() {
+        let body = b"abcdefghij";
+        let mut out = [0u8; 5];
+        let n = write_escaped(&mut out, body);
+        assert_eq!(n, 5);
     }
 }

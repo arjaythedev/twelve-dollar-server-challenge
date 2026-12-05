@@ -197,7 +197,7 @@ pub fn reader_feed_emit(store: &Store, max: usize, out: &mut Vec<u8>) -> Result<
         let nd = uring_http::json::write_decimal(&mut num, 0, p.id);
         out.extend_from_slice(&num[..nd]);
         out.extend_from_slice(b",\"body\":\"");
-        let mut esc = [0u8; 2048];
+        let mut esc = [0u8; 3072]; // 500-char body worst case: 500x6
         let nesc = uring_http::json::write_escaped(&mut esc, &p.body);
         out.extend_from_slice(&esc[..nesc]);
         out.extend_from_slice(b"\",\"created_at\":\"");
@@ -251,7 +251,7 @@ pub fn reader_post_get_emit(
     let mut nd = uring_http::json::write_decimal(&mut num, 0, id);
     out.extend_from_slice(&num[..nd]);
     out.extend_from_slice(b",\"body\":\"");
-    let mut esc = [0u8; 2048];
+    let mut esc = [0u8; 3072]; // 500-char body worst case: 500x6
     let nesc = uring_http::json::write_escaped(&mut esc, &row.body);
     out.extend_from_slice(&esc[..nesc]);
     out.extend_from_slice(b"\",\"created_at\":\"");
@@ -333,18 +333,18 @@ pub fn fallback_feed(conn: &Connection, max: usize) -> Vec<PostFull> {
 // ---- writes (bundled SQLite; group commit is the pass layer's job) ----------
 
 pub fn insert_post(conn: &Connection, user_id: i64, body: &[u8]) -> Result<(i64, Vec<u8>), String> {
-    conn.execute(
-        "INSERT INTO posts (user_id, body) VALUES (?1, ?2)",
-        rusqlite::params![user_id, body],
-    )
-    .map_err(|e| e.to_string())?;
+    // prepared statements cache the query plan, not the data (rule 5
+    // explicitly allows them) — re-parsing the SQL per write showed as
+    // sqlite3RunParser+yy_reduce in the live profile
+    conn.prepare_cached("INSERT INTO posts (user_id, body) VALUES (?1, ?2)")
+        .map_err(|e| e.to_string())?
+        .execute(rusqlite::params![user_id, body])
+        .map_err(|e| e.to_string())?;
     let id = conn.last_insert_rowid();
     let created: Vec<u8> = conn
-        .query_row(
-            "SELECT created_at FROM posts WHERE id = ?1",
-            [id],
-            |r| r.get::<_, String>(0),
-        )
+        .prepare_cached("SELECT created_at FROM posts WHERE id = ?1")
+        .map_err(|e| e.to_string())?
+        .query_row([id], |r| r.get::<_, String>(0))
         .map(|s| s.into_bytes())
         .map_err(|e| e.to_string())?;
     Ok((id, created))
@@ -352,10 +352,11 @@ pub fn insert_post(conn: &Connection, user_id: i64, body: &[u8]) -> Result<(i64,
 
 /// true = first like (201), false = already liked (200).
 pub fn insert_like(conn: &Connection, user_id: i64, post_id: i64) -> Result<bool, String> {
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO likes (user_id, post_id) VALUES (?1, ?2) ON CONFLICT (user_id, post_id) DO NOTHING",
-        rusqlite::params![user_id, post_id],
     )
+    .map_err(|e| e.to_string())?
+    .execute(rusqlite::params![user_id, post_id])
     .map_err(|e| e.to_string())?;
     Ok(conn.changes() > 0)
 }
@@ -494,11 +495,16 @@ mod ranking {
     #[test]
     fn ranking_driver() {
         let db = std::env::var("RANKING_DB")
-            .unwrap_or_else(|_| "/home/wyatt/.cache/calib/seed.db".to_string());
-        let Ok(store) = Store::open(&db, "calib-secret") else {
+            .unwrap_or_else(|_| format!("{}/.cache/calib/seed.db", std::env::var("HOME").unwrap_or_else(|_| "/home".into())));
+        let Ok(mut store) = Store::open(&db, "calib-secret") else {
             eprintln!("ranking driver: no seed DB — skipping");
             return;
         };
+        // the shim reads only run inside a pass: open the read txn the
+        // way the event loop does (otherwise this driver silently
+        // profiles the SQL fallback — the 2026-12-03 profile lesson)
+        store.refresh_snapshot();
+        assert!(store.shim_active(), "shim must be active for the ranking driver");
         let mut out = Vec::with_capacity(1 << 16);
         let req_bytes: &[u8] =
             b"GET /posts/42 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer abc\r\n\r\n";

@@ -11,7 +11,7 @@ mod tests {
     fn probe_posts_walk() {
         use crate::{BtreeConn, TableCursor};
         let db = std::env::var("RANKING_DB")
-            .unwrap_or_else(|_| "/home/wyatt/.cache/calib/seed.db".to_string());
+            .unwrap_or_else(|_| format!("{}/.cache/calib/seed.db", std::env::var("HOME").unwrap_or_else(|_| "/home".into())));
         let Ok(conn) = BtreeConn::open_readonly(&db) else {
             eprintln!("probe: cannot open {db}");
             return;

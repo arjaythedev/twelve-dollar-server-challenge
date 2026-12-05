@@ -7,6 +7,43 @@ use crate::store::Roots;
 use sqlite_ffi::{BtreeConn, IndexCursor, TableCursor};
 use sqlite_btree::record::{decode_header, Field};
 
+/// Uninitialized scratch for payload copies: `payload_copy` returns the
+/// exact byte count the kernel-side copy wrote, and only that prefix is
+/// ever read back. Zero-initializing an 8KB stack array per call showed
+/// as 9% of hot-path instructions (memset) in the 2026-12-03 profile.
+struct Scratch<const N: usize> {
+    mem: std::mem::MaybeUninit<[u8; N]>,
+}
+
+// SAFETY: [u8; N] has no validity invariants; uninitialized bytes are
+// never read (every read goes through `written(n)` with n = bytes
+// actually written by the payload copy in this call).
+unsafe impl<const N: usize> Send for Scratch<N> {}
+
+impl<const N: usize> Scratch<N> {
+    fn new() -> Self {
+        Scratch { mem: std::mem::MaybeUninit::uninit() }
+    }
+
+    fn cap(&self) -> usize {
+        N
+    }
+
+    /// Writable prefix of length `n` (n <= N).
+    fn as_mut_slice(&mut self, n: usize) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.mem.as_mut_ptr().cast(), n.min(N)) }
+    }
+
+    /// The bytes actually written by the last payload copy.
+    fn written(&self, n: usize) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.mem.as_ptr().cast(), n.min(N)) }
+    }
+
+    fn as_mut_array(&mut self) -> &mut [u8; N] {
+        unsafe { &mut *self.mem.as_mut_ptr() }
+    }
+}
+
 pub struct ShimReader {
     pub conn: BtreeConn,
     /// Cursors live ONLY inside a pass: opened on a successful
@@ -32,6 +69,21 @@ impl ShimReader {
     /// opened here — begin_pass owns the cursor lifecycle.
     pub fn open(path: &str, roots: &Roots) -> Result<Self, String> {
         let conn = BtreeConn::open_readonly(path)?;
+        // The feed's working set is scattered (users/likes pages spread
+        // across the whole DB) — the default 2MB page cache thrashes and
+        // every miss is a 4KB pread copy (8% of CPU in rep_movs at 16k
+        // conns, the 2026-12-03 perf run). 64MB holds the hot pages;
+        // mmap lets fully-covered DB pages be read in place, zero-copy
+        // (rule 5: SQLite's own page cache and mmap are fine).
+        conn.exec("PRAGMA cache_size = -65536").map_err(|e| format!("shim: cache_size: {e}"))?;
+        // mmap OFF: mmap page reads bypass the kernel page lock — a
+        // concurrent checkpoint fold's pwrite to the same page shows
+        // torn bytes to the mmap reader (the pread path takes the page
+        // lock and is atomic per page). The torn pages poisoned the
+        // pcache and surfaced as SQLITE_CORRUPT on the writer's inserts
+        // (the 2026-12-03 rig runs). The 64MB pcache covers the hot set;
+        // the pread path is kernel-atomic.
+        conn.exec("PRAGMA mmap_size = 0").map_err(|e| format!("shim: mmap_size: {e}"))?;
         Ok(ShimReader {
             conn,
             posts: None,
@@ -81,30 +133,35 @@ impl ShimReader {
         Ok(())
     }
 
-    /// Per-pass snapshot: end the previous read transaction and start
-    /// a fresh one — every request reads the database as of its pass
-    /// (rule 5's "reads its data from SQLite while it is being served").
-    ///
-    /// On failure the shim stays enabled but inactive: reads fall back
+    /// Ends the current pass's read transaction: close cursors FIRST
+    /// (no cursor spans a commit), then commit the read txn. After this
+    /// returns Ok, the connection holds NO read txn — the reader-free
+    /// window the WAL TRUNCATE checkpoint needs (see store.rs).
+    pub fn end_pass(&mut self) -> Result<(), String> {
+        if !self.txn_open {
+            return Ok(());
+        }
+        self.close_cursors();
+        let rc = unsafe { sqlite_ffi::sqlite3_ffi_end_read(self.conn.btree) };
+        self.txn_open = false;
+        if rc != 0 {
+            let msg = self.conn.err_str(rc);
+            // self-heal: a failed end leaves the pager in a state sqlite
+            // never exercises with raw-btree readers; reopen fresh
+            self.reconnect()?;
+            return Err(format!("end_read rc={rc}: {msg}"));
+        }
+        Ok(())
+    }
+
+    /// Starts a pass's read transaction and binds the cursors. On
+    /// failure the shim stays enabled but inactive: reads fall back
     /// to SQL this pass, and the next begin_pass reopens the whole
     /// connection first (a fresh pager/WAL view — self-healing without
     /// ever serving data outside a txn).
     pub fn begin_pass(&mut self) -> Result<(), String> {
-        // a failed pass leaves the pager in a state sqlite never
-        // exercises with raw-btree readers; reconnect before retrying
         if !self.txn_open {
             self.reconnect()?;
-        } else {
-            // end the previous pass: close cursors FIRST (no cursor
-            // spans a commit), then commit the read txn
-            self.close_cursors();
-            let rc = unsafe { sqlite_ffi::sqlite3_ffi_end_read(self.conn.btree) };
-            self.txn_open = false;
-            if rc != 0 {
-                let msg = self.conn.err_str(rc);
-                eprintln!("shim: end_read rc={rc}: {msg}; reconnecting");
-                self.reconnect()?;
-            }
         }
         let rc = unsafe { sqlite_ffi::sqlite3_ffi_begin_read(self.conn.btree) };
         if rc != 0 {
@@ -179,18 +236,19 @@ fn index_key(likes: &IndexCursor, buf: &mut [u8; 512]) -> Option<i64> {
     if size == 0 || size > buf.len() {
         return None;
     }
-    let n = likes.payload_copy(&mut buf[..size]);
+    let n = likes.payload_copy(buf);
     if n < 0 {
         return None;
     }
+    let payload = &buf[..n as usize];
     let mut f = [Field { serial_type: 0, offset: 0, len: 0 }; 8];
-    let Ok(nf) = fields_of(&buf[..n as usize], &mut f) else {
+    let Ok(nf) = fields_of(payload, &mut f) else {
         return None;
     };
     if nf == 0 {
         return None;
     }
-    field_int(&buf[..n as usize], &f[0])
+    field_int(payload, &f[0])
 }
 
 /// Counts the index entries whose first field equals `post_id`.
@@ -203,19 +261,16 @@ fn index_key(likes: &IndexCursor, buf: &mut [u8; 512]) -> Option<i64> {
 /// still report "less", so the landing is either exactly the first
 /// `post_id` entry or the cell just below it; a key check + at most one
 /// next() positions the run head, then count forward.
-fn like_count_at(shim: &ShimReader, post_id: i64) -> i64 {
-    let likes = match shim.likes.as_ref() {
-        Some(l) => l,
-        None => return 0,
-    };
+fn like_count_at(shim: &mut ShimReader, post_id: i64) -> i64 {
+    let Some(likes) = shim.likes.as_ref() else { return 0 };
     if post_id <= 0 || !likes.moveto_i64(post_id - 1) {
         return 0;
     }
-    let mut buf = [0u8; 512];
+    let mut buf = Scratch::<512>::new();
     if likes.eof() {
         return 0;
     }
-    match index_key(likes, &mut buf) {
+    match index_key(likes, buf.as_mut_array()) {
         Some(k) if k == post_id => {} // landed directly on the run head
         _ => {
             // landed on the cell below the run: one step forward
@@ -229,7 +284,7 @@ fn like_count_at(shim: &ShimReader, post_id: i64) -> i64 {
         if likes.eof() {
             break;
         }
-        match index_key(likes, &mut buf) {
+        match index_key(likes, buf.as_mut_array()) {
             Some(k) if k == post_id => count += 1,
             _ => break,
         }
@@ -241,85 +296,136 @@ fn like_count_at(shim: &ShimReader, post_id: i64) -> i64 {
 }
 
 /// Walks the posts table backward (newest first), resolves the author,
-/// counts likes via the index cursor, and emits the exact feed bytes.
+/// counts likes via ONE merged range walk of the likes index (the
+/// per-post seek×25 showed as TableMoveto+IndexMoveto ~12% of the feed
+/// cost in the 2026-12-03 profile), and emits the exact feed bytes.
 pub fn feed_emit(shim: &mut ShimReader, max: usize, out: &mut Vec<u8>) -> Result<(), String> {
     if !shim.active() {
         return Err("shim: no read txn this pass".into());
     }
     out.reserve(4096);
     out.extend_from_slice(b"{\"posts\":[");
-    let mut buf = [0u8; 8192];
-    let mut emitted = 0usize;
-    if shim.posts.as_ref().unwrap().last() != 1 {
-        out.extend_from_slice(b"]}");
-        return Ok(());
+    let mut buf = Scratch::<8192>::new();
+    let mut esc = Scratch::<3072>::new(); // 500-char body worst case: 500x6
+    // phase A: collect the rows (backward, newest first), JOIN applied
+    struct Row {
+        id: i64,
+        body: Vec<u8>,
+        created: Vec<u8>,
+        username: Vec<u8>,
     }
-    loop {
-        let posts = shim.posts.as_ref().unwrap();
-        let id = posts.rowid();
-        let size = posts.payload_size() as usize;
-        if size > buf.len() {
-            return Err("shim: payload too large".into());
-        }
-        let n = posts.payload_copy(&mut buf[..size]);
-        if n < 0 {
-            return Err("shim: payload read".into());
-        }
-        let mut f = [Field { serial_type: 0, offset: 0, len: 0 }; 8];
-        let nf = fields_of(&buf[..n as usize], &mut f)?;
-        if nf < 4 || f[0].serial_type == 0 && nf != 4 {
-            return Err("shim: posts record shape".into());
-        }
-        let user_id = field_int(&buf[..n as usize], &f[1]).ok_or("shim: user_id type")?;
-        let created = field_bytes(&buf[..n as usize], &f[3]).to_vec();
-        let body = field_bytes(&buf[..n as usize], &f[2]).to_vec();
-        // author resolve (users seek by rowid); JOIN drops author-less posts
-        if !shim.users.as_ref().unwrap().moveto(user_id) {
-            if shim.posts.as_ref().unwrap().prev() != 1 {
+    let mut rows: Vec<Row> = Vec::with_capacity(max);
+    if shim.posts.as_ref().unwrap().last() == 1 {
+        loop {
+            let posts = shim.posts.as_ref().unwrap();
+            let id = posts.rowid();
+            let size = posts.payload_size() as usize;
+            if size > buf.cap() {
+                return Err("shim: payload too large".into());
+            }
+            let n = posts.payload_copy(buf.as_mut_slice(size));
+            if n < 0 {
+                return Err("shim: payload read".into());
+            }
+            let payload = buf.written(n as usize);
+            let mut f = [Field { serial_type: 0, offset: 0, len: 0 }; 8];
+            let nf = fields_of(payload, &mut f)?;
+            if nf < 4 || f[0].serial_type == 0 && nf != 4 {
+                return Err("shim: posts record shape".into());
+            }
+            let user_id = field_int(payload, &f[1]).ok_or("shim: user_id type")?;
+            let created = field_bytes(payload, &f[3]).to_vec();
+            let body = field_bytes(payload, &f[2]).to_vec();
+            // author resolve (users seek by rowid); JOIN drops author-less posts
+            if !shim.users.as_ref().unwrap().moveto(user_id) {
+                if shim.posts.as_ref().unwrap().prev() != 1 {
+                    break;
+                }
+                continue;
+            }
+            let usize_n = shim.users.as_ref().unwrap().payload_size() as usize;
+            let un = shim.users.as_ref().unwrap().payload_copy(buf.as_mut_slice(usize_n));
+            if un < 0 {
+                return Err("shim: users payload read".into());
+            }
+            let upayload = buf.written(un as usize);
+            let mut uf = [Field { serial_type: 0, offset: 0, len: 0 }; 8];
+            let unf = fields_of(upayload, &mut uf)?;
+            if unf < 2 {
+                return Err("shim: users record short".into());
+            }
+            let username = field_bytes(upayload, &uf[1]).to_vec();
+            rows.push(Row { id, body, created, username });
+            if rows.len() == max || shim.posts.as_ref().unwrap().prev() != 1 {
                 break;
             }
-            continue;
         }
-        let usize_n = shim.users.as_ref().unwrap().payload_size() as usize;
-        let cap = buf.len();
-        let un = shim.users.as_ref().unwrap().payload_copy(&mut buf[..usize_n.min(cap)]);
-        if un < 0 {
-            return Err("shim: users payload read".into());
+    }
+    // phase B: ONE likes-index range walk for all the rows' counts —
+    // seek below the smallest id, walk forward while inside the id set,
+    // stop at the first key past the largest id (the index is ASC)
+    let mut ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    ids.sort_unstable();
+    let mut counts = vec![0i64; rows.len()];
+    if !ids.is_empty() {
+        let likes = shim.likes.as_ref().unwrap();
+        let min = ids[0];
+        let max_id = ids[ids.len() - 1];
+        let mut buf2 = Scratch::<512>::new();
+        if likes.moveto_i64(min - 1) && !likes.eof() {
+            // the landing is the run head of `min` or the cell just
+            // below it — normalize then count
+            match index_key(likes, buf2.as_mut_array()) {
+                Some(k) if k >= min => {}
+                _ => {
+                    if likes.next() != 1 {
+                        // moved off the end
+                    }
+                }
+            }
+            while !likes.eof() {
+                match index_key(likes, buf2.as_mut_array()) {
+                    Some(k) if k > max_id => break,
+                    Some(k) if k >= min => {
+                        if let Ok(pos) = ids.binary_search(&k) {
+                            counts[pos] += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                if likes.next() != 1 {
+                    break;
+                }
+            }
         }
-        let mut uf = [Field { serial_type: 0, offset: 0, len: 0 }; 8];
-        let unf = fields_of(&buf[..un as usize], &mut uf)?;
-        if unf < 2 {
-            return Err("shim: users record short".into());
-        }
-        let username = field_bytes(&buf[..un as usize], &uf[1]).to_vec();
-        // like_count via the ascending index cursor (back-walk to the
-        // run head first — the moveto landing inside a duplicate run
-        // is arbitrary)
-        let like_count = like_count_at(shim, id);
-        // emit row
+    }
+    // phase C: emit in feed order (newest first); counts live parallel
+    // to the SORTED id list, so each row looks its count up by id
+    let mut emitted = 0usize;
+    for row in rows.iter() {
+        let like_count = match ids.binary_search(&row.id) {
+            Ok(pos) => counts[pos],
+            Err(_) => 0,
+        };
         if emitted > 0 {
             out.push(b',');
         }
+        emitted += 1;
         out.extend_from_slice(b"{\"id\":");
         let mut num = [0u8; 20];
-        let nd = uring_http::json::write_decimal(&mut num, 0, id);
+        let nd = uring_http::json::write_decimal(&mut num, 0, row.id);
         out.extend_from_slice(&num[..nd]);
         out.extend_from_slice(b",\"body\":\"");
-        let mut esc = [0u8; 2048];
-        let nesc = uring_http::json::write_escaped(&mut esc, &body);
-        out.extend_from_slice(&esc[..nesc]);
+        let nesc = uring_http::json::write_escaped(esc.as_mut_slice(esc.cap()), &row.body);
+        out.extend_from_slice(esc.written(nesc));
         out.extend_from_slice(b"\",\"created_at\":\"");
-        out.extend_from_slice(&created);
+        out.extend_from_slice(&row.created);
         out.extend_from_slice(b"\",\"author\":\"");
-        out.extend_from_slice(&username);
+        out.extend_from_slice(&row.username);
         out.extend_from_slice(b"\",\"like_count\":");
         let nd2 = uring_http::json::write_decimal(&mut num, 0, like_count);
         out.extend_from_slice(&num[..nd2]);
         out.push(b'}');
-        emitted += 1;
-        if emitted == max || shim.posts.as_ref().unwrap().prev() != 1 {
-            break;
-        }
     }
     out.extend_from_slice(b"]}");
     Ok(())
@@ -334,50 +440,51 @@ pub fn post_get_emit(
     if !shim.active() {
         return Err("shim: no read txn this pass".into());
     }
-    let mut buf = [0u8; 8192];
+    let mut buf = Scratch::<8192>::new();
+    let mut esc = Scratch::<3072>::new();
     if !shim.posts.as_ref().unwrap().moveto(id) {
         return Ok(false);
     }
     let size = shim.posts.as_ref().unwrap().payload_size() as usize;
-    if size > buf.len() {
+    if size > buf.cap() {
         return Err("shim: payload too large".into());
     }
-    let n = shim.posts.as_ref().unwrap().payload_copy(&mut buf[..size]);
+    let n = shim.posts.as_ref().unwrap().payload_copy(buf.as_mut_slice(size));
     if n < 0 {
         return Err("shim: payload read".into());
     }
+    let payload = buf.written(n as usize);
     let mut f = [Field { serial_type: 0, offset: 0, len: 0 }; 8];
-    let nf = fields_of(&buf[..n as usize], &mut f)?;
+    let nf = fields_of(payload, &mut f)?;
     if nf < 4 {
         return Err("shim: posts record shape".into());
     }
-    let user_id = field_int(&buf[..n as usize], &f[1]).ok_or("shim: user_id type")?;
-    let created = field_bytes(&buf[..n as usize], &f[3]).to_vec();
-    let body = field_bytes(&buf[..n as usize], &f[2]).to_vec();
+    let user_id = field_int(payload, &f[1]).ok_or("shim: user_id type")?;
+    let created = field_bytes(payload, &f[3]).to_vec();
+    let body = field_bytes(payload, &f[2]).to_vec();
     if !shim.users.as_ref().unwrap().moveto(user_id) {
         return Ok(false);
     }
     let usize_n = shim.users.as_ref().unwrap().payload_size() as usize;
-    let cap = buf.len();
-    let un = shim.users.as_ref().unwrap().payload_copy(&mut buf[..usize_n.min(cap)]);
+    let un = shim.users.as_ref().unwrap().payload_copy(buf.as_mut_slice(usize_n));
     if un < 0 {
         return Err("shim: users payload read".into());
     }
+    let upayload = buf.written(un as usize);
     let mut uf = [Field { serial_type: 0, offset: 0, len: 0 }; 8];
-    let unf = fields_of(&buf[..un as usize], &mut uf)?;
+    let unf = fields_of(upayload, &mut uf)?;
     if unf < 2 {
         return Err("shim: users record short".into());
     }
-    let username = field_bytes(&buf[..un as usize], &uf[1]).to_vec();
+    let username = field_bytes(upayload, &uf[1]).to_vec();
     let like_count = like_count_at(shim, id);
     out.extend_from_slice(b"{\"post\":{\"id\":");
     let mut num = [0u8; 20];
     let nd = uring_http::json::write_decimal(&mut num, 0, id);
     out.extend_from_slice(&num[..nd]);
     out.extend_from_slice(b",\"body\":\"");
-    let mut esc = [0u8; 2048];
-    let nesc = uring_http::json::write_escaped(&mut esc, &body);
-    out.extend_from_slice(&esc[..nesc]);
+    let nesc = uring_http::json::write_escaped(esc.as_mut_slice(esc.cap()), &body);
+    out.extend_from_slice(esc.written(nesc));
     out.extend_from_slice(b"\",\"created_at\":\"");
     out.extend_from_slice(&created);
     out.extend_from_slice(b"\",\"author\":\"");

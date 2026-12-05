@@ -14,7 +14,8 @@ import { netClose, netRead, netWrite, pollAdd, pollCreate, pollModify, pollWait,
 import { monotonicNanos } from "nish:process"
 import { copyBytes } from "nish/bytes"
 import { HttpDate } from "nish/net/http1-server"
-import { Cursor, Database, RowRecord, SQLITE_BUSY, SQLITE_INTEGER, SQLITE_TEXT, Statement } from "nish/sqlite"
+import { Cursor, Database, SQLITE_BUSY, SQLITE_INTEGER, SQLITE_TEXT, Statement } from "nish/sqlite"
+import { Rec } from "./rec"
 import { BODY_MALFORMED, BODY_OK, BODY_REQUIRED, BodyReader } from "./body"
 import { JWT_BAD_PAYLOAD, JWT_OK, Jwt } from "./jwt"
 import { Out, bytesOf } from "./out"
@@ -45,6 +46,9 @@ const R_FEED: i32 = 2
 const R_POST: i32 = 3
 const R_CREATE: i32 = 4
 const R_LIKE: i32 = 5
+
+/** The most events one `pollWait` answers (the runtime's chunk). */
+const WAIT_CHUNK: i32 = 64
 
 /** `pollWait`'s token for the listener; a connection's is its index in `conns`. */
 const TOKEN_LISTENER: i32 = -1
@@ -85,6 +89,8 @@ export class ServerConfig {
   mmapBytes: i64 = 0
   /** A pass with fewer events than this is followed by a wait of `batchMs` (`BATCH_MIN`). */
   batchMin: i32 = 64
+  /** Waits a pass takes while each comes back full (`PASS_ROUNDS`). */
+  passRounds: i32 = 16
   /** How long requests gather after a small pass, in ms; 0 never waits (`BATCH_MS`). */
   batchMs: i32 = 1
   /** Read posts through B-tree cursors (`CURSORS`, on by default) rather than SQL. */
@@ -224,6 +230,7 @@ export class FeedServer {
   /** Whether the pass's read transaction is open. */
   reading: boolean = false
   batchMin: i32
+  passRounds: i32
   batchMs: i32
   exitAfterMs: i32
   stats: boolean
@@ -275,11 +282,11 @@ export class FeedServer {
   /** The pass's wall clock, in ms: the Date header and every token's `exp` check read it. */
   passMs: i64 = 0
   /** A post's record (id, user_id, body, created_at), then an author's (id, username). */
-  postRec: RowRecord
-  userRec: RowRecord
+  postRec: Rec
+  userRec: Rec
   /** A feed's twenty post records and their authors', read before its answer is written. */
-  feedPostRecs: RowRecord[]
-  feedUserRecs: RowRecord[]
+  feedPostRecs: Rec[]
+  feedUserRecs: Rec[]
 
   constructor(cfg: ServerConfig, listener: i32, db: Database) {
     this.listener = listener
@@ -297,6 +304,7 @@ export class FeedServer {
     this.db = db
     this.useCursors = cfg.cursors
     this.batchMin = cfg.batchMin
+    this.passRounds = cfg.passRounds
     this.batchMs = cfg.batchMs
     this.exitAfterMs = cfg.exitAfterMs
     this.stats = cfg.stats
@@ -372,13 +380,13 @@ export class FeedServer {
     this.postIdKey = bytesOf(',"post_id":')
     this.frag = [bytesOf('{"id":'), bytesOf(',"body":'), bytesOf(',"created_at":'), bytesOf(',"author":'), bytesOf(',"like_count":')]
     this.startedNs = monotonicNanos()
-    this.postRec = new RowRecord(4096, 4)
-    this.userRec = new RowRecord(256, 2)
+    this.postRec = new Rec(4096, 4)
+    this.userRec = new Rec(256, 2)
     this.feedPostRecs = []
     this.feedUserRecs = []
     for (let k: i32 = 0; k < 20; k++) {
-      this.feedPostRecs.push(new RowRecord(4096, 4))
-      this.feedUserRecs.push(new RowRecord(256, 2))
+      this.feedPostRecs.push(new Rec(4096, 4))
+      this.feedUserRecs.push(new Rec(256, 2))
     }
   }
 
@@ -419,6 +427,24 @@ export class FeedServer {
       for (let k: i32 = 0; k < n; k++) {
         this.ready(ready[2 * k], ready[2 * k + 1])
       }
+      // A wait answers at most 64 events. One that came back full is taken
+      // again at once, up to `passRounds` waits, so a loop that has fallen
+      // behind serves its backlog in passes of up to 1,024 events: one read
+      // transaction, one COMMIT and one set of cursors for all of them, as
+      // its responses go out as each wait hands the sends to the kernel.
+      let total: i32 = n
+      let more: i32 = n
+      let rounds: i32 = 1
+      while (more >= WAIT_CHUNK && rounds < this.passRounds) {
+        more = pollWait(this.loop, ready, 0)
+        for (let k: i32 = 0; k < more; k++) {
+          this.ready(ready[2 * k], ready[2 * k + 1])
+        }
+        if (more > 0) {
+          total += more
+        }
+        rounds++
+      }
       if (this.reading) {
         this.endRead()
       }
@@ -449,15 +475,15 @@ export class FeedServer {
         if (t1 - t0 > sMaxPassNs) sMaxPassNs = t1 - t0
         sBusyNs += t1 - t0
       }
-      const napping: boolean = this.batchMs > 0 && n < this.batchMin && this.writes.length === 0
+      const napping: boolean = this.batchMs > 0 && total < this.batchMin && this.writes.length === 0
       if (napping) {
         pollWait(nap, napReady, this.batchMs)
       }
       if (this.stats) {
         sPasses++
-        sEvents += toI64(n > 0 ? n : 0)
+        sEvents += toI64(total > 0 ? total : 0)
         if (napping) sNaps++
-        if (n >= this.batchMin) sBig++
+        if (total >= this.batchMin) sBig++
         if (this.writes.length > 0) sWrites++
         if (n <= 0) sEmpty++
         if (this.passMs - sAt >= toI64(10000)) {
@@ -996,7 +1022,7 @@ export class FeedServer {
    * reference query, which compares it as SQL does, answers then), -1 when
    * SQLite failed.
    */
-  readPostRecord(id: i64, step: boolean, pr: RowRecord): i32 {
+  readPostRecord(id: i64, step: boolean, pr: Rec): i32 {
     const posts = this.postCur
     if (posts === null) {
       return -1
@@ -1019,7 +1045,7 @@ export class FeedServer {
       }
     }
     // The post's record: its id (NULL, the rowid), user_id, body, created_at.
-    if (pr.read(posts).isErr()) {
+    if (!pr.read(posts)) {
       return -1
     }
     return pr.type(1) === SQLITE_INTEGER ? 1 : 0
@@ -1030,7 +1056,7 @@ export class FeedServer {
    * the user is not there (the reference JOIN drops the post), -1 when SQLite
    * failed or a column is not the text the schema says.
    */
-  readAuthorRecord(pr: RowRecord, ur: RowRecord): i32 {
+  readAuthorRecord(pr: Rec, ur: Rec): i32 {
     const users = this.userCur
     if (users === null) {
       return -1
@@ -1042,14 +1068,14 @@ export class FeedServer {
     if (!u.value) {
       return 0
     }
-    if (ur.read(users).isErr() || pr.type(2) !== SQLITE_TEXT || pr.type(3) !== SQLITE_TEXT || ur.type(1) !== SQLITE_TEXT) {
+    if (!ur.read(users) || pr.type(2) !== SQLITE_TEXT || pr.type(3) !== SQLITE_TEXT || ur.type(1) !== SQLITE_TEXT) {
       return -1
     }
     return 1
   }
 
   /** Post `id`'s object from its record and its author's, into `out`, up to and including `"like_count":`. */
-  writePostHead(id: i64, pr: RowRecord, ur: RowRecord, out: Out): void {
+  writePostHead(id: i64, pr: Rec, ur: Rec, out: Out): void {
     out.bytes(this.frag[0], 0, 6)
     out.int(id)
     out.bytes(this.frag[1], 0, 8)
@@ -1068,8 +1094,8 @@ export class FeedServer {
    * post without its user), -1 when SQLite failed.
    */
   postHeadCursor(id: i64, step: boolean, out: Out): i32 {
-    const pr: RowRecord = this.postRec
-    const ur: RowRecord = this.userRec
+    const pr: Rec = this.postRec
+    const ur: Rec = this.userRec
     const a: i32 = this.readPostRecord(id, step, pr)
     if (a <= 0) {
       return a
@@ -1191,8 +1217,8 @@ export class FeedServer {
     // Every post's record, then every author's, then the answer: the
     // twenty author seeks run back to back, so the users table's upper pages
     // stay in the CPU's caches between them.
-    const prs: RowRecord[] = this.feedPostRecs
-    const urs: RowRecord[] = this.feedUserRecs
+    const prs: Rec[] = this.feedPostRecs
+    const urs: Rec[] = this.feedUserRecs
     for (let k: i32 = 0; k < n; k++) {
       const w: i32 = this.readPostRecord(ids[k], k > 0 && ids[k] === ids[k - 1] - 1, prs[k])
       if (w < 0) {

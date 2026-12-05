@@ -12,22 +12,26 @@ written through prepared statements), `nish/json` and `nish/json-tokenizer`,
 `nish/bytes` and `nish/crypto/hmac`. No third-party package is used, and
 SQLite is unmodified.
 
-**Builds with Nish 0.53.0**: this version reads rows with `Cursor.record`,
-`RowRecord` and `Database.reopenCursor`, writes JSON strings with
-`jsonPutString`, and relies on that release's io_uring runtime (below),
-whose wide rings (`NET_LISTEN_RING_WIDE`) are new in 0.48.0. Two changes
-since the last version of this entry:
+**Builds with Nish 0.54.0**: this version reads rows with `Cursor.record`
+and `Database.reopenCursor`, writes JSON strings with `jsonPutString`, and
+relies on that release's io_uring runtime (below), whose wide rings
+(`NET_LISTEN_RING_WIDE`) are new in 0.48.0. Three changes since the last
+version of this entry, which scored 240,000:
 
-- 0.52.0: the page cache that spares a commit after a B-tree split a walk
-  of the whole hash table is now a layer over SQLite's own, installed
-  through the public `SQLITE_CONFIG_PCACHE2` interface. It keeps its own
-  count of the pages it holds and touches no SQLite struct or field (0.49.0
-  wrote `PCache1.iMaxKey`, which ruling 8 forbids).
-- 0.53.0: closing a ring slot cancels its pending receive and send by their
-  tags, not by the descriptor. Cancelling by descriptor made the kernel
-  walk every request on the ring, up to 65,536, for each close, so when the
-  load test's ramp-down closed its connections the server stalled for
-  seconds.
+- Nish 0.54.0's `NET_LISTEN_RING_SPREAD`: the serving process accepts from
+  eight `SO_REUSEPORT` listeners rather than one (below). With one, the
+  ramp's burst of new connections overflowed its accept queue, and the
+  kernel drops the last ACK of a handshake it has no room for, so that
+  client's first request waited 1–3 s for a retransmission. On a replica of
+  the box at 250,000 users, one listener counted 1,200–4,700 overflows a
+  run; eight counted none.
+- Rows are decoded by this entry's own `Rec` (`src/rec.ts`) rather than
+  `nish/sqlite`'s `RowRecord`: 5.9% fewer user-space instructions a
+  request, with identical responses.
+- A pass whose wait came back full (64 events) waits again at once, up to
+  `PASS_ROUNDS` (16) times, so a loop behind the load serves its backlog in
+  one larger pass: one read transaction and one COMMIT for up to 1,024
+  events.
 
 ```sh
 sudo bash install.sh
@@ -44,7 +48,9 @@ SQLITE_PATH=/path/to/feed.db JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 POR
   slot in a ring's file table, and one serving process holds up to `SLOTS`
   (400,000) of them. `NET_LISTEN_RING_WIDE` makes each ring 65,536 slots
   rather than 16,384, so 300,000 connections sit in five rings, not
-  nineteen: the loop pays one `io_uring_enter` a busy ring each pass, and
+  nineteen. `NET_LISTEN_RING_SPREAD` binds eight `SO_REUSEPORT` listeners
+  to the port, each with a backlog of 4,096, and the rings accept from all
+  eight, so a burst of handshakes is spread over eight accept queues: the loop pays one `io_uring_enter` a busy ring each pass, and
   while busy it sleeps in its first ring rather than in epoll. A supervisor starts that process and one checkpointer,
   and restarts neither. Nish's runtime also registers the rings' provided
   buffers the way Ubuntu's 6.8.0-136 and later kernels accept (Launchpad
@@ -71,7 +77,9 @@ SQLITE_PATH=/path/to/feed.db JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 POR
   events, with no write waiting for the lock, the loop waits `BATCH_MS`
   (1 ms) on an empty poll set before the next pass. Requests that arrive
   meanwhile are served together in the next pass: fewer waits and system
-  calls a request, and one COMMIT for more writes.
+  calls a request, and one COMMIT for more writes. A wait answers at most
+  64 events; one that came back full is taken again at once, up to
+  `PASS_ROUNDS` (16) waits a pass.
 - **One read transaction per pass.** A pass's first read opens a `BEGIN`
   and the pass ends it, so the pass's reads share one snapshot and one WAL
   read lock. Its four cursors are opened in it, into four `Cursor` objects
@@ -85,8 +93,10 @@ SQLITE_PATH=/path/to/feed.db JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 POR
   into the answer: a post whose id is one below the last one's is the
   cursor's previous row, on the leaf the last read left, any other a seek.
   A row is copied out whole with `Cursor.record`, SQLite's record format as
-  stored, and decoded by `nish/sqlite`'s `RowRecord`; its author is a seek in
-  `users`. The feed reads in phases: all twenty posts, then all twenty
+  stored, and decoded by `Rec` (`src/rec.ts`): every record these tables
+  hold has a one-byte header and one- or two-byte serial types, decoded into
+  plain fields; any other shape goes to `nish/sqlite`'s `RowRecord`, which
+  decodes it as SQLite does. Its author is a seek in `users`. The feed reads in phases: all twenty posts, then all twenty
   authors, then the JSON, so each phase's code and B-tree pages stay hot
   rather than alternating per post (1.5% less CPU a request).
   A post or author that is missing, which the reference query's JOIN would
@@ -161,7 +171,7 @@ process only raises its own soft descriptor limit to the hard one.
 
 Optional settings, with their defaults: `RING` (1; 0 keeps descriptors),
 `CURSORS` (1; 0 reads posts through SQL), `BATCH_MIN` (64), `BATCH_MS`
-(1; 0 never waits), `WORKERS` (1 on rings, 5 on descriptors), `SLOTS`
+(1; 0 never waits), `PASS_ROUNDS` (16; 1 takes one wait a pass), `WORKERS` (1 on rings, 5 on descriptors), `SLOTS`
 (400000 on rings, 60000 on descriptors) per process, `CACHE_KIB` (65536 on
 rings, 16384 on descriptors) SQLite page cache per process, `MMAP_MIB` (0),
 `CHECKPOINT_MS` (50), `RESTART_FRAMES` (16384), `AUTOCHECKPOINT` (4 × `RESTART_FRAMES`),
@@ -223,7 +233,9 @@ code:
   holding writes while a checkpoint catches up so the WAL can start again;
   the feed's like counts (and, through SQL, its rows) as one range walk of the
   index when the ids lie close together; one send per response; a 64 MiB page
-  cache; and letting a loop pass gather for about a millisecond.
+  cache; letting a loop pass gather for about a millisecond; and accepting
+  from several `SO_REUSEPORT` listeners at once, so a burst of connections
+  does not overflow one accept queue (in Nish's runtime).
 - [c-iouring-moneebullah25](../c-iouring-moneebullah25): a profile-guided
   build trained on the box against a synthetic database.
 - [rust-iouring-kensac](../rust-iouring-kensac) and

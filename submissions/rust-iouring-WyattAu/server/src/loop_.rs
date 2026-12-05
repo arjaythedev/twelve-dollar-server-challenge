@@ -365,8 +365,33 @@ impl Server {
         match cqe.token.op() {
             Op::Accept => {
                 self.stats_accept_cqes += 1;
-                if let Ok(fd32) = cqe.result {
-                    self.admit(fd32 as RawFd);
+                match &cqe.result {
+                    Ok(fd32) => {
+                        self.admit(*fd32 as RawFd);
+                    }
+                    Err(e) => {
+                        // EMFILE/ENFILE: the fd table is full — accept
+                        // the oldest idle connection's fd away (the
+                        // standard nginx pattern: the server keeps
+                        // accepting, shedding the oldest idle conns) and
+                        // re-arm via the drain path. Without this the
+                        // failed accepts are silently dropped and every
+                        // subsequent client connect stalls until timeout
+                        // (the NOFILE=65535 fd wall at scale).
+                        let raw = e.raw_os_error().unwrap_or(0);
+                        if raw == libc::EMFILE || raw == libc::ENFILE {
+                            if let Some((&oldest_fd, oldest)) = self
+                                .conns
+                                .iter()
+                                .min_by_key(|(_, c)| c.last_active)
+                            {
+                                let old_gen = oldest.generation;
+                                drop(oldest);
+                                self.close_conn(oldest_fd, old_gen);
+                            }
+                        }
+                        // other accept errors: the drain path re-arms
+                    }
                 }
                 // the engine re-arms the listener itself (drain path)
             }
@@ -1097,7 +1122,14 @@ impl Server {
         // 500ms-idle conns churn (the safety net; send_response's
         // per-response `Connection: close` handles the main churn).
         // Under 45k conns the scan skips entirely (keep-alive).
-        const IDLE_MS: u64 = 500;
+        // The fd-pressure governor's safety tier: above 60k conns the
+        // 500ms-idle conns churn (the emergency net). The normal churn
+        // is per-response `Connection: close` (send_response); this scan
+        // catches conns closed between passes without a response.
+        // 30s: matches the VU model's longest gap (idle 5-15s + think
+        // 3-8s) minus margin — no mid-think closes at the benchmark's
+        // load model.
+        const IDLE_MS: u64 = 30_000;
         // throttle: scanning ALL connections is O(conns) cache-miss-bound
         // work — every cycle at 65k connections burned more CPU than the
         // read path (the #569 benchmark's unexplained 145 µs/req vs the

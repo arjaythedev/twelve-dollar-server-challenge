@@ -1775,7 +1775,10 @@ and isn't merged. The head moved to `24e767d` during this run; that commit is qu
 (`Connection: close` on a connection idle ≥ 2 s, 2026-12-04): **0**, 42/42 tests; every 2-minute probe from 20,000 down
 to 500 users failed with ~52.9 % errors (every `GET /posts/:id` answered HTTP 400, plus `EOF` and "bad status line" on
 `POST /posts/:id/like` and `POST /posts`), so it's below the merged row and isn't merged. The head moved to `39993e2`
-during this run; that commit is queued.
+during this run; that commit is queued. Re-run at `39993e2` (close decision uses the idle time at arrival, 2026-12-05):
+**0**, 42/42 tests; every 2-minute probe from 20,000 down to 500 users failed with ~52.9 % errors (every
+`GET /posts/:id` still answered HTTP 400, plus `EOF` and "bad status line" on the POSTs; 500 users: 45 req/s, p95 10.4 /
+p99 14.0 ms, 4 % CPU, 35 MB), so it's below the merged row and isn't merged.
 
 ## Patches (ᵖ) and failures
 

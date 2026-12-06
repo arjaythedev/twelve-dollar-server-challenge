@@ -22,17 +22,23 @@ SQLITE_OPTS="-DSQLITE_THREADSAFE=0 -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_DQS=0 \
  -DSQLITE_MAX_EXPR_DEPTH=0 -DSQLITE_USE_ALLOCA -DHAVE_USLEEP=1 -DHAVE_FDATASYNC=1 \
  -DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1"
 
-# Override MARCH=... to tune for the exact CPU (e.g. MARCH=-march=native).
-# The default x86-64-v2 runs on any x86-64 server.
+# The challenge builds on the scoring box, so tune for that CPU by default.
+# Override MARCH=-march=x86-64-v2 (or MARCH=) for a portable CI binary.
 if [ -z "${MARCH:-}" ]; then
   MARCH=""
-  if [ "$(uname -m)" = "x86_64" ]; then MARCH="-march=x86-64-v2"; fi
+  if [ "$(uname -m)" = "x86_64" ]; then
+    if gcc -march=native -E -x c /dev/null >/dev/null 2>&1; then
+      MARCH="-march=native"
+    else
+      MARCH="-march=x86-64-v2"
+    fi
+  fi
 fi
 
 # server.c includes the amalgamation, so the internal B-tree API is visible in
 # the same translation unit. One -O3 compile of the two together; no LTO
 # (static functions are already visible across the whole unit).
-CFLAGS="-O3 $MARCH -fno-plt -fomit-frame-pointer -w -I deps/$SQLITE"
+CFLAGS="-O3 $MARCH -fno-plt -fno-semantic-interposition -fomit-frame-pointer -w -I deps/$SQLITE"
 gcc $CFLAGS $SQLITE_OPTS server.c -o bin/server -lm
 
 echo "built bin/server"

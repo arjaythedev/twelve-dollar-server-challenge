@@ -316,6 +316,9 @@ public class NioServer {
     }
     static byte[] httpError(int code, String msg, boolean close) { return http(code, "{\"error\":\"" + msg + "\"}", close); }
 
+    static final long WRITE_WINDOW_MS = Long.parseLong(System.getenv().getOrDefault("WRITE_WINDOW_MS", "10"));
+    static final long CKPT_MS = Long.parseLong(System.getenv().getOrDefault("CKPT_MS", "1000"));
+
     static void startWriter(String path) {
         Sqlite.Db wdb = Sqlite.Db.open(path);
         wdb.exec("PRAGMA synchronous=NORMAL");
@@ -333,6 +336,9 @@ public class NioServer {
                 try {
                     batch.clear();
                     batch.add(jobs.take());
+                    // Let more writes arrive before committing: one transaction, one wake-up of the event loop and one round of
+                    // dirty pages for several writes instead of one each. A write waits at most this much longer.
+                    if (WRITE_WINDOW_MS > 0 && jobs.size() < 512) Thread.sleep(WRITE_WINDOW_MS);
                     jobs.drainTo(batch, 4095);
                     boolean ok = true;
                     try { begin.step(); begin.reset(); } catch (Throwable e) { ok = false; e.printStackTrace(); }
@@ -364,7 +370,7 @@ public class NioServer {
                     // (reuses it from the start) when a write begins just after a checkpoint copied every frame; a checkpoint
                     // on a separate timer never gets that, and the WAL grew without limit (2 GB in 3 minutes under load).
                     long now = System.nanoTime();
-                    if (now - lastCkpt > 250_000_000L) {
+                    if (now - lastCkpt > CKPT_MS * 1_000_000L) {
                         try { wdb.exec("PRAGMA wal_checkpoint(PASSIVE)"); } catch (Throwable e) { e.printStackTrace(); }
                         lastCkpt = System.nanoTime();
                         long kd = lastCkpt - now; if (kd > ckptMax) ckptMax = kd;

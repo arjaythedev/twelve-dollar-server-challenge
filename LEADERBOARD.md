@@ -1736,7 +1736,11 @@ and 240,000 on p95/p99 (405 ms / 2.24 s at 73 % CPU).
 2026-12-05): it held **115,000** (11,284 req/s, p95 56.4 / p99 315.5 ms, 0.99 % err, all HTTP 500s on
 `POST /posts/:id/like` and `POST /posts` (about 1 in 7 writes), 73 % CPU, 60 µs/req, 145 MB), 42/42 tests; 120,000
 failed the 2-minute probe on p95 (201.6 ms) and errors (1.01 %), 160,000 on p95 and errors. It beats the merged #569
-(`3b801a1`, 65,000), so #570 is merged at `6e658da`. Before that, #570 at `ccc6e3d` (`Connection: close` on every
+(`3b801a1`, 65,000), so #570 is merged at `6e658da`. Its follow-up **#576** (`cb0ce78`, fd-wall safety net,
+idle-scan fix, amalgamation `-O3`; not merged: it scored below the merged row) held **114,000** (11,182 req/s, p95
+67.5 / p99 331.6 ms, 0.99 % err, all HTTP 500s on writes, 74 % CPU, 62 µs/req, 133 MB, 2026-12-06), 42/42 tests;
+120,000 passed the 2-minute probe but failed the 5-minute hold on errors (1.06 %), and 125,000–160,000 failed the
+2-minute probe on p95 and errors. Before that, #570 at `ccc6e3d` (`Connection: close` on every
 response, 2026-12-05) held **103,000** (10,118 req/s, p95 40.2 / p99 140.9 ms, 0.88 % err, all HTTP 500s on `POST /posts/:id/like` and
 `POST /posts` (about 1 in 9 writes), 65 % CPU, 60 µs/req, 135 MB), 42/42 tests; 108,000, 114,000 and 120,000 failed the
 5-minute hold on errors (1.00–1.04 % HTTP 500s) and 125,000–160,000 the 2-minute probe on p95 and errors. It beats the

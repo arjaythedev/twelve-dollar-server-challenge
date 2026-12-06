@@ -4,6 +4,9 @@ on:
   pull_request:
   push:
     branches: [main]
+    paths-ignore:
+      - 'LEADERBOARD.md'
+      - 'README.md'
   workflow_dispatch:   # re-tests every submission
 permissions:
   contents: read
@@ -26,7 +29,7 @@ jobs:
             changed=$(ls -d submissions/*/ 2>/dev/null | sed 's#/$#/x#')
           fi
           # a change outside submissions/ (spec, tests, seed) re-tests every submission
-          if echo "$changed" | grep -qv '^submissions/'; then changed=$(ls -d submissions/*/ 2>/dev/null | sed 's#/$#/x#'); fi
+          if echo "$changed" | grep -qvE '^(submissions/|LEADERBOARD\.md$|README\.md$|\.github/)'; then changed=$(ls -d submissions/*/ 2>/dev/null | sed 's#/$#/x#'); fi
           dirs=$(echo "$changed" | awk -F/ '$1=="submissions" && NF>2 {print $1"/"$2}' | sort -u | while read -r d; do [ -d "$d" ] && echo "$d"; done)
           echo "dirs=$(echo "$dirs" | jq -R . | jq -sc 'map(select(length>0))')" >> "$GITHUB_OUTPUT"
           echo "testing: $dirs"

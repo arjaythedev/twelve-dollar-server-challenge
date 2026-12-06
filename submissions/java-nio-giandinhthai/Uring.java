@@ -34,7 +34,7 @@ final class Uring {
 
     static final int MAX_RINGS = 6;                // 6 x 65,000 = 390k connections; also stays inside the JVM's direct-memory limit
     static int TABLE = 65000;                      // fixed-file slots per ring (must stay under RLIMIT_NOFILE)
-    private static final int SQ_ENTRIES = 4096, CQ_ENTRIES = 32768;
+    private static final int SQ_ENTRIES = 4096, CQ_ENTRIES = 16384;  // 32k needed larger contiguous blocks: ENOMEM on a fragmented box
     private static final int BUFS = 8192, BUFSZ = 1024;     // provided receive buffers per ring
     private static final int SLABS = 8, SLAB_SIZE = 4 << 20; // send staging memory
 
@@ -108,14 +108,24 @@ final class Uring {
     static void init(int listen, int wake) {
         listenFd = listen; wakeFd = wake;
         for (int i = 0; i < SLABS; i++) slab[i] = Arena.global().allocate(SLAB_SIZE, 64);
-        Ring r0 = newRing();
+        Ring r0 = newRingRetrying();
         if (r0 == null) throw new IllegalStateException("io_uring is not available");
         armAccept(r0);
         // All rings are made now, while memory is plentiful and not fragmented: creating one late (after ~130k sockets have
         // eaten the large free blocks a ring needs) failed with ENOMEM. An unused ring costs about 1 MB.
-        for (int i = 1; i < MAX_RINGS; i++) if (newRing() == null) break;
+        for (int i = 1; i < MAX_RINGS; i++) if (newRingRetrying() == null) break;
         sqe(r0, OP_POLL_ADD, 0, wakeFd, 0, 1 /* IORING_POLL_ADD_MULTI */, 1 /* POLLIN */, ud(U_WAKE, 0, 0, 0), 0, 0, 0, 0);
         wakeArmed = true;
+    }
+
+    /** At start: ring memory can be short for a moment (just after another process freed its rings), so try a few times. */
+    private static Ring newRingRetrying() {
+        Ring r = newRing();
+        for (int i = 0; r == null && i < 10; i++) {
+            try { Thread.sleep(200); } catch (InterruptedException e) { break; }
+            r = newRing();
+        }
+        return r;
     }
 
     private static Ring newRing() {
@@ -244,6 +254,10 @@ final class Uring {
     private static void armNextAccept() {
         for (int i = 0; i < ringCount; i++) {
             if (rings[i].open < TABLE - 16) { armAccept(rings[i]); return; }
+        }
+        if (ringCount < MAX_RINGS) {                     // a ring could not be made at start: try again now it is needed
+            Ring n = newRing();
+            if (n != null) armAccept(n);
         }
     }
 

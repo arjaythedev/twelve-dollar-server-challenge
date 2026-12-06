@@ -43,7 +43,9 @@ with `--enable-preview`. There are no libraries and no JDBC.
 
 - **Completion-queue overflow is flushed.** If a ring's completion queue fills (a slow disk made ~16k completions pile up),
   the kernel parks new completions in an overflow list that only `io_uring_enter(GETEVENTS)` on that ring returns. Every
-  pass checks each ring's overflow flag and flushes it, and the queues are 32k entries.
+  pass checks each ring's overflow flag and flushes it, so the queues can stay at 16k entries (32k queues failed to
+  allocate on a machine with fragmented memory). Ring creation is retried, and a ring that still could not be made is
+  tried again when it is needed.
 - `STATS=1` in the environment prints, every 5 s, the longest loop pass, checkpoint and commit times, and each ring's state.
 
 Measured on one pinned core, 2 GB cgroup, 200k concurrent users held 5 minutes: 21k req/s, p95 4 ms, no errors, 1.3 GB

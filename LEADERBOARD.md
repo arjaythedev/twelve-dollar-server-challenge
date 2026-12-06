@@ -1740,7 +1740,11 @@ failed the 2-minute probe on p95 (201.6 ms) and errors (1.01 %), 160,000 on p95 
 idle-scan fix, amalgamation `-O3`; not merged: it scored below the merged row) held **114,000** (11,182 req/s, p95
 67.5 / p99 331.6 ms, 0.99 % err, all HTTP 500s on writes, 74 % CPU, 62 µs/req, 133 MB, 2026-12-06), 42/42 tests;
 120,000 passed the 2-minute probe but failed the 5-minute hold on errors (1.06 %), and 125,000–160,000 failed the
-2-minute probe on p95 and errors. Before that, #570 at `ccc6e3d` (`Connection: close` on every
+2-minute probe on p95 and errors. Re-run at #576's new head `6e8ff3c` (`BEGIN IMMEDIATE`, COMMIT retry, busy stats;
+2026-12-06): **109,000** (10,649 req/s, p95 303.2 / p99 474.4 ms, 0.106 % err, all HTTP 500s on `POST /posts` (about 1
+in 9 creates), 73 % CPU, 64 µs/req, 147 MB), 42/42 tests; 115,000 passed the 2-minute probe but failed the 5-minute
+hold on p95 (508.6 ms), 120,000 and 160,000 failed the 2-minute probe on p95. Still below the merged row, so not
+merged. Before that, #570 at `ccc6e3d` (`Connection: close` on every
 response, 2026-12-05) held **103,000** (10,118 req/s, p95 40.2 / p99 140.9 ms, 0.88 % err, all HTTP 500s on `POST /posts/:id/like` and
 `POST /posts` (about 1 in 9 writes), 65 % CPU, 60 µs/req, 135 MB), 42/42 tests; 108,000, 114,000 and 120,000 failed the
 5-minute hold on errors (1.00–1.04 % HTTP 500s) and 125,000–160,000 the 2-minute probe on p95 and errors. It beats the

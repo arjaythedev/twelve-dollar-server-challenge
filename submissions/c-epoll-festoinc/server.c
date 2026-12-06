@@ -791,6 +791,49 @@ static size_t arena_used;
 static resp_t resps[MAX_RESPS];
 static int resp_n;
 static int in_txn;
+static int read_txn_open;
+static long long read_txn_deadline;
+
+typedef struct {
+    volatile int hold;
+    volatile int active_readers;
+    volatile int active_writers;
+    volatile unsigned long write_gen;
+} Shared;
+static Shared *shared_state;
+static unsigned long read_gen;
+static unsigned long local_write_gen;
+
+static unsigned long write_gen_get(void) {
+    if (shared_state) return __atomic_load_n(&shared_state->write_gen, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&local_write_gen, __ATOMIC_RELAXED);
+}
+
+static void write_gen_bump(void) {
+    if (shared_state) __atomic_add_fetch(&shared_state->write_gen, 1, __ATOMIC_RELEASE);
+    else __atomic_add_fetch(&local_write_gen, 1, __ATOMIC_RELAXED);
+}
+
+static int shared_hold(void) {
+    return shared_state && __atomic_load_n(&shared_state->hold, __ATOMIC_ACQUIRE);
+}
+
+static void shared_hold_set(int v) {
+    if (shared_state) __atomic_store_n(&shared_state->hold, v, __ATOMIC_RELEASE);
+}
+
+static void reader_enter(void) {
+    if (shared_state) __atomic_add_fetch(&shared_state->active_readers, 1, __ATOMIC_RELAXED);
+}
+static void reader_leave(void) {
+    if (shared_state) __atomic_sub_fetch(&shared_state->active_readers, 1, __ATOMIC_RELAXED);
+}
+static void writer_enter(void) {
+    if (shared_state) __atomic_add_fetch(&shared_state->active_writers, 1, __ATOMIC_RELAXED);
+}
+static void writer_leave(void) {
+    if (shared_state) __atomic_sub_fetch(&shared_state->active_writers, 1, __ATOMIC_RELAXED);
+}
 static time_t start_time;
 static const char *g_db_path, *g_host;
 static int g_port, g_workers;
@@ -809,6 +852,9 @@ static void on_signal(int sig) { (void)sig; stop_flag = 1; }
 
 static void close_conn(Conn *c);
 static int commit_txn(void);
+static void read_end(void);
+static int bt_begin_read(void);
+static void bt_close_cursors(void);
 
 static void stats_log(void) {
     if (!stats_on) return;
@@ -832,14 +878,68 @@ static void stats_log(void) {
 // ---------------------------------------------------------------------------
 static void send_resp(resp_t *r);
 
+static void drop_pending(void) {
+    for (int i = 0; i < resp_n; i++) {
+        Conn *c = resps[i].c;
+        if (c && !c->dead) close_conn(c);
+    }
+    resp_n = 0;
+    arena_used = 0;
+}
+
+// A read transaction is kept open for the whole pass (or until the first
+// write). That amortises BeginTrans/Commit and cursor setup across many
+// requests without holding the write lock.
+static int read_begin(void) {
+    if (read_txn_open) {
+        // A write committed by another worker since this snapshot started.
+        // Restart the read transaction so read-after-write stays immediate.
+        unsigned long nowg = write_gen_get();
+        if (read_gen == nowg) return 1;
+        read_end();
+    }
+    if (in_txn) {
+        if (commit_txn() != 0) { drop_pending(); return 0; }
+    }
+    // Record the generation before the snapshot starts. If a write commits
+    // during or after setup, read_gen stays older and the next read restarts.
+    read_gen = write_gen_get();
+    reader_enter();
+    if (sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) {
+        fprintf(stderr, "sqlite BEGIN failed rc=%d: %s\n",
+                sqlite3_extended_errcode(db), sqlite3_errmsg(db));
+        reader_leave();
+        return 0;
+    }
+    if (!bt_begin_read()) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        reader_leave();
+        return 0;
+    }
+    read_txn_open = 1;
+    read_txn_deadline = now_us() + 1000;  /* batch reads across ~1 ms of passes */
+    return 1;
+}
+
+static void read_end(void) {
+    if (!read_txn_open) return;
+    bt_close_cursors();
+    if (sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        fprintf(stderr, "sqlite read COMMIT failed rc=%d: %s\n",
+                sqlite3_extended_errcode(db), sqlite3_errmsg(db));
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    }
+    read_txn_open = 0;
+    reader_leave();
+}
+
+static void read_maybe_end(void) {
+    if (read_txn_open && now_us() >= read_txn_deadline) read_end();
+}
+
 static void flush_batch(void) {
     if (in_txn && commit_txn() != 0) {
-        for (int i = 0; i < resp_n; i++) {
-            Conn *c = resps[i].c;
-            if (c && !c->dead) close_conn(c);
-        }
-        resp_n = 0;
-        arena_used = 0;
+        drop_pending();
         return;
     }
     for (int i = 0; i < resp_n; i++) send_resp(&resps[i]);
@@ -1045,17 +1145,49 @@ static int bt_init(void) {
     return 1;
 }
 
-static int bt_begin(int *started) {
-    *started = 0;
+static int bt_begin_read(void) {
+    if (!BT.ok || !BT.bt) return 1;
     if (sqlite3BtreeTxnState(BT.bt) == SQLITE_TXN_NONE) {
         if (sqlite3BtreeBeginTrans(BT.bt, 0, 0) != SQLITE_OK) return 0;
-        *started = 1;
     }
     return 1;
 }
 
-static void bt_end(int started) {
-    if (started) sqlite3BtreeCommit(BT.bt);
+static int bt_cursors_open;
+
+static int bt_open_cursors(void) {
+    if (bt_cursors_open) return 1;
+    if (!BT.ok) return 0;
+    int top = 0, posts = 0, users = 0, likes = 0;
+    sqlite3BtreeCursorZero(BT.cur_top);
+    if (sqlite3BtreeCursor(BT.bt, BT.root_top, 0, BT.ki_top, BT.cur_top) == SQLITE_OK) top = 1;
+    else goto fail;
+    sqlite3BtreeCursorZero(BT.cur_posts);
+    if (sqlite3BtreeCursor(BT.bt, BT.root_posts, 0, NULL, BT.cur_posts) == SQLITE_OK) posts = 1;
+    else goto fail;
+    sqlite3BtreeCursorZero(BT.cur_users);
+    if (sqlite3BtreeCursor(BT.bt, BT.root_users, 0, NULL, BT.cur_users) == SQLITE_OK) users = 1;
+    else goto fail;
+    sqlite3BtreeCursorZero(BT.cur_likes);
+    if (sqlite3BtreeCursor(BT.bt, BT.root_likes, 0, BT.ki_likes, BT.cur_likes) == SQLITE_OK) likes = 1;
+    else goto fail;
+    bt_cursors_open = 1;
+    return 1;
+fail:
+    if (likes) sqlite3BtreeCloseCursor(BT.cur_likes);
+    if (users) sqlite3BtreeCloseCursor(BT.cur_users);
+    if (posts) sqlite3BtreeCloseCursor(BT.cur_posts);
+    if (top) sqlite3BtreeCloseCursor(BT.cur_top);
+    return 0;
+}
+
+static void bt_close_cursors(void) {
+    if (!BT.ok || !bt_cursors_open) return;
+    sqlite3BtreeCloseCursor(BT.cur_top);
+    sqlite3BtreeCloseCursor(BT.cur_posts);
+    sqlite3BtreeCloseCursor(BT.cur_users);
+    sqlite3BtreeCloseCursor(BT.cur_likes);
+    bt_cursors_open = 0;
 }
 
 static int bt_rec(BtCursor *c, int n, BtRec *r) {
@@ -1098,9 +1230,8 @@ static int bt_rec(BtCursor *c, int n, BtRec *r) {
 }
 
 static int bt_count_likes(int64_t lo, int64_t hi, int64_t *counts) {
+    if (!bt_open_cursors()) return 0;
     BtCursor *c = BT.cur_likes;
-    sqlite3BtreeCursorZero(c);
-    if (sqlite3BtreeCursor(BT.bt, BT.root_likes, 0, BT.ki_likes, c) != SQLITE_OK) return 0;
     Mem m;
     memset(&m, 0, sizeof(m));
     m.flags = MEM_Int;
@@ -1125,23 +1256,19 @@ static int bt_count_likes(int64_t lo, int64_t hi, int64_t *counts) {
         rc = sqlite3BtreeNext(c, 0);
         if (rc == SQLITE_DONE) { rc = SQLITE_OK; break; }
     }
-    sqlite3BtreeCloseCursor(c);
     return rc == SQLITE_OK;
 }
 
 static int bt_feed(Conn *c) {
     if (!BT.ok) return 0;
     if (resp_reserve(c) < 0) return 0;
-    int started = 0;
-    if (!bt_begin(&started)) return 0;
+    if (!read_begin()) return 0;
 
+    if (!bt_open_cursors()) return 0;
     int64_t ids[20], counts[256];
     int n = 0, ok = 0, rc = SQLITE_OK, res = 0;
-    int posts_open = 0, users_open = 0;
     BtCursor *top = BT.cur_top, *posts = BT.cur_posts, *users = BT.cur_users;
 
-    sqlite3BtreeCursorZero(top);
-    if (sqlite3BtreeCursor(BT.bt, BT.root_top, 0, BT.ki_top, top) != SQLITE_OK) goto done;
     rc = sqlite3BtreeFirst(top, &res);
     while (rc == SQLITE_OK && res == 0 && n < 20) {
         BtRec r;
@@ -1150,7 +1277,6 @@ static int bt_feed(Conn *c) {
         rc = sqlite3BtreeNext(top, 0);
         if (rc == SQLITE_OK) res = 0;
     }
-    sqlite3BtreeCloseCursor(top);
     if ((rc != SQLITE_OK && rc != SQLITE_DONE) || n == 0) goto done;
 
     int64_t lo = ids[0], hi = ids[0];
@@ -1161,13 +1287,6 @@ static int bt_feed(Conn *c) {
     if (hi - lo >= 256) goto done;
     memset(counts, 0, sizeof(int64_t) * (size_t)(hi - lo + 1));
     if (!bt_count_likes(lo, hi, counts)) goto done;
-
-    sqlite3BtreeCursorZero(posts);
-    if (sqlite3BtreeCursor(BT.bt, BT.root_posts, 0, NULL, posts) != SQLITE_OK) goto done;
-    posts_open = 1;
-    sqlite3BtreeCursorZero(users);
-    if (sqlite3BtreeCursor(BT.bt, BT.root_users, 0, NULL, users) != SQLITE_OK) goto done;
-    users_open = 1;
 
     char *base = resp_body_ptr();
     char *w = base;
@@ -1194,30 +1313,19 @@ static int bt_feed(Conn *c) {
     }
 
 done:
-    if (users_open) sqlite3BtreeCloseCursor(users);
-    if (posts_open) sqlite3BtreeCloseCursor(posts);
-    bt_end(started);
     return ok;
 }
 
 static int bt_get_post(Conn *c, int64_t id) {
     if (!BT.ok) return 0;
     if (resp_reserve(c) < 0) return 0;
-    int started = 0;
-    if (!bt_begin(&started)) return 0;
+    if (!read_begin()) return 0;
 
-    int ok = 0, posts_open = 0, users_open = 0;
+    int ok = 0;
     int64_t counts[1] = {0};
     BtCursor *posts = BT.cur_posts, *users = BT.cur_users;
 
     if (!bt_count_likes(id, id, counts)) goto done;
-
-    sqlite3BtreeCursorZero(posts);
-    if (sqlite3BtreeCursor(BT.bt, BT.root_posts, 0, NULL, posts) != SQLITE_OK) goto done;
-    posts_open = 1;
-    sqlite3BtreeCursorZero(users);
-    if (sqlite3BtreeCursor(BT.bt, BT.root_users, 0, NULL, users) != SQLITE_OK) goto done;
-    users_open = 1;
 
     int res = 0;
     BtRec r, u;
@@ -1237,9 +1345,6 @@ static int bt_get_post(Conn *c, int64_t id) {
     }
 
 done:
-    if (users_open) sqlite3BtreeCloseCursor(users);
-    if (posts_open) sqlite3BtreeCloseCursor(posts);
-    bt_end(started);
     return ok;
 }
 
@@ -1253,6 +1358,7 @@ static void handle_feed(Conn *c) {
     if (c->dead) return;
     st_feed_sql++;
     if (resp_reserve(c) < 0) return;
+    if (!read_begin()) { send_error(c, 500, "internal server error"); return; }
     char *base = resp_body_ptr();
     char *w = base;
     PUTLIT(w, "{\"posts\":[");
@@ -1280,6 +1386,7 @@ static void handle_get_post(Conn *c, int64_t id) {
     if (c->dead) return;
     st_post_sql++;
     if (resp_reserve(c) < 0) return;
+    if (!read_begin()) { send_error(c, 500, "internal server error"); return; }
     sqlite3_reset(get_stmt);
     sqlite3_bind_int64(get_stmt, 1, id);
     int rc = sqlite3_step(get_stmt);
@@ -1314,6 +1421,7 @@ static void rollback_txn(void) {
     if (!in_txn) return;
     sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
     in_txn = 0;
+    writer_leave();
 }
 
 // A busy WAL lock is transient. Never turn it into a 500 while a retry can
@@ -1346,7 +1454,12 @@ static int step_retry(sqlite3_stmt *s, int timeout_ms) {
 
 static int ensure_txn(void) {
     if (in_txn) return 0;
-    if (exec_retry("BEGIN IMMEDIATE", 1000) != 0) return -1;
+    read_end();
+    writer_enter();
+    if (exec_retry("BEGIN IMMEDIATE", 1000) != 0) {
+        writer_leave();
+        return -1;
+    }
     in_txn = 1;
     return 0;
 }
@@ -1360,6 +1473,8 @@ static int commit_txn(void) {
         int rc = sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
         if (rc == SQLITE_OK) {
             in_txn = 0;
+            write_gen_bump();
+            writer_leave();
             return 0;
         }
         // A failed COMMIT leaves the transaction open; retry it instead of
@@ -1369,6 +1484,7 @@ static int commit_txn(void) {
                     rc, sqlite3_extended_errcode(db), sqlite3_errmsg(db));
             sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
             in_txn = 0;
+            writer_leave();
             return -1;
         }
         st_busy++;
@@ -1410,7 +1526,8 @@ static void handle_create(Conn *c, http_req *r, auth_t *a) {
                         a->username, (int)a->username_len, 0);
         *w++ = '}';
         sqlite3_reset(ins_post_stmt);
-        if (commit_txn() != 0) { send_error(c, 503, "database busy"); return; }
+        // The response is queued now but not sent until the write transaction
+        // commits in flush_batch() or before the next read request.
         append_response(c, 201, (size_t)(w - base));
     } else {
         sqlite3_reset(ins_post_stmt);
@@ -1459,8 +1576,7 @@ static void handle_like(Conn *c, auth_t *a, int64_t id) {
         }
     }
 
-    if (commit_txn() != 0) { send_error(c, 503, "database busy"); return; }
-
+    // Like: the transaction stays open until flush_batch() or the next read.
     char *base = resp_body_ptr();
     char *w = base;
     PUTLIT(w, "{\"liked\":true,\"already_liked\":");
@@ -1473,6 +1589,7 @@ static void handle_like(Conn *c, auth_t *a, int64_t id) {
 
 static void handle_health(Conn *c) {
     if (resp_reserve(c) < 0) return;
+    if (!read_begin()) { send_error(c, 500, "internal server error"); return; }
     sqlite3_reset(health_stmt);
     int rc = sqlite3_step(health_stmt);
     sqlite3_reset(health_stmt);
@@ -1845,7 +1962,7 @@ static void ckpt_loop(const char *path) {
         sqlite3_close(cdb);
         _exit(0);
     }
-    sqlite3_busy_timeout(cdb, 500);
+    sqlite3_busy_timeout(cdb, 2000);
     sqlite3_exec(cdb, "PRAGMA wal_autocheckpoint=0;", NULL, NULL, NULL);
     // Open the WAL eagerly; checkpointing needs pBt->pWal to exist.
     sqlite3_exec(cdb, "SELECT count(*) FROM sqlite_master;", NULL, NULL, NULL);
@@ -1868,9 +1985,38 @@ static void ckpt_loop(const char *path) {
                         rc, nlog, nckpt, dt);
             }
         }
-        // Adaptive interval: the log is growing quickly, so come back soon.
-        // This is the same shape that kept the WAL at a few MB before, but
-        // never at normal request priority.
+        // Phase 2: briefly stop the workers, then RESTART the log. Phase 1
+        // copied the bulk while requests were running; this hold only has to
+        // copy the delta and reset the WAL, so it is short and bounded. Without
+        // it, continuous readers keep PASSIVE from ever resetting the log and
+        // the helper ends up copying the same frames again and again.
+        if (shared_state && nlog >= 4096) {
+            shared_hold_set(1);
+            long long deadline = now_us() + 300000;
+            int readers = 1, writers = 1;
+            for (;;) {
+                readers = __atomic_load_n(&shared_state->active_readers, __ATOMIC_RELAXED);
+                writers = __atomic_load_n(&shared_state->active_writers, __ATOMIC_RELAXED);
+                if ((readers == 0 && writers == 0) || now_us() >= deadline) break;
+                usleep(200);
+            }
+            if (readers == 0 && writers == 0) {
+                int n2 = 0, c2 = 0;
+                long long t2 = now_us();
+                int rc2 = sqlite3_wal_checkpoint_v2(cdb, NULL, SQLITE_CHECKPOINT_RESTART,
+                                                     &n2, &c2);
+                if (dbg) {
+                    fprintf(stderr, "ckpt hold rc=%d nlog=%d nckpt=%d ms=%lld\n",
+                            rc2, n2, c2, now_us() - t2);
+                }
+                (void)rc2;
+            }
+            shared_hold_set(0);
+            usleep(20000);
+            continue;
+        }
+
+        // Adaptive interval for phase 1.
         if (rc == SQLITE_BUSY || (nlog > 0 && nckpt < nlog)) usleep(1000);
         else if (nlog > 4000) usleep(1000);
         else if (nlog > 500) usleep(5000);
@@ -1948,13 +2094,23 @@ static void event_loop(void) {
 
     long long last_breathe = now_us();
     while (!stop_flag) {
-        int n = epoll_wait(epfd, evs, MAX_EVENTS, 1000);
+        if (shared_hold()) {
+            read_end();
+            usleep(200);
+            continue;
+        }
+        int n = epoll_wait(epfd, evs, MAX_EVENTS, 10);
         if (n < 0) {
             if (errno == EINTR) continue;
             perror("epoll_wait");
             break;
         }
-        if (n == 0) { stats_log(); maybe_restart_ckpt(); continue; }
+        if (n == 0) { read_maybe_end(); stats_log(); maybe_restart_ckpt(); continue; }
+        if (shared_hold()) {
+            read_end();
+            usleep(200);
+            continue;
+        }
         // Time only the work, not the block in epoll_wait.
         long long pass_start = now_us();
         int processed = 0;
@@ -1975,6 +2131,7 @@ static void event_loop(void) {
             processed++;
         }
         flush_batch();
+        read_maybe_end();
         free_graveyard();
         long long dur = now_us() - pass_start;
         st_passes++;
@@ -1990,6 +2147,7 @@ static void event_loop(void) {
         }
     }
 
+    read_end();
     flush_batch();
     free_graveyard();
 }
@@ -2078,6 +2236,10 @@ int main(int argc, char **argv) {
     hmac_prepare(&g_hmac, (const unsigned char *)secret, strlen(secret));
 
     signal(SIGPIPE, SIG_IGN);
+
+    shared_state = (Shared *)mmap(NULL, sizeof(Shared), PROT_READ | PROT_WRITE,
+                                  MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared_state == MAP_FAILED) shared_state = NULL;
 
     // checkpoint helper (forked before any SQLite handle exists)
     start_ckpt();

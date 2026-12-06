@@ -11,9 +11,12 @@ sudo bash install.sh          # build-essential, curl, unzip, ca-certificates
 bash build.sh                 # downloads pinned SQLite 3.54.1, builds bin/server
 ```
 
-`build.sh` uses `-march=x86-64-v2`, so the binary runs on any x86-64 server.
-If you want to squeeze out a little more, rebuild with `MARCH=-march=native`
-(or edit the script) on the exact machine that will serve traffic.
+`build.sh` uses `-march=native` by default and also does a short PGO training
+run on a temporary copy of `seed/feed.db` when the seed and tokens are present.
+If either is missing, or training fails, it falls back to a plain build. Use
+`PGO=0 bash build.sh` to skip the training run, or
+`MARCH=-march=x86-64-v2` for a portable CI binary. The PGO build takes roughly
+2–3 minutes; the plain build is about half that.
 
 ## 2. Build the seed database
 

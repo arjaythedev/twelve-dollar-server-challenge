@@ -27,8 +27,7 @@ use std::time::Duration;
 
 use uring_http::http::{parse, ParseError};
 use uring_http::json;
-use uring_kit::engine::{Engine, Cqe};
-use uring_kit::net;
+use uring_kit::engine::{Engine, Cqe};use uring_kit::net;
 use uring_kit::token::{Op, Token};
 
 use crate::config::Config;
@@ -173,6 +172,13 @@ pub struct Server {
     stats_write_cqes: u64,
     stats_close_cqes: u64,
     stats_accept_cqes: u64,
+    /// write-failure accounting (the 114k ladder's 1-in-7 write 500s):
+    /// busy = SQLITE_BUSY / BUSY_SNAPSHOT (the checkpoint-vs-upgrade
+    /// race), other = any other SQL error; commit_* the same for COMMIT
+    stats_write_busy: u64,
+    stats_write_other: u64,
+    stats_commit_busy: u64,
+    stats_commit_fail: u64,
     /// recycled response-body buffers (single-threaded free-list): the
     /// 6KB feed bodies were ~40% of the allocation volume under load
     /// (_mi_page_malloc_zero 3.3% + mi_free 1.3% in the live profile)
@@ -258,6 +264,10 @@ impl Server {
             stats_write_cqes: 0,
             stats_close_cqes: 0,
             stats_accept_cqes: 0,
+            stats_write_busy: 0,
+            stats_write_other: 0,
+            stats_commit_busy: 0,
+            stats_commit_fail: 0,
             body_pool: Vec::new(),
             head_pool: Vec::new(),
             results_scratch: Vec::new(),
@@ -333,7 +343,7 @@ impl Server {
                 self.stats_next_log_ms = self.now_ms + 5_000;
                 let n = self.stats_passes.max(1);
                 eprintln!(
-                    "STATS conns={} queue_max={} cycles/5s={} cqes/5s={} (read={} write={} close={} accept={}) passes/5s={} pass_avg_us={} pass_max_us={}",
+                    "STATS conns={} queue_max={} cycles/5s={} cqes/5s={} (read={} write={} close={} accept={}) passes/5s={} pass_avg_us={} pass_max_us={} wr_busy={} wr_other={} commit_busy={} commit_fail={}",
                     self.conns.len(),
                     self.stats_queue_max,
                     self.stats_cycles,
@@ -344,7 +354,11 @@ impl Server {
                     self.stats_accept_cqes,
                     self.stats_passes,
                     self.stats_pass_us_sum / n,
-                    self.stats_pass_us_max
+                    self.stats_pass_us_max,
+                    self.stats_write_busy,
+                    self.stats_write_other,
+                    self.stats_commit_busy,
+                    self.stats_commit_fail
                 );
                 self.stats_cycles = 0;
                 self.stats_cqes = 0;
@@ -356,6 +370,10 @@ impl Server {
                 self.stats_write_cqes = 0;
                 self.stats_close_cqes = 0;
                 self.stats_accept_cqes = 0;
+                self.stats_write_busy = 0;
+                self.stats_write_other = 0;
+                self.stats_commit_busy = 0;
+                self.stats_commit_fail = 0;
             }
             self.idle_close();
         }
@@ -892,9 +910,46 @@ impl Server {
         // prepared statements cache the query plan, not the data
         // (rule 5 explicitly allows them) — the per-call SQL parse
         // showed as sqlite3RunParser+yy_reduce in the live profile
-        let _ = self.store.writer.prepare_cached("BEGIN DEFERRED").map(|mut s| {
-            let _ = s.execute([]);
+        //
+        // BEGIN IMMEDIATE, not DEFERRED: the ladder's 1-in-7 write 500s
+        // (114k run: 40k "database is locked") were read→write upgrades.
+        // A DEFERRED txn takes its snapshot at the first read (the like
+        // existence SELECT); if the checkpoint thread's TRUNCATE resets
+        // the WAL before the first INSERT upgrades, the upgrade fails
+        // with BUSY/BUSY_SNAPSHOT — and SQLite deliberately skips the
+        // busy handler there (deadlock avoidance), so busy_timeout=5000
+        // never engaged. Every write in the pass then died. IMMEDIATE
+        // acquires the write lock at BEGIN (busy_timeout applies), and
+        // the snapshot is taken AFTER the lock is held — no upgrade, no
+        // snapshot invalidation, the checkpoint thread can't interleave.
+        let has_writes = queue.iter().any(|q| {
+            matches!(q.kind, QueuedKind::PostCreate { .. } | QueuedKind::PostLike { .. })
         });
+        let mut txn_open = false;
+        if has_writes {
+            // begin, retrying once after a ROLLBACK (a stale open txn
+            // from a previous failed COMMIT would make BEGIN itself fail)
+            for attempt in 0..2 {
+                match self
+                    .store
+                    .writer
+                    .prepare_cached("BEGIN IMMEDIATE")
+                    .map(|mut s| s.execute([]))
+                {
+                    Ok(Ok(_)) => {
+                        txn_open = true;
+                        break;
+                    }
+                    _ if attempt == 0 => {
+                        let _ = self.store.writer.execute_batch("ROLLBACK");
+                    }
+                    _ => {}
+                }
+            }
+            if !txn_open {
+                self.stats_write_busy += 1;
+            }
+        }
         for (i, q) in queue.iter().enumerate() {
             match &q.kind {
                 QueuedKind::PostCreate { user, username: (us, ue), body: (bs, be) } => {
@@ -911,6 +966,11 @@ impl Server {
                             self.scratch.len()
                         );
                         results[i] = (500, b"{\"error\":\"internal\"}".to_vec());
+                        continue;
+                    }
+                    if !txn_open {
+                        // BEGIN failed: the response is 500 (set below by
+                        // the txn-open sweep); skip the autocommit write
                         continue;
                     }
                     let username = &self.scratch[us..ue];
@@ -933,10 +993,23 @@ impl Server {
                             wrapped.push(b'}');
                             results[i] = (201, wrapped);
                         }
-                        Err(_) => results[i] = (500, error_body(errors::INTERNAL)),
+                        Err(e) => {
+                            if is_busy_str(&e) {
+                                self.stats_write_busy += 1;
+                            } else {
+                                self.stats_write_other += 1;
+                                eprintln!("post insert failed: {e}");
+                            }
+                            results[i] = (500, error_body(errors::INTERNAL))
+                        }
                     }
                 }
                 QueuedKind::PostLike { user, post } => {
+                    if !txn_open {
+                        // BEGIN failed: the response is 500 (set below by
+                        // the txn-open sweep); skip the autocommit write
+                        continue;
+                    }
                     // existence inside the txn: 404 precedence
                     let exists = self
                         .store
@@ -965,7 +1038,12 @@ impl Server {
                             .into_bytes(),
                         ),
                         Err(e) => {
-                            eprintln!("like insert failed: {e}");
+                            if is_busy_str(&e) {
+                                self.stats_write_busy += 1;
+                            } else {
+                                self.stats_write_other += 1;
+                                eprintln!("like insert failed: {e}");
+                            }
                             (500, error_body(errors::INTERNAL))
                         }
                     };
@@ -973,10 +1051,41 @@ impl Server {
                 _ => {}
             }
         }
-        let commit_ok = self.store.writer.prepare_cached("COMMIT").map(|mut s| {
-            s.execute([]).is_ok()
-        }).unwrap_or(false);
-        if !commit_ok {
+        // COMMIT with retry: in WAL mode a COMMIT can return BUSY once
+        // (the WAL wrap needs a checkpoint-restart and a reader held a
+        // mark); the txn stays open on BUSY, so a retry is safe. Any
+        // other COMMIT error rolls the txn back — those writes are 500.
+        let mut commit_ok = !has_writes;
+        if has_writes && txn_open {
+            for _ in 0..4 {
+                match self
+                    .store
+                    .writer
+                    .prepare_cached("COMMIT")
+                    .map(|mut s| s.execute([]))
+                {
+                    Ok(Ok(_)) => {
+                        commit_ok = true;
+                        break;
+                    }
+                    Ok(Err(ref e)) if is_busy(e) => {
+                        self.stats_commit_busy += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if !commit_ok {
+                self.stats_commit_fail += 1;
+                let _ = self.store.writer.execute_batch("ROLLBACK");
+                for (i, q) in queue.iter().enumerate() {
+                    if matches!(q.kind, QueuedKind::PostCreate { .. } | QueuedKind::PostLike { .. })
+                    {
+                        results[i] = (500, error_body(errors::INTERNAL));
+                    }
+                }
+            }
+        } else if has_writes && !txn_open {
+            // BEGIN never opened: every write is 500 (statements were skipped)
             for (i, q) in queue.iter().enumerate() {
                 if matches!(q.kind, QueuedKind::PostCreate { .. } | QueuedKind::PostLike { .. }) {
                     results[i] = (500, error_body(errors::INTERNAL));
@@ -1164,6 +1273,24 @@ impl Server {
             }
         }
     }
+}
+
+/// True for SQLITE_BUSY / SQLITE_BUSY_SNAPSHOT — rusqlite 0.32 maps both
+/// to SqliteFailure with ErrorCode::DatabaseBusy (no dedicated variant).
+fn is_busy(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(ffi_err, _)
+            if ffi_err.code == rusqlite::ErrorCode::DatabaseBusy
+    )
+}
+
+/// The handlers return `String` errors (rusqlite Display), so busy is
+/// classified by the error text ("database is locked" covers both BUSY
+/// and BUSY_SNAPSHOT — the exact string seen in the 114k ladder's 40k
+/// write failures).
+fn is_busy_str(e: &str) -> bool {
+    e.contains("database is locked") || e.contains("database table is locked")
 }
 
 fn status_line(status: u16) -> &'static [u8] {

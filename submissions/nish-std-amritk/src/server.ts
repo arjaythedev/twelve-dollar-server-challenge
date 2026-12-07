@@ -10,12 +10,13 @@
 // synchronous=NORMAL). Each write's response is sent only after that
 // `COMMIT` returns (rule 6); if it fails, every write in the group answers
 // 500 and none is retried, since none committed.
-import { netClose, netRead, netWrite, pollAdd, pollCreate, pollModify, pollWait, tcpAccept } from "nish:net"
+import { netClose, netRead, netWrite, pollAdd, pollCreate, pollModify, pollWait, pollWaitBatchUs, tcpAccept } from "nish:net"
 import { monotonicNanos } from "nish:process"
 import { copyBytes } from "nish/bytes"
 import { HttpDate } from "nish/net/http1-server"
-import { Cursor, Database, SQLITE_BUSY, SQLITE_INTEGER, SQLITE_TEXT, Statement } from "nish/sqlite"
+import { Cursor, Database, SQLITE_BUSY, SQLITE_DONE, SQLITE_INTEGER, SQLITE_TEXT, Statement } from "nish/sqlite"
 import { Rec } from "./rec"
+import { Stamp } from "./stamp"
 import { BODY_MALFORMED, BODY_OK, BODY_REQUIRED, BodyReader } from "./body"
 import { JWT_BAD_PAYLOAD, JWT_OK, Jwt } from "./jwt"
 import { Out, bytesOf } from "./out"
@@ -91,12 +92,30 @@ export class ServerConfig {
   batchMin: i32 = 64
   /** Waits a pass takes while each comes back full (`PASS_ROUNDS`). */
   passRounds: i32 = 16
+  /** The most connections taken each time the listener is ready; 0 takes all waiting (`ACCEPT_MAX`). */
+  acceptMax: i32 = 0
   /** How long requests gather after a small pass, in ms; 0 never waits (`BATCH_MS`). */
   batchMs: i32 = 1
+  /**
+   * Instead of `batchMs`'s nap, the pass's first wait takes up to this many
+   * microseconds after its first event to gather `batchMin` (`BATCH_US`); 0
+   * keeps the nap.
+   */
+  batchUs: i32 = 0
   /** Read posts through B-tree cursors (`CURSORS`, on by default) rather than SQL. */
   cursors: boolean = true
+  /** One users cursor per feed position (`AUTHOR_CURSORS`). */
+  authorCursors: boolean = false
+  /** A read transaction's feeds that use the shared users cursor before the per-position ones (`AUTHOR_AFTER`). */
+  authorAfter: i32 = 2
+  /** One posts cursor per feed position (`POST_CURSORS`). */
+  postCursors: boolean = false
   /** Print the loop's pass counters every 10 s (`STATS`, off by default). */
   stats: boolean = false
+  /** Writes bind `created_at` themselves, in the default's format (`STAMP`; 0 leaves it to the column default). */
+  stamp: boolean = true
+  /** A like's post is looked up in the pass's read transaction (`LIKE_SEEK`). */
+  likeSeek: boolean = false
   /**
    * Return from the loop this many ms after it starts, so the process exits
    * normally (`EXIT_AFTER_MS`; 0, the default, never). Only build.sh's
@@ -115,6 +134,8 @@ class Req {
   /** An error decided before the request's end, as an index in `errors`; -1 for none. */
   error: i32 = -1
   postId: i64 = 0
+  /** A like's post, found by the pass's read transaction (posts are never deleted). */
+  seen: boolean = false
   userId: i64 = 0
   name: u8[]
   nameLength: i32 = 0
@@ -210,6 +231,13 @@ export class FeedServer {
   post: Statement
   insertPost: Statement
   insertLike: Statement
+  /** The inserts with `created_at` bound, when `useStamp`. */
+  insertPostAt: Statement
+  insertLikeAt: Statement
+  useStamp: boolean
+  likeSeek: boolean
+  /** The group's `created_at`, read once a group from the wall clock. */
+  stampNow: Stamp
   postExists: Statement
   ping: Statement
   begin: Statement
@@ -231,7 +259,9 @@ export class FeedServer {
   reading: boolean = false
   batchMin: i32
   passRounds: i32
+  acceptMax: i32
   batchMs: i32
+  batchUs: i32
   exitAfterMs: i32
   stats: boolean
   /** Read through cursors at all (`ServerConfig.cursors`). */
@@ -247,6 +277,27 @@ export class FeedServer {
   likeCur: Cursor | null = null
   /** Whether the four cursors are open in the pass's read transaction. */
   cursorsOpen: boolean = false
+  /**
+   * One users cursor per feed position (`AUTHOR_CURSORS`), opened the first
+   * time a pass's read transaction reaches that position. The feeds of one
+   * pass mostly list the same twenty posts, so the k-th author is mostly the
+   * row cursor k already sits on, and SQLite's `TableMoveto` answers that
+   * without a descent. The positions end with the read transaction.
+   */
+  authorCurs: Cursor[] = []
+  authorOpen: boolean[]
+  /** One posts cursor per feed position, as `authorCurs` (`POST_CURSORS`). */
+  postCurs: Cursor[] = []
+  postCurOpen: boolean[]
+  postPerPos: boolean
+  authorPerPos: boolean
+  /**
+   * Feeds the read transaction has served. Opening twenty cursors costs
+   * about what they save on two feeds, so a transaction's first
+   * `AUTHOR_AFTER` feeds use the shared cursor; a busy pass serves many more.
+   */
+  passFeeds: i32 = 0
+  authorAfter: i32
   rollback: Statement
   jwt: Jwt
   bodies: BodyReader
@@ -303,9 +354,16 @@ export class FeedServer {
     pollAdd(this.loop, listener, WANT_READ, TOKEN_LISTENER)
     this.db = db
     this.useCursors = cfg.cursors
+    this.authorPerPos = cfg.authorCursors
+    this.authorAfter = cfg.authorAfter
+    this.authorOpen = new Array<boolean>(20)
+    this.postCurOpen = new Array<boolean>(20)
+    this.postPerPos = cfg.postCursors
     this.batchMin = cfg.batchMin
     this.passRounds = cfg.passRounds
-    this.batchMs = cfg.batchMs
+    this.acceptMax = cfg.acceptMax
+    this.batchMs = cfg.batchUs > 0 ? 0 : cfg.batchMs
+    this.batchUs = cfg.batchUs
     this.exitAfterMs = cfg.exitAfterMs
     this.stats = cfg.stats
     this.feed = db.prepare(`${POST_SQL} ORDER BY p.created_at DESC, p.id DESC LIMIT 20`).expect("feed")
@@ -319,6 +377,21 @@ export class FeedServer {
       )
       .expect("insert like")
     this.postExists = db.prepare("SELECT 1 FROM posts WHERE id = ?1").expect("post exists")
+    // created_at bound in the default's own format (`Stamp`): the statement
+    // no longer evaluates strftime for each row, and a post's id comes from
+    // `lastInsertRowid` rather than RETURNING, which SQLite runs through an
+    // ephemeral table.
+    this.insertPostAt = db
+      .prepare("INSERT INTO posts (user_id, body, created_at) VALUES (?1, ?2, ?3)")
+      .expect("insert post at")
+    this.insertLikeAt = db
+      .prepare(
+        "INSERT INTO likes (user_id, post_id, created_at) VALUES (?1, ?2, ?3) ON CONFLICT (user_id, post_id) DO NOTHING",
+      )
+      .expect("insert like at")
+    this.useStamp = cfg.stamp
+    this.likeSeek = cfg.likeSeek
+    this.stampNow = new Stamp()
     this.ping = db.prepare("SELECT 1").expect("ping")
     this.begin = db.prepare("BEGIN IMMEDIATE").expect("begin")
     this.commit = db.prepare("COMMIT").expect("commit")
@@ -412,7 +485,9 @@ export class FeedServer {
     let sBusyNs: i64 = 0
     while (true) {
       // A held write group retries within 1 ms.
-      const n: i32 = pollWait(this.loop, ready, this.held ? 1 : 1000)
+      const n: i32 = this.batchUs > 0
+        ? pollWaitBatchUs(this.loop, ready, this.held ? 1 : 1000, this.batchMin, this.batchUs)
+        : pollWait(this.loop, ready, this.held ? 1 : 1000)
       if (n < 0 && n !== -4) {
         return 1
       }
@@ -522,7 +597,8 @@ export class FeedServer {
 
   acceptAll(): void {
     const conns: Conns = this.conns
-    while (true) {
+    let taken: i32 = 0
+    while (this.acceptMax === 0 || taken < this.acceptMax) {
       const fd: i32 = tcpAccept(this.listener, this.peer)
       if (fd < 0) {
         // -4 and -103/-71 (a connection gone before it was taken) try again.
@@ -537,6 +613,7 @@ export class FeedServer {
       }
       const c: i32 = conns.free[conns.free.length - 1]
       conns.free.pop()
+      taken++
       conns.set(c, C_FD, fd)
       conns.set(c, C_REQ, -1)
       conns.set(c, C_FLAGS, 0)
@@ -784,6 +861,7 @@ export class FeedServer {
     r.route = R_NONE
     r.error = -1
     r.postId = 0
+    r.seen = false
     r.userId = 0
     r.nameLength = 0
     r.bodyLength = 0
@@ -940,6 +1018,17 @@ export class FeedServer {
       r.status = 1
       this.writes.push(r.index)
     } else {
+      // A like's post, looked up now through the pass's posts cursor: found,
+      // the write needs no lookup of its own. Not found, it may be a post
+      // its own group creates first, so the write looks it up as before.
+      if (this.likeSeek) {
+        this.startRead()
+        const posts = this.postCur
+        if (this.openCursors() && posts !== null) {
+          const f = posts.seekRowid(r.postId)
+          r.seen = f.isOk() && f.value
+        }
+      }
       r.status = 1
       this.writes.push(r.index)
     }
@@ -963,6 +1052,13 @@ export class FeedServer {
     const r = this.db.endRead()
     this.reading = false
     this.cursorsOpen = false
+    this.passFeeds = 0
+    for (let k: i32 = 0; k < toI32(this.authorCurs.length); k++) {
+      this.authorOpen[k] = false
+    }
+    for (let k: i32 = 0; k < toI32(this.postCurs.length); k++) {
+      this.postCurOpen[k] = false
+    }
     if (r.isErr()) {
       return
     }
@@ -1022,18 +1118,27 @@ export class FeedServer {
    * reference query, which compares it as SQL does, answers then), -1 when
    * SQLite failed.
    */
-  readPostRecord(id: i64, step: boolean, pr: Rec): i32 {
-    const posts = this.postCur
+  readPostRecord(id: i64, step: boolean, pr: Rec, k: i32): i32 {
+    let posts = this.postCur
+    let own: boolean = false
+    if (k >= 0 && k < 20 && this.postPerPos && this.cursorsOpen && this.passFeeds > this.authorAfter) {
+      const c = this.positionCursor(this.postCurs, this.postCurOpen, k, "posts", "id,user_id,body,created_at")
+      if (c !== null) {
+        posts = c
+        own = true
+      }
+    }
     if (posts === null) {
       return -1
     }
     let found: boolean = false
-    if (step) {
-      const q = posts.previous()
-      if (q.isErr()) {
+    if (step && !own) {
+      const q = posts.previousRowid()
+      if (q.isOk()) {
+        found = q.value === id
+      } else if (q.error !== SQLITE_DONE) {
         return -1
       }
-      found = q.value && posts.rowid() === id
     }
     if (!found) {
       const p = posts.seekRowid(id)
@@ -1054,10 +1159,11 @@ export class FeedServer {
   /**
    * The author of the post read into `pr`, into `ur`. 1 when read, 0 when
    * the user is not there (the reference JOIN drops the post), -1 when SQLite
-   * failed or a column is not the text the schema says.
+   * failed or a column is not the text the schema says. `k` is the post's
+   * feed position, whose own cursor `authorCursor` picks; -1 for none.
    */
-  readAuthorRecord(pr: Rec, ur: Rec): i32 {
-    const users = this.userCur
+  readAuthorRecord(pr: Rec, ur: Rec, k: i32): i32 {
+    const users = k >= 0 ? this.authorCursor(k) : this.userCur
     if (users === null) {
       return -1
     }
@@ -1072,6 +1178,46 @@ export class FeedServer {
       return -1
     }
     return 1
+  }
+
+  /**
+   * The users cursor for feed position `k`: its own when `AUTHOR_CURSORS` is
+   * on and it can be opened in this read transaction, else the shared one.
+   */
+  authorCursor(k: i32): Cursor | null {
+    if (!this.authorPerPos || !this.cursorsOpen || k >= 20 || this.passFeeds <= this.authorAfter) {
+      return this.userCur
+    }
+    const c = this.positionCursor(this.authorCurs, this.authorOpen, k, "users", "id,username,created_at")
+    return c !== null ? c : this.userCur
+  }
+
+  /**
+   * Position `k`'s cursor of `curs` on `table`, opened in this read
+   * transaction if it is not yet (`open` says which are); null when it
+   * cannot be. Positions are first opened in order, so `k` is at most one
+   * past the last made.
+   */
+  positionCursor(curs: Cursor[], open: boolean[], k: i32, table: string, columns: string): Cursor | null {
+    const have: i32 = toI32(curs.length)
+    if (k < have && open[k]) {
+      return curs[k]
+    }
+    if (k < have) {
+      if (this.db.reopenCursor(curs[k], table, columns).isErr()) {
+        return null
+      }
+    } else if (k === have) {
+      const c = this.db.openCursor(table, columns)
+      if (c.isErr()) {
+        return null
+      }
+      curs.push(c.value)
+    } else {
+      return null
+    }
+    open[k] = true
+    return curs[k]
   }
 
   /** Post `id`'s object from its record and its author's, into `out`, up to and including `"like_count":`. */
@@ -1096,11 +1242,11 @@ export class FeedServer {
   postHeadCursor(id: i64, step: boolean, out: Out): i32 {
     const pr: Rec = this.postRec
     const ur: Rec = this.userRec
-    const a: i32 = this.readPostRecord(id, step, pr)
+    const a: i32 = this.readPostRecord(id, step, pr, -1)
     if (a <= 0) {
       return a
     }
-    const b: i32 = this.readAuthorRecord(pr, ur)
+    const b: i32 = this.readAuthorRecord(pr, ur, -1)
     if (b <= 0) {
       return b
     }
@@ -1168,16 +1314,22 @@ export class FeedServer {
     } else {
       ok = false
     }
-    while (ok && on && n < 20) {
+    // The first entry's rowid, then each step's in the same call. Nish
+    // 0.58.0 and later pass that Result by value (0.56 and 0.57 kept about
+    // 20 bytes of each in the serving loop's arena).
+    if (ok && on) {
       ids[n] = ix.rowid()
       n++
-      if (n < 20) {
-        const s = ix.next()
-        if (s.isOk()) {
-          on = s.value
-        } else {
-          ok = false
-        }
+    }
+    while (ok && on && n < 20) {
+      const s = ix.nextRowid()
+      if (s.isOk()) {
+        ids[n] = s.value
+        n++
+      } else if (s.error === SQLITE_DONE) {
+        on = false
+      } else {
+        ok = false
       }
     }
     if (ok && n > 0) {
@@ -1219,8 +1371,9 @@ export class FeedServer {
     // stay in the CPU's caches between them.
     const prs: Rec[] = this.feedPostRecs
     const urs: Rec[] = this.feedUserRecs
+    this.passFeeds = this.passFeeds + 1
     for (let k: i32 = 0; k < n; k++) {
-      const w: i32 = this.readPostRecord(ids[k], k > 0 && ids[k] === ids[k - 1] - 1, prs[k])
+      const w: i32 = this.readPostRecord(ids[k], k > 0 && ids[k] === ids[k - 1] - 1, prs[k], k)
       if (w < 0) {
         this.fail(r, E_INTERNAL)
         return true
@@ -1231,7 +1384,7 @@ export class FeedServer {
       }
     }
     for (let k: i32 = 0; k < n; k++) {
-      const w: i32 = this.readAuthorRecord(prs[k], urs[k])
+      const w: i32 = this.readAuthorRecord(prs[k], urs[k], k)
       if (w < 0) {
         this.fail(r, E_INTERNAL)
         return true
@@ -1566,6 +1719,9 @@ export class FeedServer {
       this.maxHeldMs = this.passMs - this.heldSince
     }
     this.held = false
+    if (this.useStamp) {
+      this.stampNow.at(toI64(Date.now()))
+    }
     // The batch is swapped out first: answering a slot drives it, and a
     // pipelined write behind the answer joins the next group.
     const batch: i32[] = this.writes
@@ -1605,6 +1761,9 @@ export class FeedServer {
 
   /** Inserts `r`'s post and writes its answer into `r.out`; false when SQLite failed. */
   createPost(r: Req): boolean {
+    if (this.useStamp) {
+      return this.createPostAt(r)
+    }
     const st: Statement = this.insertPost
     if (st.bindI64(1, r.userId).isErr() || st.bindTextBytes(2, r.body, 0, r.bodyLength).isErr()) {
       settle(st)
@@ -1636,6 +1795,53 @@ export class FeedServer {
     return !out.failed
   }
 
+  /** 1 when post `id` exists, 0 when it does not, -1 when SQLite failed: asked inside the group's write transaction. */
+  postFound(id: i64): i32 {
+    const e: Statement = this.postExists
+    if (e.bindI64(1, id).isErr()) {
+      settle(e)
+      return -1
+    }
+    const found = e.step()
+    settle(e)
+    if (found.isErr()) {
+      return -1
+    }
+    return found.value ? 1 : 0
+  }
+
+  /** `createPost` with the group's `created_at` bound: the id from `lastInsertRowid`, the time from `stampNow`. */
+  createPostAt(r: Req): boolean {
+    const st: Statement = this.insertPostAt
+    const at: u8[] = this.stampNow.bytes
+    if (
+      st.bindI64(1, r.userId).isErr() ||
+      st.bindTextBytes(2, r.body, 0, r.bodyLength).isErr() ||
+      st.bindTextBytes(3, at, 0, 24).isErr()
+    ) {
+      settle(st)
+      return false
+    }
+    const s = st.step()
+    settle(st)
+    if (s.isErr()) {
+      return false
+    }
+    const out: Out = r.out
+    out.open()
+    out.bytes(this.createdOpen, 0, 14)
+    out.int(this.db.lastInsertRowid())
+    out.bytes(this.frag[1], 0, 8)
+    out.string(r.body, 0, r.bodyLength)
+    out.bytes(this.frag[2], 0, 14)
+    out.string(at, 0, 24)
+    out.bytes(this.frag[3], 0, 10)
+    out.string(r.name, 0, r.nameLength)
+    out.bytes(this.createdClose, 0, 17)
+    r.status = 201
+    return !out.failed
+  }
+
   /**
    * Likes `r`'s post as its user and writes the answer into `r.out`; false
    * when SQLite failed. The post is looked up first, inside the group's
@@ -1646,24 +1852,28 @@ export class FeedServer {
    * sixteen 4 KiB pages a like.
    */
   like(r: Req): boolean {
-    const e: Statement = this.postExists
-    if (e.bindI64(1, r.postId).isErr()) {
-      settle(e)
-      return false
+    if (!r.seen) {
+      const found: i32 = this.postFound(r.postId)
+      if (found < 0) {
+        return false
+      }
+      if (found === 0) {
+        r.status = 404
+        return true
+      }
     }
-    const found = e.step()
-    settle(e)
-    if (found.isErr()) {
-      return false
-    }
-    if (!found.value) {
-      r.status = 404
-      return true
-    }
-    const st: Statement = this.insertLike
+    const st: Statement = this.useStamp ? this.insertLikeAt : this.insertLike
     if (st.bindI64(1, r.userId).isErr() || st.bindI64(2, r.postId).isErr()) {
       settle(st)
       return false
+    }
+    if (this.useStamp) {
+      // A Result only in a `const`: one inside a `&&` was kept by the arena.
+      const at = st.bindTextBytes(3, this.stampNow.bytes, 0, 24)
+      if (at.isErr()) {
+        settle(st)
+        return false
+      }
     }
     const s = st.step()
     settle(st)

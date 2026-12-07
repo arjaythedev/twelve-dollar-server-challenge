@@ -11,7 +11,8 @@
 // one serving process holds them all, past the 65,535 descriptors a process
 // gets. Where it does not, five processes on descriptors hold SLOTS (60,000)
 // each. README.md lists the other optional variables.
-import { NET_LISTEN_RING, NET_LISTEN_RING_SPREAD, NET_LISTEN_RING_WIDE, netRingState, pollCreate, pollWait, tcpListenFlags } from "nish:net"
+import { NET_LISTEN_RING, NET_LISTEN_RING_WIDE, NET_SO_RCVBUF, NET_TCP_QUICKACK, netRingState, netSetOption, pollCreate, pollWait, tcpListenFlags } from "nish:net"
+import { fileOpen, fileReadAt } from "nish:fs"
 import { getenv, monotonicNanos } from "nish:process"
 import { PREFORK_STOPPED, PreforkConfig, preforkWith } from "nish/net/prefork"
 import { Database, OPEN_READWRITE, openDatabase } from "nish/sqlite"
@@ -96,7 +97,7 @@ const open = (path: string, pragmas: string[]): Database | null => {
  * file is synced just before each RESTART, so the RESTART holds the lock only
  * to copy and sync its last frames.
  */
-const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32, stats: boolean): i32 => {
+const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32, stats: boolean, restarts: boolean): i32 => {
   // On one CPU the checkpointer would take the server's core for its whole
   // copy; at a low priority it copies in the time the server leaves idle.
   if (nice > 0) {
@@ -163,7 +164,7 @@ const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32,
       maxFrames = 0
       at = t1
     }
-    if (p.isOk() && frames >= restartFrames) {
+    if (restarts && p.isOk() && frames >= restartFrames) {
       if (dbFd >= 0) {
         fsync(dbFd)
       }
@@ -193,6 +194,93 @@ const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32,
   }
 }
 
+/**
+ * The RESTART half of a split checkpointer (`CKPT_SPLIT`), at the serving
+ * process's own priority. A RESTART holds the write lock while it copies the
+ * log's last frames; run by the low-priority checkpointer on a saturated CPU
+ * it was starved while holding it (2-3 s, the serving loop's writes waiting
+ * on it). This process only reads the WAL index's header every `everyMs`:
+ * `mxFrame`, the frames in the log, and `nBackfill`, those already copied
+ * (read, never written; a torn read only moves the decision a poll). Once the
+ * log holds `restartFrames` and the low-priority checkpointer has copied all
+ * but `tailFrames` of it, or the log holds twice `restartFrames`, it syncs
+ * the database file without the lock and runs the RESTART, which then copies
+ * only that tail.
+ */
+const restarter = (path: string, everyMs: i32, restartFrames: i64, tailFrames: i64, stats: boolean): i32 => {
+  const db = open(path, ["PRAGMA busy_timeout=0"])
+  if (db === null) {
+    return 1
+  }
+  const tick: i32 = pollCreate()
+  const ready: i32[] = new Array<i32>(2)
+  const dbFd: i32 = openat(-100, path, 0)
+  const restart = db.prepare("PRAGMA wal_checkpoint(RESTART)").expect("checkpoint")
+  const head: u8[] = new Array<u8>(104)
+  let shm: i32 = -1
+  let nR: i64 = 0
+  let rNs: i64 = 0
+  let rMax: i64 = 0
+  let rFail: i64 = 0
+  let at: i64 = monotonicNanos()
+  while (true) {
+    pollWait(tick, ready, everyMs)
+    if (shm < 0) {
+      shm = fileOpen(`${path}-shm`)
+      if (shm < 0) {
+        continue
+      }
+    }
+    if (fileReadAt(shm, head, 0, 104, toI64(0)) !== 104) {
+      continue
+    }
+    // WalIndexHdr.mxFrame at byte 16; WalCkptInfo.nBackfill at byte 96, after
+    // the header's two 48-byte copies (both in the machine's byte order).
+    const mx: i64 = le32(head, 16)
+    const filled: i64 = le32(head, 96)
+    const t0: i64 = monotonicNanos()
+    if (stats && t0 - at >= toI64(10000) * toI64(1000000)) {
+      const ms: i64 = toI64(1000000)
+      console.log(`rst restart=${nR} ${rNs / ms}ms max=${rMax / ms}ms fail=${rFail} frames=${mx} filled=${filled}`)
+      nR = 0
+      rNs = 0
+      rMax = 0
+      rFail = 0
+      at = t0
+    }
+    if (mx < restartFrames || (mx - filled > tailFrames && mx < restartFrames * toI64(2))) {
+      continue
+    }
+    if (dbFd >= 0) {
+      fsync(dbFd)
+    }
+    const ts: i64 = monotonicNanos()
+    let tries: i32 = 0
+    let finished: boolean = false
+    while (!finished && tries < 200) {
+      const q = restart.step()
+      finished = q.isOk() && q.value && restart.columnI64(0) === toI64(0)
+      const rr = restart.reset()
+      finished = finished && rr.isOk()
+      tries++
+      if (!finished) {
+        pollWait(tick, ready, 1)
+      }
+    }
+    const took: i64 = monotonicNanos() - ts
+    nR++
+    rNs += took
+    if (took > rMax) rMax = took
+    if (!finished) {
+      rFail++
+    }
+  }
+}
+
+/** The unsigned 32-bit little-endian word at `b[at, at + 4)`. */
+const le32 = (b: u8[], at: i32): i64 =>
+  toI64(b[at]) | (toI64(b[at + 1]) << toI64(8)) | (toI64(b[at + 2]) << toI64(16)) | (toI64(b[at + 3]) << toI64(24))
+
 export const main = (): i32 => {
   if (toI32(process.argv.length) === 2 && process.argv[1] === PROBE_ARG) {
     return probeRings()
@@ -207,10 +295,17 @@ export const main = (): i32 => {
   cfg.host = getenv("HOST") ?? "0.0.0.0"
   cfg.port = envInt("PORT", 3000)
   cfg.cursors = (getenv("CURSORS") ?? "1") !== "0"
+  cfg.authorCursors = (getenv("AUTHOR_CURSORS") ?? "1") !== "0"
+  cfg.likeSeek = (getenv("LIKE_SEEK") ?? "1") !== "0"
+  cfg.stamp = (getenv("STAMP") ?? "1") !== "0"
+  cfg.postCursors = (getenv("POST_CURSORS") ?? "1") !== "0"
+  cfg.authorAfter = (getenv("AUTHOR_AFTER") ?? "2") === "0" ? 0 : envInt("AUTHOR_AFTER", 2)
   cfg.stats = (getenv("STATS") ?? "0") === "1"
   cfg.batchMin = envInt("BATCH_MIN", 64)
   cfg.passRounds = envInt("PASS_ROUNDS", 16)
+  cfg.acceptMax = (getenv("ACCEPT_MAX") ?? "0") === "0" ? 0 : envInt("ACCEPT_MAX", 0)
   cfg.exitAfterMs = envInt("EXIT_AFTER_MS", 0)
+  cfg.batchUs = (getenv("BATCH_US") ?? "250") === "0" ? 0 : envInt("BATCH_US", 250)
   cfg.batchMs = (getenv("BATCH_MS") ?? "1") === "0" ? 0 : envInt("BATCH_MS", 1)
   const mmapMib: i32 = envInt("MMAP_MIB", 0)
   // RING=0 keeps the descriptors. Otherwise a child probes for rings; the
@@ -222,7 +317,10 @@ export const main = (): i32 => {
   // CPU a request than 16 MiB; five on descriptors keep 16 MiB each.
   cfg.cacheKib = envInt("CACHE_KIB", rings ? 65536 : 16384)
   const prefork = new PreforkConfig()
-  prefork.workers = workers + 1
+  // A split checkpointer is two processes: copies at a low priority, the
+  // RESTART at the serving process's (`restarter`).
+  const split: boolean = (getenv("CKPT_SPLIT") ?? "1") !== "0"
+  prefork.workers = workers + (split ? 2 : 1)
   prefork.restart = false
   // The checkpointer starts the log again once it holds `restartFrames`. A
   // serving process's own autocheckpoint is only a backstop, kept well above
@@ -236,7 +334,10 @@ export const main = (): i32 => {
     return index === PREFORK_STOPPED ? 0 : 1
   }
   if (index === workers) {
-    return checkpointer(cfg.sqlitePath, envInt("CHECKPOINT_MS", 50), toI64(restartFrames), envInt("CHECKPOINT_NICE", 0), (getenv("STATS") ?? "0") === "1")
+    return checkpointer(cfg.sqlitePath, envInt("CHECKPOINT_MS", 250), toI64(restartFrames), envInt("CHECKPOINT_NICE", 19), (getenv("STATS") ?? "0") === "1", !split)
+  }
+  if (index === workers + 1) {
+    return restarter(cfg.sqlitePath, envInt("RESTART_POLL_MS", 50), toI64(restartFrames), toI64(envInt("TAIL_FRAMES", 1024)), (getenv("STATS") ?? "0") === "1")
   }
   // WAL with synchronous=NORMAL: a commit is in the log before it is
   // answered (rule 6). busy_timeout=0: a group that finds the write lock
@@ -253,16 +354,26 @@ export const main = (): i32 => {
   if (db === null) {
     return 1
   }
-  // NET_LISTEN_RING_SPREAD: each worker accepts from eight SO_REUSEPORT
-  // listeners rather than one, so the kernel spreads a connection burst over
-  // eight accept queues of 4096. With one, the ramp's burst overflowed it
-  // (ListenOverflows 1.2k-4.7k a run on the rig, 0 with eight), and each
-  // dropped handshake ACK cost its client a 1-3 s first request.
-  const ringFlags: i32 = NET_LISTEN_RING | NET_LISTEN_RING_WIDE | NET_LISTEN_RING_SPREAD
+  // One listener: Nish 0.54.0's NET_LISTEN_RING_SPREAD (eight SO_REUSEPORT
+  // listeners) admits a ramp's whole burst at once and measured worse tails
+  // on a replica of the box (README.md).
+  const ringFlags: i32 = NET_LISTEN_RING | NET_LISTEN_RING_WIDE
   const listener: i32 = tcpListenFlags(cfg.host, cfg.port, 4096, rings ? LISTEN_FLAGS | ringFlags : LISTEN_FLAGS)
   if (listener < 0) {
     console.log(`feed: cannot listen on ${cfg.host}:${cfg.port} (${listener})`)
     return 1
+  }
+  // Accepted sockets inherit the listener's options. A fixed receive buffer
+  // (`RCVBUF` bytes; Linux keeps twice that) holds each connection's socket
+  // memory to what one request needs instead of letting it grow, and
+  // `QUICKACK=0` lets the kernel carry an ACK on the response rather than
+  // send it alone.
+  const rcvbuf: i32 = (getenv("RCVBUF") ?? "16384") === "0" ? 0 : envInt("RCVBUF", 16384)
+  if (rcvbuf > 0) {
+    netSetOption(listener, NET_SO_RCVBUF, rcvbuf)
+  }
+  if ((getenv("QUICKACK") ?? "1") === "0") {
+    netSetOption(listener, NET_TCP_QUICKACK, 0)
   }
   if (index === 0) {
     const kind: string = rings && netRingState() === 1 ? "io_uring slots" : "descriptors"

@@ -407,3 +407,21 @@ seed and PGO binary, preferably from a separate k6 host, and collect
 p95/p99, errors, CPU/request, RAM, `enobufs`, retransmissions and TCP
 memory. A smaller receive window may hurt throughput, so **do not enable
 without an A/B win**. No performance claim until the official benchmark.
+
+
+## December 2026 isolated experiment: measure loop stages without changing scheduling
+
+Record stage maxima and the stage breakdown of the worst loop every statistics interval. This separates ring/wait, transaction begin, ready work, completion reaping, recovery reads, held writes, commit, reply flush and checkpoint policy. Existing statistics retain major faults, ENOBUFS, memory and queue counters. No per-request timestamps or hot-path logging. This is a smaller alternative to #538, independently based on the current merged implementation.
+
+`STALL_DIAG=1` (default); control `STALL_DIAG=0`.
+
+The starting runtime is merged #486 (`5b6bfd3`, official 300,000 users),
+on a branch from current upstream main. No official capacity gain is claimed.
+Treat each experiment as independent; do not stack these branches for the first comparison.
+
+Validate 42/42 conformance first. Then alternate control/candidate on the same
+1-vCPU / 2-GB server, with a separate load generator, the official `bench/load.js`,
+60-second ramps and full 5-minute holds at 300K, 310K and 320K. Start each run
+on a fresh seed copy and record PGO success, effective settings, p95/p99,
+errors, CPU/request, RAM, queue lengths and checkpoint/recovery counters.
+Repeat close comparisons; a short probe or one low-p99 run is not a capacity result.

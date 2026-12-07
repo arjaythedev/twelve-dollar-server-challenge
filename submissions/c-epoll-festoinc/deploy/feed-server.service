@@ -13,9 +13,9 @@ Environment=SQLITE_PATH=/opt/feed/feed.db
 Environment=JWT_SECRET=twelve-dollar-challenge
 Environment=HOST=0.0.0.0
 Environment=PORT=80
-# 4 workers when serving direct; each can hold ~60k connections with nofile 65535.
+# 3 workers when serving direct; each can hold ~60k connections with nofile 65535.
 # Set WORKERS=1 if you put Nginx in front instead.
-Environment=WORKERS=4
+Environment=WORKERS=3
 
 ExecStart=/opt/feed/bin/server
 Restart=always

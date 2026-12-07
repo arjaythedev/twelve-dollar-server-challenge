@@ -44,12 +44,38 @@ public class NioServer {
         Net.listen(host, port);
         System.out.println("listening on " + host + ":" + port + " threads=1 (io_uring)");
         Uring.init(Net.listenFd, Net.wakeFd);
+        if (STATS) {                                         // diagnostics only: ring state even while the loop is idle
+            Thread st = new Thread(() -> {
+                while (true) {
+                    try { Thread.sleep(5000); } catch (InterruptedException e) { return; }
+                    System.err.println("ringstate t=" + (System.nanoTime() - START) / 1_000_000_000L + "s " + Uring.ringState());
+                }
+            }, "stats");
+            st.setDaemon(true);
+            st.start();
+        }
         while (true) {
             drainCompletions();
             for (int i = retry.size() - 1; i >= 0; i--) { Client c = retry.remove(i); if (!c.closed && !c.sending && c.out != null) queueSend(c, EMPTY, 0, 0); }
             Uring.submitAndWait();
+            long t0 = STATS ? System.nanoTime() : 0;
             Uring.reap();
             endReadTx();
+            if (STATS) stat(t0);
+        }
+    }
+
+    // Optional diagnostics (env STATS=1): the longest time one loop pass kept the thread busy, and slow background work.
+    static final boolean STATS = System.getenv("STATS") != null;
+    static long passMax, passSlow, passes, statAt = System.nanoTime(), lastCkpt, lastCommit;
+    static volatile long ckptMax, commitMax;
+    static void stat(long t0) {
+        long now = System.nanoTime(), d = now - t0;
+        passes++; if (d > passMax) passMax = d; if (d > 20_000_000L) passSlow++;
+        if (now - statAt > 5_000_000_000L) {
+            System.err.println("stats t=" + (now - START) / 1_000_000_000L + "s passes=" + passes + " passMax=" + passMax / 1000 + "us slow(>20ms)=" + passSlow
+                    + " ckptMax=" + ckptMax / 1000 + "us commitMax=" + commitMax / 1000 + "us " + Uring.ringState());
+            passMax = 0; passSlow = 0; passes = 0; ckptMax = 0; commitMax = 0; statAt = now;
         }
     }
 
@@ -290,6 +316,9 @@ public class NioServer {
     }
     static byte[] httpError(int code, String msg, boolean close) { return http(code, "{\"error\":\"" + msg + "\"}", close); }
 
+    static final long WRITE_WINDOW_MS = Long.parseLong(System.getenv().getOrDefault("WRITE_WINDOW_MS", "10"));
+    static final long CKPT_MS = Long.parseLong(System.getenv().getOrDefault("CKPT_MS", "1000"));
+
     static void startWriter(String path) {
         Sqlite.Db wdb = Sqlite.Db.open(path);
         wdb.exec("PRAGMA synchronous=NORMAL");
@@ -307,6 +336,9 @@ public class NioServer {
                 try {
                     batch.clear();
                     batch.add(jobs.take());
+                    // Let more writes arrive before committing: one transaction, one wake-up of the event loop and one round of
+                    // dirty pages for several writes instead of one each. A write waits at most this much longer.
+                    if (WRITE_WINDOW_MS > 0 && jobs.size() < 512) Thread.sleep(WRITE_WINDOW_MS);
                     jobs.drainTo(batch, 4095);
                     boolean ok = true;
                     try { begin.step(); begin.reset(); } catch (Throwable e) { ok = false; e.printStackTrace(); }
@@ -320,7 +352,8 @@ public class NioServer {
                         }
                     }
                     if (ok) {
-                        try { commit.step(); commit.reset(); }
+                        long c0 = System.nanoTime();
+                        try { commit.step(); commit.reset(); long cd = System.nanoTime() - c0; if (cd > commitMax) commitMax = cd; }
                         catch (Throwable e) {
                             ok = false;
                             e.printStackTrace();
@@ -333,6 +366,15 @@ public class NioServer {
                         out[i] = null;
                     }
                     Net.wake();
+                    // Checkpoint here, on the thread that writes, right after its replies are out. SQLite only restarts the WAL
+                    // (reuses it from the start) when a write begins just after a checkpoint copied every frame; a checkpoint
+                    // on a separate timer never gets that, and the WAL grew without limit (2 GB in 3 minutes under load).
+                    long now = System.nanoTime();
+                    if (now - lastCkpt > CKPT_MS * 1_000_000L) {
+                        try { wdb.exec("PRAGMA wal_checkpoint(PASSIVE)"); } catch (Throwable e) { e.printStackTrace(); }
+                        lastCkpt = System.nanoTime();
+                        long kd = lastCkpt - now; if (kd > ckptMax) ckptMax = kd;
+                    }
                 } catch (Throwable e) { e.printStackTrace(); }
             }
         }, "sqlite-writer");
@@ -397,7 +439,6 @@ public class NioServer {
         // SQLite's own page cache lives in our process, so the kernel cannot evict it when the cgroup is full. With the
         // default 2 MB, hot pages were dropped by the OS and re-read from a busy disk, blocking the event loop for seconds.
         db.exec("PRAGMA cache_size=-98304");               // 96 MB for the reading connection
-        startCheckpointer(path);
         startWriter(path);
         psHealth = db.prepare("SELECT 1");
         psFeed = db.prepare(FEED_SQL);
@@ -405,21 +446,6 @@ public class NioServer {
         psBegin = db.prepare("BEGIN");
         psCommit = db.prepare("COMMIT");
         btOk = db.btInit() == 0;
-    }
-
-    /** Copies the WAL into the main database on its own thread/connection. PASSIVE never blocks readers or the writer. */
-    static void startCheckpointer(String path) {
-        Sqlite.Db cc = Sqlite.Db.open(path);
-        Thread t = new Thread(() -> {
-            try {
-                while (true) {
-                    Thread.sleep(500);
-                    cc.exec("PRAGMA wal_checkpoint(PASSIVE)");
-                }
-            } catch (Throwable e) { e.printStackTrace(); }
-        }, "wal-checkpointer");
-        t.setDaemon(true);
-        t.start();
     }
 
     // ------------------------------------------------------------------ routing

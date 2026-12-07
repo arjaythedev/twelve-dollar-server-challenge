@@ -58,7 +58,10 @@ static PyObject *open_reader(PyObject *self, PyObject *path) {
     sqlite3_stmt *lookup = NULL;
     int rc = sqlite3_open_v2(filename, &reader->db, SQLITE_OPEN_READWRITE, NULL);
     if (rc != SQLITE_OK) goto fail;
-    rc = sqlite3_exec(reader->db, "PRAGMA mmap_size=268435456; PRAGMA cache_size=-16384",
+    /* Cap resident mapping and page cache per worker. The B-tree walk is
+       seek-bound, not bandwidth-bound, so the OS page cache serves hot pages
+       without counting against process RSS. */
+    rc = sqlite3_exec(reader->db, "PRAGMA mmap_size=33554432; PRAGMA cache_size=-8192",
                       NULL, NULL, NULL);
     if (rc != SQLITE_OK) goto fail;
     rc = sqlite3_prepare_v2(reader->db,
@@ -156,7 +159,13 @@ static PyObject *execute_statement(Reader *reader, const char *sql, PyObject *pa
     }
 
     int rc;
-    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+    for (;;) {
+        /* Each connection is owned by one thread. Let the event loop run
+           while the writer steps a statement or commits it. */
+        Py_BEGIN_ALLOW_THREADS
+        rc = sqlite3_step(stmt);
+        Py_END_ALLOW_THREADS
+        if (rc != SQLITE_ROW) break;
         int columns = sqlite3_column_count(stmt);
         PyObject *row = PyTuple_New(columns);
         if (!row) goto cleanup;
@@ -285,6 +294,16 @@ static int append_text(sqlite3_str *out, Field field) {
     return 1;
 }
 
+static void append_u64(sqlite3_str *out, u64 value) {
+    char digits[20];
+    char *end = digits + sizeof(digits), *p = end;
+    do {
+        *--p = (char)('0' + value % 10);
+        value /= 10;
+    } while (value);
+    sqlite3_str_append(out, p, (int)(end - p));
+}
+
 static int append_post(Reader *reader, sqlite3_str *out, i64 id, unsigned count,
                        int positioned) {
     int comparison;
@@ -298,21 +317,26 @@ static int append_post(Reader *reader, sqlite3_str *out, i64 id, unsigned count,
         !record(users, user, 2) || user[0].type != 0)
         return 0;
 
-    sqlite3_str_appendf(out, "{\"id\":%lld,\"body\":", id);
+    sqlite3_str_appendall(out, "{\"id\":");
+    append_u64(out, (u64)id);
+    sqlite3_str_appendall(out, ",\"body\":");
     if (!append_text(out, post[2])) return 0;
     sqlite3_str_appendall(out, ",\"created_at\":");
     if (!append_text(out, post[3])) return 0;
     sqlite3_str_appendall(out, ",\"author\":");
     if (!append_text(out, user[1])) return 0;
-    sqlite3_str_appendf(out, ",\"like_count\":%u}", count);
+    sqlite3_str_appendall(out, ",\"like_count\":");
+    append_u64(out, count);
+    sqlite3_str_appendchar(out, 1, '}');
     return 1;
 }
 
-static int count_likes(Reader *reader, i64 first, i64 last, unsigned *counts) {
+/* Counts are zeroed by the caller and indexed in descending post-id order. */
+static int count_likes(Reader *reader, i64 oldest_id, i64 newest_id, unsigned *counts) {
     BtCursor *cursor = reader->cursor[LIKES];
     Mem key = {0};
     key.flags = MEM_Int;
-    key.u.i = first;
+    key.u.i = oldest_id;
     UnpackedRecord input = {0};
     input.pKeyInfo = reader->key[LIKES];
     input.aMem = &key;
@@ -324,10 +348,10 @@ static int count_likes(Reader *reader, i64 first, i64 last, unsigned *counts) {
     while (rc == SQLITE_OK && !sqlite3BtreeEof(cursor)) {
         Field field;
         i64 id;
-        if (!record(cursor, &field, 1) || !positive_integer(field, &id) || id < first)
-            return 0;
-        if (id > last) break;
-        counts[id - first]++;
+        if (!record(cursor, &field, 1) || !positive_integer(field, &id)) return 0;
+        if (id > newest_id) break;
+        if (id < oldest_id) return 0;
+        counts[newest_id - id]++;
         rc = sqlite3BtreeNext(cursor, 0);
     }
     return rc == SQLITE_OK || rc == SQLITE_DONE;
@@ -336,7 +360,6 @@ static int count_likes(Reader *reader, i64 first, i64 last, unsigned *counts) {
 static int feed_json(Reader *reader, sqlite3_str *out) {
     BtCursor *cursor = reader->cursor[RECENT];
     i64 ids[FEED_COUNT];
-    i64 first = INT64_MAX, last = 0;
     int empty, n = 0;
     if (sqlite3BtreeFirst(cursor, &empty)) return 0;
     if (!empty) {
@@ -345,17 +368,20 @@ static int feed_json(Reader *reader, sqlite3_str *out) {
             i64 id;
             if (!record(cursor, fields, 2) || !positive_integer(fields[1], &id)) return 0;
             ids[n++] = id;
-            if (id < first) first = id;
-            if (id > last) last = id;
             if (n == FEED_COUNT) break;
             int rc = sqlite3BtreeNext(cursor, 0);
             if (rc == SQLITE_DONE) break;
             if (rc != SQLITE_OK) return 0;
         }
     }
-    unsigned counts[256] = {0};
-    if (n && (last - first >= 256 || !count_likes(reader, first, last, counts)))
-        return 0;
+    unsigned counts[FEED_COUNT] = {0};
+    for (int first = 0; first < n;) {
+        int last = first;
+        /* Seek once per consecutive run. Skip gaps in the feed's IDs. */
+        while (last + 1 < n && ids[last + 1] == ids[last] - 1) last++;
+        if (!count_likes(reader, ids[last], ids[first], &counts[first])) return 0;
+        first = last + 1;
+    }
     sqlite3_str_appendall(out, "{\"posts\":[");
     BtCursor *posts = reader->cursor[POSTS];
     for (int i = 0; i < n; i++) {
@@ -363,7 +389,7 @@ static int feed_json(Reader *reader, sqlite3_str *out) {
         int positioned = i && ids[i] == ids[i - 1] - 1
             && sqlite3BtreePrevious(posts, 0) == SQLITE_OK
             && sqlite3BtreeIntegerKey(posts) == ids[i];
-        if (!append_post(reader, out, ids[i], counts[ids[i] - first], positioned)) return 0;
+        if (!append_post(reader, out, ids[i], counts[i], positioned)) return 0;
     }
     sqlite3_str_appendall(out, "]}");
     return 1;
@@ -374,7 +400,11 @@ static int feed_json(Reader *reader, sqlite3_str *out) {
    sqlite3_free(). Returns 1 on a valid result (which may be empty for a
    missing row), 0 on a hard read error. */
 static int read_current_raw(Reader *reader, i64 id, RawResult *out) {
-    sqlite3_str *str = sqlite3_str_new(NULL);
+    char buffer[8192];
+    StrAccum accumulator;
+    sqlite3_str *str = &accumulator;
+    sqlite3StrAccumInit(str, NULL, buffer, id == 0 ? sizeof(buffer) : 1024,
+                        SQLITE_MAX_LENGTH);
     int success = 0;
     if (id == 0) {
         success = feed_json(reader, str);
@@ -395,7 +425,7 @@ static int read_current_raw(Reader *reader, i64 id, RawResult *out) {
     }
     int length = sqlite3_str_length(str);
     int error = sqlite3_str_errcode(str);
-    char *text = sqlite3_str_finish(str);
+    char *text = sqlite3StrAccumFinish(str);
     out->data = NULL;
     out->length = 0;
     out->valid = 0;

@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from alphaapi import Application, JsonResponse, Response, jwt_required, path
@@ -53,101 +54,6 @@ class APIError(Exception):
         self.message = message
 
 
-class ReadBatcher:
-    __slots__ = ("connection", "loop", "pending", "timer")
-    LIMIT = 256
-    DELAY = 0.050
-
-    def __init__(self, connection, loop):
-        self.connection = connection
-        self.loop = loop
-        self.pending = []
-        self.timer = None
-
-    def submit(self, key):
-        future = self.loop.create_future()
-        self.pending.append((key, future))
-        count = len(self.pending)
-        if count == 1:
-            self.timer = self.loop.call_later(self.DELAY, self.flush)
-        if count == self.LIMIT:
-            timer, self.timer = self.timer, None
-            if timer is not None:
-                timer.cancel()
-            self.flush()
-        return future
-
-    def flush(self):
-        pending, self.pending = self.pending, []
-        self.timer = None
-        if not pending:
-            return
-        keys = tuple(key for key, _ in pending)
-        try:
-            values = _btree.read_many(self.connection, keys)
-            if values is None:
-                values = [None] * len(keys)
-            for index, (key, future) in enumerate(pending):
-                value = values[index]
-                if value is None:
-                    if key == 0:
-                        [(value,)] = _btree.execute(self.connection, FEED_QUERY, ())[0]
-                    else:
-                        rows, _ = _btree.execute(self.connection, GET_POST, (key,))
-                        value = rows[0][0] if rows else b""
-                if key != 0 and not value:
-                    response = Response(b'{"error":"post not found"}', 404, None, "application/json")
-                else:
-                    response = Response(value, 200, None, "application/json")
-                if not future.done():
-                    future.set_result(response)
-        except Exception as error:
-            for _, future in pending:
-                if not future.done():
-                    future.set_exception(error)
-
-
-class WriteBatcher:
-    __slots__ = ("connection", "loop", "pending", "timer")
-    LIMIT = 256
-    DELAY = 0.050
-
-    def __init__(self, connection, loop):
-        self.connection = connection
-        self.loop = loop
-        self.pending = []
-        self.timer = None
-
-    def submit(self, sql, params):
-        future = self.loop.create_future()
-        if not self.pending:
-            self.timer = self.loop.call_later(self.DELAY, self.flush)
-        self.pending.append((sql, params, future))
-        if len(self.pending) == self.LIMIT:
-            timer, self.timer = self.timer, None
-            if timer is not None:
-                timer.cancel()
-            self.flush()
-        return future
-
-    def flush(self):
-        pending, self.pending = self.pending, []
-        self.timer = None
-        if not pending:
-            return
-        operations = [(sql, params) for sql, params, _ in pending]
-        try:
-            results = _btree.execute_many(self.connection, operations)
-        except Exception as error:
-            for _, _, future in pending:
-                if not future.done():
-                    future.set_exception(error)
-            return
-        for (_, _, future), result in zip(pending, results):
-            if not future.done():
-                future.set_result(result)
-
-
 def positive_id(value):
     return _btree.parse_id(value) if isinstance(value, str) else None
 
@@ -188,13 +94,39 @@ def make_app(sqlite_path, secret):
     database_path = str(Path(sqlite_path).resolve())
     connection = _btree.open(database_path)
     execute_sql = _btree.execute
-    read_batcher = None
-    write_batcher = None
     if execute_sql(connection, "PRAGMA journal_mode=WAL", ())[0] != [("wal",)]:
         raise RuntimeError("Could not enable WAL")
-    execute_sql(connection, "PRAGMA synchronous=NORMAL", ())
-    execute_sql(connection, "PRAGMA foreign_keys=ON", ())
+    writer = None
+    write_connection = None
     started = time.monotonic()
+
+    def execute_write(sql, params):
+        nonlocal write_connection
+        if write_connection is None:
+            opened = _btree.open(database_path)
+            execute_sql(opened, "PRAGMA synchronous=NORMAL", ())
+            execute_sql(opened, "PRAGMA wal_autocheckpoint=4096", ())
+            execute_sql(opened, "PRAGMA foreign_keys=ON", ())
+            write_connection = opened
+        return execute_sql(write_connection, sql, params)
+
+    async def write(sql, params):
+        nonlocal writer
+        if writer is None:
+            writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="alphaapi-sqlite")
+        return await asyncio.wrap_future(writer.submit(execute_write, sql, params))
+
+    def read(post_id):
+        payload = _btree.read(connection, post_id)
+        if payload is None:
+            if post_id == 0:
+                [(payload,)] = execute_sql(connection, FEED_QUERY, ())[0]
+            else:
+                rows, _ = execute_sql(connection, GET_POST, (post_id,))
+                payload = rows[0][0] if rows else b""
+        if post_id != 0 and not payload:
+            return Response(b'{"error":"post not found"}', 404, None, "application/json")
+        return Response(payload, 200, None, "application/json")
 
     async def health():
         try:
@@ -204,19 +136,13 @@ def make_app(sqlite_path, secret):
         return JsonResponse({"status": "ok", "db": "ok", "uptime_s": int(time.monotonic() - started)})
 
     async def feed():
-        nonlocal read_batcher
-        if read_batcher is None:
-            read_batcher = ReadBatcher(connection, asyncio.get_running_loop())
-        return await read_batcher.submit(0)
+        return read(0)
 
     async def get_post(post_id: str):
-        nonlocal read_batcher
         post_id = positive_id(post_id)
         if post_id is None:
             return JsonResponse({"error": "invalid post id"}, status=400)
-        if read_batcher is None:
-            read_batcher = ReadBatcher(connection, asyncio.get_running_loop())
-        return await read_batcher.submit(post_id)
+        return read(post_id)
 
     @jwt_required(
         secret=secret,
@@ -224,15 +150,12 @@ def make_app(sqlite_path, secret):
         invalid_error="invalid or expired token",
     )
     async def create_post(request):
-        nonlocal write_batcher
         if request.method != "POST":
             return not_found(request)
         try:
             user_id, username = authenticated_user(request)
             body = post_body(request)
-            if write_batcher is None:
-                write_batcher = WriteBatcher(connection, asyncio.get_running_loop())
-            rows, _changes = await write_batcher.submit(CREATE_POST, (user_id, body, username))
+            rows, _changes = await write(CREATE_POST, (user_id, body, username))
             return Response(rows[0][0], 201, None, "application/json")
         except APIError as error:
             return JsonResponse({"error": error.message}, status=error.status)
@@ -245,7 +168,6 @@ def make_app(sqlite_path, secret):
         invalid_error="invalid or expired token",
     )
     async def like_post(request, post_id):
-        nonlocal write_batcher
         if request.method != "POST":
             return not_found(request)
         try:
@@ -253,9 +175,7 @@ def make_app(sqlite_path, secret):
             post_id = positive_id(post_id)
             if post_id is None:
                 raise APIError(400, "invalid post id")
-            if write_batcher is None:
-                write_batcher = WriteBatcher(connection, asyncio.get_running_loop())
-            rows, inserted = await write_batcher.submit(LIKE_POST, (user_id, post_id))
+            rows, inserted = await write(LIKE_POST, (user_id, post_id))
             if inserted:
                 return Response(rows[0][0], 201, None, "application/json")
             if not execute_sql(connection, POST_EXISTS, (post_id,))[0]:
@@ -280,7 +200,7 @@ def make_app(sqlite_path, secret):
             path("/", not_found),
             path("/<path:unmatched>", not_found),
         ],
-        settings_config={"HTTP2_ENABLED": False},
+        settings_config={"HTTP2_ENABLED": False, "SECURITY_HEADERS": False},
     )
 
 

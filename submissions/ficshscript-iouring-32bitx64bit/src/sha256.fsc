@@ -1,0 +1,216 @@
+// sha256.fsc - Pure-FicshScript rolling-16 SHA-256 & HMAC-SHA256 (HS256)
+// Eliminates ~4-5 MB un-mlocked libcrypto.so.3 RSS by default; optional OSSL_SHA=1 loads OpenSSL SHA256_Transform.
+// Precomputes ipad/opad block states once at startup from JWT_SECRET (key schedule only; zero token caching).
+import sys
+import std.mem
+
+// SHA-256 round constants
+const SHA256_K: [64]u32 = [
+    0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+    0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+    0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+    0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+    0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+    0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+    0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+    0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+    0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+]
+
+// Padded to full OpenSSL SHA256_CTX size (112 bytes) for ABI safety if OSSL_SHA=1
+struct Sha256State {
+    h: [8]u32,
+    pad: [20]u32,
+}
+
+var g_sha_transform: extern fn(*u32, *const u8) = null
+var g_hmac_ipad: Sha256State
+var g_hmac_opad: Sha256State
+
+@inline(always)
+fn sha_rotr32(x: u32, n: u32) -> u32 {
+    return (x >> n) | (x << (32u32 - n))
+}
+
+// Rolling-16 SHA-256 block compression (64-byte L1-hot schedule instead of 256-byte W[64])
+@no_bounds_check
+fn sha256_compress_scalar(h: *u32, blk: *const u8) {
+    var w: [16]u32
+    let b32 = blk as *const u32
+    var i: i64 = 0
+    while i < 16 {
+        w[i] = @bswap32(b32[i])
+        i += 1
+    }
+
+    var a = h[0]; var b = h[1]; var c = h[2]; var d = h[3]
+    var e = h[4]; var f = h[5]; var g = h[6]; var hh = h[7]
+
+    // Rounds 0..15
+    var r: i64 = 0
+    while r < 16 {
+        let s1 = sha_rotr32(e, 6u32) ^ sha_rotr32(e, 11u32) ^ sha_rotr32(e, 25u32)
+        let ch = (e & f) ^ ((~e) & g)
+        let t1 = hh + s1 + ch + SHA256_K[r] + w[r]
+        let s0 = sha_rotr32(a, 2u32) ^ sha_rotr32(a, 13u32) ^ sha_rotr32(a, 22u32)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        hh = g; g = f; f = e; e = d + t1
+        d = c; c = b; b = a; a = t1 + s0 + maj
+        r += 1
+    }
+
+    // Rounds 16..63 with rolling 16-word message schedule
+    while r < 64 {
+        let idx = r & 15
+        let w15 = w[(idx + 1) & 15]
+        let w2  = w[(idx + 14) & 15]
+        let ws0 = sha_rotr32(w15, 7u32) ^ sha_rotr32(w15, 18u32) ^ (w15 >> 3u32)
+        let ws1 = sha_rotr32(w2, 17u32) ^ sha_rotr32(w2, 19u32) ^ (w2 >> 10u32)
+        let wn = w[idx] + ws0 + w[(idx + 9) & 15] + ws1
+        w[idx] = wn
+
+        let s1 = sha_rotr32(e, 6u32) ^ sha_rotr32(e, 11u32) ^ sha_rotr32(e, 25u32)
+        let ch = (e & f) ^ ((~e) & g)
+        let t1 = hh + s1 + ch + SHA256_K[r] + wn
+        let s0 = sha_rotr32(a, 2u32) ^ sha_rotr32(a, 13u32) ^ sha_rotr32(a, 22u32)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        hh = g; g = f; f = e; e = d + t1
+        d = c; c = b; b = a; a = t1 + s0 + maj
+        r += 1
+    }
+
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d
+    h[4] += e; h[5] += f; h[6] += g; h[7] += hh
+}
+
+@inline(always)
+fn sha256_compress(st: *Sha256State, blk: *const u8) {
+    if g_sha_transform != null {
+        g_sha_transform(&st.h[0], blk)
+    } else {
+        sha256_compress_scalar(&st.h[0], blk)
+    }
+}
+
+fn sha256_init_state(st: *Sha256State) {
+    st.h[0] = 0x6a09e667u32; st.h[1] = 0xbb67ae85u32
+    st.h[2] = 0x3c6ef372u32; st.h[3] = 0xa54ff53au32
+    st.h[4] = 0x510e527fu32; st.h[5] = 0x9b05688cu32
+    st.h[6] = 0x1f83d9abu32; st.h[7] = 0x5be0cd19u32
+}
+
+// Hash arbitrary message starting from an initial state + prefix_bytes already hashed
+@no_bounds_check
+fn sha256_finish_from(init_st: *const Sha256State, prefix_bytes: u64, msg: *const u8, msg_len: i64, out32: *u8) {
+    var st: Sha256State
+    var k: i64 = 0
+    while k < 8 { st.h[k] = init_st.h[k]; k += 1 }
+
+    var off: i64 = 0
+    while off + 64 <= msg_len {
+        sha256_compress(&st, msg + off)
+        off += 64
+    }
+
+    var tail: [64]u8
+    let rem = msg_len - off
+    if rem > 0 {
+        mem_copy_bytes(&tail[0], msg + off, rem)
+    }
+    tail[rem] = 0x80u8
+    var pos = rem + 1
+    if pos > 56 {
+        while pos < 64 { tail[pos] = 0u8; pos += 1 }
+        sha256_compress(&st, &tail[0] as *const u8)
+        pos = 0
+    }
+    while pos < 56 { tail[pos] = 0u8; pos += 1 }
+    let total_bits = (prefix_bytes + (msg_len as u64)) << 3
+    ((&tail[56]) as *u64)[0] = @bswap64(total_bits)
+    sha256_compress(&st, &tail[0] as *const u8)
+
+    let out32_u32 = out32 as *u32
+    var j: i64 = 0
+    while j < 8 {
+        out32_u32[j] = @bswap32(st.h[j])
+        j += 1
+    }
+}
+
+fn sha_hmac_init(secret: *const u8, secret_len: i64) {
+    // Load OpenSSL SHA256_Transform (AVX2 on Xeon 8260 / SHA-NI on newer CPUs) by default
+    // and mlock its 64 KB code window so 1.9 GB reclaim never faults it; automatic pure-FicshScript fallback.
+    if sys_parse_env_i64("OSSL_SHA", 1) != 0 {
+        var handle = dlopen("libcrypto.so.3", 1i32)
+        if handle == null {
+            handle = dlopen("libcrypto.so", 1i32)
+        }
+        if handle != null {
+            let sym = dlsym(handle, "SHA256_Transform")
+            if sym != null {
+                g_sha_transform = sym as extern fn(*u32, *const u8)
+                // Lock 64 KB around SHA256_Transform (best effort, tiny slice of 8 MB RLIMIT_MEMLOCK)
+                let page_addr = (sym as u64) & (~4095u64)
+                @syscall(SYS_MLOCK, page_addr, 65536)
+            }
+        }
+    }
+
+    var key_blk: [64]u8
+    if secret_len > 64 {
+        var st0: Sha256State
+        sha256_init_state(&st0)
+        sha256_finish_from(&st0 as *const Sha256State, 0u64, secret, secret_len, &key_blk[0])
+    } else if secret_len > 0 {
+        mem_copy_bytes(&key_blk[0], secret, secret_len)
+    }
+
+    var ipad_blk: [64]u8
+    var opad_blk: [64]u8
+    var i: i64 = 0
+    while i < 64 {
+        ipad_blk[i] = key_blk[i] ^ 0x36u8
+        opad_blk[i] = key_blk[i] ^ 0x5cu8
+        i += 1
+    }
+
+    sha256_init_state(&g_hmac_ipad)
+    sha256_compress(&g_hmac_ipad, &ipad_blk[0] as *const u8)
+
+    sha256_init_state(&g_hmac_opad)
+    sha256_compress(&g_hmac_opad, &opad_blk[0] as *const u8)
+}
+
+@no_bounds_check
+fn sha_hmac_compute(msg: *const u8, msg_len: i64, out32: *u8) {
+    var inner: [32]u8
+    sha256_finish_from(&g_hmac_ipad as *const Sha256State, 64u64, msg, msg_len, &inner[0])
+
+    // Outer hash: opad state (64 bytes) + 32-byte inner digest + padding = ALWAYS 1 single block!
+    var st: Sha256State
+    var k: i64 = 0
+    while k < 8 { st.h[k] = g_hmac_opad.h[k]; k += 1 }
+
+    var blk: [64]u8
+    let iq = (&inner[0]) as *u64
+    let bq = (&blk[0]) as *u64
+    bq[0] = iq[0]; bq[1] = iq[1]; bq[2] = iq[2]; bq[3] = iq[3]
+    blk[32] = 0x80u8
+    // Total length = (64 + 32) * 8 = 768 bits = 0x300
+    bq[7] = @bswap64(768u64)
+    sha256_compress(&st, &blk[0] as *const u8)
+
+    let o32 = out32 as *u32
+    var j: i64 = 0
+    while j < 8 {
+        o32[j] = @bswap32(st.h[j])
+        j += 1
+    }
+}

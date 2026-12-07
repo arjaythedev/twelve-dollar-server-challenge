@@ -1,0 +1,1779 @@
+// server.fsc - Multi-ring io_uring HTTP/1.1 server, connection state machine,
+// ENOBUFS bounded read recovery, LIFO+aging scheduler, write window + group-commit barrier,
+// per-batch output arenas, and the 5 API endpoints.
+import sys
+import uring
+import sha256
+import json
+import jwt
+import http
+import sqlite
+import db
+import std.mem
+import std.sync
+import std.io
+
+const MAX_RINGS       = 12
+const MAX_LISTENERS   = 8
+const MAX_ARENAS      = 127
+const MAX_FREE_ARENAS = 16
+const ARENA_SIZE      = 1048576 // 1 MiB
+const MAX_STAGED      = 4096    // strictly < sq_entries (8192) so publish never overflows SQ
+const MAX_QUEUE_CAP   = 1048576 // power of 2 circular deque (demand-paged: 0 RSS when clear, handles 500k+ conns!)
+const MAX_QUEUE_MASK  = 1048575
+
+// Clean shutdown flag (SIGTERM / SIGINT -> triggers db_close + libc exit() for PGO flush)
+var g_stop: AtomicI32
+
+fn srv_sig_stop(sig: i32) {
+    ai32_store_release(&g_stop, 1i32)
+}
+
+// user_data op kinds (bits 60..63)
+const UD_ACCEPT   = 1u64
+const UD_RECV_M   = 2u64
+const UD_RECV_1   = 3u64
+const UD_SEND     = 4u64
+const UD_SHUTDOWN = 5u64
+const UD_CLOSE    = 6u64
+const UD_CKEFD    = 7u64
+const UD_CANCEL   = 8u64
+
+// Connection flags
+const CF_ALIVE       = 1u16 << 0
+const CF_CLOSING     = 1u16 << 1
+const CF_CLOSE_AFTER = 1u16 << 2
+const CF_SEND_BUSY   = 1u16 << 3
+const CF_PEER_EOF    = 1u16 << 4
+const CF_READ_QUEUED = 1u16 << 5
+const CF_IN_READY    = 1u16 << 6
+const CF_IN_HELD     = 1u16 << 7
+const CF_RECV_ARMED  = 1u16 << 8
+const CF_STAGED      = 1u16 << 9
+
+// Exact 32-byte (half cache-line!) connection record: zero cache-line splits, zero dead pend_* fields,
+// full partial-send support (send_ptr + packed 24-bit send_len + 8-bit send_arena), 2.00 MiB per 65,535-slot ring.
+struct Conn {
+    part_ptr: *u8,        // 8B (off 0)
+    send_ptr: *const u8,  // 8B (off 8)
+    gen: u32,             // 4B (off 16)
+    part_len: i32,        // 4B (off 20)
+    send_len_arena: u32,  // 4B (off 24): low 24 bits = send_len, high 8 bits = send_arena as i8
+    part_cap_u16: u16,    // 2B (off 28): capacity in 128-byte units (up to 8.38 MiB)
+    flags: u16,           // 2B (off 30)
+}
+
+struct RqEntry {
+    slot: u32,
+    gen: u32,
+}
+
+struct Arena {
+    buf: *u8,
+    pos: i64,
+    refs: i32,
+    in_use: bool,
+}
+
+struct StagedResp {
+    ptr: *const u8,
+    len: i32,
+    slot: u32,
+    gen: u32,
+    arena_id: i16,
+    ring_idx: u8,
+    flags: u8, // bit 0 = close_after, bit 1 = touched_db
+}
+
+struct QueueRef {
+    slot: u32,
+    gen: u32,
+    queued_at_ms: u32,
+    ring_idx: u8,
+    pad0: u8,
+    pad1: u16,
+}
+
+struct RingState {
+    ring: Ring,
+    conns: *Conn,
+    conns_sz: i64,
+    open_conns: u32,
+    accept_enabled: bool,
+    accept_armed: [8]u8,  // 1 if multishot accept is armed on listener i
+    // ENOBUFS single-shot recovery FIFO queue (generation-checked RqEntry!)
+    rq_slots: *RqEntry,
+    rq_mem_sz: i64,
+    rq_cap: u32,
+    rq_mask: u32,
+    rq_head: u32,
+    rq_tail: u32,
+    rq_len: u32,
+}
+
+// Prebuilt constant error responses (zero allocation, zero copy!)
+struct ConstResp {
+    ptr: *const u8,
+    len: i32,
+}
+
+const ERR_NOT_FOUND      = 0
+const ERR_INVALID_ID     = 1
+const ERR_POST_NOT_FOUND = 2
+const ERR_MISSING_BEARER = 3
+const ERR_INVALID_TOKEN  = 4
+const ERR_INVALID_PAY    = 5
+const ERR_MALFORMED_JSON = 6
+const ERR_BODY_REQUIRED  = 7
+const ERR_BODY_TOO_LONG  = 8
+const ERR_INTERNAL       = 9
+const ERR_BAD_REQUEST    = 10
+const ERR_COUNT          = 11
+
+var g_err_ka: [11]ConstResp
+var g_err_cl: [11]ConstResp
+var g_err_storage: [8192]u8
+var g_err_storage_pos: i64 = 0
+
+// Server global state (single event-loop thread)
+var g_start_ns: i64 = 0
+var g_listen_fds: [8]i64
+var g_num_listeners: i64 = 8
+var g_rings: [12]RingState
+var g_num_rings: i64 = 0
+var g_accept_ring: i64 = 0
+var g_max_slots_per_ring: u32 = 65535u32
+var g_bufs_per_ring: u32 = 1024u32
+var g_buf_size: u32 = 1024u32
+var g_answers_cap: i64 = 256
+var g_wait_min: u32 = 128u32
+var g_wwin_ns: i64 = 10000000 // 10 ms default write batching window (~23-32 writes/commit at 310k users!)
+var g_last_commit_ns: i64 = 0
+var g_ring_add_fail_ns: i64 = 0
+var g_ready_fifo: bool = false
+var g_ck_efd_armed: bool = false
+
+// Arenas
+var g_arenas: [128]Arena
+var g_free_arenas: [128]i16
+var g_free_arena_cnt: i64 = 0
+var g_cur_arena: i16 = -1i16
+
+// Staged responses for current pass
+var g_staged: *StagedResp = null
+var g_staged_len: i64 = 0
+var g_pass_had_writes: bool = false
+var g_answers_left: i64 = 0
+var g_write_allowed: bool = true
+
+// Global Ready deque (LIFO + 8s aging) & Held-writes FIFO deque
+var g_ready_q: *QueueRef = null
+var g_ready_head: u32 = 0u32
+var g_ready_tail: u32 = 0u32
+var g_ready_len: u32 = 0u32
+
+var g_held_q: *QueueRef = null
+var g_held_head: u32 = 0u32
+var g_held_tail: u32 = 0u32
+var g_held_len: u32 = 0u32
+
+// Scratch buffer for JSON body decoding (16 KiB)
+var g_body_scratch: *u8 = null
+// Eventfd read sink (8 bytes)
+var g_ck_efd_sink: u64 = 0u64
+
+// Adaptive SO_RCVBUF PSI governor state
+var g_rcvbuf_normal: i32 = 16384i32
+var g_rcvbuf_low: i32 = 8192i32
+var g_rcvbuf_cur: i32 = 16384i32
+var g_psi_high_streak: i64 = 0
+var g_psi_low_streak: i64 = 0
+var g_last_psi_ns: i64 = 0
+var g_last_trim_ns: i64 = 0
+var g_had_backlog: bool = false
+
+// Stats counters (only printed if STATS=1)
+var g_stats_enabled: bool = false
+var g_last_stats_ns: i64 = 0
+var g_stat_reqs: i64 = 0
+var g_stat_enobufs: i64 = 0
+var g_stat_commits: i64 = 0
+
+// =========================================================================
+// user_data helpers
+// =========================================================================
+
+@inline(always)
+fn ud_pack(kind: u64, ridx: i64, slot: u32, gen: u32) -> u64 {
+    return (kind << 60) | (((ridx as u64) & 0xFFu64) << 52) | (((slot as u64) & 0xFFFFFu64) << 32) | (gen as u64)
+}
+
+@inline(always)
+fn ud_kind(ud: u64) -> u64 { return ud >> 60 }
+
+@inline(always)
+fn ud_ring(ud: u64) -> i64 { return ((ud >> 52) & 0xFFu64) as i64 }
+
+@inline(always)
+fn ud_slot(ud: u64) -> u32 { return ((ud >> 32) & 0xFFFFFu64) as u32 }
+
+@inline(always)
+fn ud_gen(ud: u64) -> u32 { return (ud & 0xFFFFFFFFu64) as u32 }
+
+// =========================================================================
+// Constant prebuilt error responses
+// =========================================================================
+
+fn srv_build_const_resp(idx: i64, status: i32, json_body: *const u8) {
+    let blen = str_len(json_body)
+    var tmp: [256]u8
+
+    // Keep-alive version
+    mem_copy_bytes(&tmp[HTTP_HDR_RESERVE], json_body, blen)
+    var s1: i64 = 0; var l1: i64 = 0
+    http_prepend_headers(&tmp[0], HTTP_HDR_RESERVE, blen, status, true, &s1, &l1)
+    let p1 = &g_err_storage[g_err_storage_pos]
+    mem_copy_bytes(p1, (&tmp[s1]) as *const u8, l1)
+    g_err_ka[idx] = ConstResp { ptr: p1 as *const u8, len: l1 as i32 }
+    g_err_storage_pos += l1
+
+    // Connection: close version
+    mem_copy_bytes(&tmp[HTTP_HDR_RESERVE], json_body, blen)
+    var s2: i64 = 0; var l2: i64 = 0
+    http_prepend_headers(&tmp[0], HTTP_HDR_RESERVE, blen, status, false, &s2, &l2)
+    let p2 = &g_err_storage[g_err_storage_pos]
+    mem_copy_bytes(p2, (&tmp[s2]) as *const u8, l2)
+    g_err_cl[idx] = ConstResp { ptr: p2 as *const u8, len: l2 as i32 }
+    g_err_storage_pos += l2
+}
+
+fn srv_init_const_resps() {
+    srv_build_const_resp(ERR_NOT_FOUND,      404i32, "{\"error\":\"not found\"}")
+    srv_build_const_resp(ERR_INVALID_ID,     400i32, "{\"error\":\"invalid post id\"}")
+    srv_build_const_resp(ERR_POST_NOT_FOUND, 404i32, "{\"error\":\"post not found\"}")
+    srv_build_const_resp(ERR_MISSING_BEARER, 401i32, "{\"error\":\"missing bearer token\"}")
+    srv_build_const_resp(ERR_INVALID_TOKEN,  401i32, "{\"error\":\"invalid or expired token\"}")
+    srv_build_const_resp(ERR_INVALID_PAY,    401i32, "{\"error\":\"invalid token payload\"}")
+    srv_build_const_resp(ERR_MALFORMED_JSON, 400i32, "{\"error\":\"malformed JSON body\"}")
+    srv_build_const_resp(ERR_BODY_REQUIRED,  400i32, "{\"error\":\"body is required\"}")
+    srv_build_const_resp(ERR_BODY_TOO_LONG,  400i32, "{\"error\":\"body must be at most 500 characters\"}")
+    srv_build_const_resp(ERR_INTERNAL,       500i32, "{\"error\":\"internal server error\"}")
+    srv_build_const_resp(ERR_BAD_REQUEST,    400i32, "{\"error\":\"bad request\"}")
+}
+
+// =========================================================================
+// Output Arena Pool (1 MiB arenas, bounded 16 MiB idle pool, burst arenas unmapped)
+// =========================================================================
+
+fn arena_acquire() -> i16 {
+    if g_free_arena_cnt > 0 {
+        g_free_arena_cnt -= 1
+        let id = g_free_arenas[g_free_arena_cnt]
+        g_arenas[id as i64].pos = 0
+        g_arenas[id as i64].refs = 0i32
+        g_arenas[id as i64].in_use = true
+        return id
+    }
+    var i: i64 = 0
+    while i < MAX_ARENAS {
+        if !g_arenas[i].in_use && g_arenas[i].buf == null {
+            let m = sys_mmap_anon(ARENA_SIZE)
+            if m == null { return -1i16 }
+            g_arenas[i].buf = m
+            g_arenas[i].pos = 0
+            g_arenas[i].refs = 0i32
+            g_arenas[i].in_use = true
+            return i as i16
+        }
+        i += 1
+    }
+    return -1i16
+}
+
+fn arena_release_ref(id: i16) {
+    if id < 0i16 { return }
+    let idx = id as i64
+    g_arenas[idx].refs -= 1i32
+    if g_arenas[idx].refs <= 0i32 && id != g_cur_arena {
+        g_arenas[idx].refs = 0i32
+        g_arenas[idx].pos = 0
+        g_arenas[idx].in_use = false
+        if g_free_arena_cnt < MAX_FREE_ARENAS {
+            g_free_arenas[g_free_arena_cnt] = id
+            g_free_arena_cnt += 1
+        } else {
+            sys_munmap(g_arenas[idx].buf, ARENA_SIZE)
+            g_arenas[idx].buf = null as *u8
+        }
+    }
+}
+
+// Ensure current batch arena has at least `need` bytes available; rotates if needed.
+fn arena_ensure(need: i64) -> i16 {
+    if g_cur_arena >= 0i16 {
+        let idx = g_cur_arena as i64
+        if ARENA_SIZE - g_arenas[idx].pos >= need {
+            return g_cur_arena
+        }
+        // Detach current arena (if 0 refs, recycle immediately)
+        let old = g_cur_arena
+        g_cur_arena = -1i16
+        if g_arenas[old as i64].refs <= 0i32 {
+            g_arenas[old as i64].refs = 1i32
+            arena_release_ref(old)
+        }
+    }
+    let next = arena_acquire()
+    g_cur_arena = next
+    return next
+}
+
+// =========================================================================
+// Connection Buffer & Queue Helpers
+// =========================================================================
+
+// Fast O(1) pool for 1 KiB connection part buffers (up to 4,096 pooled = 4 MiB max; zero malloc/free in steady state!)
+const PART_POOL_SZ  = 1024
+const PART_POOL_CAP = 4096
+var g_part_pool: [4096]*u8
+var g_part_pool_cnt: i64 = 0
+
+// Current pass realtime clock (avoids clock_gettime per write)
+var g_pass_sec: i64 = 0
+var g_pass_nsec: i64 = 0
+
+@inline(always)
+fn conn_pack_send(len: i32, arena_id: i16) -> u32 {
+    return ((len as u32) & 0x00FFFFFFu32) | (((arena_id as i8) as u8 as u32) << 24)
+}
+
+@inline(always)
+fn conn_send_len(packed: u32) -> i32 {
+    return (packed & 0x00FFFFFFu32) as i32
+}
+
+@inline(always)
+fn conn_send_arena(packed: u32) -> i16 {
+    return (((packed >> 24) as u8) as i8) as i16
+}
+
+fn conn_part_free(c: *Conn) {
+    if c.part_ptr != null {
+        let cap_bytes = (c.part_cap_u16 as i64) << 7
+        if cap_bytes == PART_POOL_SZ && g_part_pool_cnt < PART_POOL_CAP {
+            g_part_pool[g_part_pool_cnt] = c.part_ptr
+            g_part_pool_cnt += 1
+        } else {
+            c_free(c.part_ptr)
+        }
+        c.part_ptr = null as *u8
+        c.part_len = 0i32
+        c.part_cap_u16 = 0u16
+    }
+}
+
+// Returns: 0 = ok, -1 = OOM (500), -2 = request exceeds max allowed size (400)
+fn conn_part_append(c: *Conn, data: *const u8, len: i64) -> i64 {
+    if len <= 0 { return 0 }
+    let need = (c.part_len as i64) + len
+    if need > HTTP_MAX_HEAD + HTTP_MAX_BODY { return -2 }
+    let cur_cap = (c.part_cap_u16 as i64) << 7
+    if need > cur_cap {
+        var np: *u8 = null
+        var new_cap: i64 = 0
+        if c.part_ptr == null && need <= PART_POOL_SZ && g_part_pool_cnt > 0 {
+            g_part_pool_cnt -= 1
+            np = g_part_pool[g_part_pool_cnt]
+            new_cap = PART_POOL_SZ
+        } else if c.part_ptr == null && need <= PART_POOL_SZ {
+            // Pool empty (deep backlog): allocate tight 128-byte-aligned buffer instead of full 1 KiB!
+            new_cap = (need + 127) & (~127)
+            if new_cap < 128 { new_cap = 128 }
+            np = c_malloc(new_cap as u64)
+        } else {
+            new_cap = cur_cap * 2
+            if new_cap < 256 { new_cap = 256 }
+            while new_cap < need { new_cap = new_cap * 2 }
+            let max_cap = (HTTP_MAX_HEAD + HTTP_MAX_BODY + 127) & (~127)
+            if new_cap > max_cap { new_cap = max_cap }
+            if c.part_ptr == null {
+                np = c_malloc(new_cap as u64)
+            } else {
+                np = c_realloc(c.part_ptr, new_cap as u64)
+            }
+        }
+        if np == null { return -1 }
+        c.part_ptr = np
+        c.part_cap_u16 = (new_cap >> 7) as u16
+    }
+    mem_copy_bytes(c.part_ptr + (c.part_len as i64), data, len)
+    c.part_len = need as i32
+    return 0
+}
+
+fn conn_part_consume(c: *Conn, n: i64) {
+    let rem = (c.part_len as i64) - n
+    if rem <= 0 {
+        conn_part_free(c)
+    } else {
+        mem_move_bytes(c.part_ptr, (c.part_ptr + n) as *const u8, rem)
+        c.part_len = rem as i32
+    }
+}
+
+@no_bounds_check
+fn ready_push(ridx: i64, slot: u32, gen: u32, now_ms: u32) {
+    let c = &g_rings[ridx].conns[slot as i64]
+    if (c.flags & (CF_IN_READY | CF_IN_HELD | CF_CLOSING)) != 0u16 { return }
+    if g_ready_len >= MAX_QUEUE_CAP as u32 { return }
+    c.flags = c.flags | CF_IN_READY
+    let idx = (g_ready_tail & (MAX_QUEUE_MASK as u32)) as i64
+    g_ready_q[idx].ring_idx = ridx as u8
+    g_ready_q[idx].slot = slot
+    g_ready_q[idx].gen = gen
+    g_ready_q[idx].queued_at_ms = now_ms
+    g_ready_tail += 1u32
+    g_ready_len += 1u32
+    g_had_backlog = true
+}
+
+@no_bounds_check
+fn held_push(ridx: i64, slot: u32, gen: u32, now_ms: u32) {
+    let c = &g_rings[ridx].conns[slot as i64]
+    if (c.flags & (CF_IN_HELD | CF_CLOSING)) != 0u16 { return }
+    if g_held_len >= MAX_QUEUE_CAP as u32 { return }
+    c.flags = (c.flags & (~CF_IN_READY)) | CF_IN_HELD
+    let idx = (g_held_tail & (MAX_QUEUE_MASK as u32)) as i64
+    g_held_q[idx].ring_idx = ridx as u8
+    g_held_q[idx].slot = slot
+    g_held_q[idx].gen = gen
+    g_held_q[idx].queued_at_ms = now_ms
+    g_held_tail += 1u32
+    g_held_len += 1u32
+}
+
+@no_bounds_check
+fn ring_rq_push(rs: *RingState, slot: u32) {
+    let c = &rs.conns[slot as i64]
+    if (c.flags & (CF_READ_QUEUED | CF_CLOSING | CF_RECV_ARMED)) != 0u16 { return }
+    if rs.rq_len >= rs.rq_cap { return }
+    c.flags = c.flags | CF_READ_QUEUED
+    let idx = (rs.rq_tail & rs.rq_mask) as i64
+    rs.rq_slots[idx].slot = slot
+    rs.rq_slots[idx].gen = c.gen
+    rs.rq_tail += 1u32
+    rs.rq_len += 1u32
+}
+
+// =========================================================================
+// Connection Close & Send Lifecycle
+// =========================================================================
+
+fn conn_close_now(ridx: i64, slot: u32) {
+    let rs = &g_rings[ridx]
+    let c = &rs.conns[slot as i64]
+    if (c.flags & CF_ALIVE) == 0u16 || (c.flags & CF_CLOSING) != 0u16 { return }
+    conn_part_free(c)
+    c.send_ptr = null as *const u8
+    c.send_len_arena = conn_pack_send(0i32, -1i16)
+    let next_gen = c.gen + 1u32
+    let ud_sh = ud_pack(UD_SHUTDOWN, ridx, slot, next_gen)
+    let ud_cl = ud_pack(UD_CLOSE, ridx, slot, next_gen)
+    if sqe_shutdown_close(&rs.ring, slot, ud_sh, ud_cl) {
+        c.gen = next_gen
+        c.flags = CF_CLOSING | CF_ALIVE
+        return
+    }
+    // SQ capacity exhausted even after flush retries: fall back to single CLOSE SQE or defer to next pass
+    let s = ring_sqe(&rs.ring)
+    if s != null {
+        c.gen = next_gen
+        c.flags = CF_CLOSING | CF_ALIVE
+        ring_wr8(s, 0, IORING_OP_CLOSE)
+        ring_wr32(s, 44, slot + 1u32)
+        ring_wr64(s, 32, ud_cl)
+        return
+    }
+    c.flags = (c.flags & (~(CF_IN_READY | CF_IN_HELD))) | CF_CLOSE_AFTER
+    ready_push(ridx, slot, c.gen, 0u32)
+}
+
+fn conn_request_close(ridx: i64, slot: u32) {
+    let rs = &g_rings[ridx]
+    let c = &rs.conns[slot as i64]
+    if (c.flags & CF_ALIVE) == 0u16 || (c.flags & CF_CLOSING) != 0u16 { return }
+    if (c.flags & (CF_SEND_BUSY | CF_STAGED)) != 0u16 {
+        c.flags = c.flags | CF_CLOSE_AFTER
+        return
+    }
+    conn_close_now(ridx, slot)
+}
+
+fn conn_submit_send(ridx: i64, slot: u32, ptr: *const u8, len: i32, arena_id: i16, close_after: bool) {
+    let rs = &g_rings[ridx]
+    let c = &rs.conns[slot as i64]
+    if (c.flags & CF_ALIVE) == 0u16 || (c.flags & CF_CLOSING) != 0u16 || (c.flags & CF_SEND_BUSY) != 0u16 {
+        arena_release_ref(arena_id)
+        return
+    }
+    let s = ring_sqe(&rs.ring)
+    if s == null {
+        arena_release_ref(arena_id)
+        conn_close_now(ridx, slot)
+        return
+    }
+    c.flags = c.flags | CF_SEND_BUSY
+    c.send_ptr = ptr
+    c.send_len_arena = conn_pack_send(len, arena_id)
+    if close_after { c.flags = c.flags | CF_CLOSE_AFTER }
+    sqe_send(s, slot, ptr, len as u32, ud_pack(UD_SEND, ridx, slot, c.gen))
+}
+
+// =========================================================================
+// Staging Responses (held until end-of-pass COMMIT succeeds!)
+// =========================================================================
+
+@no_bounds_check
+fn stage_resp(ridx: i64, slot: u32, gen: u32, ptr: *const u8, len: i32, arena_id: i16, close_after: bool, touched_db: bool) {
+    if g_staged_len >= MAX_STAGED {
+        arena_release_ref(arena_id)
+        return
+    }
+    let c = &g_rings[ridx].conns[slot as i64]
+    c.flags = c.flags | CF_STAGED
+    let idx = g_staged_len
+    g_staged_len += 1
+    g_staged[idx].ptr = ptr
+    g_staged[idx].len = len
+    g_staged[idx].slot = slot
+    g_staged[idx].gen = gen
+    g_staged[idx].arena_id = arena_id
+    g_staged[idx].ring_idx = ridx as u8
+    var fl: u8 = 0u8
+    if close_after { fl = fl | 1u8 }
+    if touched_db { fl = fl | 2u8 }
+    g_staged[idx].flags = fl
+}
+
+@inline(always)
+fn stage_const_err(ridx: i64, slot: u32, gen: u32, err_idx: i64, keep_alive: bool, force_close: bool) {
+    let close_after = force_close || !keep_alive
+    if close_after {
+        stage_resp(ridx, slot, gen, g_err_cl[err_idx].ptr, g_err_cl[err_idx].len, -1i16, true, false)
+    } else {
+        stage_resp(ridx, slot, gen, g_err_ka[err_idx].ptr, g_err_ka[err_idx].len, -1i16, false, false)
+    }
+}
+
+// =========================================================================
+// Five API Endpoint Handlers
+// =========================================================================
+
+@no_bounds_check
+fn handle_request(ridx: i64, slot: u32, gen: u32, buf: *const u8, req: *HttpReq, now_ns: i64, now_sec: i64) {
+    g_stat_reqs += 1
+    let ka = req.keep_alive
+    let route = req.route
+
+    if route == ROUTE_FEED as i32 {
+        // Reserve 131,072 bytes (covers 20 posts x 500 worst-case \u00XX escaped chars + authors + headers)
+        let aid = arena_ensure(131072)
+        if aid < 0i16 {
+            stage_const_err(ridx, slot, gen, ERR_INTERNAL, ka, false)
+            return
+        }
+        let a = &g_arenas[aid as i64]
+        let base = a.pos
+        let body_start = base + HTTP_HDR_RESERVE
+        var o = JsonOut { buf: a.buf, pos: body_start, cap: ARENA_SIZE }
+        if !db_read_feed(&o) {
+            stage_const_err(ridx, slot, gen, ERR_INTERNAL, ka, false)
+            return
+        }
+        let blen = o.pos - body_start
+        var rstart: i64 = 0; var rlen: i64 = 0
+        http_prepend_headers(a.buf, body_start, blen, 200i32, ka, &rstart, &rlen)
+        a.pos = o.pos
+        a.refs += 1i32
+        stage_resp(ridx, slot, gen, (a.buf + rstart) as *const u8, rlen as i32, aid, !ka, true)
+        return
+    }
+
+    if route == ROUTE_GET_POST as i32 {
+        if !req.id_valid {
+            stage_const_err(ridx, slot, gen, ERR_INVALID_ID, ka, false)
+            return
+        }
+        let aid = arena_ensure(16384)
+        if aid < 0i16 {
+            stage_const_err(ridx, slot, gen, ERR_INTERNAL, ka, false)
+            return
+        }
+        let a = &g_arenas[aid as i64]
+        let base = a.pos
+        let body_start = base + HTTP_HDR_RESERVE
+        var o = JsonOut { buf: a.buf, pos: body_start, cap: ARENA_SIZE }
+        let rr = db_read_post(req.post_id, &o)
+        if rr == 0 {
+            stage_const_err(ridx, slot, gen, ERR_POST_NOT_FOUND, ka, false)
+            return
+        }
+        if rr < 0 {
+            stage_const_err(ridx, slot, gen, ERR_INTERNAL, ka, false)
+            return
+        }
+        let blen = o.pos - body_start
+        var rstart: i64 = 0; var rlen: i64 = 0
+        http_prepend_headers(a.buf, body_start, blen, 200i32, ka, &rstart, &rlen)
+        a.pos = o.pos
+        a.refs += 1i32
+        stage_resp(ridx, slot, gen, (a.buf + rstart) as *const u8, rlen as i32, aid, !ka, true)
+        return
+    }
+
+    if route == ROUTE_LIKE_POST as i32 {
+        // SPEC: Check auth FIRST, then post id!
+        if !req.has_auth || !req.bearer_ok {
+            stage_const_err(ridx, slot, gen, ERR_MISSING_BEARER, ka, false)
+            return
+        }
+        var uid: i64 = 0
+        var uname: [1024]u8
+        var ulen: i64 = 0
+        let jrc = jwt_verify(buf + (req.auth_off as i64), req.auth_len as i64, now_sec,
+                             &uid, &uname[0], 1024, &ulen)
+        if jrc == 1 {
+            stage_const_err(ridx, slot, gen, ERR_INVALID_TOKEN, ka, false)
+            return
+        }
+        if jrc == 2 {
+            stage_const_err(ridx, slot, gen, ERR_INVALID_PAY, ka, false)
+            return
+        }
+        if !req.id_valid {
+            stage_const_err(ridx, slot, gen, ERR_INVALID_ID, ka, false)
+            return
+        }
+
+        // Ensure arena space BEFORE mutating DB so arena OOM can never commit a row then send 500
+        let aid = arena_ensure(512)
+        if aid < 0i16 {
+            stage_const_err(ridx, slot, gen, ERR_INTERNAL, ka, false)
+            return
+        }
+
+        let lr = db_like_post(uid, req.post_id, g_pass_sec, g_pass_nsec)
+        if lr == 2 {
+            stage_const_err(ridx, slot, gen, ERR_POST_NOT_FOUND, ka, false)
+            return
+        }
+        if lr < 0 {
+            stage_const_err(ridx, slot, gen, ERR_INTERNAL, ka, false)
+            return
+        }
+        g_pass_had_writes = true
+
+        let a = &g_arenas[aid as i64]
+        let base = a.pos
+        let body_start = base + HTTP_HDR_RESERVE
+        var o = JsonOut { buf: a.buf, pos: body_start, cap: ARENA_SIZE }
+        var status: i32 = 200i32
+        if lr == 1 {
+            status = 201i32
+            jout_bytes(&o, "{\"liked\":true,\"already_liked\":false,\"post_id\":", 46)
+        } else {
+            jout_bytes(&o, "{\"liked\":true,\"already_liked\":true,\"post_id\":", 45)
+        }
+        jout_i64(&o, req.post_id)
+        jout_byte(&o, '}' as u8)
+        let blen = o.pos - body_start
+        var rstart: i64 = 0; var rlen: i64 = 0
+        http_prepend_headers(a.buf, body_start, blen, status, ka, &rstart, &rlen)
+        a.pos = o.pos
+        a.refs += 1i32
+        stage_resp(ridx, slot, gen, (a.buf + rstart) as *const u8, rlen as i32, aid, !ka, true)
+        return
+    }
+
+    if route == ROUTE_NEW_POST as i32 {
+        if !req.has_auth || !req.bearer_ok {
+            stage_const_err(ridx, slot, gen, ERR_MISSING_BEARER, ka, false)
+            return
+        }
+        var uid: i64 = 0
+        var uname: [1024]u8
+        var ulen: i64 = 0
+        let jrc = jwt_verify(buf + (req.auth_off as i64), req.auth_len as i64, now_sec,
+                             &uid, &uname[0], 1024, &ulen)
+        if jrc == 1 {
+            stage_const_err(ridx, slot, gen, ERR_INVALID_TOKEN, ka, false)
+            return
+        }
+        if jrc == 2 {
+            stage_const_err(ridx, slot, gen, ERR_INVALID_PAY, ka, false)
+            return
+        }
+
+        var body_len: i64 = 0
+        let prc = json_parse_post_body(buf + (req.body_off as i64), req.body_len as i64,
+                                       g_body_scratch, 16384, &body_len)
+        if prc == 1 {
+            stage_const_err(ridx, slot, gen, ERR_MALFORMED_JSON, ka, false)
+            return
+        }
+        if prc == 2 {
+            stage_const_err(ridx, slot, gen, ERR_BODY_REQUIRED, ka, false)
+            return
+        }
+        if prc == 3 {
+            stage_const_err(ridx, slot, gen, ERR_BODY_TOO_LONG, ka, false)
+            return
+        }
+
+        // Reserve arena BEFORE inserting post
+        let aid = arena_ensure(16384)
+        if aid < 0i16 {
+            stage_const_err(ridx, slot, gen, ERR_INTERNAL, ka, false)
+            return
+        }
+
+        var ca: [24]u8
+        let new_id = db_create_post(uid, g_body_scratch as *const u8, body_len, g_pass_sec, g_pass_nsec, &ca[0])
+        if new_id <= 0 {
+            stage_const_err(ridx, slot, gen, ERR_INTERNAL, ka, false)
+            return
+        }
+        g_pass_had_writes = true
+
+        let a = &g_arenas[aid as i64]
+        let base = a.pos
+        let body_start = base + HTTP_HDR_RESERVE
+        var o = JsonOut { buf: a.buf, pos: body_start, cap: ARENA_SIZE }
+        jout_bytes(&o, "{\"post\":", 8)
+        jout_post(&o, new_id, g_body_scratch as *const u8, body_len,
+                  (&ca[0]) as *const u8, 24, (&uname[0]) as *const u8, ulen, 0)
+        jout_byte(&o, '}' as u8)
+        let blen = o.pos - body_start
+        var rstart: i64 = 0; var rlen: i64 = 0
+        http_prepend_headers(a.buf, body_start, blen, 201i32, ka, &rstart, &rlen)
+        a.pos = o.pos
+        a.refs += 1i32
+        stage_resp(ridx, slot, gen, (a.buf + rstart) as *const u8, rlen as i32, aid, !ka, true)
+        return
+    }
+
+    if route == ROUTE_HEALTH as i32 {
+        let aid = arena_ensure(512)
+        if aid < 0i16 {
+            stage_const_err(ridx, slot, gen, ERR_INTERNAL, ka, false)
+            return
+        }
+        let a = &g_arenas[aid as i64]
+        let base = a.pos
+        let body_start = base + HTTP_HDR_RESERVE
+        var o = JsonOut { buf: a.buf, pos: body_start, cap: ARENA_SIZE }
+        var status: i32 = 200i32
+        if db_health_check() {
+            let up = (now_ns - g_start_ns) / 1000000000
+            jout_bytes(&o, "{\"status\":\"ok\",\"db\":\"ok\",\"uptime_s\":", 36)
+            jout_i64(&o, up)
+            jout_byte(&o, '}' as u8)
+        } else {
+            status = 503i32
+            jout_bytes(&o, "{\"status\":\"degraded\",\"db\":\"unreachable\",\"error\":\"", 49)
+            let em = sqlite3_errmsg(g_db)
+            if em != null { jout_escaped_str(&o, em, str_len(em)) }
+            jout_bytes(&o, "\"}", 2)
+        }
+        let blen = o.pos - body_start
+        var rstart: i64 = 0; var rlen: i64 = 0
+        http_prepend_headers(a.buf, body_start, blen, status, ka, &rstart, &rlen)
+        a.pos = o.pos
+        a.refs += 1i32
+        stage_resp(ridx, slot, gen, (a.buf + rstart) as *const u8, rlen as i32, aid, !ka, false)
+        return
+    }
+
+    // Unknown route -> 404
+    stage_const_err(ridx, slot, gen, ERR_NOT_FOUND, ka, false)
+}
+
+@inline(always)
+fn is_write_route(route: i32) -> bool {
+    return route == ROUTE_NEW_POST as i32 || route == ROUTE_LIKE_POST as i32
+}
+
+// Execute at most ONE buffered request from conn.part_ptr.
+// Returns true if a request was executed (answers budget consumed).
+fn srv_run_conn_part(ridx: i64, slot: u32, now_ns: i64, now_sec: i64, now_ms: u32) -> bool {
+    let rs = &g_rings[ridx]
+    let c = &rs.conns[slot as i64]
+    if (c.flags & CF_ALIVE) == 0u16 || (c.flags & CF_CLOSING) != 0u16 { return false }
+    if (c.flags & (CF_SEND_BUSY | CF_STAGED)) != 0u16 { return false }
+    if (c.flags & CF_CLOSE_AFTER) != 0u16 {
+        conn_close_now(ridx, slot)
+        return false
+    }
+    if c.part_len <= 0i32 {
+        if (c.flags & CF_PEER_EOF) != 0u16 { conn_request_close(ridx, slot) }
+        return false
+    }
+
+    var req: HttpReq
+    let pr = http_parse(c.part_ptr as *const u8, c.part_len as i64, &req)
+    if pr == HTTP_INCOMPLETE {
+        if (c.flags & CF_PEER_EOF) != 0u16 {
+            conn_part_free(c)
+            conn_request_close(ridx, slot)
+        }
+        return false
+    }
+    if pr == HTTP_BAD {
+        conn_part_free(c)
+        stage_const_err(ridx, slot, c.gen, ERR_BAD_REQUEST, false, true)
+        return true
+    }
+
+    // Write gating: if write route and write window is closed (or checkpoint hold), move to held queue
+    if is_write_route(req.route) && !g_write_allowed {
+        held_push(ridx, slot, c.gen, now_ms)
+        return false
+    }
+
+    handle_request(ridx, slot, c.gen, c.part_ptr as *const u8, &req, now_ns, now_sec)
+    conn_part_consume(c, req.total_len as i64)
+
+    if !req.keep_alive {
+        conn_part_free(c)
+    } else if c.part_len > 0i32 {
+        // Pipelined bytes remain: UD_SEND completion will wake this connection cleanly in order!
+    } else if (c.flags & CF_PEER_EOF) != 0u16 {
+        c.flags = c.flags | CF_CLOSE_AFTER
+    }
+    return true
+}
+
+// =========================================================================
+// Ring Initialization & Multishot Accept Management
+// =========================================================================
+
+@inline(always)
+fn ring_accept_margin(nslots: u32) -> u32 {
+    var m = nslots >> 3
+    if m > 4096u32 { m = 4096u32 }
+    if m < 128u32 { m = 128u32 }
+    return m
+}
+
+fn srv_arm_accepts(ridx: i64) {
+    let rs = &g_rings[ridx]
+    if !rs.accept_enabled { return }
+    let nslots = rs.ring.nslots
+    let margin = ring_accept_margin(nslots)
+    if rs.open_conns + margin >= nslots {
+        srv_disarm_accepts(ridx)
+        return
+    }
+    var li: i64 = 0
+    while li < g_num_listeners {
+        if rs.accept_armed[li] == 0u8 {
+            let s = ring_sqe(&rs.ring)
+            if s == null { break }
+            sqe_accept_multi(s, g_listen_fds[li] as i32, ud_pack(UD_ACCEPT, ridx, li as u32, 0u32))
+            rs.accept_armed[li] = 1u8
+        }
+        li += 1
+    }
+}
+
+fn srv_disarm_accepts(ridx: i64) {
+    let rs = &g_rings[ridx]
+    rs.accept_enabled = false
+    var li: i64 = 0
+    while li < g_num_listeners {
+        if rs.accept_armed[li] != 0u8 {
+            let s = ring_sqe(&rs.ring)
+            if s == null { break }
+            sqe_cancel_fd_all(s, g_listen_fds[li] as i32, ud_pack(UD_CANCEL, ridx, li as u32, 0u32))
+            rs.accept_armed[li] = 0u8
+        }
+        li += 1
+    }
+}
+
+fn srv_add_ring(now_ns: i64) -> bool {
+    if g_num_rings >= MAX_RINGS { return false }
+    if g_ring_add_fail_ns != 0 && (now_ns - g_ring_add_fail_ns) < 5000000000 {
+        return false
+    }
+    let ridx = g_num_rings
+    let rs = &g_rings[ridx]
+    mem_set_bytes(rs as *u8, 0u8, sizeof(RingState))
+
+    // Ring 0 uses DEFER_TASKRUN; secondary rings omit DEFER_TASKRUN (keep COOP_TASKRUN)
+    // so kernel posts CQEs directly when r0 enters -> eliminates 5-7 wasted io_uring_enter/pass!
+    let use_defer = ridx == 0
+    let rc = ring_init(&rs.ring, 8192u32, 65536u32, g_max_slots_per_ring, g_bufs_per_ring, g_buf_size, use_defer)
+    if rc < 0 {
+        g_ring_add_fail_ns = now_ns
+        return false
+    }
+
+    let nslots = rs.ring.nslots as i64
+    let conns_sz = nslots * sizeof(Conn)
+    let conns = sys_mmap_anon(conns_sz)
+    if conns == null {
+        ring_destroy(&rs.ring)
+        g_ring_add_fail_ns = now_ns
+        return false
+    }
+    sys_madvise(conns, conns_sz, MADV_HUGEPAGE_SYS)
+    // Only prefault ring 0's Conn table upfront; secondary rings demand-page on connection arrival (saves RSS!)
+    if ridx == 0 {
+        sys_prefault(conns, conns_sz)
+    }
+    rs.conns = conns as *Conn
+    rs.conns_sz = conns_sz
+
+    // Allocate generation-checked ENOBUFS recovery queue (power-of-2 >= nslots)
+    var rq_cap: u32 = 1024u32
+    while (rq_cap as i64) < nslots { rq_cap = rq_cap << 1 }
+    let rq_mem_sz = (rq_cap as i64) * sizeof(RqEntry)
+    let rq_mem = sys_mmap_anon(rq_mem_sz)
+    if rq_mem == null {
+        sys_munmap(conns, conns_sz)
+        rs.conns = null as *Conn
+        ring_destroy(&rs.ring)
+        g_ring_add_fail_ns = now_ns
+        return false
+    }
+    rs.rq_slots = rq_mem as *RqEntry
+    rs.rq_mem_sz = rq_mem_sz
+    rs.rq_cap = rq_cap
+    rs.rq_mask = rq_cap - 1u32
+
+    g_num_rings += 1
+    g_ring_add_fail_ns = 0
+
+    // Arm checkpoint eventfd read on ring 0
+    if ridx == 0 && g_ck_efd >= 0 {
+        let s = ring_sqe(&rs.ring)
+        if s != null {
+            sqe_read_eventfd(s, g_ck_efd as i32, (&g_ck_efd_sink) as *u8, ud_pack(UD_CKEFD, 0, 0u32, 0u32))
+            g_ck_efd_armed = true
+        }
+    }
+
+    return true
+}
+
+// Ensure an active accepting ring has plenty of free slots; pre-allocate next ring at 75% full
+fn srv_manage_accept_ring(now_ns: i64) {
+    let rs = &g_rings[g_accept_ring]
+    let nslots = rs.ring.nslots
+    let margin = ring_accept_margin(nslots)
+
+    // Pre-create next ring when highest ring passes 75% full
+    if g_accept_ring == g_num_rings - 1 && g_num_rings < MAX_RINGS {
+        if rs.open_conns >= (nslots - (nslots >> 2)) {
+            srv_add_ring(now_ns)
+        }
+    }
+
+    if rs.open_conns + margin >= nslots {
+        srv_disarm_accepts(g_accept_ring)
+        // Find another ring with >= 2*margin free slots
+        var found: i64 = -1
+        var i: i64 = 0
+        while i < g_num_rings {
+            let m2 = ring_accept_margin(g_rings[i].ring.nslots) * 2u32
+            if g_rings[i].open_conns + m2 < g_rings[i].ring.nslots {
+                found = i
+                break
+            }
+            i += 1
+        }
+        if found < 0 && g_num_rings < MAX_RINGS {
+            if srv_add_ring(now_ns) {
+                found = g_num_rings - 1
+            }
+        }
+        if found >= 0 {
+            g_accept_ring = found
+            g_rings[found].accept_enabled = true
+            srv_arm_accepts(found)
+        }
+    } else if !rs.accept_enabled && (rs.open_conns + (margin * 2u32) < nslots) {
+        rs.accept_enabled = true
+        srv_arm_accepts(g_accept_ring)
+    } else if rs.accept_enabled {
+        srv_arm_accepts(g_accept_ring)
+    }
+}
+
+// =========================================================================
+// CQE Handling
+// =========================================================================
+
+@no_bounds_check
+fn srv_on_data(ridx: i64, slot: u32, data: *const u8, n: i64, now_ns: i64, now_sec: i64, now_ms: u32) {
+    let rs = &g_rings[ridx]
+    let c = &rs.conns[slot as i64]
+    if (c.flags & CF_ALIVE) == 0u16 || (c.flags & CF_CLOSING) != 0u16 { return }
+
+    // Zero-copy fast path: idle connection with no buffered bytes, no send/staged in flight, budget & staging available
+    if c.part_len == 0i32 && (c.flags & (CF_IN_READY | CF_IN_HELD | CF_SEND_BUSY | CF_STAGED)) == 0u16 &&
+       g_answers_left > 0 && g_staged_len < MAX_STAGED - 64 {
+        var req: HttpReq
+        let pr = http_parse(data, n, &req)
+        if pr == HTTP_OK {
+            if is_write_route(req.route) && !g_write_allowed {
+                let arc = conn_part_append(c, data, n)
+                if arc != 0 {
+                    let eidx = if_oom_err(arc)
+                    stage_const_err(ridx, slot, c.gen, eidx, false, true)
+                    return
+                }
+                held_push(ridx, slot, c.gen, now_ms)
+                return
+            }
+            handle_request(ridx, slot, c.gen, data, &req, now_ns, now_sec)
+            g_answers_left -= 1
+            if req.keep_alive && (req.total_len as i64) < n {
+                // Pipelined bytes remain: save them; UD_SEND completion will wake this connection!
+                if conn_part_append(c, data + (req.total_len as i64), n - (req.total_len as i64)) != 0 {
+                    c.flags = c.flags | CF_CLOSE_AFTER
+                }
+            }
+            return
+        } else if pr == HTTP_BAD {
+            stage_const_err(ridx, slot, c.gen, ERR_BAD_REQUEST, false, true)
+            return
+        }
+        // HTTP_INCOMPLETE: fall through to buffer bytes
+    }
+
+    let arc = conn_part_append(c, data, n)
+    if arc != 0 {
+        conn_part_free(c)
+        if (c.flags & (CF_SEND_BUSY | CF_STAGED | CF_CLOSE_AFTER)) != 0u16 {
+            c.flags = c.flags | CF_CLOSE_AFTER
+        } else {
+            let eidx = if_oom_err(arc)
+            stage_const_err(ridx, slot, c.gen, eidx, false, true)
+        }
+        return
+    }
+    if (c.flags & (CF_SEND_BUSY | CF_STAGED | CF_IN_READY | CF_IN_HELD)) == 0u16 {
+        ready_push(ridx, slot, c.gen, now_ms)
+    }
+}
+
+@inline(always)
+fn if_oom_err(arc: i64) -> i64 {
+    if arc == -1 { return ERR_INTERNAL }
+    return ERR_BAD_REQUEST
+}
+
+@no_bounds_check
+fn srv_process_cqe(ridx: i64, ud: u64, res: i32, flags: u32, now_ns: i64, now_sec: i64, now_ms: u32) {
+    let rs = &g_rings[ridx]
+    let r = &rs.ring
+    let kind = ud_kind(ud)
+
+    if kind == UD_RECV_M || kind == UD_RECV_1 {
+        let slot = ud_slot(ud)
+        let gen = ud_gen(ud)
+        let has_buf = (flags & IORING_CQE_F_BUFFER) != 0u32
+        var bid: u32 = 0u32
+        if has_buf { bid = flags >> IORING_CQE_BUFFER_SHIFT }
+
+        let c = &rs.conns[slot as i64]
+        let alive = (c.flags & CF_ALIVE) != 0u16 && (c.flags & CF_CLOSING) == 0u16 && c.gen == gen
+
+        // Track whether this recv SQE has terminated (no MORE completions coming)
+        let ended = kind == UD_RECV_1 || (flags & IORING_CQE_F_MORE) == 0u32
+        if alive && ended {
+            c.flags = c.flags & (~CF_RECV_ARMED)
+        }
+
+        if res > 0i32 && has_buf {
+            if alive {
+                let ptr = ring_buf_ptr(r, bid)
+                srv_on_data(ridx, slot, ptr as *const u8, res as i64, now_ns, now_sec, now_ms)
+            }
+            ring_buf_add(r, bid)
+            // Re-check alive (srv_on_data may have marked closing/error)
+            if (c.flags & CF_ALIVE) != 0u16 && (c.flags & CF_CLOSING) == 0u16 && c.gen == gen && ended {
+                if kind == UD_RECV_M {
+                    ring_rq_push(rs, slot)
+                } else {
+                    if (res as u32) >= r.buf_size {
+                        ring_rq_push(rs, slot)
+                    } else if (c.flags & CF_RECV_ARMED) == 0u16 {
+                        let s = ring_sqe(r)
+                        if s != null {
+                            c.flags = c.flags | CF_RECV_ARMED
+                            sqe_recv_multi(s, slot, ud_pack(UD_RECV_M, ridx, slot, c.gen))
+                        } else {
+                            ring_rq_push(rs, slot)
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        if has_buf { ring_buf_add(r, bid) }
+        if !alive { return }
+
+        if res == -ERR_ENOBUFS as i32 {
+            g_stat_enobufs += 1
+            ring_rq_push(rs, slot)
+            return
+        }
+        if kind == UD_RECV_1 && res == -ERR_EAGAIN as i32 {
+            if (c.flags & CF_RECV_ARMED) == 0u16 {
+                let s = ring_sqe(r)
+                if s != null {
+                    c.flags = c.flags | CF_RECV_ARMED
+                    sqe_recv_multi(s, slot, ud_pack(UD_RECV_M, ridx, slot, c.gen))
+                } else {
+                    ring_rq_push(rs, slot)
+                }
+            }
+            return
+        }
+        if res == 0i32 {
+            // Peer half-closed (EOF): finish any buffered request, else close
+            c.flags = c.flags | CF_PEER_EOF
+            if c.part_len == 0i32 {
+                conn_request_close(ridx, slot)
+            } else if (c.flags & (CF_IN_READY | CF_IN_HELD | CF_SEND_BUSY | CF_STAGED)) == 0u16 {
+                ready_push(ridx, slot, c.gen, now_ms)
+            }
+            return
+        }
+        if res == -ERR_EINTR as i32 {
+            ring_rq_push(rs, slot)
+            return
+        }
+        // Fatal socket error (ECONNRESET, etc.)
+        conn_part_free(c)
+        conn_request_close(ridx, slot)
+        return
+    }
+
+    if kind == UD_SEND {
+        let slot = ud_slot(ud)
+        let gen = ud_gen(ud)
+        let c = &rs.conns[slot as i64]
+        if c.gen != gen { return }
+
+        let old_len = conn_send_len(c.send_len_arena)
+        let old_arena = conn_send_arena(c.send_len_arena)
+
+        if res <= 0i32 || (c.flags & CF_CLOSING) != 0u16 {
+            c.send_ptr = null as *const u8
+            c.send_len_arena = conn_pack_send(0i32, -1i16)
+            c.flags = c.flags & (~CF_SEND_BUSY)
+            arena_release_ref(old_arena)
+            conn_close_now(ridx, slot)
+            return
+        }
+
+        // Partial send (REQ_F_PARTIAL_IO): advance pointer and resubmit remaining bytes!
+        if res < old_len {
+            let rem = old_len - res
+            let np = c.send_ptr + (res as i64)
+            let s = ring_sqe(r)
+            if s == null {
+                c.send_ptr = null as *const u8
+                c.send_len_arena = conn_pack_send(0i32, -1i16)
+                c.flags = c.flags & (~CF_SEND_BUSY)
+                arena_release_ref(old_arena)
+                conn_close_now(ridx, slot)
+                return
+            }
+            c.send_ptr = np
+            c.send_len_arena = conn_pack_send(rem, old_arena)
+            sqe_send(s, slot, np, rem as u32, ud_pack(UD_SEND, ridx, slot, c.gen))
+            return
+        }
+
+        // Full response delivered: release arena ref
+        c.send_ptr = null as *const u8
+        c.send_len_arena = conn_pack_send(0i32, -1i16)
+        c.flags = c.flags & (~CF_SEND_BUSY)
+        arena_release_ref(old_arena)
+
+        if (c.flags & CF_CLOSE_AFTER) != 0u16 {
+            conn_close_now(ridx, slot)
+            return
+        }
+        if c.part_len > 0i32 {
+            ready_push(ridx, slot, c.gen, now_ms)
+        } else if (c.flags & CF_PEER_EOF) != 0u16 {
+            conn_close_now(ridx, slot)
+        }
+        return
+    }
+
+    if kind == UD_ACCEPT {
+        let lidx = ud_slot(ud) as i64
+        let more = (flags & IORING_CQE_F_MORE) != 0u32
+        if !more && lidx >= 0 && lidx < MAX_LISTENERS {
+            rs.accept_armed[lidx] = 0u8
+        }
+        if res >= 0i32 && (res as u32) < r.nslots {
+            let slot = res as u32
+            let c = &rs.conns[slot as i64]
+            c.gen += 1u32
+            c.part_ptr = null as *u8
+            c.send_ptr = null as *const u8
+            c.part_len = 0i32
+            c.part_cap_u16 = 0u16
+            c.send_len_arena = conn_pack_send(0i32, -1i16)
+            c.flags = CF_ALIVE | CF_RECV_ARMED
+            rs.open_conns += 1u32
+
+            // Arm multishot recv immediately on this fixed descriptor
+            let s = ring_sqe(r)
+            if s != null {
+                sqe_recv_multi(s, slot, ud_pack(UD_RECV_M, ridx, slot, c.gen))
+            } else {
+                c.flags = c.flags & (~CF_RECV_ARMED)
+                ring_rq_push(rs, slot)
+            }
+        }
+        if !more && rs.accept_enabled && lidx >= 0 && lidx < MAX_LISTENERS {
+            let margin = ring_accept_margin(r.nslots)
+            if rs.open_conns + margin < r.nslots {
+                let s = ring_sqe(r)
+                if s != null {
+                    sqe_accept_multi(s, g_listen_fds[lidx] as i32, ud_pack(UD_ACCEPT, ridx, lidx as u32, 0u32))
+                    rs.accept_armed[lidx] = 1u8
+                }
+            } else {
+                srv_disarm_accepts(ridx)
+            }
+        }
+        return
+    }
+
+    if kind == UD_CLOSE {
+        let slot = ud_slot(ud)
+        let c = &rs.conns[slot as i64]
+        if c.gen == ud_gen(ud) {
+            c.flags = 0u16
+        }
+        if rs.open_conns > 0u32 { rs.open_conns -= 1u32 }
+        return
+    }
+
+    if kind == UD_CKEFD {
+        g_ck_efd_armed = false
+        if g_ck_efd >= 0 {
+            let s = ring_sqe(r)
+            if s != null {
+                sqe_read_eventfd(s, g_ck_efd as i32, (&g_ck_efd_sink) as *u8, ud_pack(UD_CKEFD, 0, 0u32, 0u32))
+                g_ck_efd_armed = true
+            }
+        }
+        return
+    }
+
+    // UD_CANCEL / UD_SHUTDOWN: nothing to do
+}
+
+// Reap completions on ring `ridx`, publishing returned provided buffers every 128 CQEs
+// so the provided-buffer ring never starves mid-drain!
+@no_bounds_check
+fn srv_reap_ring(ridx: i64, max_cqes: u32, now_ns: i64, now_sec: i64, now_ms: u32) -> u32 {
+    let r = &g_rings[ridx].ring
+    var head = r.cq_head[0]
+    let tail = @atomic_load(r.cq_tail, acquire)
+    var count: u32 = 0u32
+    var since_pub: u32 = 0u32
+
+    while head != tail && count < max_cqes {
+        let idx = (head & r.cq_mask) as i64
+        let ud = r.cqes[idx].user_data
+        let res = r.cqes[idx].res
+        let fl = r.cqes[idx].flags
+        head += 1u32
+        count += 1u32
+        since_pub += 1u32
+
+        srv_process_cqe(ridx, ud, res, fl, now_ns, now_sec, now_ms)
+
+        if since_pub >= 128u32 {
+            @atomic_store(r.cq_head, head, release)
+            ring_buf_publish(r)
+            since_pub = 0u32
+        }
+    }
+    if since_pub > 0u32 {
+        @atomic_store(r.cq_head, head, release)
+        ring_buf_publish(r)
+    }
+    return count
+}
+
+// =========================================================================
+// Main Event Loop Pass
+// =========================================================================
+
+fn srv_drain_held(now_ns: i64, now_sec: i64, now_ms: u32) {
+    if !g_write_allowed || g_held_len == 0u32 { return }
+    var budget: i64 = 2048
+    let deadline_ns = now_ns + 2000000 // cap held-write burst pass to ~2 ms to keep read p99 tight
+    while g_held_len > 0u32 && budget > 0 && g_staged_len < MAX_STAGED - 64 {
+        let idx = (g_held_head & (MAX_QUEUE_MASK as u32)) as i64
+        let ridx = g_held_q[idx].ring_idx as i64
+        let slot = g_held_q[idx].slot
+        let gen = g_held_q[idx].gen
+        g_held_head += 1u32
+        g_held_len -= 1u32
+
+        let c = &g_rings[ridx].conns[slot as i64]
+        if (c.flags & CF_ALIVE) == 0u16 || (c.flags & CF_CLOSING) != 0u16 || c.gen != gen { continue }
+        c.flags = c.flags & (~CF_IN_HELD)
+
+        if (c.flags & (CF_SEND_BUSY | CF_STAGED)) != 0u16 {
+            continue
+        }
+        if srv_run_conn_part(ridx, slot, now_ns, now_sec, now_ms) {
+            budget -= 1
+            if (budget & 63) == 0 && sys_now_ns() > deadline_ns { break }
+        }
+    }
+}
+
+fn srv_drain_ready(now_ns: i64, now_sec: i64, now_ms: u32) {
+    var alt: i64 = 0
+    while g_ready_len > 0u32 && g_answers_left > 0 && g_staged_len < MAX_STAGED - 64 {
+        // LIFO + 8s aging (or strict FIFO if READY_FIFO=1)
+        var take_oldest = g_ready_fifo
+        if !take_oldest {
+            let oldest_idx = (g_ready_head & (MAX_QUEUE_MASK as u32)) as i64
+            let age_ms = now_ms - g_ready_q[oldest_idx].queued_at_ms
+            if age_ms >= 16000u32 {
+                take_oldest = true
+            } else if age_ms >= 8000u32 {
+                alt += 1
+                if (alt & 1) == 1 { take_oldest = true }
+            }
+        }
+
+        var ref_item: QueueRef
+        if take_oldest {
+            let idx = (g_ready_head & (MAX_QUEUE_MASK as u32)) as i64
+            ref_item = g_ready_q[idx]
+            g_ready_head += 1u32
+        } else {
+            g_ready_tail -= 1u32
+            let idx = (g_ready_tail & (MAX_QUEUE_MASK as u32)) as i64
+            ref_item = g_ready_q[idx]
+        }
+        g_ready_len -= 1u32
+
+        let ridx = ref_item.ring_idx as i64
+        let slot = ref_item.slot
+        let c = &g_rings[ridx].conns[slot as i64]
+        if (c.flags & CF_ALIVE) == 0u16 || (c.flags & CF_CLOSING) != 0u16 || c.gen != ref_item.gen { continue }
+        c.flags = c.flags & (~CF_IN_READY)
+
+        if srv_run_conn_part(ridx, slot, now_ns, now_sec, now_ms) {
+            g_answers_left -= 1
+        }
+    }
+}
+
+// Bounded ENOBUFS single-shot recovery reads (up to 4 rounds per pass)
+fn srv_read_rounds(now_ns: i64, now_sec: i64, now_ms: u32) -> bool {
+    var read_budget: u32 = 16384u32
+    var round: i64 = 0
+    var any_left = false
+    while round < 4 && read_budget > 0u32 {
+        var submitted_any = false
+        var ri: i64 = 0
+        while ri < g_num_rings && read_budget > 0u32 {
+            let rs = &g_rings[ri]
+            if rs.rq_len > 0u32 {
+                let max_per = rs.ring.br_entries >> 1
+                var issued: u32 = 0u32
+                while rs.rq_len > 0u32 && issued < max_per && read_budget > 0u32 {
+                    let e = rs.rq_slots[(rs.rq_head & rs.rq_mask) as i64]
+                    rs.rq_head += 1u32
+                    rs.rq_len -= 1u32
+                    let slot = e.slot
+                    let c = &rs.conns[slot as i64]
+                    // Generation & arm check prevents duplicate concurrent recvs on reused slots!
+                    if (c.flags & CF_ALIVE) == 0u16 || (c.flags & CF_CLOSING) != 0u16 ||
+                       c.gen != e.gen || (c.flags & CF_READ_QUEUED) == 0u16 {
+                        continue
+                    }
+                    c.flags = c.flags & (~CF_READ_QUEUED)
+                    if (c.flags & CF_RECV_ARMED) != 0u16 { continue }
+                    let s = ring_sqe(&rs.ring)
+                    if s == null {
+                        ring_rq_push(rs, slot)
+                        break
+                    }
+                    c.flags = c.flags | CF_RECV_ARMED
+                    sqe_recv_once(s, slot, ud_pack(UD_RECV_1, ri, slot, c.gen))
+                    issued += 1u32
+                    read_budget -= 1u32
+                }
+                if issued > 0u32 {
+                    submitted_any = true
+                    ring_enter(&rs.ring, 0u32, 0)
+                    srv_reap_ring(ri, 8192u32, now_ns, now_sec, now_ms)
+                }
+            }
+            ri += 1
+        }
+        if !submitted_any { break }
+        round += 1
+    }
+    var ri2: i64 = 0
+    while ri2 < g_num_rings {
+        if g_rings[ri2].rq_len > 0u32 { any_left = true; break }
+        ri2 += 1
+    }
+    return any_left
+}
+
+fn srv_publish_staged(commit_ok: bool) {
+    var i: i64 = 0
+    while i < g_staged_len {
+        let st = &g_staged[i]
+        let ridx = st.ring_idx as i64
+        let slot = st.slot
+        let c = &g_rings[ridx].conns[slot as i64]
+        let touched_db = (st.flags & 2u8) != 0u8
+        let close_after = (st.flags & 1u8) != 0u8
+
+        if (c.flags & CF_ALIVE) == 0u16 || (c.flags & CF_CLOSING) != 0u16 || c.gen != st.gen {
+            arena_release_ref(st.arena_id)
+        } else {
+            c.flags = c.flags & (~CF_STAGED)
+            if !commit_ok && touched_db {
+                // COMMIT failed: NEVER send 201/200 for uncommitted data! Send 500 + close!
+                arena_release_ref(st.arena_id)
+                conn_submit_send(ridx, slot, g_err_cl[ERR_INTERNAL].ptr, g_err_cl[ERR_INTERNAL].len, -1i16, true)
+            } else {
+                conn_submit_send(ridx, slot, st.ptr, st.len, st.arena_id, close_after)
+            }
+        }
+        i += 1
+    }
+    g_staged_len = 0
+}
+
+fn srv_housekeeping(now_ns: i64) {
+    // 1. Adaptive listener SO_RCVBUF governor under cgroup memory pressure (every 2s)
+    if (now_ns - g_last_psi_ns) >= 2000000000 {
+        g_last_psi_ns = now_ns
+        if sys_cgroup_mem_pressure() {
+            g_psi_high_streak += 1
+            g_psi_low_streak = 0
+            if g_psi_high_streak >= 2 && g_rcvbuf_cur != g_rcvbuf_low {
+                g_rcvbuf_cur = g_rcvbuf_low
+                var li: i64 = 0
+                while li < g_num_listeners {
+                    sys_set_listener_rcvbuf(g_listen_fds[li], g_rcvbuf_cur)
+                    li += 1
+                }
+            }
+        } else {
+            g_psi_low_streak += 1
+            g_psi_high_streak = 0
+            if g_psi_low_streak >= 4 && g_rcvbuf_cur != g_rcvbuf_normal {
+                g_rcvbuf_cur = g_rcvbuf_normal
+                var li: i64 = 0
+                while li < g_num_listeners {
+                    sys_set_listener_rcvbuf(g_listen_fds[li], g_rcvbuf_cur)
+                    li += 1
+                }
+            }
+        }
+    }
+
+    // 2. Return freed glibc heap (part buffers / SQLite scratch) back to OS kernel
+    let trim_interval: i64 = if_trim_interval()
+    if (now_ns - g_last_trim_ns) >= trim_interval {
+        g_last_trim_ns = now_ns
+        if g_had_backlog || g_ready_len > 0u32 {
+            malloc_trim(0u64)
+            if g_ready_len == 0u32 { g_had_backlog = false }
+        }
+    }
+
+    // 3. Optional STATS=1 stderr telemetry once per second
+    if g_stats_enabled && (now_ns - g_last_stats_ns) >= 1000000000 {
+        g_last_stats_ns = now_ns
+        var total_open: u32 = 0u32
+        var ri: i64 = 0
+        while ri < g_num_rings {
+            total_open += g_rings[ri].open_conns
+            ri += 1
+        }
+        io_eprint("stats: rings="); io_eprint_i64(g_num_rings)
+        io_eprint(" open="); io_eprint_i64(total_open as i64)
+        io_eprint(" reqs="); io_eprint_i64(g_stat_reqs)
+        io_eprint(" commits="); io_eprint_i64(g_stat_commits)
+        io_eprint(" wal="); io_eprint_i64(g_wal_frames as i64)
+        io_eprint(" ready="); io_eprint_i64(g_ready_len as i64)
+        io_eprint(" held="); io_eprint_i64(g_held_len as i64)
+        io_eprint(" enobufs="); io_eprint_i64(g_stat_enobufs)
+        io_eprintln("")
+    }
+}
+
+fn if_trim_interval() -> i64 {
+    if g_ready_len == 0u32 { return 10000000000 } // 10s when clear
+    return 30000000000 // 30s when continuously busy
+}
+
+fn io_eprint_i64(v: i64) {
+    var b: [32]u8
+    var o = JsonOut { buf: &b[0], pos: 0, cap: 31 }
+    jout_i64(&o, v)
+    b[o.pos] = 0u8
+    io_eprint((&b[0]) as *const u8)
+}
+
+// =========================================================================
+// Server Setup & Run Loop
+// =========================================================================
+
+fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const u8) -> i64 {
+    g_start_ns = sys_now_ns()
+    g_last_commit_ns = g_start_ns - 1000000000
+    g_last_psi_ns = g_start_ns
+    g_last_trim_ns = g_start_ns
+    g_last_stats_ns = g_start_ns
+
+    sys_ignore_sigpipe()
+    let sh: fn(i32) = srv_sig_stop
+    c_signal(15i32, sh as u64) // SIGTERM
+    c_signal(2i32, sh as u64)  // SIGINT
+    // Keep glibc to a single malloc arena to avoid per-thread 64 MB RSS bloat
+    mallopt(M_ARENA_MAX_SYS as i32, 1i32)
+
+    // Raise soft RLIMIT_NOFILE to hard limit (65535 on benchmark box)
+    let nofile = sys_raise_nofile()
+    var max_slots: u64 = nofile
+    if max_slots > 65535u64 { max_slots = 65535u64 }
+    let env_slots = sys_parse_env_i64("RING_SLOTS", 0)
+    if env_slots >= 1024 && (env_slots as u64) < max_slots {
+        max_slots = env_slots as u64
+    }
+    g_max_slots_per_ring = max_slots as u32
+
+    // Tunables (all sensible defaults, overridable by env for testing)
+    g_answers_cap = sys_parse_env_i64("ANSWERS", 512)
+    g_wait_min = sys_parse_env_i64("WAIT_MIN", 256) as u32
+    g_wwin_ns = sys_parse_env_i64("WWIN", 10) * 1000000
+    g_bufs_per_ring = sys_parse_env_i64("BUFS", 1024) as u32
+    g_rcvbuf_normal = sys_parse_env_i64("RCVBUF", 16384) as i32
+    g_rcvbuf_low = g_rcvbuf_normal / 2i32
+    if g_rcvbuf_low < 4096i32 { g_rcvbuf_low = 4096i32 }
+    g_rcvbuf_cur = g_rcvbuf_normal
+    let sndbuf = sys_parse_env_i64("SNDBUF", 0) as i32
+    let quickack = sys_parse_env_i64("QUICKACK", 0) as i32
+    let defer_acc = sys_parse_env_i64("DEFACC", 0) as i32
+    g_ready_fifo = sys_parse_env_i64("READY_FIFO", 0) != 0
+    g_stats_enabled = sys_parse_env_i64("STATS", 0) != 0
+
+    // Precompute HS256 key schedule (NOT a token cache)
+    sha_hmac_init(jwt_secret, str_len(jwt_secret))
+    srv_init_const_resps()
+
+    // Open SQLite (B-tree cursors, WAL-coalescing VFS, PCACHE2 xRekey, self-test, checkpoint thread)
+    if !db_open(db_path) {
+        io_eprintln("fatal: db_open failed")
+        return 1
+    }
+
+    // Lock our small binary, libsqlite3td.so, and libc.so.6 r-xp (~3.2 MB <= 8 MB RLIMIT_MEMLOCK)
+    sys_mlock_self()
+
+    // Allocate staging & global queues (demand-paged: zero RSS until used)
+    g_staged = sys_mmap_anon(MAX_STAGED * sizeof(StagedResp)) as *StagedResp
+    g_ready_q = sys_mmap_anon(MAX_QUEUE_CAP * sizeof(QueueRef)) as *QueueRef
+    g_held_q = sys_mmap_anon(MAX_QUEUE_CAP * sizeof(QueueRef)) as *QueueRef
+    g_body_scratch = sys_mmap_anon(16384)
+    if g_staged == null || g_ready_q == null || g_held_q == null || g_body_scratch == null {
+        io_eprintln("fatal: queue mmap failed")
+        return 1
+    }
+
+    // Create 8 SO_REUSEPORT listening sockets (8 x somaxconn = ~32k pending accept backlog)
+    var ip: u32 = 0u32
+    if !sys_parse_ipv4(host, &ip) {
+        io_eprintln("fatal: HOST must be IPv4 address")
+        return 1
+    }
+    var li: i64 = 0
+    while li < MAX_LISTENERS {
+        let fd = sys_listen_socket(ip, port, 4096, g_rcvbuf_cur, sndbuf, quickack, defer_acc)
+        if fd < 0 {
+            io_eprintln("fatal: listen socket failed")
+            return 1
+        }
+        g_listen_fds[li] = fd
+        li += 1
+    }
+
+    // Pre-create rings at startup (default PRE_RINGS=6 = 393k slots ready, avoiding mid-ramp CQ compaction!)
+    let pre_rings = sys_parse_env_i64("PRE_RINGS", 6)
+    if !srv_add_ring(g_start_ns) {
+        io_eprintln("fatal: io_uring ring 0 setup failed")
+        return 1
+    }
+    var pr_i: i64 = 1
+    while pr_i < pre_rings && pr_i < MAX_RINGS {
+        if !srv_add_ring(g_start_ns) { break }
+        pr_i += 1
+    }
+
+    g_accept_ring = 0
+    g_rings[0].accept_enabled = true
+    srv_arm_accepts(0)
+
+    // Pre-warm 4 output arenas
+    var ai: i64 = 0
+    while ai < 4 {
+        let id = arena_acquire()
+        if id >= 0i16 {
+            g_arenas[id as i64].refs = 1i32
+            arena_release_ref(id)
+        }
+        ai += 1
+    }
+
+    // Main single-threaded io_uring event loop
+    var last_tot_cqes: u32 = 0u32
+    while ai32_load_relaxed(&g_stop) == 0i32 {
+        let now_ns = sys_now_ns()
+        var now_sec: i64 = 0
+        var now_nsec: i64 = 0
+        sys_realtime(&now_sec, &now_nsec)
+        g_pass_sec = now_sec
+        g_pass_nsec = now_nsec
+        let now_ms = (now_ns / 1000000) as u32
+
+        g_answers_left = g_answers_cap
+        g_pass_had_writes = false
+        g_staged_len = 0
+        // Smart write window: open when window elapsed OR a full group-commit batch (>= 32 writes) is ready!
+        g_write_allowed = !db_writes_held() &&
+                          (g_wwin_ns == 0 || g_held_len >= 32u32 || (now_ns - g_last_commit_ns) >= g_wwin_ns)
+
+        // 1. Drain held writes (if write window open) and queued ready requests
+        srv_drain_held(now_ns, now_sec, now_ms)
+        srv_drain_ready(now_ns, now_sec, now_ms)
+
+        // 2. Reap CQEs across all active rings (rings 1..N post directly via COOP_TASKRUN without extra enter!)
+        var tot_cqes: u32 = srv_reap_ring(0, 4096u32, now_ns, now_sec, now_ms)
+        var ri: i64 = 1
+        while ri < g_num_rings {
+            if ring_cq_ready(&g_rings[ri].ring) > 0u32 {
+                tot_cqes += srv_reap_ring(ri, 4096u32, now_ns, now_sec, now_ms)
+            }
+            ri += 1
+        }
+
+        // 3. Bounded ENOBUFS recovery reads
+        let rq_left = srv_read_rounds(now_ns, now_sec, now_ms)
+
+        // 3b. Same-pass write trigger: if >= 32 held writes accumulated during reaping, commit NOW (saves 1 enter!)
+        if !g_write_allowed && !db_writes_held() && g_held_len >= 32u32 {
+            g_write_allowed = true
+            srv_drain_held(now_ns, now_sec, now_ms)
+        }
+
+        // 4. Commit pass transaction (group commit barrier!) & publish staged responses
+        if g_pass_had_writes {
+            g_last_commit_ns = sys_now_ns()
+            g_stat_commits += 1
+        }
+        let commit_ok = db_end_pass(false)
+        srv_publish_staged(commit_ok)
+
+        // 5. Drive background checkpoint state machine, accept ring switching & housekeeping
+        db_ck_tick(now_ns)
+        if !g_ck_efd_armed && g_ck_efd >= 0 {
+            let s = ring_sqe(&g_rings[0].ring)
+            if s != null {
+                sqe_read_eventfd(s, g_ck_efd as i32, (&g_ck_efd_sink) as *u8, ud_pack(UD_CKEFD, 0, 0u32, 0u32))
+                g_ck_efd_armed = true
+            }
+        }
+        srv_manage_accept_ring(now_ns)
+        srv_housekeeping(now_ns)
+
+        // 6. Submit non-0 rings ONLY when active & needing enter (0 syscalls for empty or COOP-reaped rings!)
+        var any_other_cq: bool = false
+        var sec_active: bool = g_accept_ring > 0
+        var rj: i64 = 1
+        while rj < g_num_rings {
+            let rsj = &g_rings[rj]
+            if rsj.open_conns > 0u32 || rsj.accept_enabled {
+                sec_active = true
+                let r = &rsj.ring
+                if ring_needs_enter(r) {
+                    ring_enter(r, 0u32, 0)
+                }
+                if ring_cq_ready(r) > 0u32 { any_other_cq = true }
+            }
+            rj += 1
+        }
+
+        // 7. Enter ring 0: non-blocking if work remains, else smart batched wait
+        let r0 = &g_rings[0].ring
+        let next_write_ready = !db_writes_held() && (g_wwin_ns == 0 || g_held_len >= 32u32 || (sys_now_ns() - g_last_commit_ns) >= g_wwin_ns)
+        let more_work = g_ready_len > 0u32 || (next_write_ready && g_held_len > 0u32) ||
+                        rq_left || any_other_cq || ring_cq_ready(r0) > 0u32
+        if more_work {
+            ring_enter(r0, 0u32, 0)
+        } else if g_held_len > 0u32 {
+            // Writes waiting for write window -> sleep up to remaining window (no 1ms busy wake loop!)
+            var rem = g_wwin_ns - (sys_now_ns() - g_last_commit_ns)
+            if rem < 100000 { rem = 100000 }
+            if rem > g_wwin_ns { rem = g_wwin_ns }
+            if sec_active && rem > 1000000 { rem = 1000000 }
+            var min_c: u32 = 1u32
+            if last_tot_cqes >= 16u32 { min_c = g_wait_min }
+            if sec_active && min_c > 32u32 { min_c = 32u32 }
+            ring_enter(r0, min_c, rem)
+        } else if last_tot_cqes >= 16u32 {
+            // Active load (single-ring or multi-ring): batch up to WAIT_MIN (256 1r / 32 multi-ring) or 1 ms
+            var mc: u32 = g_wait_min
+            if sec_active && mc > 32u32 { mc = 32u32 }
+            ring_enter(r0, mc, 1000000)
+        } else if sec_active {
+            // Secondary rings active while idle: wake on 1 event or 1 ms
+            ring_enter(r0, 1u32, 1000000)
+        } else {
+            // Quiet single ring: wait up to 50 ms for 1 completion (instant wake on request or checkpoint!)
+            ring_enter(r0, 1u32, 50000000)
+        }
+        last_tot_cqes = tot_cqes
+    }
+    db_close()
+    // If built with an instrumented PGO libsqlite3td.so during build.sh, flush gcov data cleanly
+    let lh = dlopen("libsqlite3td.so", 1i32)
+    if lh != null {
+        let gd = dlsym(lh, "__gcov_dump")
+        if gd != null {
+            let dump_fn = gd as extern fn()
+            dump_fn()
+        }
+    }
+    c_exit(0i32)
+    return 0
+}

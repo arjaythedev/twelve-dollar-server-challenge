@@ -80,8 +80,9 @@ writer-thread passive checkpoints, rings set up at start) held 175,000, its merg
 code (`b796c05`, stops accepting just below the fd limit) held 100,000 and its #560 code (`dba62f1`) 71,000 at the fd
 limit (0.93 % connect timeouts, see ᶠ). Its later follow-up #579 (`5f64852`, feed reads step to the previous row;
 held, not merged: it tied the merged row) also held 200,000 (19,633 req/s, p95 92.8 / p99 699.3 ms, 0 err, 72 % CPU,
-34 µs/req, 936 MB, 2026-12-07). julia-iouring_btree-amanica is scored at its follow-up PR #573 (`064cade`, not
-merged yet: it needs a rebase onto `main`); its merged #572 code (`416ac19`) held 210,000. c-epoll-festoinc is scored at
+34 µs/req, 936 MB, 2026-12-07). julia-iouring_btree-amanica is scored at its follow-up PR #573 (`f208587`, merged:
+20 ms write window, `unix-excl` VFS, nice-19 checkpoint thread); its earlier #573 commit (`064cade`) held 270,000 and
+its merged #572 code (`416ac19`) 210,000. c-epoll-festoinc is scored at
 its follow-up PR #578 (`3d28dbd`, merged: batched writes, two-phase checkpoint, PGO trained on the box); its merged #577
 code (`e2f113a`) held 147,000 and its merged #542 code 135,000. Its later follow-up #581 (`61b0254`, 4 workers with
 4 SO_REUSEPORT listeners each; held, not merged: it scored below the merged row) held 200,000 (19,621 req/s, p95 151.1 /
@@ -132,7 +133,7 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 | 23 | c-iouring-Londopy | #438 | C (io_uring, SQLite B-tree reads and writes) | **270,000** ᶫ | 25,837 | 173.6 | 392.7 | 0.00 | 82 | 29 | 863 | 2026-11-15 |
 | 23 | goose-iouring-anthknee | #473 | Goose (compiles to C, io_uring, SQLite B-tree reads) | **270,000** ᶹ | 25,802 | 142.3 | 749.7 | 0.00 | 81 | 28 | 1,354 | 2026-11-17 |
 | 23 | holyphp-io-uring-elifoxcoder | #490 | HolyPHP (io_uring, SQLite B-tree reads) | **270,000** ᵘ | 25,816 | 234.0 | 584.6 | 0.00 | 84 | 29 | 1,325 | 2026-11-17 |
-| 23 | julia-iouring_btree-amanica | #573 | Julia (juliac AOT, io_uring, SQLite B-tree reads, PGO) | **270,000** | 25,856 | 68.8 | 269.0 | 0.00 | 81 | 28 | 1,261 | 2026-12-04 |
+| 34 | julia-iouring_btree-amanica | #573 | Julia (juliac AOT, io_uring, SQLite B-tree reads, PGO) | **266,000** | 25,486 | 126.3 | 416.8 | 0.00 | 79 | 28 | 980 | 2026-12-07 |
 | 35 | rust-epoll-scooter1337 | #82 | Rust (io_uring) | **264,000** ˣ | 25,147 | 259 | 499 | 0.00 | 84 | 30 | 630 | 2026-10-21 |
 | 36 | csharp-kestrel-mbobka | #316 | C# (.NET 10 ReadyToRun, Kestrel host, io_uring) | **260,000** | 24,980 | 134 | 286 | 0.00 | 82 | 30 | 692 | 2026-11-05 |
 | 37 | v-epoll-i098 | #191 | V (io_uring, SQLite B-tree reads) | **257,000** ᵂ | 24,766 | 13.5 | 29 | 0.00 | 74 | 27 | 732 | 2026-10-30 |

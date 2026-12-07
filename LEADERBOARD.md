@@ -215,10 +215,10 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 | 116 | go-lowlevel-janso123 | #91 | Go (io_uring, PGO + ThinLTO) | **125,000** | 12,284 | 68 | 261 | 0.00 | 95 | 72 | 500 | 2026-10-27 |
 | 116 | java-nio-unorig-username | #187 | Java (NIO, FFM SQLite) | **125,000** | 12,303 | 9.2 | 49 | 0.00 | 88 | 66 | 1,038 | 2026-10-29 |
 | 116 | asm-raw-StefanoC90 | #431 | x86-64 asm (NASM, epoll, 4 SO_REUSEPORT processes) | **125,000** | 12,200 | 388.8 | 596.4 | 0.00 | 91 | 69 | 1,336 | 2026-11-14 |
-| 121 | kotlin-nio-3x3xX3N0N | #83 | Kotlin (NIO, 2 JVMs) | **120,000** ᴷ | 11,759 | 246 | 524 | 0.00 | 100 | 79 | 1,380 | 2026-10-21 |
-| 121 | rust-iouring-unorig-username | #188 | Rust (io_uring) | **120,000** | 11,799 | 12 | 144 | 0.00 | 46 | 36 | 543 | 2026-10-29 |
-| 123 | cpp-uwebsockets-tbsvttr | #6 | C++ (uWebSockets) | **115,000** | 10,940 | 261 | 652 | 0.00 | 87 | 74 | 215 | 2026-10-26 |
-| 123 | rust-iouring-WyattAu | #570 | Rust (io_uring, SQLite B-tree reads) | **115,000** ᶧ | 11,284 | 56.4 | 315.5 | 0.99 | 73 | 60 | 145 | 2026-12-05 |
+| 116 | rust-iouring-WyattAu | #576 | Rust (io_uring, SQLite B-tree reads) | **125,000** ᶧ | 12,160 | 421.0 | 692.4 | 0.00 | 77 | 59 | 153 | 2026-12-07 |
+| 122 | kotlin-nio-3x3xX3N0N | #83 | Kotlin (NIO, 2 JVMs) | **120,000** ᴷ | 11,759 | 246 | 524 | 0.00 | 100 | 79 | 1,380 | 2026-10-21 |
+| 122 | rust-iouring-unorig-username | #188 | Rust (io_uring) | **120,000** | 11,799 | 12 | 144 | 0.00 | 46 | 36 | 543 | 2026-10-29 |
+| 124 | cpp-uwebsockets-tbsvttr | #6 | C++ (uWebSockets) | **115,000** | 10,940 | 261 | 652 | 0.00 | 87 | 74 | 215 | 2026-10-26 |
 | 125 | d-iouring-cyrusmsk | #163 | D (io_uring, during) | **114,000** | 11,158 | 248 | 567 | 0.00 | 87 | 73 | 475 | 2026-11-01 |
 | 126 | zig-usockets-tbsvttr | #25 | Zig (uSockets) | **110,000** | 10,442 | 335 | 721 | 0.00 | 90 | 80 | 188 | 2026-10-26 |
 | 126 | lua-neovim-unorig-username | #443 | Lua (Neovim, libuv, LuaJIT FFI SQLite) | **110,000** ⱽ | 10,785 | 68.1 | 154.1 | 0.00 | 89 | 77 | 425 | 2026-11-14 |
@@ -1736,8 +1736,12 @@ scored below the merged row) held **210,000** (20,542 req/s, p95 44.4 / p99 942.
 767 MB, 2026-12-01), 42/42 tests: 220,000 failed the 2-minute probe on p95/p99 (1.60 / 3.17 s at 73 % CPU, 0 errors)
 and 240,000 on p95/p99 (405 ms / 2.24 s at 73 % CPU).
 
-ᶧ **rust-iouring-WyattAu: the row is now #570 at `6e658da`** (idle-connection timeout cut from 3 s to 500 ms,
-2026-12-05): it held **115,000** (11,284 req/s, p95 56.4 / p99 315.5 ms, 0.99 % err, all HTTP 500s on
+ᶧ **rust-iouring-WyattAu: the row is now #576 at `35ac7b4`** (queued `POST /posts` own their bytes instead of
+pointing into the per-pass scratch arena, env flags read once at startup, 2026-12-07): it held **125,000** (12,160
+req/s, p95 421.0 / p99 692.4 ms, 0 err, 77 % CPU, 59 µs/req, 153 MB), 42/42 tests; 130,000, 140,000 and 160,000
+failed the 2-minute probe on p95 (524 ms at 130,000). It beats the merged #570 (`6e658da`, 115,000), so #576 is
+merged at `35ac7b4`. Before that, #570 at `6e658da` (idle-connection timeout cut from 3 s to 500 ms,
+2026-12-05) held **115,000** (11,284 req/s, p95 56.4 / p99 315.5 ms, 0.99 % err, all HTTP 500s on
 `POST /posts/:id/like` and `POST /posts` (about 1 in 7 writes), 73 % CPU, 60 µs/req, 145 MB), 42/42 tests; 120,000
 failed the 2-minute probe on p95 (201.6 ms) and errors (1.01 %), 160,000 on p95 and errors. It beats the merged #569
 (`3b801a1`, 65,000), so #570 is merged at `6e658da`. Its follow-up **#576** (`cb0ce78`, fd-wall safety net,

@@ -32,6 +32,8 @@ int main(int argc, char **argv) {
       "(9000000000000001,9000000000000001,'sparse post','2099-01-01T00:00:00.000Z'),"
       "(9000000000000003,9223372036854775700,'large author','2099-01-01T00:00:00.001Z');") != SQLITE_OK) return 1;
   sqlite3_close(fixture);
+  /* db_open installs its PCACHE2 wrapper before initializing SQLite. */
+  if (sqlite3_shutdown() != SQLITE_OK) return 1;
   struct db d;
   if (db_open(&d, argv[1], 64000)) return 1;
   for (unsigned batch = 0; batch < 60; batch++) {

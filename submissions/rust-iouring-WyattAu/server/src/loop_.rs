@@ -128,8 +128,12 @@ enum QueuedKind {
     Health,
     Feed,
     PostGet(i64),
-    /// username/body live in `Server::scratch` as (start,end) ranges
-    PostCreate { user: i64, username: (u32, u32), body: (u32, u32) },
+    /// Owned bytes: username + body concatenated (split at
+    /// username_len). The pass cap (MAX_PASS_BATCH) can leave items
+    /// queued across the scratch arena's per-pass clear — ranges into
+    /// that arena were the 109k ladder's 1-in-9 create failures
+    /// (SCRATCH RACE 500s + per-fire stderr stalls).
+    PostCreate { user: i64, username_body: Vec<u8>, username_len: usize },
     PostLike { user: i64, post: i64 },
     Error((u16, &'static str)),
 }
@@ -191,7 +195,13 @@ pub struct Server {
     results_scratch: Vec<(u16, Vec<u8>)>,
     /// per-pass byte arena: JWT usernames + PostCreate bodies as (start,end)
     /// ranges into this buffer; cleared after each work_pass drains the queue
+    /// (queued creates COPY their bytes out at enqueue time — the pass cap
+    /// can leave items queued across this clear)
     scratch: Vec<u8>,
+    /// env flags read once at startup (per-send getenv walks the whole
+    /// environment at request rate)
+    loop_debug: bool,
+    resp_log: bool,
 }
 
 impl Server {
@@ -268,6 +278,8 @@ impl Server {
             stats_write_other: 0,
             stats_commit_busy: 0,
             stats_commit_fail: 0,
+            loop_debug: std::env::var_os("LOOP_DEBUG").is_some(),
+            resp_log: std::env::var_os("RESP_LOG").is_some(),
             body_pool: Vec::new(),
             head_pool: Vec::new(),
             results_scratch: Vec::new(),
@@ -952,29 +964,14 @@ impl Server {
         }
         for (i, q) in queue.iter().enumerate() {
             match &q.kind {
-                QueuedKind::PostCreate { user, username: (us, ue), body: (bs, be) } => {
-                    let (us, ue) = (*us as usize, *ue as usize);
-                    let (bs, be) = (*bs as usize, *be as usize);
-                    // RANGE-INVALIDATION GUARD: if a queued range exceeds the
-                    // arena, the arena was cleared with this item still
-                    // queued — the response is unrecoverable; log the exact
-                    // state (the sequence that clears live ranges is the
-                    // actual bug) and answer 500 instead of dying.
-                    if ue > self.scratch.len() || be > self.scratch.len() {
-                        eprintln!(
-                            "SCRATCH RACE: queued range {us}..{ue}/{bs}..{be} vs arena len {} — item survived a clear; dropping response",
-                            self.scratch.len()
-                        );
-                        results[i] = (500, b"{\"error\":\"internal\"}".to_vec());
-                        continue;
-                    }
+                QueuedKind::PostCreate { user, username_body, username_len } => {
                     if !txn_open {
                         // BEGIN failed: the response is 500 (set below by
                         // the txn-open sweep); skip the autocommit write
                         continue;
                     }
-                    let username = &self.scratch[us..ue];
-                    let body = &self.scratch[bs..be];
+                    let username = &username_body[..*username_len];
+                    let body = &username_body[*username_len..];
                     match handlers::insert_post(&self.store.writer, *user, body) {
                         Ok((pid, created)) => {
                             let pref = json::PostRef {
@@ -1104,7 +1101,7 @@ impl Server {
         // the outbox frames (the old path copied every body — at
         // saturation that was a second live copy of every response).
         for (q, (status, body)) in queue.into_iter().zip(results.into_iter()) {
-            if std::env::var_os("LOOP_DEBUG").is_some() {
+            if self.loop_debug {
                 eprintln!("send fd={} status={} len={}", q.fd, status, body.len());
             }
             self.send_response(q.fd, q.generation, status, body);
@@ -1185,10 +1182,10 @@ impl Server {
         status: u16,
         body: Vec<u8>,
     ) {
-        if status >= 400 && std::env::var_os("RESP_LOG").is_some() {
+        if status >= 400 && self.resp_log {
             eprintln!("resp: status={status} bytes={}", body.len());
         }
-        if std::env::var_os("LOOP_DEBUG").is_some() {
+        if self.loop_debug {
             eprintln!("send_response fd {fd} status {status} len {}", body.len());
         }
         // E06: head and body stay separate pieces (writev sends both; the
@@ -1373,7 +1370,20 @@ fn route_kind(
                 Ok(BodyExtract::Missing) => Err(errors::BODY_REQUIRED),
                 Ok(BodyExtract::TooLong) => Err(errors::BODY_TOO_LONG),
                 Ok(BodyExtract::Body(brange)) => {
-                    Ok(QueuedKind::PostCreate { user, username: urange, body: brange })
+                    // OWN the bytes here: the pass cap (MAX_PASS_BATCH)
+                    // can leave this item queued across the arena's
+                    // per-pass clear — ranges into the retired arena were
+                    // the 109k ladder's 1-in-9 create failures
+                    let (us, ue) = (urange.0 as usize, urange.1 as usize);
+                    let (bs, be) = (brange.0 as usize, brange.1 as usize);
+                    let mut ub = Vec::with_capacity((ue - us) + (be - bs));
+                    ub.extend_from_slice(&scratch[us..ue]);
+                    ub.extend_from_slice(&scratch[bs..be]);
+                    Ok(QueuedKind::PostCreate {
+                        user,
+                        username_len: ue - us,
+                        username_body: ub,
+                    })
                 }
             }
         }

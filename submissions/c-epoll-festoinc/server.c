@@ -55,6 +55,7 @@
 #define MAX_HTTP_BODY    65536
 #define MAX_CONN_IN      65536
 #define MAX_ACCEPTS      256           /* bounded accepts keep the ramp off p99 */
+#define LISTENERS_PER_WORKER 4         /* more accept queues ride out a ramp */
 
 // ---------------------------------------------------------------------------
 // small helpers
@@ -684,10 +685,7 @@ static int hdr_eq(const char *p, size_t n, const char *name) {
 
 static const char *find_header_end(const char *d, size_t len) {
     if (len < 4) return NULL;
-    for (size_t i = 0; i + 3 < len; i++)
-        if (d[i] == '\r' && d[i + 1] == '\n' && d[i + 2] == '\r' && d[i + 3] == '\n')
-            return d + i;
-    return NULL;
+    return (const char *)memmem(d, len, "\r\n\r\n", 4);
 }
 
 // 1 = complete, 0 = need more, -1 = bad request, -2 = unsupported/too large
@@ -716,6 +714,16 @@ static int parse_req(const char *d, size_t len, http_req *r, size_t *consumed, i
     const char *eol = (const char *)memmem(sp2, (size_t)(end - sp2), "\r\n", 2);
     if (!eol) return -1;
     p = eol + 2;
+
+    // GET has no body on these endpoints. Skipping the header loop saves a
+    // memmem/hdr_eq pass over k6's User-Agent/Accept headers on ~83% of
+    // requests. Connection: close is ignored by this server anyway.
+    if (r->method_len == 3 && memcmp(r->method, "GET", 3) == 0) {
+        r->body = d + hlen;
+        r->body_len = 0;
+        *consumed = hlen;
+        return 1;
+    }
 
     long clen = 0;
     int has_clen = 0;
@@ -781,7 +789,10 @@ typedef struct {
 static sqlite3 *db;
 static sqlite3_stmt *feed_stmt, *get_stmt, *ins_post_stmt, *like_stmt, *post_exists_stmt, *health_stmt;
 
-static int epfd = -1, lfd = -1;
+static int epfd = -1;
+static int lfds[LISTENERS_PER_WORKER];
+static int n_lfds;
+static uint8_t *lfd_map;
 static Conn **conns;
 static int max_fd;
 static Conn *dead_head;
@@ -1854,7 +1865,7 @@ static void read_conn(Conn *c) {
     }
 }
 
-static void accept_all(void) {
+static void accept_all(int lfd) {
     for (int n = 0; n < MAX_ACCEPTS; n++) {
         int fd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (fd < 0) {
@@ -2083,13 +2094,27 @@ static int create_listener(void) {
     return fd;
 }
 
+static int create_listeners(void) {
+    n_lfds = 0;
+    for (int i = 0; i < LISTENERS_PER_WORKER; i++) {
+        int fd = create_listener();
+        if (fd < 0) break;
+        if (fd >= max_fd) { close(fd); break; }
+        lfds[n_lfds++] = fd;
+        lfd_map[fd] = 1;
+    }
+    return n_lfds > 0 ? 0 : -1;
+}
+
 static void event_loop(void) {
     struct epoll_event ev, evs[MAX_EVENTS];
-    ev.events = EPOLLIN;
-    ev.data.u64 = (uint64_t)lfd;
-    if (epoll_ctl(epfd, EPOLL_CTL_ADD, lfd, &ev) < 0) {
-        perror("epoll_ctl listener");
-        return;
+    for (int i = 0; i < n_lfds; i++) {
+        ev.events = EPOLLIN;
+        ev.data.u64 = (uint64_t)lfds[i];
+        if (epoll_ctl(epfd, EPOLL_CTL_ADD, lfds[i], &ev) < 0) {
+            perror("epoll_ctl listener");
+            return;
+        }
     }
 
     long long last_breathe = now_us();
@@ -2116,7 +2141,7 @@ static void event_loop(void) {
         int processed = 0;
         for (int i = 0; i < n; i++) {
             int fd = (int)evs[i].data.u64;
-            if (fd == lfd) { accept_all(); }
+            if (fd >= 0 && fd < max_fd && lfd_map[fd]) { accept_all(fd); }
             else {
                 Conn *c = (fd >= 0 && fd < max_fd) ? conns[fd] : NULL;
                 if (c) {
@@ -2182,7 +2207,8 @@ static void worker_main(void) {
     if (max_fd > 4000000) max_fd = 4000000;
 
     conns = (Conn **)calloc((size_t)max_fd, sizeof(Conn *));
-    if (!conns) { fprintf(stderr, "calloc conns failed\n"); exit(1); }
+    lfd_map = (uint8_t *)calloc((size_t)max_fd, 1);
+    if (!conns || !lfd_map) { fprintf(stderr, "calloc conns failed\n"); exit(1); }
     arena = (char *)mmap(NULL, ARENA_SIZE, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (arena == MAP_FAILED) { perror("mmap arena"); exit(1); }
@@ -2191,16 +2217,15 @@ static void worker_main(void) {
     if (open_db() < 0) exit(1);
     bt_init();
 
-    lfd = create_listener();
-    if (lfd < 0) {
+    if (create_listeners() < 0) {
         fprintf(stderr, "cannot listen on %s:%d\n", g_host, g_port);
         exit(1);
     }
     epfd = epoll_create1(EPOLL_CLOEXEC);
     if (epfd < 0) { perror("epoll_create1"); exit(1); }
 
-    fprintf(stderr, "c-epoll-festoinc: listening %s:%d (worker pid %d, nofile %d)\n",
-            g_host, g_port, (int)getpid(), max_fd);
+    fprintf(stderr, "c-epoll-festoinc: listening %s:%d (worker pid %d, nofile %d, listeners %d)\n",
+            g_host, g_port, (int)getpid(), max_fd, n_lfds);
 
     event_loop();
 

@@ -34,10 +34,14 @@ Configuration is exactly the challenge contract:
 | `DEBUG_CKPT` | unset | set to 1 to log WAL checkpoint stats |
 
 `WORKERS` matters because the challenge gives each process `LimitNOFILE=65535`.
-One process can hold ~60k keep-alive connections. When serving direct, the default
-is three workers (about 195k connections); when running behind Nginx (which keeps
-only 64 connections) the default is one worker. Three is the sweet spot on one
-vCPU; a fourth process only adds context switches below ~195k connections.
+One process can hold ~65k keep-alive connections. When serving direct, the
+default is three workers; when running behind Nginx (which keeps only 64
+connections) the default is one worker. The #578 official run held 209,000 with
+three workers but had 0.70% connect timeouts, and 220,000 failed the hold on
+1.31% timeouts. Each worker therefore creates **four `SO_REUSEPORT` listeners**
+(12 accept queues with three workers, ~49k aggregate backlog) so a busy worker
+cannot fill one 4,096-deep queue during the ramp. A fourth process was tested
+and raised CPU/request from 38 to 41 µs, so the default stays at three.
 
 ## Design
 
@@ -51,6 +55,10 @@ vCPU; a fourth process only adds context switches below ~195k connections.
   long batch; the checkpoint helper and the other workers get a turn. A 1 ms
   yield every 200 ms guarantees the low-priority checkpoint process can run even
   under continuous load.
+- **Four listeners per worker.** Each worker creates four `SO_REUSEPORT`
+  listeners and adds all of them to its epoll set. The aggregate accept backlog
+  is what rides out a connection ramp; one 4,096-deep queue per worker is easy
+  to fill while that worker is busy.
 - **Batched transactions.** Reads share one SQLite read transaction for up to
   1 ms of event-loop passes, so the sparse official workload does not pay a
   `BEGIN`/`COMMIT` per request. A write ends the read transaction and opens one

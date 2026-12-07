@@ -65,10 +65,20 @@ function db_prepare(sql::String)
     pp[]
 end
 
+# SQLite's VFS for every connection (csrc/shim.c jr_set_vfs): unix-excl unless JR_VFS says otherwise
+# (dev A/B only; dev/ct.sh VFS=default for SQLite's default VFS).
+const VFS = let v = get(ENV, "JR_VFS", ""); isempty(v) ? "unix-excl" : v == "default" ? "" : v end
+# The checkpoint thread's nice value (JR_CKNICE: dev A/B only, dev/ct.sh CKNICE=0; default 19).
+# Tail holds (csrc/shim.c ck_tail): frames left after a checkpoint at or below which writes are held for the
+# rest. JR_TAIL_PAGES: dev A/B only (dev/ct.sh TAIL_PAGES=0: off, only the HOLD_PAGES holds).
+const TAIL_PAGES = let v = get(ENV, "JR_TAIL_PAGES", ""); isempty(v) ? 0 : parse(Int, v) end
+const CKNICE = let v = get(ENV, "JR_CKNICE", ""); isempty(v) ? 19 : parse(Int, v) end
+
 function db_open(path::String)
+    ccall((:jr_set_vfs, LIBJR), Cvoid, (Cstring,), VFS)
     pp = Ref{Ptr{Cvoid}}(C_NULL)
-    rc = ccall((:sqlite3_open_v2, LIBJR), Cint, (Cstring, Ref{Ptr{Cvoid}}, Cint, Ptr{Cvoid}),
-        path, pp, 0x00000002 | 0x00008000, C_NULL)        # READWRITE | NOMUTEX
+    rc = GC.@preserve VFS ccall((:sqlite3_open_v2, LIBJR), Cint, (Cstring, Ref{Ptr{Cvoid}}, Cint, Ptr{UInt8}),
+        path, pp, 0x00000002 | 0x00008000, isempty(VFS) ? Ptr{UInt8}(C_NULL) : pointer(VFS))   # READWRITE | NOMUTEX
     DB[] = pp[]
     rc == 0 || error("sqlite open $path: $(db_errmsg())")
     db_exec("PRAGMA journal_mode=WAL")
@@ -154,6 +164,7 @@ function txn_commit!()
     rc = step(ST_COMMIT[])
     reset(ST_COMMIT[])
     rc == SQLITE_DONE || error("group commit failed: $(db_errmsg())")
+    LAST_WCOMMIT[] = time_ns()
     @dbg MAX_WRITE_NS[] = max(MAX_WRITE_NS[], time_ns() - t0)
     nothing
 end
@@ -164,11 +175,18 @@ end
 function ckpt_start(path::String)
     get(ENV, "JR_CKPT", "") == "auto" && return false
     restart = get(ENV, "JR_RESTART", "") == "loop" ? 0 : 1   # dev A/B only: who restarts the WAL after a hold
-    rc = ccall((:jr_ckpt_start, LIBJR), Cint, (Ptr{Cvoid}, Cstring, Cint, Cint, Cint), write_db(), path, CKPT_PAGES, HOLD_PAGES, restart)
+    rc = ccall((:jr_ckpt_start, LIBJR), Cint, (Ptr{Cvoid}, Cstring, Cint, Cint, Cint, Cint, Cint), write_db(), path, CKPT_PAGES, HOLD_PAGES, restart, CKNICE, TAIL_PAGES)
     rc == 0 || error("checkpoint thread: sqlite error $rc")
     true
 end
-@inline write_hold() = ccall((:jr_ckpt_hold, LIBJR), Cint, ()) != 0
+@inline ckpt_hold() = ccall((:jr_ckpt_hold, LIBJR), Cint, ()) != 0
+# Write window (fsharp-uring-delneg #437: writes commit at most once per 20 ms): a POST waits, as in a
+# checkpoint hold, until the last commit that wrote is WWIN_NS old; the waiting POSTs then run in one pass and
+# share one commit. A page that several of them change goes to the WAL once, not once per pass, so the
+# checkpoint has fewer bytes to copy. Reads don't wait. JR_WWIN_MS: dev A/B only (dev/ct.sh WWIN_MS=0: off).
+const WWIN_NS = let v = get(ENV, "JR_WWIN_MS", ""); (isempty(v) ? 20 : parse(Int, v)) * 1_000_000 end
+const LAST_WCOMMIT = Ref{UInt64}(0)
+@inline write_hold() = ckpt_hold() || (WWIN_NS > 0 && time_ns() - LAST_WCOMMIT[] < UInt64(WWIN_NS))
 
 @inline step(st::Ptr{Cvoid}) = ccall((:sqlite3_step, LIBJR), Cint, (Ptr{Cvoid},), st)
 @inline reset(st::Ptr{Cvoid}) = ccall((:sqlite3_reset, LIBJR), Cint, (Ptr{Cvoid},), st)

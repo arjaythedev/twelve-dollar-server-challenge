@@ -1737,7 +1737,10 @@ tests: 40,000 failed the 2-minute probe on p95/p99 (1.21 / 4.15 s at 94 % CPU, 0
 `SO_REUSEPORT` listeners, its own record decoder over `Cursor.record`, up to 16 event polls a pass; not merged: it
 scored below the merged row) held **210,000** (20,542 req/s, p95 44.4 / p99 942.5 ms, 0 err, 67 % CPU, 30 µs/req,
 767 MB, 2026-12-01), 42/42 tests: 220,000 failed the 2-minute probe on p95/p99 (1.60 / 3.17 s at 73 % CPU, 0 errors)
-and 240,000 on p95/p99 (405 ms / 2.24 s at 73 % CPU).
+and 240,000 on p95/p99 (405 ms / 2.24 s at 73 % CPU). Re-run at `2a86bcc` (Nish 0.59.0, low-priority checkpointer,
+per-position cursors, bound `created_at`; still below the merged row, not merged): **230,000** (22,380 req/s, p95
+10.0 / p99 71.6 ms, 0 err, 68 % CPU, 28 µs/req, 1,040 MB, 2026-12-07), 42/42 tests: 240,000 failed the 2-minute probe
+on p95/p99 (474 ms / 1.03 s at 71 % CPU, 0 errors).
 
 ᶧ **rust-iouring-WyattAu: the row is now #576 at `35ac7b4`** (queued `POST /posts` own their bytes instead of
 pointing into the per-pass scratch arena, env flags read once at startup, 2026-12-07): it held **125,000** (12,160

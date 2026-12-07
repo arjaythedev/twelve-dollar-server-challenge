@@ -654,13 +654,12 @@ fn sys_read_u64_file(path: *const u8, out_ok: *bool) -> u64 {
     return sys_parse_u64_sat(&buf[0] as *const u8, 0, n, out_ok)
 }
 
-// Returns true if host or own cgroup memory pressure is elevated (PSI full >= 2%, some >= 10%,
-// own cgroup memory.current > 85% of memory.max, or host MemAvailable < 15% of MemTotal).
+// Returns true if own cgroup memory pressure is elevated (PSI full >= 2%, some >= 10%,
+// or own cgroup memory.current > 85% of memory.max). Strictly scoped to own cgroup (Rule 11).
 fn sys_cgroup_mem_pressure() -> bool {
     sys_init_cgroup_dir()
 
-    // 1. Check host-wide PSI (/proc/pressure/memory) and own cgroup PSI
-    if sys_check_psi_file("/proc/pressure/memory") { return true }
+    // 1. Check own cgroup PSI (/sys/fs/cgroup/<own>/memory.pressure)
     var pbuf: [360]u8
     sys_build_cg_path(&pbuf[0], "/memory.pressure", 16)
     if sys_check_psi_file((&pbuf[0]) as *const u8) { return true }
@@ -674,38 +673,6 @@ fn sys_cgroup_mem_pressure() -> bool {
         sys_build_cg_path(&pbuf[0], "/memory.current", 15)
         let mcur = sys_read_u64_file((&pbuf[0]) as *const u8, &ok_cur)
         if ok_cur && mcur > (mmax / 100u64) * 85u64 { return true }
-    }
-
-    // 3. Check /proc/meminfo (MemAvailable < 15% of MemTotal on no-swap 1,967 MB VM)
-    var mbuf: [512]u8
-    let mfd = @syscall(SYS_OPEN, "/proc/meminfo", O_CLOEXEC_SYS, 0)
-    if mfd >= 0 {
-        let mn = @syscall(SYS_READ, mfd, &mbuf[0], 511)
-        @syscall(SYS_CLOSE, mfd)
-        if mn > 0 {
-            var mtotal: u64 = 0u64
-            var mavail: u64 = 0u64
-            var pos: i64 = 0
-            while pos < mn {
-                let ls = pos
-                while pos < mn && mbuf[pos] != '\n' as u8 { pos += 1 }
-                let le = pos
-                if pos < mn { pos += 1 }
-                if le - ls > 12 {
-                    if mbuf[ls] == 'M' as u8 && mbuf[ls+1] == 'e' as u8 && mbuf[ls+2] == 'm' as u8 {
-                        var ok = false
-                        if mbuf[ls+3] == 'T' as u8 && mbuf[ls+4] == 'o' as u8 && mbuf[ls+5] == 't' as u8 {
-                            mtotal = sys_parse_u64_sat(&mbuf[0] as *const u8, ls + 9, le, &ok)
-                        } else if mbuf[ls+3] == 'A' as u8 && mbuf[ls+4] == 'v' as u8 && mbuf[ls+5] == 'a' as u8 {
-                            mavail = sys_parse_u64_sat(&mbuf[0] as *const u8, ls + 13, le, &ok)
-                        }
-                    }
-                }
-            }
-            if mtotal > 0u64 && mavail > 0u64 && mavail < (mtotal / 100u64) * 15u64 {
-                return true
-            }
-        }
     }
     return false
 }

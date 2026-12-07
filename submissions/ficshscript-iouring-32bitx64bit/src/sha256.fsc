@@ -1,6 +1,7 @@
 // sha256.fsc - SHA-256 & HMAC-SHA256 (HS256)
-// Dynamically resolves OpenSSL SHA256_Transform (SHA-NI / AVX2 hardware dispatch) from libcrypto.so.3
-// at startup (OSSL_SHA=1 default), with an 8x-unrolled rolling-16 pure-FicshScript scalar fallback.
+// Default OSSL_SHA=0 uses our 8x-unrolled rolling-16 pure-FicshScript scalar implementation
+// (mlocked inside /server, avoiding dlopen("libcrypto.so.3")'s ~2.3 MiB+ RSS on non-SHA-NI CPUs).
+// Opt-in OSSL_SHA=1 dynamically resolves OpenSSL SHA256_Transform from libcrypto.so.3.
 // Precomputes ipad/opad block states once at startup from JWT_SECRET (key schedule only; zero token caching).
 import sys
 import std.mem
@@ -163,9 +164,9 @@ fn sha256_finish_from(init_st: *const Sha256State, prefix_bytes: u64, msg: *cons
 }
 
 fn sha_hmac_init(secret: *const u8, secret_len: i64) {
-    // Default OSSL_SHA=1 uses OpenSSL SHA256_Transform (AVX2 / SHA-NI hardware dispatch, ~10-20% lower usr CPU);
-    // OSSL_SHA=0 (or missing libcrypto) cleanly falls back to our 8x-unrolled scalar implementation.
-    if sys_parse_env_i64("OSSL_SHA", 1) != 0 {
+    // Default OSSL_SHA=0 avoids loading libcrypto.so.3 (+2.3 MiB+ RSS) on non-SHA-NI Xeon 8260;
+    // OSSL_SHA=1 opts into OpenSSL SHA256_Transform if desired.
+    if sys_parse_env_i64("OSSL_SHA", 0) != 0 {
         var handle = dlopen("libcrypto.so.3", 1i32)
         if handle == null {
             handle = dlopen("libcrypto.so", 1i32)

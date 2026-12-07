@@ -179,6 +179,7 @@ fn vfs_flush_buf() -> i32 {
         done += n
     }
     g_vfs_len = 0
+    g_vfs_commit_pending = false
     return rc
 }
 
@@ -239,10 +240,6 @@ fn vfs_wal_write(f: *u8, p: *const u8, amt_i32: i32, off: i64) -> i32 {
             if amt == 24 {
                 let db_sz = ((p + 4) as *const u32)[0]
                 if db_sz != 0u32 {
-                    if non_seq {
-                        // Unexpected non-sequential commit header (no guaranteed following page): flush now
-                        return vfs_flush_buf()
-                    }
                     g_vfs_commit_pending = true
                 }
             }

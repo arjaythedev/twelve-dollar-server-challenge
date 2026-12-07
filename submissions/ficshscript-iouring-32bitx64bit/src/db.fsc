@@ -68,6 +68,8 @@ var g_st_post: *void = null
 var g_cur_size: i64 = 0
 var g_cur_mem: *u8 = null
 var g_cur_open: [121]u8
+var g_open_cur_stack: [128]u8
+var g_open_cur_cnt: i64 = 0
 // Ping-pong cursor parking hints for CUR_POST_LIKES[0..31] (NOT data caches — only cursor edge direction!):
 //   0 = unparked, 1 = parked on first entry > pid (right edge), -1 = parked on last entry < pid (left edge), 2 = at EOF > pid
 var g_likes_dir: [32]i8
@@ -151,12 +153,15 @@ fn db_open_cur_slow(i: i64) -> *void {
     } else if i == CUR_USERS || (i >= CUR_AUTHOR && i < CUR_POST_POOL) || (i >= CUR_POST_USER && i < CUR_POST_LIKES) {
         root = g_root_users
     }
-    mem_set_bytes(c as *u8, 0u8, g_cur_size)
     sqlite3BtreeCursorZero(c)
     if sqlite3BtreeCursor(g_bt, root, 0i32, ki, c) != SQLITE_OK {
         return null
     }
     g_cur_open[i] = 1u8
+    if g_open_cur_cnt < 128 {
+        g_open_cur_stack[g_open_cur_cnt] = i as u8
+        g_open_cur_cnt += 1
+    }
     return c
 }
 
@@ -167,21 +172,45 @@ fn db_get_cur(i: i64) -> *void {
     return db_open_cur_slow(i)
 }
 
+// Close one specific cursor cleanly in O(1) when on top of the LIFO open stack
+// (with exact removal fallback so g_open_cur_stack never duplicates entries or overflows)
+@no_bounds_check
+fn db_close_one_cur(i: i64) {
+    if g_cur_open[i] != 0u8 {
+        sqlite3BtreeCloseCursor(g_cur_ptrs[i])
+        g_cur_open[i] = 0u8
+        if g_open_cur_cnt > 0 && (g_open_cur_stack[g_open_cur_cnt - 1] as i64) == i {
+            g_open_cur_cnt -= 1
+        } else {
+            var k = g_open_cur_cnt - 1
+            while k >= 0 {
+                if (g_open_cur_stack[k] as i64) == i {
+                    while k + 1 < g_open_cur_cnt {
+                        g_open_cur_stack[k] = g_open_cur_stack[k + 1]
+                        k += 1
+                    }
+                    g_open_cur_cnt -= 1
+                    break
+                }
+                k -= 1
+            }
+        }
+    }
+}
+
+// LIFO O(1)-per-cursor close: unlinks from the HEAD of SQLite's BtShared.pCursor linked list (avoids O(N^2)!)
 @no_bounds_check
 fn db_close_cursors() {
-    var i: i64 = 0
-    while i < CUR_COUNT {
-        if g_cur_open[i] != 0u8 {
-            sqlite3BtreeCloseCursor(db_cur_ptr(i))
-            g_cur_open[i] = 0u8
+    while g_open_cur_cnt > 0 {
+        g_open_cur_cnt -= 1
+        let idx = g_open_cur_stack[g_open_cur_cnt] as i64
+        if g_cur_open[idx] != 0u8 {
+            sqlite3BtreeCloseCursor(g_cur_ptrs[idx])
+            g_cur_open[idx] = 0u8
         }
-        i += 1
     }
-    var k: i64 = 0
-    while k < CUR_POOL_N {
-        g_likes_dir[k] = 0i8
-        k += 1
-    }
+    let q = (&g_likes_dir[0]) as *u64
+    q[0] = 0u64; q[1] = 0u64; q[2] = 0u64; q[3] = 0u64
 }
 
 fn db_step_reset(st: *void) -> i32 {
@@ -1096,6 +1125,8 @@ fn db_create_post(uid: i64, body: *const u8, body_len: i64, now_sec: i64, now_ns
         sqlite3_reset(g_st_create)
         return -1
     }
+    // Ensure zero open B-tree cursors on posts before INSERT so SQLite never sets BTCF_Multiple / calls saveAllCursors()
+    db_close_one_cur(CUR_POSTS)
     let rc = sqlite3_step(g_st_create)
     sqlite3_reset(g_st_create)
     if rc != SQLITE_DONE {

@@ -1739,8 +1739,8 @@ and 240,000 on p95/p99 (405 ms / 2.24 s at 73 % CPU).
 ᶧ **rust-iouring-WyattAu: the row is now #576 at `35ac7b4`** (queued `POST /posts` own their bytes instead of
 pointing into the per-pass scratch arena, env flags read once at startup, 2026-12-07): it held **125,000** (12,160
 req/s, p95 421.0 / p99 692.4 ms, 0 err, 77 % CPU, 59 µs/req, 153 MB), 42/42 tests; 130,000, 140,000 and 160,000
-failed the 2-minute probe on p95 (524 ms at 130,000). It beats the merged #570 (`6e658da`, 115,000), so #576 is
-merged at `35ac7b4`. Before that, #570 at `6e658da` (idle-connection timeout cut from 3 s to 500 ms,
+failed the 2-minute probe on p95 (524 ms at 130,000). It beats the merged #570 (`6e658da`, 115,000); the merge waits
+until the author resolves #576's merge conflicts with `main`. Before that, #570 at `6e658da` (idle-connection timeout cut from 3 s to 500 ms,
 2026-12-05) held **115,000** (11,284 req/s, p95 56.4 / p99 315.5 ms, 0.99 % err, all HTTP 500s on
 `POST /posts/:id/like` and `POST /posts` (about 1 in 7 writes), 73 % CPU, 60 µs/req, 145 MB), 42/42 tests; 120,000
 failed the 2-minute probe on p95 (201.6 ms) and errors (1.01 %), 160,000 on p95 and errors. It beats the merged #569

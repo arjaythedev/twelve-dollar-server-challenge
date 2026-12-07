@@ -1005,7 +1005,10 @@ batch's `users` leaf-page references until its cursors close) held **266,000** (
 0 err, 67 % CPU, 24 µs/req, 1,359 MB, 2026-11-28), below #486's 300,000, so not merged: 280,000 passed the 2-minute
 probe but failed the 5-minute hold on p99 (7.77 s at 72 % CPU); 290,000 failed the 2-minute probe on p99 (3.83 s at
 76 % CPU), 300,000 on p95/p99 (1.00 / 6.83 s at 81 % CPU) and 320,000 on p99 (3.58 s at 79 % CPU), all with 0 errors.
-#540 stays open.
+#540 stays open. **#585** (`bc6e93c`: #486 with `STALL_DIAG` event-loop stage timing logged to stderr, on by default)
+held **290,000** (27,509 req/s, p95 220.5 / p99 795.9 ms, 0 err, 73 % CPU, 24 µs/req, 879 MB, 2026-12-07), below
+#486's 300,000, so not merged: 300,000 failed the 2-minute probe on p95/p99 (335 ms / 1.75 s at 72 % CPU) and 320,000
+on p95/p99 (1.05 / 1.27 s at 82 % CPU), all with 0 errors. #585 stays open.
 
 **Connection collapses in scored entries' failing probes.** v-epoll-i098 #191: 270,000 passed the 2-minute probe but
 failed the 5-minute hold with 60 % errors, nearly all `connection refused` from mid-hold on (an earlier attempt at

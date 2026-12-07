@@ -1086,6 +1086,10 @@ int main(int argc, char **argv) {
    * Measured at 300k connections: ~4 % less loop CPU than 256 / 1 ms, p99 unchanged. */
   wait_min = (unsigned)env_long("WAIT_MIN", 64);
   wait_ns = (uint64_t)env_long("WAIT_US", 2000) * 1000ULL;
+  long pace = env_long("CKPT_PACE_MIB", 64);
+  if (pace < 0 || pace > 4096) { fputs("CKPT_PACE_MIB must be 0..4096\n", stderr); return 1; }
+  ckpt_pace_mib = (unsigned)pace;
+  fprintf(stderr, "ckpt_pace_mib=%u (bulk workers only)\n", ckpt_pace_mib);
   ckpt_frames = (int)env_long("CKPT_FRAMES", 16384);
   ckpt_urgent = (int)env_long("CKPT_URGENT", 32768);
   db_drop_ms = env_long("DB_DROP_MS", 2000);

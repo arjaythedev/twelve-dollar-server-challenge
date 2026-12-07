@@ -313,6 +313,7 @@ static void conn_feed(unsigned ri, uint32_t slot, struct conn *c, const uint8_t 
       rp.db = 0;
       n = 0;
     } else {
+      if (rq_.method == M_POST && writes_ok && db_write_boundary(&A.db) < 0) writes_ok = 0;
       app_handle(&A, &rq_, region, writes_ok, &rp);
       if (rp.held) {
         c->flags |= CF_HELD;
@@ -1094,6 +1095,8 @@ int main(int argc, char **argv) {
   wb_kick_ms = env_long("WB_KICK_MS", 250);
   ckpt_log = (int)env_long("CKPT_LOG", 0);
   tail_restart_on = (int)env_long("TAIL_RESTART", 0);
+  read_tx_reuse = env_long("READ_TX_REUSE", 1) != 0;
+  fprintf(stderr, "read_tx_reuse=%d max_read_tx_ms=20\n", read_tx_reuse && !tail_restart_on);
   wal_ra_on = (int)env_long("WAL_READAHEAD", 1);
   long want = env_long("MAX_CONNS", 600000);
   NR_MAX = (unsigned)((want + nslots - 1) / nslots);
@@ -1143,14 +1146,14 @@ int main(int argc, char **argv) {
     if (last_cqes && te_prev && t - te_prev > S.max_gap_ns) S.max_gap_ns = t - te_prev; /* a busy wait should take ~1 ms */
     A.now = (int64_t)time(NULL);
     writes_ok = !A.db.writes_held;
-    if (writes_ok && db_begin_write(&A.db) < 0) writes_ok = 0; /* the tail thread is restarting the log: this batch reads only */
+    if (writes_ok && (!read_tx_reuse || tail_restart_on) && db_begin_write(&A.db) < 0) writes_ok = 0; /* the tail thread is restarting the log: this batch reads only */
     answers_left = answers_per_pass;
     run_ready(); /* oldest first: what earlier batches read, before this batch's arrivals can take the answer slots */
     unsigned ncq = reap_all();
     ncq += read_rounds();
     if (writes_ok && nheld) release_held();
     uint64_t tc = now_ns();
-    int failed = db_commit(&A.db) < 0;
+    int failed = db_finish_batch(&A.db) < 0;
     uint64_t tc2 = now_ns();
     if (tc2 - tc > S.max_commit_ns) S.max_commit_ns = tc2 - tc;
     flush_replies(failed);

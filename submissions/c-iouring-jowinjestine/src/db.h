@@ -20,6 +20,8 @@
 #include "btree.h"
 
 #define VFS_NAME "feed-wal"
+static int read_tx_reuse = 1;
+static uint64_t read_tx_since;
 static int ckpt_frames = 16384;  /* WAL frames (64 MB) after which the bulk thread copies the log back */
 static int ckpt_urgent = 32768;  /* past this many frames (128 MB) the passes run on a nice-10 thread: the log stays bounded */
 #define HOLD_GROW_FRAMES 32768   /* a log this long has missed restarts: the hold limit grows (to 2x at most) */
@@ -700,6 +702,26 @@ static int db_commit(struct db *d) {
   sqlite3_step(d->st_rollback);
   sqlite3_reset(d->st_rollback);
   return -1;
+}
+/* Only the loop writes (TAIL_RESTART must stay off), so this read snapshot
+ * remains current until the loop's next write. Bound its lifetime for checkpoints. */
+static int db_finish_batch(struct db *d) {
+  if (read_tx_reuse && !tail_restart_on && d->in_tx && !d->broken && !d->wrote &&
+      sqlite3_txn_state(d->c, "main") == SQLITE_TXN_READ &&
+      atomic_load_explicit((_Atomic int *)&d->ck_state, memory_order_acquire) == CK_IDLE &&
+      d->wal_frames < d->ck_min_frames) {
+    uint64_t t = now_ns();
+    if (!read_tx_since) read_tx_since = t;
+    if (t - read_tx_since < 20000000ULL) return 0;
+  }
+  read_tx_since = 0;
+  return db_commit(d);
+}
+static int db_write_boundary(struct db *d) {
+  if (!read_tx_reuse || tail_restart_on || d->wrote) return 0;
+  if (db_commit(d) < 0) return -1;
+  read_tx_since = 0;
+  return db_begin_write(d);
 }
 static inline void db_check_tx(struct db *d) {
   if (d->in_tx && sqlite3_get_autocommit(d->c)) { d->in_tx = 0; d->broken = 1; }

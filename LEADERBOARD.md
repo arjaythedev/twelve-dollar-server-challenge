@@ -78,7 +78,9 @@ follow-up PR #575 (`e9e09a5`, merged: 10 ms write window, ring creation retried)
 writer-thread passive checkpoints, rings set up at start) held 175,000, its merged #565 code
 (`3f673cd`, raw io_uring with fixed-file slots, SQLite B-tree cursor reads) held 172,000, its merged #561
 code (`b796c05`, stops accepting just below the fd limit) held 100,000 and its #560 code (`dba62f1`) 71,000 at the fd
-limit (0.93 % connect timeouts, see ᶠ). julia-iouring_btree-amanica is scored at its follow-up PR #573 (`064cade`, not
+limit (0.93 % connect timeouts, see ᶠ). Its later follow-up #579 (`5f64852`, feed reads step to the previous row;
+held, not merged: it tied the merged row) also held 200,000 (19,633 req/s, p95 92.8 / p99 699.3 ms, 0 err, 72 % CPU,
+34 µs/req, 936 MB, 2026-12-07). julia-iouring_btree-amanica is scored at its follow-up PR #573 (`064cade`, not
 merged yet: it needs a rebase onto `main`); its merged #572 code (`416ac19`) held 210,000. c-epoll-festoinc is scored at
 its follow-up PR #578 (`3d28dbd`, merged: batched writes, two-phase checkpoint, PGO trained on the box); its merged #577
 code (`e2f113a`) held 147,000 and its merged #542 code 135,000.

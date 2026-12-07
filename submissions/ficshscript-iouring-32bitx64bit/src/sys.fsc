@@ -385,10 +385,6 @@ fn sys_listen_socket(ip: u32, port: u16, backlog: i64, rcvbuf: i32, sndbuf: i32,
         return -1
     }
     @syscall(SYS_SETSOCKOPT, fd, IPPROTO_TCP_SYS, TCP_NODELAY_SYS, &one, 4)
-    if quickack > 0i32 {
-        var qa: i32 = quickack
-        @syscall(SYS_SETSOCKOPT, fd, IPPROTO_TCP_SYS, TCP_QUICKACK_SYS, &qa, 4)
-    }
     if rcvbuf > 0i32 {
         var rb: i32 = rcvbuf
         @syscall(SYS_SETSOCKOPT, fd, SOL_SOCKET_SYS, SO_RCVBUF_SYS, &rb, 4)
@@ -412,6 +408,11 @@ fn sys_listen_socket(ip: u32, port: u16, backlog: i64, rcvbuf: i32, sndbuf: i32,
     if @syscall(SYS_LISTEN, fd, backlog) < 0 {
         @syscall(SYS_CLOSE, fd)
         return -3
+    }
+    // Disable TCP_QUICKACK AFTER listen() so accepted sockets inherit pingpong=1 and piggyback ACKs on responses
+    if quickack == 0i32 {
+        var zero: i32 = 0i32
+        @syscall(SYS_SETSOCKOPT, fd, IPPROTO_TCP_SYS, TCP_QUICKACK_SYS, &zero, 4)
     }
     return fd
 }

@@ -83,7 +83,9 @@ held, not merged: it tied the merged row) also held 200,000 (19,633 req/s, p95 9
 34 µs/req, 936 MB, 2026-12-07). julia-iouring_btree-amanica is scored at its follow-up PR #573 (`064cade`, not
 merged yet: it needs a rebase onto `main`); its merged #572 code (`416ac19`) held 210,000. c-epoll-festoinc is scored at
 its follow-up PR #578 (`3d28dbd`, merged: batched writes, two-phase checkpoint, PGO trained on the box); its merged #577
-code (`e2f113a`) held 147,000 and its merged #542 code 135,000.
+code (`e2f113a`) held 147,000 and its merged #542 code 135,000. Its later follow-up #581 (`61b0254`, 4 workers with
+4 SO_REUSEPORT listeners each; held, not merged: it scored below the merged row) held 200,000 (19,621 req/s, p95 151.1 /
+p99 474.4 ms, 0 err, 87 % CPU, 41 µs/req, 740 MB, 2026-12-07).
 
 **Re-runs.** The first submissions (#2–#29) were scored on a DigitalOcean $12 droplet, which is about 2× slower for
 CPU-bound servers, so those numbers aren't comparable. All of them have now been re-run on this box (finished

@@ -152,6 +152,7 @@ var g_last_commit_ns: i64 = 0
 var g_ring_add_fail_ns: i64 = 0
 var g_ready_fifo: bool = false
 var g_ck_efd_armed: bool = false
+var g_ck_efd_dead: bool = false
 
 // Arenas
 var g_arenas: [128]Arena
@@ -1273,7 +1274,12 @@ fn srv_process_cqe(ridx: i64, ud: u64, res: i32, flags: u32, now_ns: i64, now_se
 
     if kind == UD_CKEFD {
         g_ck_efd_armed = false
-        if g_ck_efd >= 0 {
+        if res != 8i32 && res != -ERR_EINTR as i32 {
+            // Fatal eventfd error (e.g. -EAGAIN / -EBADF): stop re-arming to prevent busy spin!
+            g_ck_efd_dead = true
+            return
+        }
+        if g_ck_efd >= 0 && ai32_load_relaxed(&g_stop) == 0i32 {
             let s = ring_sqe(r)
             if s != null {
                 sqe_read_eventfd(s, g_ck_efd as i32, (&g_ck_efd_sink) as *u8, ud_pack(UD_CKEFD, 0, 0u32, 0u32))
@@ -1706,7 +1712,7 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
 
         // 5. Drive background checkpoint state machine, accept ring switching & housekeeping
         db_ck_tick(now_ns)
-        if !g_ck_efd_armed && g_ck_efd >= 0 {
+        if !g_ck_efd_armed && !g_ck_efd_dead && g_ck_efd >= 0 {
             let s = ring_sqe(&g_rings[0].ring)
             if s != null {
                 sqe_read_eventfd(s, g_ck_efd as i32, (&g_ck_efd_sink) as *u8, ud_pack(UD_CKEFD, 0, 0u32, 0u32))
@@ -1740,7 +1746,10 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
                         rq_left || any_other_cq || ring_cq_ready(r0) > 0u32
         if more_work {
             ring_enter(r0, 0u32, 0)
-        } else if g_held_len > 0u32 {
+            if db_ck_should_yield(sys_now_ns()) {
+                sys_sleep_us(200)
+            }
+        } else if g_held_len > 0u32 && !db_writes_held() {
             // Writes waiting for write window -> sleep up to remaining window (no 1ms busy wake loop!)
             var rem = g_wwin_ns - (sys_now_ns() - g_last_commit_ns)
             if rem < 100000 { rem = 100000 }

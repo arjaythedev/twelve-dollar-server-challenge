@@ -10,6 +10,7 @@ const SYS_CLOSE           = 3
 const SYS_MMAP            = 9
 const SYS_MUNMAP          = 11
 const SYS_MADVISE         = 28
+const SYS_NANOSLEEP       = 35
 const SYS_SOCKET          = 41
 const SYS_BIND            = 49
 const SYS_LISTEN          = 50
@@ -181,6 +182,15 @@ fn sys_realtime(out_sec: *i64, out_nsec: *i64) {
     c_clock_gettime(CLOCK_REALTIME_SYS as i32, &ts)
     out_sec[0] = ts.tv_sec
     out_nsec[0] = ts.tv_nsec
+}
+
+@inline(always)
+fn sys_sleep_us(us: i64) {
+    if us <= 0 { return }
+    var ts: SysTimespec
+    ts.tv_sec = us / 1000000
+    ts.tv_nsec = (us % 1000000) * 1000
+    @syscall(SYS_NANOSLEEP, &ts, null)
 }
 
 @inline(always)

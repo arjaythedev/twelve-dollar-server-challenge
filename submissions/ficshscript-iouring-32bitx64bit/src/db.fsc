@@ -85,10 +85,12 @@ var g_wal_path: [520]u8
 var g_ck_db_fd: i64 = -1   // persistent O_RDONLY fd (never closed mid-run -> never drops POSIX fcntl locks!)
 var g_ck_wal_fd: i64 = -1  // persistent O_RDONLY fd for -wal
 var g_wal_frames: i32 = 0i32
+var g_wal_frames_atomic: AtomicI32
 var g_ck_gate: i32 = 16000i32
 var g_ck_soft_limit: i32 = 1048576i32 // ~4 GiB or half free disk
 var g_ck_hard_limit: i32 = 1310720i32 // 1.25x soft limit: unconditional hold before disk fills
 var g_ck_hold_ms: i64 = 1500
+var g_ck_nice: i64 = 19
 var g_ck_db: *void = null
 var g_ck_efd: i64 = -1
 var g_ck_mu: Mutex
@@ -100,9 +102,10 @@ var g_ck_last_ckpt: AtomicI32
 var g_ck_last_rc: AtomicI32
 var g_ck_running: bool = false
 var g_ck_writes_held: bool = false
+var g_ck_rewind_pending: bool = false
 var g_ck_hold_t0_ns: i64 = 0
+var g_ck_hold_cooldown_until_ns: i64 = 0
 var g_ck_copied_mark: i32 = 0i32
-var g_ck_need_end_read: bool = false
 var g_ck_thread: Thread
 var g_ck_dummy: i64 = 0
 var g_ck_sync_fallback: bool = false
@@ -124,6 +127,7 @@ var g_cur_ptrs: [128]*void
 
 fn db_wal_hook_cb(arg: *void, d: *void, name: *const u8, frames: i32) -> i32 {
     g_wal_frames = frames
+    ai32_store_release(&g_wal_frames_atomic, frames)
     return SQLITE_OK
 }
 
@@ -216,10 +220,6 @@ fn db_ensure_read() -> bool {
 }
 
 fn db_ensure_write() -> bool {
-    // If a checkpoint finished while a read-tx was carried over, end read-tx first so WAL rewinds!
-    if g_ck_need_end_read && g_tx_state == TX_READ {
-        db_end_pass(true)
-    }
     if !db_ensure_read() { return false }
     g_tx_state = TX_WRITE
     return true
@@ -253,8 +253,7 @@ fn db_end_pass(force_end_read: bool) -> bool {
         return true
     }
     // TX_READ
-    if force_end_read || g_ck_need_end_read {
-        g_ck_need_end_read = false
+    if force_end_read {
         db_close_cursors()
         db_step_reset(g_st_commit)
         g_tx_state = TX_NONE
@@ -1175,12 +1174,13 @@ fn db_health_check() -> bool {
 }
 
 // =========================================================================
-// Background Checkpoint Thread (nice 5, PASSIVE, persistent-fd fadvise DONTNEED)
+// Background Checkpoint Thread (nice 19, PASSIVE, persistent-fd fadvise DONTNEED)
 // =========================================================================
 
 fn db_ck_worker(dummy: *i64) {
-    // nice 5 keeps checkpoint subservient to the event loop without starving holds to 1% on 1 vCPU
-    sys_set_nice(sys_gettid(), 5)
+    // nice 19 (overridable via CKNICE) keeps background checkpoint strictly subservient to the event loop;
+    // when writes are held >15 ms under saturation, the event loop yields 200 us/pass so tail passes finish fast.
+    sys_set_nice(sys_gettid(), g_ck_nice)
     var one: u64 = 1u64
     loop {
         mutex_lock(&g_ck_mu)
@@ -1198,8 +1198,10 @@ fn db_ck_worker(dummy: *i64) {
         let rc = sqlite3_wal_checkpoint_v2(g_ck_db, "main", SQLITE_CHECKPOINT_PASSIVE, &nlog, &nckpt)
 
         // Drop copied WAL frames via persistent fd (NEVER open+close -> never drops POSIX fcntl locks!).
-        // Only fdatasync + drop DB page cache on a full pass (nlog==nckpt) or explicit sync pass (req==2)
-        // so partial passes let Linux coalesce dirty DB overwrites instead of causing a writeback storm!
+        // On full catch-up (nlog == nckpt && nckpt == live_frames), SQLite already synced the DB file
+        // inside sqlite3_wal_checkpoint_v2 -> evict clean DB pages only (no duplicate fdatasync!).
+        // On partial req==2 (pre-rewind), fdatasync DB so the held tail pass is tiny.
+        // On partial req==1, nudge async kernel writeback via sync_file_range so dirty pages drain smoothly.
         if rc == SQLITE_OK && nckpt > 0i32 {
             if g_ck_wal_fd < 0 {
                 g_ck_wal_fd = sys_open_rdonly_cloexec((&g_wal_path[0]) as *const u8)
@@ -1208,9 +1210,15 @@ fn db_ck_worker(dummy: *i64) {
             if g_ck_wal_fd >= 0 {
                 sys_fadvise_dontneed(g_ck_wal_fd, 0, wal_copied_bytes)
             }
-            if (nlog == nckpt || req == 2i32) && g_ck_db_fd >= 0 {
-                sys_fdatasync(g_ck_db_fd)
-                sys_fadvise_dontneed(g_ck_db_fd, 0, 0)
+            if g_ck_db_fd >= 0 {
+                let live_frames = ai32_load_acquire(&g_wal_frames_atomic)
+                if nlog == nckpt && nckpt == live_frames {
+                    sys_fadvise_dontneed(g_ck_db_fd, 0, 0)
+                } else if req == 2i32 {
+                    sys_fdatasync(g_ck_db_fd)
+                } else {
+                    sys_sync_file_range_async(g_ck_db_fd, 0, 0)
+                }
             }
         }
 
@@ -1240,7 +1248,7 @@ fn db_ck_tick(now_ns: i64) {
     if g_ck_sync_fallback {
         if g_wal_frames < g_ck_copied_mark { g_ck_copied_mark = 0i32 }
         let uncopied = g_wal_frames - g_ck_copied_mark
-        if uncopied >= g_ck_gate || g_wal_frames >= g_ck_soft_limit {
+        if uncopied >= g_ck_gate || (g_wal_frames >= g_ck_soft_limit && uncopied > 0i32) {
             db_end_pass(true)
             var nlog: i32 = -1i32
             var nckpt: i32 = -2i32
@@ -1254,7 +1262,6 @@ fn db_ck_tick(now_ns: i64) {
                     sys_fadvise_dontneed(g_ck_wal_fd, 0, 32 + ((nckpt as i64) * 4120))
                 }
                 if nlog == nckpt && g_ck_db_fd >= 0 {
-                    sys_fdatasync(g_ck_db_fd)
                     sys_fadvise_dontneed(g_ck_db_fd, 0, 0)
                 }
             }
@@ -1271,17 +1278,20 @@ fn db_ck_tick(now_ns: i64) {
         let nckpt = ai32_load_relaxed(&g_ck_last_ckpt)
         if rc == SQLITE_OK && nckpt >= 0i32 {
             g_ck_copied_mark = nckpt
-            if nlog == nckpt {
-                // Entire WAL copied! Immediately end any carried-over read tx so next write rewinds WAL!
-                g_ck_need_end_read = false
+            if nlog == nckpt && nckpt == g_wal_frames && g_wal_frames > 0i32 {
+                // Entire live WAL copied! End any carried-over read tx, release write hold, and arm
+                // g_ck_rewind_pending so the next write commit rewinds the WAL (preserving g_db's page cache!)
+                // instead of falling through into the hold trigger while g_wal_frames is still high!
                 db_end_pass(true)
-                if g_ck_writes_held {
-                    g_ck_writes_held = false
-                }
+                g_ck_writes_held = false
+                g_ck_rewind_pending = true
+                return
             } else if g_ck_writes_held {
                 // Still holding near soft limit: check if timed out (unless above hard disk ceiling)
                 if g_wal_frames < g_ck_hard_limit && (now_ns - g_ck_hold_t0_ns) > g_ck_hold_ms * 1000000 {
                     g_ck_writes_held = false
+                    g_ck_hold_cooldown_until_ns = now_ns + 500000000
+                    return
                 } else {
                     // Run one more quick tail pass while writes are held
                     db_end_pass(true)
@@ -1289,40 +1299,50 @@ fn db_ck_tick(now_ns: i64) {
                     return
                 }
             }
-        } else if g_ck_writes_held {
+        } else {
+            // Any checkpoint error (whether writes were held or not): release hold & apply 500 ms backoff
+            // so we never spin-retry failing checkpoints on every pass.
             g_ck_writes_held = false
+            g_ck_hold_cooldown_until_ns = now_ns + 500000000
+            return
         }
     }
 
     // Timeout check on write hold (only release if below hard disk ceiling)
     if g_ck_writes_held && g_wal_frames < g_ck_hard_limit && (now_ns - g_ck_hold_t0_ns) > g_ck_hold_ms * 1000000 {
         g_ck_writes_held = false
+        g_ck_hold_cooldown_until_ns = now_ns + 500000000
+        return
     }
 
-    // Detect WAL rewind (g_wal_frames dropped below g_ck_copied_mark)
+    // Detect WAL rewind (g_wal_frames dropped below g_ck_copied_mark) or forward drift past rewind
     if g_wal_frames < g_ck_copied_mark {
         g_ck_copied_mark = 0i32
+        g_ck_rewind_pending = false
+    } else if g_ck_rewind_pending && g_wal_frames != g_ck_copied_mark {
+        g_ck_rewind_pending = false
     }
 
-    if g_ck_running { return }
+    if g_ck_running || g_ck_rewind_pending { return }
 
     // Near disk soft/hard limit: hold writes briefly to finish copying & rewind WAL cleanly
     let uncopied = g_wal_frames - g_ck_copied_mark
-    if g_wal_frames >= g_ck_hard_limit || (g_wal_frames >= g_ck_soft_limit && uncopied <= 2000i32) {
+    if now_ns >= g_ck_hold_cooldown_until_ns &&
+       (g_wal_frames >= g_ck_hard_limit || (g_wal_frames >= g_ck_soft_limit && uncopied <= 2000i32)) {
         g_ck_writes_held = true
         g_ck_hold_t0_ns = now_ns
         db_end_pass(true)
         db_ck_kick(2i32)
         return
     }
-    if g_wal_frames >= g_ck_soft_limit {
+    if now_ns >= g_ck_hold_cooldown_until_ns && g_wal_frames >= g_ck_soft_limit && uncopied > 0i32 {
         // Approaching rewind hold: sync DB now so the held tail pass only syncs a few dozen frames!
         db_ck_kick(2i32)
         return
     }
 
     // Normal operation: kick background PASSIVE checkpoint every g_ck_gate frames (never holds writes!)
-    if uncopied >= g_ck_gate {
+    if now_ns >= g_ck_hold_cooldown_until_ns && uncopied >= g_ck_gate {
         db_ck_kick(1i32)
     }
 }
@@ -1330,6 +1350,13 @@ fn db_ck_tick(now_ns: i64) {
 @inline(always)
 fn db_writes_held() -> bool {
     return g_ck_writes_held
+}
+
+// When writes are held >15 ms waiting for nice-19 checkpoint tail pass under 1-vCPU saturation,
+// hint the event loop to briefly nanosleep (200 us) on busy passes so the worker gets CPU to finish!
+@inline(always)
+fn db_ck_should_yield(now_ns: i64) -> bool {
+    return g_ck_writes_held && g_ck_running && (now_ns - g_ck_hold_t0_ns) >= 15000000
 }
 
 // =========================================================================
@@ -1527,13 +1554,14 @@ fn db_open(path: *const u8) -> bool {
     g_wal_path[plen + 3] = 'l' as u8
     g_wal_path[plen + 4] = 0u8
 
-    let cache_mb = sys_parse_env_i64("CACHE_MB", 56)
+    let cache_mb = sys_parse_env_i64("CACHE_MB", 64)
     let use_pcache = sys_parse_env_i64("PCACHE", 1) != 0
     let use_walbuf = sys_parse_env_i64("WALBUF", 1) != 0
     let want_bt = sys_parse_env_i64("BTREE", 1) != 0
     let want_tail = sys_parse_env_i64("POSTS_TAIL", 1) != 0
     g_ck_gate = sys_parse_env_i64("CKPASS", 16000) as i32
     g_ck_hold_ms = sys_parse_env_i64("HOLDRIDE", 1500)
+    g_ck_nice = sys_parse_env_i64("CKNICE", 19)
 
     // Compute WAL soft/hard bounds: min(4 GiB, free_disk / 2) in 4120-byte frames (safe even on tiny disks!)
     var max_wal_bytes: i64 = 4294967296 // 4 GiB
@@ -1603,6 +1631,7 @@ fn db_open(path: *const u8) -> bool {
     var init_ckpt: i32 = 0i32
     sqlite3_wal_checkpoint_v2(g_db, "main", SQLITE_CHECKPOINT_TRUNC, &init_log, &init_ckpt)
     g_wal_frames = 0i32
+    ai32_store_release(&g_wal_frames_atomic, 0i32)
 
     sqlite3_wal_hook(g_db, db_wal_hook_cb, null)
 
@@ -1674,26 +1703,32 @@ fn db_open(path: *const u8) -> bool {
         }
     }
 
-    // Warm SQLite's page cache with the ACTUAL hot random-access working set:
-    // 1. users table leaf pages (~3 MB) — read by every /feed & /posts/:id
-    // 2. posts_user_id_idx (~6 MB) — random leaf inserts on POST /posts
-    // 3. sqlite_autoindex_likes_1 PK (user_id, post_id) (~24 MB) — random probes on POST /like
-    // 4. hot feed tail (~200 newest posts & their likes)
-    // Then drop OS page cache via persistent g_ck_db_fd so 238 MB DB isn't duplicated in kernel RAM!
-    db_scalar_i64(g_db, "SELECT sum(length(username)) FROM users")
+    // Warm SQLite's page cache (64 MiB default -> ~60.5 MiB usable) in MRU-preserving order
+    // (largest random-access index first, hottest small working sets last so they sit at MRU!):
+    // 1. sqlite_autoindex_likes_1 PK (user_id, post_id) (~30 MiB) — random probes on POST /like
+    // 2. posts_user_id_idx (~5.3 MiB) — random leaf inserts on POST /posts
+    // 3. users table leaf pages (~2.5 MiB) — read by every /feed & /posts/:id (kept hot at MRU!)
+    // 4. hot feed tail (~200 newest posts table rows & index tail, kept hottest at MRU!)
+    // Then drop OS page cache via persistent g_ck_db_fd so 249 MB DB isn't duplicated in kernel RAM!
+    db_scalar_i64(g_db, "SELECT sum(user_id + post_id) FROM likes")
     db_scalar_i64(g_db, "SELECT count(user_id) FROM posts")
-    db_scalar_i64(g_db, "SELECT count(*) FROM (SELECT user_id, post_id FROM likes ORDER BY user_id, post_id)")
-    db_scalar_i64(g_db, "SELECT count(*) FROM (SELECT id FROM posts ORDER BY created_at DESC, id DESC LIMIT 200)")
+    db_scalar_i64(g_db, "SELECT sum(length(created_at)) FROM users")
+    db_scalar_i64(g_db, "SELECT sum(length(body)) FROM (SELECT body FROM posts ORDER BY created_at DESC, id DESC LIMIT 200)")
     if g_ck_db_fd >= 0 {
         sys_fadvise_dontneed(g_ck_db_fd, 0, 0)
     }
 
-    // Open checkpoint connection & start background nice-5 checkpoint thread.
+    // Open checkpoint connection & start background checkpoint thread.
     // Validate connection, eventfd, and thread creation; if any fails, install synchronous fallback!
     var ck_ok = false
     if sqlite3_open_v2(path, &g_ck_db, open_flags, "unix-excl") == SQLITE_OK {
+        // Set 64 MiB chunk size on g_ck_db (the connection that actually grows the DB file during checkpoints!)
+        // Safe and instant because build.sh compiles SQLite with -DHAVE_POSIX_FALLOCATE=1.
+        sqlite3_file_control(g_ck_db, "main", SQLITE_FCNTL_CHUNK_SIZE, (&chunk_sz) as *void)
         db_exec(g_ck_db, "PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 0; PRAGMA journal_size_limit = 0; PRAGMA cache_size = 16")
-        g_ck_efd = sys_eventfd(true) // EFD_NONBLOCK | EFD_CLOEXEC: uses io_uring in-kernel poll (0 iou-wrk threads!)
+        // Blocking eventfd (EFD_CLOEXEC only, NO EFD_NONBLOCK!): io_uring polls eventfd natively via
+        // poll_wait without spawning iou-wrk, AND avoids immediate -EAGAIN spin on Ubuntu 6.8 kernels!
+        g_ck_efd = sys_eventfd(false)
         if g_ck_efd >= 0 {
             mem_enable_mt()
             g_ck_thread = thread_spawn[i64](db_ck_worker, &g_ck_dummy)

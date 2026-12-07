@@ -302,19 +302,17 @@ fn jout_post(o: *JsonOut, id: i64, body: *const u8, body_len: i64,
     ((dst + 4) as *u16)[0] = 0x3a22u16
     dst = dst + 6
 
-    // Inline 6-digit post ID fast path (100000..999999 -> zero function call!)
+    // Inline 6-digit post ID fast path (100000..999999 -> 3 x u16 stores, zero function call!)
     if id >= 100000 && id < 1000000 {
         let u = id as u64
         let hi = u / 10000u64
         let rem = u - hi * 10000u64
         let mid = rem / 100u64
         let lo = rem - mid * 100u64
-        let i0 = (hi * 2u64) as i64
-        let i1 = (mid * 2u64) as i64
-        let i2 = (lo * 2u64) as i64
-        dst[0] = DIGITS2[i0]; dst[1] = DIGITS2[i0 + 1]
-        dst[2] = DIGITS2[i1]; dst[3] = DIGITS2[i1 + 1]
-        dst[4] = DIGITS2[i2]; dst[5] = DIGITS2[i2 + 1]
+        let d2 = (&DIGITS2[0]) as *const u16
+        (dst as *u16)[0] = d2[hi as i64]
+        ((dst + 2) as *u16)[0] = d2[mid as i64]
+        ((dst + 4) as *u16)[0] = d2[lo as i64]
         dst = dst + 6
     } else {
         dst = jout_i64_ptr_slow(dst, id)
@@ -329,13 +327,19 @@ fn jout_post(o: *JsonOut, id: i64, body: *const u8, body_len: i64,
     (dst as *u64)[0] = 0x7461657263222c22u64
     ((dst + 8) as *u64)[0] = 0x223a2274615f6465u64
     dst = dst + 16
-    // Fast 24-byte clean ISO-8601 timestamp path (3 x u64 SWAR-checked copy!)
+    // Fast 24-byte clean ISO-8601 timestamp path (2 overlapping u8x16 SIMD checks + stores -> ~12 insts vs ~90 SWAR8!)
     if ca_len == 24 {
-        let cq = ca as *const u64
-        let w0 = cq[0]; let w1 = cq[1]; let w2 = cq[2]
-        if jout_swar8_clean(w0) && jout_swar8_clean(w1) && jout_swar8_clean(w2) {
-            let dq = dst as *u64
-            dq[0] = w0; dq[1] = w1; dq[2] = w2
+        let v0 = u8x16.load(ca as *u8)
+        let v1 = u8x16.load((ca + 8) as *u8)
+        let mask_e0 = u8x16.load((&VEC_E0[0]) as *u8)
+        let v_zero  = u8x16.load((&VEC_ZERO[0]) as *u8)
+        let v_quote = u8x16.load((&VEC_QUOTE[0]) as *u8)
+        let v_slash = u8x16.load((&VEC_SLASH[0]) as *u8)
+        let m = u8x16.eq_mask(v0 & mask_e0, v_zero) | u8x16.eq_mask(v0, v_quote) | u8x16.eq_mask(v0, v_slash) |
+                u8x16.eq_mask(v1 & mask_e0, v_zero) | u8x16.eq_mask(v1, v_quote) | u8x16.eq_mask(v1, v_slash)
+        if m == 0u32 {
+            u8x16.store(dst, v0)
+            u8x16.store(dst + 8, v1)
             dst = dst + 24
         } else {
             dst = jout_escaped_ptr(dst, ca, ca_len)
@@ -362,9 +366,8 @@ fn jout_post(o: *JsonOut, id: i64, body: *const u8, body_len: i64,
         dst[1] = '}' as u8
         dst = dst + 2
     } else if likes >= 10 && likes < 100 {
-        let idx = likes * 2
-        dst[0] = DIGITS2[idx]
-        dst[1] = DIGITS2[idx + 1]
+        let d2 = (&DIGITS2[0]) as *const u16
+        (dst as *u16)[0] = d2[likes]
         dst[2] = '}' as u8
         dst = dst + 3
     } else {

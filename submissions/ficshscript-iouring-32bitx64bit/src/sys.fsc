@@ -9,6 +9,7 @@ const SYS_OPEN            = 2
 const SYS_CLOSE           = 3
 const SYS_MMAP            = 9
 const SYS_MUNMAP          = 11
+const SYS_PREAD64         = 17
 const SYS_MADVISE         = 28
 const SYS_NANOSLEEP       = 35
 const SYS_SOCKET          = 41
@@ -475,8 +476,45 @@ fn sys_ends_with(hay: *const u8, hay_len: i64, suffix: *const u8, slen: i64) -> 
     return true
 }
 
-// Lock executable/rodata segments of our own binary, libsqlite3td.so, and libc.so.6 r-xp into RAM
-// (~3.2 MB total, safely under default 8 MB RLIMIT_MEMLOCK) so 1.9 GB memory reclaim cannot evict hot code.
+// Lock ONLY pages actually mapped in THIS process's page tables (bit 63 of /proc/self/pagemap).
+// Unlike mincore(2) (which returns 1 for any file page in host cache), pagemap locks strictly the
+// ~300-500 KB of executed code/rodata (e.g. libcrypto SHA-256 AVX2/SHA-NI + K256), never bloating RSS!
+fn sys_mlock_present(pm_fd: i64, addr_lo: u64, sz: i64) -> i64 {
+    if pm_fd < 0 || sz <= 0 || sz > 16777216 { return 0 }
+    let npages = (sz + 4095) >> 12
+    var entries: [512]u64
+    var locked: i64 = 0
+    var base_pg: i64 = 0
+    while base_pg < npages {
+        var chunk = npages - base_pg
+        if chunk > 512 { chunk = 512 }
+        let file_off = (((addr_lo >> 12) as i64) + base_pg) * 8
+        let want_bytes = chunk * 8
+        let got = @syscall(SYS_PREAD64, pm_fd, &entries[0], want_bytes, file_off)
+        if got < 8 { break }
+        let nread = got >> 3
+        var i: i64 = 0
+        while i < nread {
+            if (entries[i] >> 63) != 0u64 {
+                let run_start = i
+                while i < nread && (entries[i] >> 63) != 0u64 { i += 1 }
+                let run_addr = addr_lo + (((base_pg + run_start) as u64) << 12)
+                let run_bytes = (i - run_start) << 12
+                if @syscall(SYS_MLOCK, run_addr, run_bytes) == 0 {
+                    locked += run_bytes
+                }
+            } else {
+                i += 1
+            }
+        }
+        base_pg += chunk
+    }
+    return locked
+}
+
+// 2-pass mlock safely under 8 MB RLIMIT_MEMLOCK (~4.0-4.8 MB total):
+//   Pass 1: full r-xp + r--p of /server & /libsqlite3td.so, full r-xp of /libc.so.6 & /ld-linux.
+//   Pass 2: strictly PTE-present pages of /libcrypto.so.3 (SHA-256 + K256) & /libc.so.6 r--p via /proc/self/pagemap.
 fn sys_mlock_self() -> i64 {
     let fd = @syscall(SYS_OPEN, "/proc/self/maps", O_CLOEXEC_SYS, 0)
     if fd < 0 { return 0 }
@@ -490,42 +528,53 @@ fn sys_mlock_self() -> i64 {
     }
     @syscall(SYS_CLOSE, fd)
 
+    let pm_fd = @syscall(SYS_OPEN, "/proc/self/pagemap", O_CLOEXEC_SYS, 0)
     var locked_bytes: i64 = 0
-    var pos: i64 = 0
-    while pos < total {
-        let line_start = pos
-        while pos < total && buf[pos] != '\n' as u8 { pos += 1 }
-        let line_end = pos
-        if pos < total { pos += 1 }
-        let line_len = line_end - line_start
-        let line_ptr = (buf + line_start) as *const u8
+    var pass: i64 = 0
+    while pass < 2 {
+        var pos: i64 = 0
+        while pos < total {
+            let line_start = pos
+            while pos < total && buf[pos] != '\n' as u8 { pos += 1 }
+            let line_end = pos
+            if pos < total { pos += 1 }
+            let line_len = line_end - line_start
+            let line_ptr = (buf + line_start) as *const u8
 
-        // Match exact library/binary filename at end of line
-        let is_srv = sys_ends_with(line_ptr, line_len, "/server", 7)
-        let is_sq  = sys_ends_with(line_ptr, line_len, "/libsqlite3td.so", 16)
-        let is_lc  = sys_ends_with(line_ptr, line_len, "/libc.so.6", 10)
-        if is_srv || is_sq || is_lc {
-            var p = line_start
-            let addr_lo = sys_parse_hex(buf as *const u8, &p, line_end)
-            if p < line_end && buf[p] == '-' as u8 {
-                p += 1
-                let addr_hi = sys_parse_hex(buf as *const u8, &p, line_end)
-                // Parse perms column (skip space, check 4-char perms like "r-xp" / "r--p")
-                if p + 5 <= line_end && buf[p] == ' ' as u8 {
-                    let is_exec = buf[p + 3] == 'x' as u8
-                    let is_ro   = buf[p + 1] == 'r' as u8 && buf[p + 2] == '-' as u8
-                    // Lock r-xp + r--p for /server and libsqlite3td.so; only r-xp for libc.so.6
-                    let want = is_exec || ((is_srv || is_sq) && is_ro)
-                    if want && addr_hi > addr_lo && (addr_hi - addr_lo) <= 6291456u64 {
+            let is_srv = sys_ends_with(line_ptr, line_len, "/server", 7)
+            let is_sq  = sys_ends_with(line_ptr, line_len, "/libsqlite3td.so", 16)
+            let is_lc  = sys_ends_with(line_ptr, line_len, "/libc.so.6", 10)
+            let is_ld  = sys_ends_with(line_ptr, line_len, "/ld-linux-x86-64.so.2", 21)
+            let is_cr  = sys_ends_with(line_ptr, line_len, "/libcrypto.so.3", 15) ||
+                         sys_ends_with(line_ptr, line_len, "/libcrypto.so", 13)
+            if is_srv || is_sq || is_lc || is_ld || is_cr {
+                var p = line_start
+                let addr_lo = sys_parse_hex(buf as *const u8, &p, line_end)
+                if p < line_end && buf[p] == '-' as u8 {
+                    p += 1
+                    let addr_hi = sys_parse_hex(buf as *const u8, &p, line_end)
+                    if p + 5 <= line_end && buf[p] == ' ' as u8 && addr_hi > addr_lo {
+                        let is_exec = buf[p + 3] == 'x' as u8
+                        let is_ro   = buf[p + 1] == 'r' as u8 && buf[p + 2] == '-' as u8
                         let sz = (addr_hi - addr_lo) as i64
-                        if @syscall(SYS_MLOCK, addr_lo, sz) == 0 {
-                            locked_bytes += sz
+                        if pass == 0 {
+                            if (is_srv || is_sq) && (is_exec || is_ro) && sz <= 6291456 {
+                                if @syscall(SYS_MLOCK, addr_lo, sz) == 0 { locked_bytes += sz }
+                            } else if (is_lc || is_ld) && is_exec && sz <= 4194304 {
+                                if @syscall(SYS_MLOCK, addr_lo, sz) == 0 { locked_bytes += sz }
+                            }
+                        } else {
+                            if ((is_lc && is_ro && !is_exec) || (is_cr && (is_exec || is_ro))) && sz <= 16777216 {
+                                locked_bytes += sys_mlock_present(pm_fd, addr_lo, sz)
+                            }
                         }
                     }
                 }
             }
         }
+        pass += 1
     }
+    if pm_fd >= 0 { @syscall(SYS_CLOSE, pm_fd) }
     sys_munmap(buf, 65536)
     return locked_bytes
 }

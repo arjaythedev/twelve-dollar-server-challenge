@@ -174,14 +174,6 @@ fn sha_hmac_init(secret: *const u8, secret_len: i64) {
             let sym = dlsym(handle, "SHA256_Transform")
             if sym != null {
                 g_sha_transform = sym as extern fn(*u32, *const u8)
-                // Lock 64 KB around SHA256_Transform and sha256_block_data_order if exported (best effort)
-                let page_addr = (sym as u64) & (~4095u64)
-                @syscall(SYS_MLOCK, page_addr, 65536)
-                let blk_sym = dlsym(handle, "sha256_block_data_order")
-                if blk_sym != null {
-                    let blk_addr = (blk_sym as u64) & (~4095u64)
-                    @syscall(SYS_MLOCK, blk_addr, 65536)
-                }
             }
         }
     }
@@ -209,6 +201,11 @@ fn sha_hmac_init(secret: *const u8, secret_len: i64) {
 
     sha256_init_state(&g_hmac_opad)
     sha256_compress(&g_hmac_opad, &opad_blk[0] as *const u8)
+
+    // Fault in all hot SHA-256 / AVX2 / SHA-NI / K256 pages of libcrypto.so.3 so sys_mlock_self()
+    // pins 100% of executed pages via mincore(2) + mlock(2) before serving requests!
+    var warm_mac: [32]u8
+    sha_hmac_compute("warmup-jwt-header.warmup-jwt-payload-padding-to-exceed-64-bytes-block", 69, &warm_mac[0])
 }
 
 @no_bounds_check

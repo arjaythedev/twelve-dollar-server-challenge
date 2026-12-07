@@ -407,3 +407,21 @@ seed and PGO binary, preferably from a separate k6 host, and collect
 p95/p99, errors, CPU/request, RAM, `enobufs`, retransmissions and TCP
 memory. A smaller receive window may hurt throughput, so **do not enable
 without an A/B win**. No performance claim until the official benchmark.
+
+
+## December 2026 isolated experiment: isolate fresh-first scheduling with FIFO progress
+
+Reserve one quarter of the existing 2,048-answer pass for old FIFO work, then service fresh completion and recovery-read arrivals before using remaining budget on the ready queue. This guarantees old-queue progress without age tables or #540 transport changes. All requests on a connection keep their original order. This tests scheduling alone; it is not the entire #540 policy.
+
+`FRESH_FIRST=1` (default); control `FRESH_FIRST=0`.
+
+The starting runtime is merged #486 (`5b6bfd3`, official 300,000 users),
+on a branch from current upstream main. No official capacity gain is claimed.
+Treat each experiment as independent; do not stack these branches for the first comparison.
+
+Validate 42/42 conformance first. Then alternate control/candidate on the same
+1-vCPU / 2-GB server, with a separate load generator, the official `bench/load.js`,
+60-second ramps and full 5-minute holds at 300K, 310K and 320K. Start each run
+on a fresh seed copy and record PGO success, effective settings, p95/p99,
+errors, CPU/request, RAM, queue lengths and checkpoint/recovery counters.
+Repeat close comparisons; a short probe or one low-p99 run is not a capacity result.

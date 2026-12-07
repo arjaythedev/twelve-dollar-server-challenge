@@ -238,8 +238,17 @@ fn http_parse(buf: *const u8, len: i64, req: *HttpReq) -> i64 {
 
     var pos = line_end + 2
     let hdr_limit = head_end - 2 // points at final "\r\n"
+    let v_lf = u8x16.load((&HTTP_VEC_LF[0]) as *u8)
     while pos < hdr_limit {
         let hs = pos
+        while pos + 16 <= hdr_limit {
+            let m = u8x16.eq_mask(u8x16.load((buf + pos) as *u8), v_lf)
+            if m != 0u32 {
+                pos += @tzcnt(m as u64) as i64
+                break
+            }
+            pos += 16
+        }
         while pos < hdr_limit && buf[pos] != '\n' as u8 { pos += 1 }
         if pos >= hdr_limit || pos == hs || buf[pos - 1] != '\r' as u8 { return HTTP_BAD }
         let he = pos - 1

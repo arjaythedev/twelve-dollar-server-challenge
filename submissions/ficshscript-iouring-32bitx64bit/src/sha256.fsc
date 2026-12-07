@@ -1,5 +1,6 @@
-// sha256.fsc - Pure-FicshScript rolling-16 SHA-256 & HMAC-SHA256 (HS256)
-// Eliminates ~4-5 MB un-mlocked libcrypto.so.3 RSS by default; optional OSSL_SHA=1 loads OpenSSL SHA256_Transform.
+// sha256.fsc - SHA-256 & HMAC-SHA256 (HS256)
+// Dynamically resolves OpenSSL SHA256_Transform (SHA-NI / AVX2 hardware dispatch) from libcrypto.so.3
+// at startup (OSSL_SHA=1 default), with an 8x-unrolled rolling-16 pure-FicshScript scalar fallback.
 // Precomputes ipad/opad block states once at startup from JWT_SECRET (key schedule only; zero token caching).
 import sys
 import std.mem
@@ -39,51 +40,68 @@ fn sha_rotr32(x: u32, n: u32) -> u32 {
     return (x >> n) | (x << (32u32 - n))
 }
 
-// Rolling-16 SHA-256 block compression (64-byte L1-hot schedule instead of 256-byte W[64])
+// 8x-unrolled rolling-16 SHA-256 block compression (64-byte L1-hot schedule, mlocked inside /server!)
+@inline(always)
+fn sha_round_step(a: u32, b: u32, c: u32, d: *u32, e: u32, f: u32, g: u32, hh: *u32, kw: u32) {
+    let s1 = sha_rotr32(e, 6u32) ^ sha_rotr32(e, 11u32) ^ sha_rotr32(e, 25u32)
+    let ch = g ^ (e & (f ^ g))
+    let t1 = hh[0] + s1 + ch + kw
+    let s0 = sha_rotr32(a, 2u32) ^ sha_rotr32(a, 13u32) ^ sha_rotr32(a, 22u32)
+    let maj = (a & b) | (c & (a | b))
+    d[0] = d[0] + t1
+    hh[0] = t1 + s0 + maj
+}
+
 @no_bounds_check
 fn sha256_compress_scalar(h: *u32, blk: *const u8) {
     var w: [16]u32
     let b32 = blk as *const u32
-    var i: i64 = 0
-    while i < 16 {
-        w[i] = @bswap32(b32[i])
-        i += 1
-    }
+    w[0]  = @bswap32(b32[0]);  w[1]  = @bswap32(b32[1]);  w[2]  = @bswap32(b32[2]);  w[3]  = @bswap32(b32[3])
+    w[4]  = @bswap32(b32[4]);  w[5]  = @bswap32(b32[5]);  w[6]  = @bswap32(b32[6]);  w[7]  = @bswap32(b32[7])
+    w[8]  = @bswap32(b32[8]);  w[9]  = @bswap32(b32[9]);  w[10] = @bswap32(b32[10]); w[11] = @bswap32(b32[11])
+    w[12] = @bswap32(b32[12]); w[13] = @bswap32(b32[13]); w[14] = @bswap32(b32[14]); w[15] = @bswap32(b32[15])
 
     var a = h[0]; var b = h[1]; var c = h[2]; var d = h[3]
     var e = h[4]; var f = h[5]; var g = h[6]; var hh = h[7]
 
-    // Rounds 0..15
+    // Rounds 0..15 (8x unrolled -> zero register-rotation copies!)
     var r: i64 = 0
     while r < 16 {
-        let s1 = sha_rotr32(e, 6u32) ^ sha_rotr32(e, 11u32) ^ sha_rotr32(e, 25u32)
-        let ch = (e & f) ^ ((~e) & g)
-        let t1 = hh + s1 + ch + SHA256_K[r] + w[r]
-        let s0 = sha_rotr32(a, 2u32) ^ sha_rotr32(a, 13u32) ^ sha_rotr32(a, 22u32)
-        let maj = (a & b) ^ (a & c) ^ (b & c)
-        hh = g; g = f; f = e; e = d + t1
-        d = c; c = b; b = a; a = t1 + s0 + maj
-        r += 1
+        let b0 = r & 8
+        sha_round_step(a, b, c, &d, e, f, g, &hh, SHA256_K[b0]     + w[b0])
+        sha_round_step(hh, a, b, &c, d, e, f, &g, SHA256_K[b0 | 1] + w[b0 | 1])
+        sha_round_step(g, hh, a, &b, c, d, e, &f, SHA256_K[b0 | 2] + w[b0 | 2])
+        sha_round_step(f, g, hh, &a, b, c, d, &e, SHA256_K[b0 | 3] + w[b0 | 3])
+        sha_round_step(e, f, g, &hh, a, b, c, &d, SHA256_K[b0 | 4] + w[b0 | 4])
+        sha_round_step(d, e, f, &g, hh, a, b, &c, SHA256_K[b0 | 5] + w[b0 | 5])
+        sha_round_step(c, d, e, &f, g, hh, a, &b, SHA256_K[b0 | 6] + w[b0 | 6])
+        sha_round_step(b, c, d, &e, f, g, hh, &a, SHA256_K[b0 | 7] + w[b0 | 7])
+        r += 8
     }
 
-    // Rounds 16..63 with rolling 16-word message schedule
+    // Rounds 16..63 (8x unrolled rolling 16-word schedule!)
     while r < 64 {
-        let idx = r & 15
-        let w15 = w[(idx + 1) & 15]
-        let w2  = w[(idx + 14) & 15]
-        let ws0 = sha_rotr32(w15, 7u32) ^ sha_rotr32(w15, 18u32) ^ (w15 >> 3u32)
-        let ws1 = sha_rotr32(w2, 17u32) ^ sha_rotr32(w2, 19u32) ^ (w2 >> 10u32)
-        let wn = w[idx] + ws0 + w[(idx + 9) & 15] + ws1
-        w[idx] = wn
-
-        let s1 = sha_rotr32(e, 6u32) ^ sha_rotr32(e, 11u32) ^ sha_rotr32(e, 25u32)
-        let ch = (e & f) ^ ((~e) & g)
-        let t1 = hh + s1 + ch + SHA256_K[r] + wn
-        let s0 = sha_rotr32(a, 2u32) ^ sha_rotr32(a, 13u32) ^ sha_rotr32(a, 22u32)
-        let maj = (a & b) ^ (a & c) ^ (b & c)
-        hh = g; g = f; f = e; e = d + t1
-        d = c; c = b; b = a; a = t1 + s0 + maj
-        r += 1
+        let base = r & 8
+        let rk = r & 56
+        var j: i64 = 0
+        while j < 8 {
+            let idx = base | j
+            let w15 = w[(idx + 1) & 15]
+            let w2  = w[(idx + 14) & 15]
+            let ws0 = sha_rotr32(w15, 7u32) ^ sha_rotr32(w15, 18u32) ^ (w15 >> 3u32)
+            let ws1 = sha_rotr32(w2, 17u32) ^ sha_rotr32(w2, 19u32) ^ (w2 >> 10u32)
+            w[idx] = w[idx] + ws0 + w[(idx + 9) & 15] + ws1
+            j += 1
+        }
+        sha_round_step(a, b, c, &d, e, f, g, &hh, SHA256_K[rk]     + w[base])
+        sha_round_step(hh, a, b, &c, d, e, f, &g, SHA256_K[rk | 1] + w[base | 1])
+        sha_round_step(g, hh, a, &b, c, d, e, &f, SHA256_K[rk | 2] + w[base | 2])
+        sha_round_step(f, g, hh, &a, b, c, d, &e, SHA256_K[rk | 3] + w[base | 3])
+        sha_round_step(e, f, g, &hh, a, b, c, &d, SHA256_K[rk | 4] + w[base | 4])
+        sha_round_step(d, e, f, &g, hh, a, b, &c, SHA256_K[rk | 5] + w[base | 5])
+        sha_round_step(c, d, e, &f, g, hh, a, &b, SHA256_K[rk | 6] + w[base | 6])
+        sha_round_step(b, c, d, &e, f, g, hh, &a, SHA256_K[rk | 7] + w[base | 7])
+        r += 8
     }
 
     h[0] += a; h[1] += b; h[2] += c; h[3] += d
@@ -145,8 +163,8 @@ fn sha256_finish_from(init_st: *const Sha256State, prefix_bytes: u64, msg: *cons
 }
 
 fn sha_hmac_init(secret: *const u8, secret_len: i64) {
-    // Load OpenSSL SHA256_Transform (AVX2 on Xeon 8260 / SHA-NI on newer CPUs) by default
-    // and mlock its 64 KB code window so 1.9 GB reclaim never faults it; automatic pure-FicshScript fallback.
+    // Default OSSL_SHA=1 uses OpenSSL SHA256_Transform (AVX2 / SHA-NI hardware dispatch, ~10-20% lower usr CPU);
+    // OSSL_SHA=0 (or missing libcrypto) cleanly falls back to our 8x-unrolled scalar implementation.
     if sys_parse_env_i64("OSSL_SHA", 1) != 0 {
         var handle = dlopen("libcrypto.so.3", 1i32)
         if handle == null {
@@ -156,9 +174,14 @@ fn sha_hmac_init(secret: *const u8, secret_len: i64) {
             let sym = dlsym(handle, "SHA256_Transform")
             if sym != null {
                 g_sha_transform = sym as extern fn(*u32, *const u8)
-                // Lock 64 KB around SHA256_Transform (best effort, tiny slice of 8 MB RLIMIT_MEMLOCK)
+                // Lock 64 KB around SHA256_Transform and sha256_block_data_order if exported (best effort)
                 let page_addr = (sym as u64) & (~4095u64)
                 @syscall(SYS_MLOCK, page_addr, 65536)
+                let blk_sym = dlsym(handle, "sha256_block_data_order")
+                if blk_sym != null {
+                    let blk_addr = (blk_sym as u64) & (~4095u64)
+                    @syscall(SYS_MLOCK, blk_addr, 65536)
+                }
             }
         }
     }

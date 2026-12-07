@@ -143,15 +143,21 @@ var g_rings: [12]RingState
 var g_num_rings: i64 = 0
 var g_accept_ring: i64 = 0
 var g_max_slots_per_ring: u32 = 65535u32
-var g_bufs_per_ring: u32 = 1024u32
+var g_bufs_per_ring: u32 = 2048u32
 var g_buf_size: u32 = 1024u32
 var g_answers_cap: i64 = 256
 var g_wait_min: u32 = 128u32
-var g_wwin_ns: i64 = 10000000 // 10 ms default write batching window (~23-32 writes/commit at 310k users!)
+var g_wait_ns: i64 = 2000000 // active-load batch wait timeout (2 ms default, tunable via WAIT_US)
+var g_mr_wait: u32 = 64u32   // aggregate multi-ring wait target (scaled by 1 / active_rings, tunable via MR_WAIT)
+var g_wwin_ns: i64 = 20000000 // 20 ms default write batching window (~50 commits/s -> ~48 writes/commit!)
+var g_wwin_batch: u32 = 96u32 // early commit threshold when a full write batch is ready
+var g_lifo_age_ms: u32 = 250u32 // LIFO aging threshold (50% FIFO at 1x, 100% FIFO at 2x -> eliminates tail starvation!)
 var g_last_commit_ns: i64 = 0
 var g_ring_add_fail_ns: i64 = 0
 var g_ready_fifo: bool = false
 var g_ck_efd_armed: bool = false
+var g_ck_efd_dead: bool = false
+var g_ring_sync_sub: [12]u32 // per-ring count of unsubmitted UD_SEND + UD_CLOSE SQEs (complete synchronously)
 
 // Arenas
 var g_arenas: [128]Arena
@@ -196,6 +202,7 @@ var g_had_backlog: bool = false
 var g_stats_enabled: bool = false
 var g_last_stats_ns: i64 = 0
 var g_stat_reqs: i64 = 0
+var g_stat_passes: i64 = 0
 var g_stat_enobufs: i64 = 0
 var g_stat_commits: i64 = 0
 
@@ -332,15 +339,26 @@ fn arena_ensure(need: i64) -> i16 {
 // Connection Buffer & Queue Helpers
 // =========================================================================
 
-// Fast O(1) pool for 1 KiB connection part buffers (up to 4,096 pooled = 4 MiB max; zero malloc/free in steady state!)
-const PART_POOL_SZ  = 1024
-const PART_POOL_CAP = 4096
+// Fast O(1) mmap slab pool for 1 KiB connection part buffers (4,096 slots = 4 MiB demand-paged;
+// zero glibc malloc/free in steady state and immune to c_realloc promotion bugs!)
+const PART_POOL_SZ    = 1024
+const PART_POOL_CAP   = 4096
+const PART_SLAB_BYTES = 4194304 // PART_POOL_CAP * PART_POOL_SZ
+var g_part_slab: *u8 = null
 var g_part_pool: [4096]*u8
 var g_part_pool_cnt: i64 = 0
 
 // Current pass realtime clock (avoids clock_gettime per write)
 var g_pass_sec: i64 = 0
 var g_pass_nsec: i64 = 0
+
+@inline(always)
+fn is_part_slab_ptr(p: *u8) -> bool {
+    if g_part_slab == null { return false }
+    let addr = p as u64
+    let base = g_part_slab as u64
+    return addr >= base && addr < (base + (PART_SLAB_BYTES as u64))
+}
 
 @inline(always)
 fn conn_pack_send(len: i32, arena_id: i16) -> u32 {
@@ -359,10 +377,11 @@ fn conn_send_arena(packed: u32) -> i16 {
 
 fn conn_part_free(c: *Conn) {
     if c.part_ptr != null {
-        let cap_bytes = (c.part_cap_u16 as i64) << 7
-        if cap_bytes == PART_POOL_SZ && g_part_pool_cnt < PART_POOL_CAP {
-            g_part_pool[g_part_pool_cnt] = c.part_ptr
-            g_part_pool_cnt += 1
+        if is_part_slab_ptr(c.part_ptr) {
+            if g_part_pool_cnt < PART_POOL_CAP {
+                g_part_pool[g_part_pool_cnt] = c.part_ptr
+                g_part_pool_cnt += 1
+            }
         } else {
             c_free(c.part_ptr)
         }
@@ -386,10 +405,11 @@ fn conn_part_append(c: *Conn, data: *const u8, len: i64) -> i64 {
             np = g_part_pool[g_part_pool_cnt]
             new_cap = PART_POOL_SZ
         } else if c.part_ptr == null && need <= PART_POOL_SZ {
-            // Pool empty (deep backlog): allocate tight 128-byte-aligned buffer instead of full 1 KiB!
+            // Slab pool exhausted (deep backlog > 4,096 partial/held conns): tight 128-byte-aligned glibc fallback
             new_cap = (need + 127) & (~127)
             if new_cap < 128 { new_cap = 128 }
             np = c_malloc(new_cap as u64)
+            g_had_backlog = true
         } else {
             new_cap = cur_cap * 2
             if new_cap < 256 { new_cap = 256 }
@@ -398,8 +418,22 @@ fn conn_part_append(c: *Conn, data: *const u8, len: i64) -> i64 {
             if new_cap > max_cap { new_cap = max_cap }
             if c.part_ptr == null {
                 np = c_malloc(new_cap as u64)
+                g_had_backlog = true
+            } else if is_part_slab_ptr(c.part_ptr) {
+                // Promote out of mmap slab cleanly: malloc + copy + return slab slot (NEVER c_realloc a slab ptr!)
+                np = c_malloc(new_cap as u64)
+                if np == null { return -1 }
+                if c.part_len > 0i32 {
+                    mem_copy_bytes(np, c.part_ptr as *const u8, c.part_len as i64)
+                }
+                if g_part_pool_cnt < PART_POOL_CAP {
+                    g_part_pool[g_part_pool_cnt] = c.part_ptr
+                    g_part_pool_cnt += 1
+                }
+                g_had_backlog = true
             } else {
                 np = c_realloc(c.part_ptr, new_cap as u64)
+                g_had_backlog = true
             }
         }
         if np == null { return -1 }
@@ -482,6 +516,7 @@ fn conn_close_now(ridx: i64, slot: u32) {
     if sqe_shutdown_close(&rs.ring, slot, ud_sh, ud_cl) {
         c.gen = next_gen
         c.flags = CF_CLOSING | CF_ALIVE
+        g_ring_sync_sub[ridx] += 1u32
         return
     }
     // SQ capacity exhausted even after flush retries: fall back to single CLOSE SQE or defer to next pass
@@ -492,6 +527,7 @@ fn conn_close_now(ridx: i64, slot: u32) {
         ring_wr8(s, 0, IORING_OP_CLOSE)
         ring_wr32(s, 44, slot + 1u32)
         ring_wr64(s, 32, ud_cl)
+        g_ring_sync_sub[ridx] += 1u32
         return
     }
     c.flags = (c.flags & (~(CF_IN_READY | CF_IN_HELD))) | CF_CLOSE_AFTER
@@ -527,6 +563,7 @@ fn conn_submit_send(ridx: i64, slot: u32, ptr: *const u8, len: i32, arena_id: i1
     c.send_len_arena = conn_pack_send(len, arena_id)
     if close_after { c.flags = c.flags | CF_CLOSE_AFTER }
     sqe_send(s, slot, ptr, len as u32, ud_pack(UD_SEND, ridx, slot, c.gen))
+    g_ring_sync_sub[ridx] += 1u32
 }
 
 // =========================================================================
@@ -537,6 +574,7 @@ fn conn_submit_send(ridx: i64, slot: u32, ptr: *const u8, len: i32, arena_id: i1
 fn stage_resp(ridx: i64, slot: u32, gen: u32, ptr: *const u8, len: i32, arena_id: i16, close_after: bool, touched_db: bool) {
     if g_staged_len >= MAX_STAGED {
         arena_release_ref(arena_id)
+        conn_request_close(ridx, slot)
         return
     }
     let c = &g_rings[ridx].conns[slot as i64]
@@ -595,7 +633,8 @@ fn handle_request(ridx: i64, slot: u32, gen: u32, buf: *const u8, req: *HttpReq,
         http_prepend_headers(a.buf, body_start, blen, 200i32, ka, &rstart, &rlen)
         a.pos = o.pos
         a.refs += 1i32
-        stage_resp(ridx, slot, gen, (a.buf + rstart) as *const u8, rlen as i32, aid, !ka, true)
+        // Phase 1 reads always run before any writes in the pass -> already committed data!
+        stage_resp(ridx, slot, gen, (a.buf + rstart) as *const u8, rlen as i32, aid, !ka, false)
         return
     }
 
@@ -627,7 +666,7 @@ fn handle_request(ridx: i64, slot: u32, gen: u32, buf: *const u8, req: *HttpReq,
         http_prepend_headers(a.buf, body_start, blen, 200i32, ka, &rstart, &rlen)
         a.pos = o.pos
         a.refs += 1i32
-        stage_resp(ridx, slot, gen, (a.buf + rstart) as *const u8, rlen as i32, aid, !ka, true)
+        stage_resp(ridx, slot, gen, (a.buf + rstart) as *const u8, rlen as i32, aid, !ka, false)
         return
     }
 
@@ -1198,6 +1237,7 @@ fn srv_process_cqe(ridx: i64, ud: u64, res: i32, flags: u32, now_ns: i64, now_se
             c.send_ptr = np
             c.send_len_arena = conn_pack_send(rem, old_arena)
             sqe_send(s, slot, np, rem as u32, ud_pack(UD_SEND, ridx, slot, c.gen))
+            g_ring_sync_sub[ridx] += 1u32
             return
         }
 
@@ -1273,7 +1313,12 @@ fn srv_process_cqe(ridx: i64, ud: u64, res: i32, flags: u32, now_ns: i64, now_se
 
     if kind == UD_CKEFD {
         g_ck_efd_armed = false
-        if g_ck_efd >= 0 {
+        if res != 8i32 && res != -ERR_EINTR as i32 {
+            // Fatal eventfd error (e.g. -EAGAIN / -EBADF): stop re-arming to prevent busy spin!
+            g_ck_efd_dead = true
+            return
+        }
+        if g_ck_efd >= 0 && ai32_load_relaxed(&g_stop) == 0i32 {
             let s = ring_sqe(r)
             if s != null {
                 sqe_read_eventfd(s, g_ck_efd as i32, (&g_ck_efd_sink) as *u8, ud_pack(UD_CKEFD, 0, 0u32, 0u32))
@@ -1327,7 +1372,7 @@ fn srv_reap_ring(ridx: i64, max_cqes: u32, now_ns: i64, now_sec: i64, now_ms: u3
 fn srv_drain_held(now_ns: i64, now_sec: i64, now_ms: u32) {
     if !g_write_allowed || g_held_len == 0u32 { return }
     var budget: i64 = 2048
-    let deadline_ns = now_ns + 2000000 // cap held-write burst pass to ~2 ms to keep read p99 tight
+    let deadline_ns = now_ns + 4000000 // cap held-write burst pass to ~4 ms so post-hold bursts clear swiftly
     while g_held_len > 0u32 && budget > 0 && g_staged_len < MAX_STAGED - 64 {
         let idx = (g_held_head & (MAX_QUEUE_MASK as u32)) as i64
         let ridx = g_held_q[idx].ring_idx as i64
@@ -1352,15 +1397,17 @@ fn srv_drain_held(now_ns: i64, now_sec: i64, now_ms: u32) {
 
 fn srv_drain_ready(now_ns: i64, now_sec: i64, now_ms: u32) {
     var alt: i64 = 0
+    let age_half = g_lifo_age_ms
+    let age_full = g_lifo_age_ms * 2u32
     while g_ready_len > 0u32 && g_answers_left > 0 && g_staged_len < MAX_STAGED - 64 {
-        // LIFO + 8s aging (or strict FIFO if READY_FIFO=1)
+        // LIFO + tight aging (default 250ms 50% / 500ms 100% FIFO, or strict FIFO if READY_FIFO=1)
         var take_oldest = g_ready_fifo
         if !take_oldest {
             let oldest_idx = (g_ready_head & (MAX_QUEUE_MASK as u32)) as i64
             let age_ms = now_ms - g_ready_q[oldest_idx].queued_at_ms
-            if age_ms >= 16000u32 {
+            if age_ms >= age_full {
                 take_oldest = true
-            } else if age_ms >= 8000u32 {
+            } else if age_ms >= age_half {
                 alt += 1
                 if (alt & 1) == 1 { take_oldest = true }
             }
@@ -1429,6 +1476,7 @@ fn srv_read_rounds(now_ns: i64, now_sec: i64, now_ms: u32) -> bool {
                 if issued > 0u32 {
                     submitted_any = true
                     ring_enter(&rs.ring, 0u32, 0)
+                    g_ring_sync_sub[ri] = 0u32
                     srv_reap_ring(ri, 8192u32, now_ns, now_sec, now_ms)
                 }
             }
@@ -1522,6 +1570,7 @@ fn srv_housekeeping(now_ns: i64) {
         }
         io_eprint("stats: rings="); io_eprint_i64(g_num_rings)
         io_eprint(" open="); io_eprint_i64(total_open as i64)
+        io_eprint(" passes="); io_eprint_i64(g_stat_passes)
         io_eprint(" reqs="); io_eprint_i64(g_stat_reqs)
         io_eprint(" commits="); io_eprint_i64(g_stat_commits)
         io_eprint(" wal="); io_eprint_i64(g_wal_frames as i64)
@@ -1574,10 +1623,14 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
     g_max_slots_per_ring = max_slots as u32
 
     // Tunables (all sensible defaults, overridable by env for testing)
-    g_answers_cap = sys_parse_env_i64("ANSWERS", 512)
-    g_wait_min = sys_parse_env_i64("WAIT_MIN", 256) as u32
-    g_wwin_ns = sys_parse_env_i64("WWIN", 10) * 1000000
-    g_bufs_per_ring = sys_parse_env_i64("BUFS", 1024) as u32
+    g_answers_cap = sys_parse_env_i64("ANSWERS", 256)
+    g_wait_min = sys_parse_env_i64("WAIT_MIN", 128) as u32
+    g_wait_ns = sys_parse_env_i64("WAIT_US", 2000) * 1000
+    g_mr_wait = sys_parse_env_i64("MR_WAIT", 64) as u32
+    g_wwin_ns = sys_parse_env_i64("WWIN", 20) * 1000000
+    g_wwin_batch = sys_parse_env_i64("WWIN_BATCH", 96) as u32
+    g_bufs_per_ring = sys_parse_env_i64("BUFS", 2048) as u32
+    g_lifo_age_ms = sys_parse_env_i64("LIFO_AGE", 250) as u32
     g_rcvbuf_normal = sys_parse_env_i64("RCVBUF", 16384) as i32
     g_rcvbuf_low = g_rcvbuf_normal / 2i32
     if g_rcvbuf_low < 4096i32 { g_rcvbuf_low = 4096i32 }
@@ -1601,14 +1654,21 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
     // Lock our small binary, libsqlite3td.so, and libc.so.6 r-xp (~3.2 MB <= 8 MB RLIMIT_MEMLOCK)
     sys_mlock_self()
 
-    // Allocate staging & global queues (demand-paged: zero RSS until used)
+    // Allocate staging, global queues & 4 MiB demand-paged part-buffer slab (zero RSS until touched)
     g_staged = sys_mmap_anon(MAX_STAGED * sizeof(StagedResp)) as *StagedResp
     g_ready_q = sys_mmap_anon(MAX_QUEUE_CAP * sizeof(QueueRef)) as *QueueRef
     g_held_q = sys_mmap_anon(MAX_QUEUE_CAP * sizeof(QueueRef)) as *QueueRef
     g_body_scratch = sys_mmap_anon(16384)
-    if g_staged == null || g_ready_q == null || g_held_q == null || g_body_scratch == null {
+    g_part_slab = sys_mmap_anon(PART_SLAB_BYTES)
+    if g_staged == null || g_ready_q == null || g_held_q == null || g_body_scratch == null || g_part_slab == null {
         io_eprintln("fatal: queue mmap failed")
         return 1
+    }
+    var pi: i64 = PART_POOL_CAP - 1
+    while pi >= 0 {
+        g_part_pool[g_part_pool_cnt] = g_part_slab + (pi * PART_POOL_SZ)
+        g_part_pool_cnt += 1
+        pi -= 1
     }
 
     // Create 8 SO_REUSEPORT listening sockets (8 x somaxconn = ~32k pending accept backlog)
@@ -1655,9 +1715,11 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
         ai += 1
     }
 
-    // Main single-threaded io_uring event loop
-    var last_tot_cqes: u32 = 0u32
+    // Main single-threaded io_uring event loop (Read-Then-Write phased passes!)
+    var quiet_streak: u32 = 2u32
+    var prev_waited: bool = true
     while ai32_load_relaxed(&g_stop) == 0i32 {
+        g_stat_passes += 1
         let now_ns = sys_now_ns()
         var now_sec: i64 = 0
         var now_nsec: i64 = 0
@@ -1669,100 +1731,163 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
         g_answers_left = g_answers_cap
         g_pass_had_writes = false
         g_staged_len = 0
-        // Smart write window: open when window elapsed OR a full group-commit batch (>= 32 writes) is ready!
-        g_write_allowed = !db_writes_held() &&
-                          (g_wwin_ns == 0 || g_held_len >= 32u32 || (now_ns - g_last_commit_ns) >= g_wwin_ns)
+        var zi: i64 = 0
+        while zi < g_num_rings {
+            g_ring_sync_sub[zi] = 0u32
+            zi += 1
+        }
 
-        // 1. Drain held writes (if write window open) and queued ready requests
-        srv_drain_held(now_ns, now_sec, now_ms)
+        // Phase 1 (Reads only): execute queued & freshly reaped reads with carried-over B-tree cursors;
+        // any write routes enqueue cleanly into g_held_q (zero BTCF_Multiple / saveAllCursors overhead!).
+        g_write_allowed = false
         srv_drain_ready(now_ns, now_sec, now_ms)
 
-        // 2. Reap CQEs across all active rings (rings 1..N post directly via COOP_TASKRUN without extra enter!)
-        var tot_cqes: u32 = srv_reap_ring(0, 4096u32, now_ns, now_sec, now_ms)
+        var hit_cq_cap = false
+        let c0 = srv_reap_ring(0, 4096u32, now_ns, now_sec, now_ms)
+        if c0 >= 4096u32 { hit_cq_cap = true }
+        var tot_cqes: u32 = c0
         var ri: i64 = 1
         while ri < g_num_rings {
             if ring_cq_ready(&g_rings[ri].ring) > 0u32 {
-                tot_cqes += srv_reap_ring(ri, 4096u32, now_ns, now_sec, now_ms)
+                let ci = srv_reap_ring(ri, 4096u32, now_ns, now_sec, now_ms)
+                if ci >= 4096u32 { hit_cq_cap = true }
+                tot_cqes += ci
             }
             ri += 1
         }
 
-        // 3. Bounded ENOBUFS recovery reads
+        // Bounded ENOBUFS recovery reads (still Phase 1)
         let rq_left = srv_read_rounds(now_ns, now_sec, now_ms)
 
-        // 3b. Same-pass write trigger: if >= 32 held writes accumulated during reaping, commit NOW (saves 1 enter!)
-        if !g_write_allowed && !db_writes_held() && g_held_len >= 32u32 {
+        // Phase 2 (Writes only): when write window elapsed or a full batch (>= g_wwin_batch) is ready,
+        // close read cursors in LIFO O(1) order FIRST so SQLite never triggers saveAllCursors() during INSERTs!
+        let w_now_ns = sys_now_ns()
+        if !db_writes_held() && g_held_len > 0u32 &&
+           (g_wwin_ns == 0 || g_held_len >= g_wwin_batch || (w_now_ns - g_last_commit_ns) >= g_wwin_ns) {
+            db_close_cursors()
             g_write_allowed = true
-            srv_drain_held(now_ns, now_sec, now_ms)
+            srv_drain_held(w_now_ns, now_sec, (w_now_ns / 1000000) as u32)
         }
 
-        // 4. Commit pass transaction (group commit barrier!) & publish staged responses
+        // Phase 3: Commit pass transaction (group commit barrier!) & publish staged responses
+        let commit_ok = db_end_pass(false)
+        let post_commit_ns = sys_now_ns()
         if g_pass_had_writes {
-            g_last_commit_ns = sys_now_ns()
+            g_last_commit_ns = post_commit_ns
             g_stat_commits += 1
         }
-        let commit_ok = db_end_pass(false)
         srv_publish_staged(commit_ok)
 
-        // 5. Drive background checkpoint state machine, accept ring switching & housekeeping
-        db_ck_tick(now_ns)
-        if !g_ck_efd_armed && g_ck_efd >= 0 {
+        // Step 5: Drive background checkpoint state machine, accept ring switching & housekeeping
+        db_ck_tick(post_commit_ns)
+        if !g_ck_efd_armed && !g_ck_efd_dead && g_ck_efd >= 0 {
             let s = ring_sqe(&g_rings[0].ring)
             if s != null {
                 sqe_read_eventfd(s, g_ck_efd as i32, (&g_ck_efd_sink) as *u8, ud_pack(UD_CKEFD, 0, 0u32, 0u32))
                 g_ck_efd_armed = true
             }
         }
-        srv_manage_accept_ring(now_ns)
-        srv_housekeeping(now_ns)
+        srv_manage_accept_ring(post_commit_ns)
+        srv_housekeeping(post_commit_ns)
 
-        // 6. Submit non-0 rings ONLY when active & needing enter (0 syscalls for empty or COOP-reaped rings!)
-        var any_other_cq: bool = false
+        // Step 6: Submit non-0 rings ONLY when active & needing enter; subtract expected synchronous
+        // UD_SEND + UD_CLOSE completions so sends never trigger false zero-wait busy-spins!
+        var other_real_cq: u32 = 0u32
+        var active_rings: u32 = 1u32
         var sec_active: bool = g_accept_ring > 0
         var rj: i64 = 1
         while rj < g_num_rings {
             let rsj = &g_rings[rj]
             if rsj.open_conns > 0u32 || rsj.accept_enabled {
                 sec_active = true
+                active_rings += 1u32
                 let r = &rsj.ring
+                let rj_pend = r.sq_local - r.sq_pushed
+                var rj_sync = g_ring_sync_sub[rj]
+                if rj_sync > rj_pend { rj_sync = rj_pend }
                 if ring_needs_enter(r) {
                     ring_enter(r, 0u32, 0)
+                } else {
+                    rj_sync = 0u32
                 }
-                if ring_cq_ready(r) > 0u32 { any_other_cq = true }
+                g_ring_sync_sub[rj] = 0u32
+                let rdy = ring_cq_ready(r)
+                if rdy > rj_sync {
+                    other_real_cq += rdy - rj_sync
+                }
             }
             rj += 1
         }
 
-        // 7. Enter ring 0: non-blocking if work remains, else smart batched wait
+        // Step 7: Enter ring 0: non-blocking if real work remains, else smart batched wait
         let r0 = &g_rings[0].ring
-        let next_write_ready = !db_writes_held() && (g_wwin_ns == 0 || g_held_len >= 32u32 || (sys_now_ns() - g_last_commit_ns) >= g_wwin_ns)
+        let r0_cq_now = ring_cq_ready(r0)
+        var r0_sync = g_ring_sync_sub[0]
+        let r0_pend = r0.sq_local - r0.sq_pushed
+        if r0_sync > r0_pend { r0_sync = r0_pend }
+
+        let end_now_ns = sys_now_ns()
+        if tot_cqes >= 16u32 {
+            quiet_streak = 0u32
+        } else if prev_waited && quiet_streak < 2u32 {
+            quiet_streak += 1u32
+        }
+        let active_load = quiet_streak < 2u32
+
+        let next_write_ready = !db_writes_held() &&
+                               (g_wwin_ns == 0 || g_held_len >= g_wwin_batch || (end_now_ns - g_last_commit_ns) >= g_wwin_ns)
+        let pending_real = other_real_cq + r0_cq_now
+        let cq_wake = (!active_load && pending_real > 0u32) || pending_real >= 16u32
         let more_work = g_ready_len > 0u32 || (next_write_ready && g_held_len > 0u32) ||
-                        rq_left || any_other_cq || ring_cq_ready(r0) > 0u32
+                        rq_left || hit_cq_cap || cq_wake
         if more_work {
             ring_enter(r0, 0u32, 0)
-        } else if g_held_len > 0u32 {
+            prev_waited = false
+            if db_ck_should_yield(end_now_ns) {
+                sys_sleep_us(200)
+            }
+        } else if g_held_len > 0u32 && !db_writes_held() {
             // Writes waiting for write window -> sleep up to remaining window (no 1ms busy wake loop!)
-            var rem = g_wwin_ns - (sys_now_ns() - g_last_commit_ns)
+            var rem = g_wwin_ns - (end_now_ns - g_last_commit_ns)
             if rem < 100000 { rem = 100000 }
             if rem > g_wwin_ns { rem = g_wwin_ns }
-            if sec_active && rem > 1000000 { rem = 1000000 }
+            if sec_active && rem > g_wait_ns { rem = g_wait_ns }
             var min_c: u32 = 1u32
-            if last_tot_cqes >= 16u32 { min_c = g_wait_min }
-            if sec_active && min_c > 32u32 { min_c = 32u32 }
+            if active_load {
+                var wt = g_wait_min
+                if active_rings > 1u32 {
+                    wt = g_mr_wait / active_rings
+                    if wt < 4u32 { wt = 4u32 }
+                }
+                min_c = r0_sync + wt
+                let mc_cap = r0.cq_entries >> 2
+                if min_c > mc_cap { min_c = mc_cap }
+            }
             ring_enter(r0, min_c, rem)
-        } else if last_tot_cqes >= 16u32 {
-            // Active load (single-ring or multi-ring): batch up to WAIT_MIN (256 1r / 32 multi-ring) or 1 ms
-            var mc: u32 = g_wait_min
-            if sec_active && mc > 32u32 { mc = 32u32 }
-            ring_enter(r0, mc, 1000000)
+            prev_waited = true
+        } else if active_load {
+            // Active load: scale ring 0 wait target by 1 / active_rings and add synchronous send/close count
+            // (already-waiting r0_cq_now naturally counts toward wt!)
+            var wt = g_wait_min
+            if active_rings > 1u32 {
+                wt = g_mr_wait / active_rings
+                if wt < 4u32 { wt = 4u32 }
+            }
+            var mc = r0_sync + wt
+            let mc_cap = r0.cq_entries >> 2
+            if mc > mc_cap { mc = mc_cap }
+            ring_enter(r0, mc, g_wait_ns)
+            prev_waited = true
         } else if sec_active {
-            // Secondary rings active while idle: wake on 1 event or 1 ms
+            // Secondary rings active while quiet: wake on 1 event or 1 ms
             ring_enter(r0, 1u32, 1000000)
+            prev_waited = true
         } else {
             // Quiet single ring: wait up to 50 ms for 1 completion (instant wake on request or checkpoint!)
             ring_enter(r0, 1u32, 50000000)
+            prev_waited = true
         }
-        last_tot_cqes = tot_cqes
+        g_ring_sync_sub[0] = 0u32
     }
     db_close()
     // If built with an instrumented PGO libsqlite3td.so during build.sh, flush gcov data cleanly

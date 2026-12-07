@@ -1135,7 +1135,15 @@ int main(int argc, char **argv) {
     /* 2. ring 0 waits (unless work is already queued): bigger batches share one commit */
     int busy = nready || (nrq > rq_head) || (nheld && !A.db.writes_held);
     long rc;
-    if (busy) rc = ring_enter(&R[0].r, 0, 0);
+    if (!busy && read_tx_reuse && read_tx_since) {
+      /* Do not let the ordinary 100 ms idle wait extend a retained read lock.
+       * The next pass closes it when its 20 ms lifetime has elapsed. */
+      uint64_t now = now_ns(), end = read_tx_since + 20000000ULL;
+      uint64_t requested = last_cqes ? wait_ns : IDLE_NS;
+      uint64_t left = now < end ? end - now : 0;
+      if (left > requested) left = requested;
+      rc = ring_enter(&R[0].r, left ? 1 : 0, left);
+    } else if (busy) rc = ring_enter(&R[0].r, 0, 0);
     else rc = ring_enter(&R[0].r, last_cqes >= 16 ? wait_min : 1, last_cqes ? wait_ns : IDLE_NS);
     if (rc < 0 && rc != -ETIME && rc != -EINTR && rc != -EBUSY && rc != -EAGAIN) {
       fprintf(stderr, "io_uring_enter: %s\n", strerror((int)-rc));

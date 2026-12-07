@@ -1,0 +1,710 @@
+// sys.fsc - Linux x86-64 raw syscalls, libc externs, socket helpers, UTC clock, mlock, fadvise, PSI
+import std.os
+import std.mem
+
+// Linux x86-64 syscall numbers
+const SYS_READ            = 0
+const SYS_WRITE           = 1
+const SYS_OPEN            = 2
+const SYS_CLOSE           = 3
+const SYS_MMAP            = 9
+const SYS_MUNMAP          = 11
+const SYS_MADVISE         = 28
+const SYS_SOCKET          = 41
+const SYS_BIND            = 49
+const SYS_LISTEN          = 50
+const SYS_SETSOCKOPT      = 54
+const SYS_FDATASYNC       = 75
+const SYS_STATFS          = 137
+const SYS_SETPRIORITY     = 141
+const SYS_MLOCK           = 149
+const SYS_GETTID          = 186
+const SYS_FADVISE64       = 221
+const SYS_CLOCK_GETTIME   = 228
+const SYS_SYNC_FILE_RANGE = 277
+const SYS_EVENTFD2        = 290
+const SYS_PRLIMIT64       = 302
+const SYS_IO_URING_SETUP  = 425
+const SYS_IO_URING_ENTER  = 426
+const SYS_IO_URING_REG    = 427
+
+// Constants
+const AF_INET_SYS         = 2
+const SOCK_STREAM_CLOEXEC = 0x80001 // SOCK_STREAM (1) | SOCK_CLOEXEC (0x80000)
+const SOCK_NONBLOCK_SYS   = 0x800
+const O_CLOEXEC_SYS       = 0x80000
+const SOL_SOCKET_SYS      = 1
+const IPPROTO_TCP_SYS     = 6
+const SO_REUSEADDR_SYS    = 2
+const SO_SNDBUF_SYS       = 7
+const SO_RCVBUF_SYS       = 8
+const SO_REUSEPORT_SYS    = 15
+const TCP_NODELAY_SYS     = 1
+const TCP_DEFER_ACCEPT    = 9
+const TCP_QUICKACK_SYS    = 12
+
+const PROT_RW_SYS         = 3
+const MAP_SHARED_SYS      = 0x01
+const MAP_PRIVATE_SYS     = 0x02
+const MAP_ANONYMOUS_SYS   = 0x20
+const MAP_POPULATE_SYS    = 0x8000
+const MADV_HUGEPAGE_SYS   = 14
+const MADV_WILLNEED_SYS   = 3
+const MADV_DONTNEED_SYS   = 4
+
+const POSIX_FADV_WILLNEED = 3
+const POSIX_FADV_DONTNEED = 4
+
+const CLOCK_REALTIME_SYS  = 0
+const CLOCK_MONOTONIC_SYS = 1
+
+const RLIMIT_NOFILE_SYS   = 7
+const PRIO_PROCESS_SYS    = 0
+const SIGPIPE_SYS         = 13
+const M_ARENA_MAX_SYS     = -8
+
+const EFD_CLOEXEC_SYS     = 0x80000
+const EFD_NONBLOCK_SYS    = 0x800
+
+// Errno values (positive; raw syscalls return -errno)
+const ERR_EINTR           = 4
+const ERR_EAGAIN          = 11
+const ERR_ENOMEM          = 12
+const ERR_EBUSY           = 16
+const ERR_EINVAL          = 22
+const ERR_EMFILE          = 24
+const ERR_ENFILE          = 23
+const ERR_ENOBUFS         = 105
+const ERR_ECANCELED       = 125
+
+// libc externs
+extern "libc.so.6" fn getenv(name: *const u8) -> *u8
+extern "libc.so.6" fn dlopen(filename: *const u8, flags: i32) -> *void
+extern "libc.so.6" fn dlsym(handle: *void, symbol: *const u8) -> *void
+extern "libc.so.6" fn mallopt(param: i32, value: i32) -> i32
+extern "libc.so.6" fn malloc_trim(pad: u64) -> i32
+@link_name("malloc")
+extern "libc.so.6" fn c_malloc(sz: u64) -> *u8
+@link_name("realloc")
+extern "libc.so.6" fn c_realloc(ptr: *u8, sz: u64) -> *u8
+@link_name("free")
+extern "libc.so.6" fn c_free(ptr: *u8)
+@link_name("clock_gettime")
+extern "libc.so.6" fn c_clock_gettime(clk_id: i32, ts: *SysTimespec) -> i32
+@link_name("exit")
+extern "libc.so.6" fn c_exit(code: i32)
+@link_name("signal")
+extern "libc.so.6" fn c_signal(signum: i32, handler: u64) -> u64
+
+@packed
+struct SysSockAddrIn {
+    sin_family: u16,
+    sin_port: u16,
+    sin_addr: u32,
+    sin_zero: [8]u8,
+}
+
+struct SysRlimit {
+    rlim_cur: u64,
+    rlim_max: u64,
+}
+
+struct SysTimespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+struct SysStatfs {
+    f_type: i64,
+    f_bsize: i64,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64,
+    f_files: u64,
+    f_ffree: u64,
+    f_fsid0: i32,
+    f_fsid1: i32,
+    f_namelen: i64,
+    f_frsize: i64,
+    f_flags: i64,
+    f_spare: [4]i64,
+}
+
+@inline(always)
+fn sys_ignore_sigpipe() {
+    c_signal(SIGPIPE_SYS as i32, 1u64) // SIG_IGN = 1
+}
+
+@inline(always)
+fn sys_mmap_anon(len: i64) -> *u8 {
+    let r = @syscall(SYS_MMAP, 0, len, PROT_RW_SYS, MAP_PRIVATE_SYS | MAP_ANONYMOUS_SYS, -1, 0)
+    if r < 0 && r > -4096 { return null as *u8 }
+    return r as *u8
+}
+
+@inline(always)
+fn sys_mmap_fd(len: i64, fd: i64, offset: i64) -> *u8 {
+    let r = @syscall(SYS_MMAP, 0, len, PROT_RW_SYS, MAP_SHARED_SYS | MAP_POPULATE_SYS, fd, offset)
+    if r < 0 && r > -4096 { return null as *u8 }
+    return r as *u8
+}
+
+@inline(always)
+fn sys_munmap(ptr: *u8, len: i64) -> i64 {
+    return @syscall(SYS_MUNMAP, ptr, len)
+}
+
+@inline(always)
+fn sys_madvise(ptr: *u8, len: i64, advice: i64) -> i64 {
+    return @syscall(SYS_MADVISE, ptr, len, advice)
+}
+
+@inline(always)
+fn sys_prefault(ptr: *u8, len: i64) {
+    var i: i64 = 0
+    while i < len {
+        ptr[i] = 0u8
+        i += 4096
+    }
+}
+
+@inline(always)
+fn sys_now_ns() -> i64 {
+    var ts: SysTimespec
+    c_clock_gettime(CLOCK_MONOTONIC_SYS as i32, &ts)
+    return ts.tv_sec * 1000000000 + ts.tv_nsec
+}
+
+@inline(always)
+fn sys_realtime(out_sec: *i64, out_nsec: *i64) {
+    var ts: SysTimespec
+    c_clock_gettime(CLOCK_REALTIME_SYS as i32, &ts)
+    out_sec[0] = ts.tv_sec
+    out_nsec[0] = ts.tv_nsec
+}
+
+@inline(always)
+fn sys_gettid() -> i64 {
+    return @syscall(SYS_GETTID)
+}
+
+@inline(always)
+fn sys_set_nice(tid: i64, prio: i64) -> i64 {
+    return @syscall(SYS_SETPRIORITY, PRIO_PROCESS_SYS, tid, prio)
+}
+
+@inline(always)
+fn sys_eventfd(nonblock: bool) -> i64 {
+    var flags: i64 = EFD_CLOEXEC_SYS
+    if nonblock { flags = flags | EFD_NONBLOCK_SYS }
+    return @syscall(SYS_EVENTFD2, 0, flags)
+}
+
+@inline(always)
+fn sys_fadvise_dontneed(fd: i64, off: i64, len: i64) -> i64 {
+    return @syscall(SYS_FADVISE64, fd, off, len, POSIX_FADV_DONTNEED)
+}
+
+@inline(always)
+fn sys_fadvise_willneed(fd: i64, off: i64, len: i64) -> i64 {
+    return @syscall(SYS_FADVISE64, fd, off, len, POSIX_FADV_WILLNEED)
+}
+
+@inline(always)
+fn sys_fdatasync(fd: i64) -> i64 {
+    return @syscall(SYS_FDATASYNC, fd)
+}
+
+@inline(always)
+fn sys_open_rdonly_cloexec(path: *const u8) -> i64 {
+    return @syscall(SYS_OPEN, path, O_CLOEXEC_SYS, 0)
+}
+
+@inline(always)
+fn sys_close_fd(fd: i64) {
+    if fd >= 0 { @syscall(SYS_CLOSE, fd) }
+}
+
+@inline(always)
+fn sys_sync_file_range_async(fd: i64, off: i64, len: i64) -> i64 {
+    // SYNC_FILE_RANGE_WRITE = 2 (starts async writeback without blocking)
+    return @syscall(SYS_SYNC_FILE_RANGE, fd, off, len, 2)
+}
+
+fn sys_disk_free_bytes(path: *const u8) -> i64 {
+    var st: SysStatfs
+    let r = @syscall(SYS_STATFS, path, &st)
+    if r < 0 { return -1 }
+    return (st.f_bavail as i64) * st.f_bsize
+}
+
+fn sys_raise_nofile() -> u64 {
+    var rl: SysRlimit
+    if @syscall(SYS_PRLIMIT64, 0, RLIMIT_NOFILE_SYS, null, &rl) < 0 {
+        return 65535u64
+    }
+    if rl.rlim_cur < rl.rlim_max {
+        rl.rlim_cur = rl.rlim_max
+        @syscall(SYS_PRLIMIT64, 0, RLIMIT_NOFILE_SYS, &rl, null)
+    }
+    if @syscall(SYS_PRLIMIT64, 0, RLIMIT_NOFILE_SYS, null, &rl) == 0 {
+        return rl.rlim_cur
+    }
+    return 65535u64
+}
+
+// UTC timestamp formatter: "YYYY-MM-DDTHH:MM:SS.mmmZ" (24 bytes), cached per second
+var g_utc_sec: i64 = -1
+var g_utc_buf: [24]u8
+
+@no_bounds_check
+fn sys_format_utc_from(sec: i64, nsec: i64, out24: *u8) {
+    if sec != g_utc_sec {
+        g_utc_sec = sec
+        // Howard Hinnant civil-from-days algorithm
+        let z = (sec / 86400) + 719468
+        var era: i64 = 0
+        if z >= 0 { era = z / 146097 } else { era = (z - 146096) / 146097 }
+        let doe = z - era * 146097
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+        var y = yoe + era * 400
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+        let mp = (5 * doy + 2) / 153
+        let d = doy - (153 * mp + 2) / 5 + 1
+        var m: i64 = 0
+        if mp < 10 { m = mp + 3 } else { m = mp - 9 }
+        if m <= 2 { y += 1 }
+        let tod = sec % 86400
+        let hh = tod / 3600
+        let mm = (tod % 3600) / 60
+        let ss = tod % 60
+
+        g_utc_buf[0]  = (48 + (y / 1000) % 10) as u8
+        g_utc_buf[1]  = (48 + (y / 100) % 10) as u8
+        g_utc_buf[2]  = (48 + (y / 10) % 10) as u8
+        g_utc_buf[3]  = (48 + y % 10) as u8
+        g_utc_buf[4]  = '-' as u8
+        g_utc_buf[5]  = (48 + m / 10) as u8
+        g_utc_buf[6]  = (48 + m % 10) as u8
+        g_utc_buf[7]  = '-' as u8
+        g_utc_buf[8]  = (48 + d / 10) as u8
+        g_utc_buf[9]  = (48 + d % 10) as u8
+        g_utc_buf[10] = 'T' as u8
+        g_utc_buf[11] = (48 + hh / 10) as u8
+        g_utc_buf[12] = (48 + hh % 10) as u8
+        g_utc_buf[13] = ':' as u8
+        g_utc_buf[14] = (48 + mm / 10) as u8
+        g_utc_buf[15] = (48 + mm % 10) as u8
+        g_utc_buf[16] = ':' as u8
+        g_utc_buf[17] = (48 + ss / 10) as u8
+        g_utc_buf[18] = (48 + ss % 10) as u8
+        g_utc_buf[19] = '.' as u8
+        g_utc_buf[23] = 'Z' as u8
+    }
+    let ms = nsec / 1000000
+    g_utc_buf[20] = (48 + (ms / 100) % 10) as u8
+    g_utc_buf[21] = (48 + (ms / 10) % 10) as u8
+    g_utc_buf[22] = (48 + ms % 10) as u8
+    // Copy 24 bytes (3 x u64)
+    let src64 = (&g_utc_buf[0]) as *u64
+    let dst64 = out24 as *u64
+    dst64[0] = src64[0]
+    dst64[1] = src64[1]
+    dst64[2] = src64[2]
+}
+
+@inline(always)
+fn sys_format_utc_now(out24: *u8) {
+    var sec: i64 = 0
+    var nsec: i64 = 0
+    sys_realtime(&sec, &nsec)
+    sys_format_utc_from(sec, nsec, out24)
+}
+
+fn sys_parse_env_i64(name: *const u8, dflt: i64) -> i64 {
+    let v = getenv(name)
+    if v == null || v[0] == 0u8 { return dflt }
+    var neg = false
+    var i: i64 = 0
+    if v[0] == '-' as u8 { neg = true; i = 1 }
+    if v[i] < '0' as u8 || v[i] > '9' as u8 { return dflt }
+    var acc: i64 = 0
+    while v[i] >= '0' as u8 && v[i] <= '9' as u8 {
+        acc = acc * 10 + ((v[i] - ('0' as u8)) as i64)
+        i += 1
+    }
+    if v[i] != 0u8 { return dflt }
+    if neg { return -acc }
+    return acc
+}
+
+fn sys_parse_ipv4(s: *const u8, out_ip: *u32) -> bool {
+    var octets: [4]u32
+    var part: i64 = 0
+    var i: i64 = 0
+    while part < 4 {
+        if s[i] < '0' as u8 || s[i] > '9' as u8 { return false }
+        var val: u32 = 0u32
+        var digits: i64 = 0
+        while s[i] >= '0' as u8 && s[i] <= '9' as u8 {
+            val = val * 10u32 + ((s[i] - ('0' as u8)) as u32)
+            digits += 1
+            if val > 255u32 || digits > 3 { return false }
+            i += 1
+        }
+        octets[part] = val
+        part += 1
+        if part < 4 {
+            if s[i] != '.' as u8 { return false }
+            i += 1
+        }
+    }
+    if s[i] != 0u8 { return false }
+    out_ip[0] = octets[0] | (octets[1] << 8) | (octets[2] << 16) | (octets[3] << 24)
+    return true
+}
+
+@inline(always)
+fn sys_htons(v: u16) -> u16 {
+    let x = v as u64
+    return (((x & 0xFFu64) << 8) | ((x >> 8) & 0xFFu64)) as u16
+}
+
+fn sys_set_listener_rcvbuf(fd: i64, rcvbuf: i32) {
+    var v: i32 = rcvbuf
+    @syscall(SYS_SETSOCKOPT, fd, SOL_SOCKET_SYS, SO_RCVBUF_SYS, &v, 4)
+}
+
+fn sys_listen_socket(ip: u32, port: u16, backlog: i64, rcvbuf: i32, sndbuf: i32, quickack: i32, defer_acc: i32) -> i64 {
+    let fd = @syscall(SYS_SOCKET, AF_INET_SYS, SOCK_STREAM_CLOEXEC | SOCK_NONBLOCK_SYS, 0)
+    if fd < 0 { return fd }
+    var one: i32 = 1i32
+    @syscall(SYS_SETSOCKOPT, fd, SOL_SOCKET_SYS, SO_REUSEADDR_SYS, &one, 4)
+    if @syscall(SYS_SETSOCKOPT, fd, SOL_SOCKET_SYS, SO_REUSEPORT_SYS, &one, 4) < 0 {
+        @syscall(SYS_CLOSE, fd)
+        return -1
+    }
+    @syscall(SYS_SETSOCKOPT, fd, IPPROTO_TCP_SYS, TCP_NODELAY_SYS, &one, 4)
+    if quickack > 0i32 {
+        var qa: i32 = quickack
+        @syscall(SYS_SETSOCKOPT, fd, IPPROTO_TCP_SYS, TCP_QUICKACK_SYS, &qa, 4)
+    }
+    if rcvbuf > 0i32 {
+        var rb: i32 = rcvbuf
+        @syscall(SYS_SETSOCKOPT, fd, SOL_SOCKET_SYS, SO_RCVBUF_SYS, &rb, 4)
+    }
+    if sndbuf > 0i32 {
+        var sb: i32 = sndbuf
+        @syscall(SYS_SETSOCKOPT, fd, SOL_SOCKET_SYS, SO_SNDBUF_SYS, &sb, 4)
+    }
+    if defer_acc > 0i32 {
+        var da: i32 = defer_acc
+        @syscall(SYS_SETSOCKOPT, fd, IPPROTO_TCP_SYS, TCP_DEFER_ACCEPT, &da, 4)
+    }
+    var addr: SysSockAddrIn
+    addr.sin_family = AF_INET_SYS as u16
+    addr.sin_port = sys_htons(port)
+    addr.sin_addr = ip
+    if @syscall(SYS_BIND, fd, &addr, sizeof(SysSockAddrIn)) < 0 {
+        @syscall(SYS_CLOSE, fd)
+        return -2
+    }
+    if @syscall(SYS_LISTEN, fd, backlog) < 0 {
+        @syscall(SYS_CLOSE, fd)
+        return -3
+    }
+    return fd
+}
+
+// Parse hex u64 from buf[pos..end]
+fn sys_parse_hex(buf: *const u8, pos: *i64, end: i64) -> u64 {
+    var acc: u64 = 0u64
+    var i = pos[0]
+    while i < end {
+        let c = buf[i]
+        if c >= '0' as u8 && c <= '9' as u8 {
+            acc = (acc << 4) | ((c - ('0' as u8)) as u64)
+        } else if c >= 'a' as u8 && c <= 'f' as u8 {
+            acc = (acc << 4) | (((c - ('a' as u8)) + 10u8) as u64)
+        } else if c >= 'A' as u8 && c <= 'F' as u8 {
+            acc = (acc << 4) | (((c - ('A' as u8)) + 10u8) as u64)
+        } else {
+            break
+        }
+        i += 1
+    }
+    pos[0] = i
+    return acc
+}
+
+fn sys_substr_contains(hay: *const u8, hay_len: i64, needle: *const u8, nlen: i64) -> bool {
+    if nlen <= 0 || nlen > hay_len { return false }
+    var i: i64 = 0
+    while i + nlen <= hay_len {
+        var ok = true
+        var j: i64 = 0
+        while j < nlen {
+            if hay[i + j] != needle[j] { ok = false; break }
+            j += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    return false
+}
+
+fn sys_ends_with(hay: *const u8, hay_len: i64, suffix: *const u8, slen: i64) -> bool {
+    if slen <= 0 || slen > hay_len { return false }
+    let off = hay_len - slen
+    var j: i64 = 0
+    while j < slen {
+        if hay[off + j] != suffix[j] { return false }
+        j += 1
+    }
+    return true
+}
+
+// Lock executable/rodata segments of our own binary, libsqlite3td.so, and libc.so.6 r-xp into RAM
+// (~3.2 MB total, safely under default 8 MB RLIMIT_MEMLOCK) so 1.9 GB memory reclaim cannot evict hot code.
+fn sys_mlock_self() -> i64 {
+    let fd = @syscall(SYS_OPEN, "/proc/self/maps", O_CLOEXEC_SYS, 0)
+    if fd < 0 { return 0 }
+    let buf = sys_mmap_anon(65536)
+    if buf == null { @syscall(SYS_CLOSE, fd); return 0 }
+    var total: i64 = 0
+    while total < 65535 {
+        let n = @syscall(SYS_READ, fd, buf + total, 65535 - total)
+        if n <= 0 { break }
+        total += n
+    }
+    @syscall(SYS_CLOSE, fd)
+
+    var locked_bytes: i64 = 0
+    var pos: i64 = 0
+    while pos < total {
+        let line_start = pos
+        while pos < total && buf[pos] != '\n' as u8 { pos += 1 }
+        let line_end = pos
+        if pos < total { pos += 1 }
+        let line_len = line_end - line_start
+        let line_ptr = (buf + line_start) as *const u8
+
+        // Match exact library/binary filename at end of line
+        let is_srv = sys_ends_with(line_ptr, line_len, "/server", 7)
+        let is_sq  = sys_ends_with(line_ptr, line_len, "/libsqlite3td.so", 16)
+        let is_lc  = sys_ends_with(line_ptr, line_len, "/libc.so.6", 10)
+        if is_srv || is_sq || is_lc {
+            var p = line_start
+            let addr_lo = sys_parse_hex(buf as *const u8, &p, line_end)
+            if p < line_end && buf[p] == '-' as u8 {
+                p += 1
+                let addr_hi = sys_parse_hex(buf as *const u8, &p, line_end)
+                // Parse perms column (skip space, check 4-char perms like "r-xp" / "r--p")
+                if p + 5 <= line_end && buf[p] == ' ' as u8 {
+                    let is_exec = buf[p + 3] == 'x' as u8
+                    let is_ro   = buf[p + 1] == 'r' as u8 && buf[p + 2] == '-' as u8
+                    // Lock r-xp + r--p for /server and libsqlite3td.so; only r-xp for libc.so.6
+                    let want = is_exec || ((is_srv || is_sq) && is_ro)
+                    if want && addr_hi > addr_lo && (addr_hi - addr_lo) <= 6291456u64 {
+                        let sz = (addr_hi - addr_lo) as i64
+                        if @syscall(SYS_MLOCK, addr_lo, sz) == 0 {
+                            locked_bytes += sz
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sys_munmap(buf, 65536)
+    return locked_bytes
+}
+
+// Parse unsigned integer with saturation to avoid signed i64 overflow
+fn sys_parse_u64_sat(buf: *const u8, start: i64, end: i64, out_ok: *bool) -> u64 {
+    var i = start
+    while i < end && (buf[i] == ' ' as u8 || buf[i] == '\t' as u8) { i += 1 }
+    if i >= end || buf[i] < '0' as u8 || buf[i] > '9' as u8 {
+        out_ok[0] = false
+        return 0u64
+    }
+    var acc: u64 = 0u64
+    while i < end && buf[i] >= '0' as u8 && buf[i] <= '9' as u8 {
+        let d = (buf[i] - ('0' as u8)) as u64
+        if acc > 1844674407370955160u64 {
+            acc = 0xFFFFFFFFFFFFFFFFu64
+        } else {
+            acc = acc * 10u64 + d
+        }
+        i += 1
+    }
+    out_ok[0] = true
+    return acc
+}
+
+// Parse "avg10=X.YY" from a PSI line, returning hundredths of a percent (e.g. 250 = 2.50%)
+fn sys_parse_psi_avg10(buf: *const u8, start: i64, end: i64) -> i64 {
+    var i = start
+    while i + 6 < end {
+        if buf[i] == 'a' as u8 && buf[i+1] == 'v' as u8 && buf[i+2] == 'g' as u8 &&
+           buf[i+3] == '1' as u8 && buf[i+4] == '0' as u8 && buf[i+5] == '=' as u8 {
+            i += 6
+            var whole: i64 = 0
+            while i < end && buf[i] >= '0' as u8 && buf[i] <= '9' as u8 {
+                if whole < 1000000 {
+                    whole = whole * 10 + ((buf[i] - ('0' as u8)) as i64)
+                }
+                i += 1
+            }
+            var frac: i64 = 0
+            if i < end && buf[i] == '.' as u8 {
+                i += 1
+                if i < end && buf[i] >= '0' as u8 && buf[i] <= '9' as u8 {
+                    frac = ((buf[i] - ('0' as u8)) as i64) * 10
+                    i += 1
+                    if i < end && buf[i] >= '0' as u8 && buf[i] <= '9' as u8 {
+                        frac += (buf[i] - ('0' as u8)) as i64
+                    }
+                }
+            }
+            return whole * 100 + frac
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn sys_check_psi_file(path: *const u8) -> bool {
+    var buf: [512]u8
+    let fd = @syscall(SYS_OPEN, path, O_CLOEXEC_SYS, 0)
+    if fd < 0 { return false }
+    let n = @syscall(SYS_READ, fd, &buf[0], 511)
+    @syscall(SYS_CLOSE, fd)
+    if n <= 0 { return false }
+    var pos: i64 = 0
+    while pos < n {
+        let ls = pos
+        while pos < n && buf[pos] != '\n' as u8 { pos += 1 }
+        let le = pos
+        if pos < n { pos += 1 }
+        if le - ls > 10 {
+            if buf[ls] == 's' as u8 && buf[ls+1] == 'o' as u8 && buf[ls+2] == 'm' as u8 && buf[ls+3] == 'e' as u8 {
+                if sys_parse_psi_avg10(&buf[0] as *const u8, ls, le) >= 1000 { return true }
+            } else if buf[ls] == 'f' as u8 && buf[ls+1] == 'u' as u8 && buf[ls+2] == 'l' as u8 && buf[ls+3] == 'l' as u8 {
+                if sys_parse_psi_avg10(&buf[0] as *const u8, ls, le) >= 200 { return true }
+            }
+        }
+    }
+    return false
+}
+
+// Resolve our own cgroup v2 directory path once from /proc/self/cgroup (e.g. "/sys/fs/cgroup/system.slice/...")
+var g_cg_inited: bool = false
+var g_cg_dir: [320]u8
+var g_cg_dir_len: i64 = 0
+
+fn sys_init_cgroup_dir() {
+    if g_cg_inited { return }
+    g_cg_inited = true
+    let prefix = "/sys/fs/cgroup"
+    mem_copy_bytes(&g_cg_dir[0], prefix, 14)
+    g_cg_dir_len = 14
+    g_cg_dir[14] = 0u8
+
+    var buf: [512]u8
+    let fd = @syscall(SYS_OPEN, "/proc/self/cgroup", O_CLOEXEC_SYS, 0)
+    if fd < 0 { return }
+    let n = @syscall(SYS_READ, fd, &buf[0], 511)
+    @syscall(SYS_CLOSE, fd)
+    if n <= 0 { return }
+
+    var pos: i64 = 0
+    while pos < n {
+        let ls = pos
+        while pos < n && buf[pos] != '\n' as u8 { pos += 1 }
+        let le = pos
+        if pos < n { pos += 1 }
+        // Unified cgroup v2 line starts with "0::/"
+        if le - ls >= 4 && buf[ls] == '0' as u8 && buf[ls+1] == ':' as u8 && buf[ls+2] == ':' as u8 && buf[ls+3] == '/' as u8 {
+            let rel_len = le - (ls + 3)
+            if rel_len > 1 && 14 + rel_len < 280 {
+                mem_copy_bytes(&g_cg_dir[14], (&buf[ls + 3]) as *const u8, rel_len)
+                g_cg_dir_len = 14 + rel_len
+                if g_cg_dir[g_cg_dir_len - 1] == '/' as u8 { g_cg_dir_len -= 1 }
+                g_cg_dir[g_cg_dir_len] = 0u8
+            }
+            return
+        }
+    }
+}
+
+fn sys_build_cg_path(out: *u8, suffix: *const u8, slen: i64) {
+    mem_copy_bytes(out, (&g_cg_dir[0]) as *const u8, g_cg_dir_len)
+    mem_copy_bytes(out + g_cg_dir_len, suffix, slen)
+    out[g_cg_dir_len + slen] = 0u8
+}
+
+fn sys_read_u64_file(path: *const u8, out_ok: *bool) -> u64 {
+    var buf: [64]u8
+    let fd = @syscall(SYS_OPEN, path, O_CLOEXEC_SYS, 0)
+    if fd < 0 { out_ok[0] = false; return 0u64 }
+    let n = @syscall(SYS_READ, fd, &buf[0], 63)
+    @syscall(SYS_CLOSE, fd)
+    if n <= 0 { out_ok[0] = false; return 0u64 }
+    return sys_parse_u64_sat(&buf[0] as *const u8, 0, n, out_ok)
+}
+
+// Returns true if host or own cgroup memory pressure is elevated (PSI full >= 2%, some >= 10%,
+// own cgroup memory.current > 85% of memory.max, or host MemAvailable < 15% of MemTotal).
+fn sys_cgroup_mem_pressure() -> bool {
+    sys_init_cgroup_dir()
+
+    // 1. Check host-wide PSI (/proc/pressure/memory) and own cgroup PSI
+    if sys_check_psi_file("/proc/pressure/memory") { return true }
+    var pbuf: [360]u8
+    sys_build_cg_path(&pbuf[0], "/memory.pressure", 16)
+    if sys_check_psi_file((&pbuf[0]) as *const u8) { return true }
+
+    // 2. Check own cgroup memory.current / memory.max (overflow-safe)
+    var ok_max = false
+    sys_build_cg_path(&pbuf[0], "/memory.max", 11)
+    let mmax = sys_read_u64_file((&pbuf[0]) as *const u8, &ok_max)
+    if ok_max && mmax > 0u64 && mmax < 0x1000000000000000u64 {
+        var ok_cur = false
+        sys_build_cg_path(&pbuf[0], "/memory.current", 15)
+        let mcur = sys_read_u64_file((&pbuf[0]) as *const u8, &ok_cur)
+        if ok_cur && mcur > (mmax / 100u64) * 85u64 { return true }
+    }
+
+    // 3. Check /proc/meminfo (MemAvailable < 15% of MemTotal on no-swap 1,967 MB VM)
+    var mbuf: [512]u8
+    let mfd = @syscall(SYS_OPEN, "/proc/meminfo", O_CLOEXEC_SYS, 0)
+    if mfd >= 0 {
+        let mn = @syscall(SYS_READ, mfd, &mbuf[0], 511)
+        @syscall(SYS_CLOSE, mfd)
+        if mn > 0 {
+            var mtotal: u64 = 0u64
+            var mavail: u64 = 0u64
+            var pos: i64 = 0
+            while pos < mn {
+                let ls = pos
+                while pos < mn && mbuf[pos] != '\n' as u8 { pos += 1 }
+                let le = pos
+                if pos < mn { pos += 1 }
+                if le - ls > 12 {
+                    if mbuf[ls] == 'M' as u8 && mbuf[ls+1] == 'e' as u8 && mbuf[ls+2] == 'm' as u8 {
+                        var ok = false
+                        if mbuf[ls+3] == 'T' as u8 && mbuf[ls+4] == 'o' as u8 && mbuf[ls+5] == 't' as u8 {
+                            mtotal = sys_parse_u64_sat(&mbuf[0] as *const u8, ls + 9, le, &ok)
+                        } else if mbuf[ls+3] == 'A' as u8 && mbuf[ls+4] == 'v' as u8 && mbuf[ls+5] == 'a' as u8 {
+                            mavail = sys_parse_u64_sat(&mbuf[0] as *const u8, ls + 13, le, &ok)
+                        }
+                    }
+                }
+            }
+            if mtotal > 0u64 && mavail > 0u64 && mavail < (mtotal / 100u64) * 15u64 {
+                return true
+            }
+        }
+    }
+    return false
+}

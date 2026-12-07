@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs as a normal user (deploy).
 # 1. Downloads & SHA-256 verifies stock unmodified SQLite 3.54.1 amalgamation.
-# 2. Compiles our 100% pure-FicshScript server (src/main.fsc) with ficshc -O3 --cpu=x86-64-v3 --memory=off.
+# 2. Compiles our 100% pure-FicshScript server (src/main.fsc) with ficshc -O3 --cpu=x86-64-v3 --memory=fast (default safety mode).
 # 3. Compiles stock SQLite 3.54.1 into bin/libsqlite3td.so with -DSQLITE_PRIVATE= + GCC LTO + version-script
 #    (exporting ONLY the 46 symbols imported by src/sqlite.fsc so LTO promotes all other ~1,170 internal SQLite
 #    functions back to static linkage for full IPA/inlining & half the .so size — with ZERO custom C code!)
@@ -54,8 +54,8 @@ SQLITE_CCFLAGS=(
   -DHAVE_USLEEP=1
 )
 
-# Compile 100% pure-FicshScript server binary (~0.25s)
-"$FICSHC" -O3 --cpu=x86-64-v3 --memory=off -I src src/main.fsc -o bin/server
+# Compile 100% pure-FicshScript server binary (~0.25s, default --memory=fast memory verification enabled)
+"$FICSHC" -O3 --cpu=x86-64-v3 --memory=fast -I src src/main.fsc -o bin/server
 
 # Linker version script: exports ONLY the 46 SQLite symbols imported by src/sqlite.fsc (+ __gcov_dump during PGO gen).
 # Combined with -flto=auto, GCC LTO-WPA internalizes all ~1,170 other SQLite functions for full IPA/inlining & small .so!
@@ -98,7 +98,7 @@ if [ "$PGO" = "1" ]; then
       -c "deps/$SQLITE/sqlite3.c" -o bin/sqlite3.o && \
      gcc -shared -Wl,-Bsymbolic -Wl,-O1 -Wl,-u,__gcov_dump -fprofile-generate \
       -o bin/libsqlite3td.so bin/sqlite3.o -lm -lpthread && \
-     "$FICSHC" -O2 --cpu=x86-64-v3 --memory=off -I src src/train.fsc -o bin/train; then
+     "$FICSHC" -O2 --cpu=x86-64-v3 --memory=fast -I src src/train.fsc -o bin/train; then
     TRAIN_DB="$PGO_DIR/train.db"
     TRAIN_PORT=$((18500 + ($$ % 1000)))
     if timeout 60 env LD_LIBRARY_PATH="$PWD/bin" TRAIN_MODE=seed SQLITE_PATH="$TRAIN_DB" ./bin/train; then

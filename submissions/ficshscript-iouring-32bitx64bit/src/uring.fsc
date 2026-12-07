@@ -477,8 +477,8 @@ fn ring_register_pbuf(r: *Ring, entries: u32) -> bool {
 }
 
 // Initialize an io_uring instance with graceful fallbacks for older kernels / low MEMLOCK / small NOFILE.
-// Ring 0 uses DEFER_TASKRUN; secondary rings omit DEFER_TASKRUN (keeping COOP_TASKRUN) so task_work
-// flushes on r0's enter without extra io_uring_enter syscalls on r1..rN.
+// All rings use SINGLE_ISSUER | DEFER_TASKRUN | COOP_TASKRUN | TASKRUN_FLAG so secondary rings never
+// trigger TIF_NOTIFY_SIGNAL wakeups while ring 0 sleeps in io_cqring_wait.
 // Returns 0 on success, negative errno on failure.
 fn ring_init(r: *Ring, sq_entries_in: u32, cq_entries_in: u32, nslots_in: u32, nbufs: u32, bufsz: u32, use_defer: bool) -> i64 {
     mem_set_bytes(r as *u8, 0u8, sizeof(Ring))

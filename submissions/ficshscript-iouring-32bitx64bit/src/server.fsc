@@ -334,15 +334,26 @@ fn arena_ensure(need: i64) -> i16 {
 // Connection Buffer & Queue Helpers
 // =========================================================================
 
-// Fast O(1) pool for 1 KiB connection part buffers (up to 4,096 pooled = 4 MiB max; zero malloc/free in steady state!)
-const PART_POOL_SZ  = 1024
-const PART_POOL_CAP = 4096
+// Fast O(1) mmap slab pool for 1 KiB connection part buffers (4,096 slots = 4 MiB demand-paged;
+// zero glibc malloc/free in steady state and immune to c_realloc promotion bugs!)
+const PART_POOL_SZ    = 1024
+const PART_POOL_CAP   = 4096
+const PART_SLAB_BYTES = 4194304 // PART_POOL_CAP * PART_POOL_SZ
+var g_part_slab: *u8 = null
 var g_part_pool: [4096]*u8
 var g_part_pool_cnt: i64 = 0
 
 // Current pass realtime clock (avoids clock_gettime per write)
 var g_pass_sec: i64 = 0
 var g_pass_nsec: i64 = 0
+
+@inline(always)
+fn is_part_slab_ptr(p: *u8) -> bool {
+    if g_part_slab == null { return false }
+    let addr = p as u64
+    let base = g_part_slab as u64
+    return addr >= base && addr < (base + (PART_SLAB_BYTES as u64))
+}
 
 @inline(always)
 fn conn_pack_send(len: i32, arena_id: i16) -> u32 {
@@ -361,10 +372,11 @@ fn conn_send_arena(packed: u32) -> i16 {
 
 fn conn_part_free(c: *Conn) {
     if c.part_ptr != null {
-        let cap_bytes = (c.part_cap_u16 as i64) << 7
-        if cap_bytes == PART_POOL_SZ && g_part_pool_cnt < PART_POOL_CAP {
-            g_part_pool[g_part_pool_cnt] = c.part_ptr
-            g_part_pool_cnt += 1
+        if is_part_slab_ptr(c.part_ptr) {
+            if g_part_pool_cnt < PART_POOL_CAP {
+                g_part_pool[g_part_pool_cnt] = c.part_ptr
+                g_part_pool_cnt += 1
+            }
         } else {
             c_free(c.part_ptr)
         }
@@ -388,10 +400,11 @@ fn conn_part_append(c: *Conn, data: *const u8, len: i64) -> i64 {
             np = g_part_pool[g_part_pool_cnt]
             new_cap = PART_POOL_SZ
         } else if c.part_ptr == null && need <= PART_POOL_SZ {
-            // Pool empty (deep backlog): allocate tight 128-byte-aligned buffer instead of full 1 KiB!
+            // Slab pool exhausted (deep backlog > 4,096 partial/held conns): tight 128-byte-aligned glibc fallback
             new_cap = (need + 127) & (~127)
             if new_cap < 128 { new_cap = 128 }
             np = c_malloc(new_cap as u64)
+            g_had_backlog = true
         } else {
             new_cap = cur_cap * 2
             if new_cap < 256 { new_cap = 256 }
@@ -400,8 +413,22 @@ fn conn_part_append(c: *Conn, data: *const u8, len: i64) -> i64 {
             if new_cap > max_cap { new_cap = max_cap }
             if c.part_ptr == null {
                 np = c_malloc(new_cap as u64)
+                g_had_backlog = true
+            } else if is_part_slab_ptr(c.part_ptr) {
+                // Promote out of mmap slab cleanly: malloc + copy + return slab slot (NEVER c_realloc a slab ptr!)
+                np = c_malloc(new_cap as u64)
+                if np == null { return -1 }
+                if c.part_len > 0i32 {
+                    mem_copy_bytes(np, c.part_ptr as *const u8, c.part_len as i64)
+                }
+                if g_part_pool_cnt < PART_POOL_CAP {
+                    g_part_pool[g_part_pool_cnt] = c.part_ptr
+                    g_part_pool_cnt += 1
+                }
+                g_had_backlog = true
             } else {
                 np = c_realloc(c.part_ptr, new_cap as u64)
+                g_had_backlog = true
             }
         }
         if np == null { return -1 }
@@ -539,6 +566,7 @@ fn conn_submit_send(ridx: i64, slot: u32, ptr: *const u8, len: i32, arena_id: i1
 fn stage_resp(ridx: i64, slot: u32, gen: u32, ptr: *const u8, len: i32, arena_id: i16, close_after: bool, touched_db: bool) {
     if g_staged_len >= MAX_STAGED {
         arena_release_ref(arena_id)
+        conn_request_close(ridx, slot)
         return
     }
     let c = &g_rings[ridx].conns[slot as i64]
@@ -1610,14 +1638,21 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
     // Lock our small binary, libsqlite3td.so, and libc.so.6 r-xp (~3.2 MB <= 8 MB RLIMIT_MEMLOCK)
     sys_mlock_self()
 
-    // Allocate staging & global queues (demand-paged: zero RSS until used)
+    // Allocate staging, global queues & 4 MiB demand-paged part-buffer slab (zero RSS until touched)
     g_staged = sys_mmap_anon(MAX_STAGED * sizeof(StagedResp)) as *StagedResp
     g_ready_q = sys_mmap_anon(MAX_QUEUE_CAP * sizeof(QueueRef)) as *QueueRef
     g_held_q = sys_mmap_anon(MAX_QUEUE_CAP * sizeof(QueueRef)) as *QueueRef
     g_body_scratch = sys_mmap_anon(16384)
-    if g_staged == null || g_ready_q == null || g_held_q == null || g_body_scratch == null {
+    g_part_slab = sys_mmap_anon(PART_SLAB_BYTES)
+    if g_staged == null || g_ready_q == null || g_held_q == null || g_body_scratch == null || g_part_slab == null {
         io_eprintln("fatal: queue mmap failed")
         return 1
+    }
+    var pi: i64 = PART_POOL_CAP - 1
+    while pi >= 0 {
+        g_part_pool[g_part_pool_cnt] = g_part_slab + (pi * PART_POOL_SZ)
+        g_part_pool_cnt += 1
+        pi -= 1
     }
 
     // Create 8 SO_REUSEPORT listening sockets (8 x somaxconn = ~32k pending accept backlog)

@@ -18,9 +18,12 @@ const MAX_LISTENERS   = 8
 const MAX_ARENAS      = 127
 const MAX_FREE_ARENAS = 16
 const ARENA_SIZE      = 1048576 // 1 MiB
-const MAX_STAGED      = 4096    // strictly < sq_entries (8192) so publish never overflows SQ
+const MAX_STAGED      = 2048    // strictly < sq_entries (4096) so publish never overflows SQ
 const MAX_QUEUE_CAP   = 1048576 // power of 2 circular deque (demand-paged: 0 RSS when clear, handles 500k+ conns!)
 const MAX_QUEUE_MASK  = 1048575
+const HELD_Q_CAP      = 262144  // power of 2 circular FIFO for pre-validated held writes (demand-paged)
+const HELD_Q_MASK     = 262143
+const HELD_ARENA_CAP  = 16777216 // 16 MiB virtual bump arena for held POST /posts body+username (~4-8 KiB RSS)
 
 // Clean shutdown flag (SIGTERM / SIGINT -> triggers db_close + libc exit() for PGO flush)
 var g_stop: AtomicI32
@@ -94,6 +97,22 @@ struct QueueRef {
     pad1: u16,
 }
 
+// Pre-validated held write: zero raw-HTTP copying and zero second http_parse / jwt_verify in Phase 2!
+struct HeldWrite {
+    slot: u32,
+    gen: u32,
+    uid: i64,
+    post_id: i64,
+    body_off: u32,
+    uname_off: u32,
+    body_len: u16,
+    uname_len: u16,
+    ring_idx: u8,
+    route: u8,
+    keep_alive: u8,
+    pad: u8,
+}
+
 struct RingState {
     ring: Ring,
     conns: *Conn,
@@ -143,15 +162,15 @@ var g_rings: [12]RingState
 var g_num_rings: i64 = 0
 var g_accept_ring: i64 = 0
 var g_max_slots_per_ring: u32 = 65535u32
-var g_bufs_per_ring: u32 = 2048u32
+var g_bufs_per_ring: u32 = 1024u32
 var g_buf_size: u32 = 1024u32
 var g_answers_cap: i64 = 256
 var g_wait_min: u32 = 128u32
-var g_wait_ns: i64 = 2000000 // active-load batch wait timeout (2 ms default, tunable via WAIT_US)
-var g_mr_wait: u32 = 64u32   // aggregate multi-ring wait target (scaled by 1 / active_rings, tunable via MR_WAIT)
+var g_wait_ns: i64 = 1000000 // active-load batch wait timeout (1.0 ms default, tunable via WAIT_US)
+var g_mr_wait: u32 = 128u32  // aggregate multi-ring pending-CQE wake threshold (tunable via MR_WAIT)
 var g_wwin_ns: i64 = 20000000 // 20 ms default write batching window (~50 commits/s -> ~48 writes/commit!)
 var g_wwin_batch: u32 = 96u32 // early commit threshold when a full write batch is ready
-var g_lifo_age_ms: u32 = 250u32 // LIFO aging threshold (50% FIFO at 1x, 100% FIFO at 2x -> eliminates tail starvation!)
+var g_lifo_age_ms: u32 = 8000u32 // LIFO aging threshold (50% FIFO at 1x, 100% FIFO at 2x -> avoids >40ms delayed-ACK spiral!)
 var g_last_commit_ns: i64 = 0
 var g_ring_add_fail_ns: i64 = 0
 var g_ready_fifo: bool = false
@@ -172,16 +191,19 @@ var g_pass_had_writes: bool = false
 var g_answers_left: i64 = 0
 var g_write_allowed: bool = true
 
-// Global Ready deque (LIFO + 8s aging) & Held-writes FIFO deque
+// Global Ready deque (LIFO + 8s aging) & Held-writes pre-validated FIFO deque
 var g_ready_q: *QueueRef = null
 var g_ready_head: u32 = 0u32
 var g_ready_tail: u32 = 0u32
 var g_ready_len: u32 = 0u32
 
-var g_held_q: *QueueRef = null
+var g_held_q: *HeldWrite = null
 var g_held_head: u32 = 0u32
 var g_held_tail: u32 = 0u32
 var g_held_len: u32 = 0u32
+var g_held_arena: *u8 = null
+var g_held_arena_pos: i64 = 0
+var g_last_rt_ns: i64 = 0
 
 // Scratch buffer for JSON body decoding (16 KiB)
 var g_body_scratch: *u8 = null
@@ -472,18 +494,28 @@ fn ready_push(ridx: i64, slot: u32, gen: u32, now_ms: u32) {
 }
 
 @no_bounds_check
-fn held_push(ridx: i64, slot: u32, gen: u32, now_ms: u32) {
+fn held_push_write(ridx: i64, slot: u32, gen: u32, route: u8, ka: bool, uid: i64, post_id: i64,
+                   body_off: u32, body_len: u16, uname_off: u32, uname_len: u16) -> bool {
     let c = &g_rings[ridx].conns[slot as i64]
-    if (c.flags & (CF_IN_HELD | CF_CLOSING)) != 0u16 { return }
-    if g_held_len >= MAX_QUEUE_CAP as u32 { return }
+    if (c.flags & (CF_IN_HELD | CF_CLOSING)) != 0u16 { return false }
+    if g_held_len >= HELD_Q_CAP as u32 { return false }
     c.flags = (c.flags & (~CF_IN_READY)) | CF_IN_HELD
-    let idx = (g_held_tail & (MAX_QUEUE_MASK as u32)) as i64
-    g_held_q[idx].ring_idx = ridx as u8
-    g_held_q[idx].slot = slot
-    g_held_q[idx].gen = gen
-    g_held_q[idx].queued_at_ms = now_ms
+    let idx = (g_held_tail & (HELD_Q_MASK as u32)) as i64
+    let hw = &g_held_q[idx]
+    hw.slot = slot
+    hw.gen = gen
+    hw.uid = uid
+    hw.post_id = post_id
+    hw.body_off = body_off
+    hw.uname_off = uname_off
+    hw.body_len = body_len
+    hw.uname_len = uname_len
+    hw.ring_idx = ridx as u8
+    hw.route = route
+    if ka { hw.keep_alive = 1u8 } else { hw.keep_alive = 0u8 }
     g_held_tail += 1u32
     g_held_len += 1u32
+    return true
 }
 
 @no_bounds_check
@@ -572,6 +604,12 @@ fn conn_submit_send(ridx: i64, slot: u32, ptr: *const u8, len: i32, arena_id: i1
 
 @no_bounds_check
 fn stage_resp(ridx: i64, slot: u32, gen: u32, ptr: *const u8, len: i32, arena_id: i16, close_after: bool, touched_db: bool) {
+    // Phase 1 fast path: reads & validation errors touch strictly committed state (!touched_db && !g_pass_had_writes).
+    // Submitting UD_SEND directly avoids staging & a second cold conns[slot] lookup in srv_publish_staged!
+    if !touched_db && !g_pass_had_writes {
+        conn_submit_send(ridx, slot, ptr, len, arena_id, close_after)
+        return
+    }
     if g_staged_len >= MAX_STAGED {
         arena_release_ref(arena_id)
         conn_request_close(ridx, slot)
@@ -842,13 +880,175 @@ fn is_write_route(route: i32) -> bool {
     return route == ROUTE_NEW_POST as i32 || route == ROUTE_LIKE_POST as i32
 }
 
+// Validate a write request once in Phase 1 (fresh JWT + JSON validation per request; Rule 5) and
+// enqueue compact HeldWrite metadata for Phase 2 -> zero raw-HTTP copy & zero second http_parse!
+// Invalid auth/id/JSON errors are answered immediately in Phase 1.
+@no_bounds_check
+fn srv_validate_and_hold_write(ridx: i64, slot: u32, gen: u32, buf: *const u8, req: *HttpReq, now_sec: i64) {
+    let ka = req.keep_alive
+    if !req.has_auth || !req.bearer_ok {
+        g_stat_reqs += 1
+        stage_const_err(ridx, slot, gen, ERR_MISSING_BEARER, ka, false)
+        return
+    }
+    var uid: i64 = 0
+    var uname: [1024]u8
+    var ulen: i64 = 0
+    let jrc = jwt_verify(buf + (req.auth_off as i64), req.auth_len as i64, now_sec,
+                         &uid, &uname[0], 1024, &ulen)
+    if jrc == 1 {
+        g_stat_reqs += 1
+        stage_const_err(ridx, slot, gen, ERR_INVALID_TOKEN, ka, false)
+        return
+    }
+    if jrc == 2 {
+        g_stat_reqs += 1
+        stage_const_err(ridx, slot, gen, ERR_INVALID_PAY, ka, false)
+        return
+    }
+
+    if req.route == ROUTE_LIKE_POST as i32 {
+        if !req.id_valid {
+            g_stat_reqs += 1
+            stage_const_err(ridx, slot, gen, ERR_INVALID_ID, ka, false)
+            return
+        }
+        if !held_push_write(ridx, slot, gen, ROUTE_LIKE_POST as u8, ka, uid, req.post_id, 0u32, 0u16, 0u32, 0u16) {
+            g_stat_reqs += 1
+            stage_const_err(ridx, slot, gen, ERR_INTERNAL, ka, false)
+        }
+        return
+    }
+
+    // ROUTE_NEW_POST: validate & unescape JSON body once into g_body_scratch, copy compact body+uname into g_held_arena
+    var body_len: i64 = 0
+    let prc = json_parse_post_body(buf + (req.body_off as i64), req.body_len as i64,
+                                   g_body_scratch, 16384, &body_len)
+    if prc == 1 {
+        g_stat_reqs += 1
+        stage_const_err(ridx, slot, gen, ERR_MALFORMED_JSON, ka, false)
+        return
+    }
+    if prc == 2 {
+        g_stat_reqs += 1
+        stage_const_err(ridx, slot, gen, ERR_BODY_REQUIRED, ka, false)
+        return
+    }
+    if prc == 3 {
+        g_stat_reqs += 1
+        stage_const_err(ridx, slot, gen, ERR_BODY_TOO_LONG, ka, false)
+        return
+    }
+    if body_len > 2048 || ulen > 1024 || g_held_arena_pos + body_len + ulen > HELD_ARENA_CAP {
+        g_stat_reqs += 1
+        stage_const_err(ridx, slot, gen, ERR_INTERNAL, ka, false)
+        return
+    }
+    let boff = g_held_arena_pos as u32
+    if body_len > 0 {
+        mem_copy_bytes(g_held_arena + g_held_arena_pos, g_body_scratch as *const u8, body_len)
+        g_held_arena_pos += body_len
+    }
+    let uoff = g_held_arena_pos as u32
+    if ulen > 0 {
+        mem_copy_bytes(g_held_arena + g_held_arena_pos, (&uname[0]) as *const u8, ulen)
+        g_held_arena_pos += ulen
+    }
+    if !held_push_write(ridx, slot, gen, ROUTE_NEW_POST as u8, ka, uid, 0, boff, body_len as u16, uoff, ulen as u16) {
+        g_stat_reqs += 1
+        stage_const_err(ridx, slot, gen, ERR_INTERNAL, ka, false)
+    }
+}
+
+// Execute a pre-validated HeldWrite during Phase 2 (strictly staged until end-of-pass COMMIT succeeds!)
+@no_bounds_check
+fn srv_exec_held_write(hw: *HeldWrite) {
+    g_stat_reqs += 1
+    let ridx = hw.ring_idx as i64
+    let slot = hw.slot
+    let gen = hw.gen
+    let ka = hw.keep_alive != 0u8
+
+    if hw.route == ROUTE_LIKE_POST as u8 {
+        let aid = arena_ensure(512)
+        if aid < 0i16 {
+            stage_const_err(ridx, slot, gen, ERR_INTERNAL, ka, false)
+            return
+        }
+        let lr = db_like_post(hw.uid, hw.post_id, g_pass_sec, g_pass_nsec)
+        if lr == 2 {
+            stage_const_err(ridx, slot, gen, ERR_POST_NOT_FOUND, ka, false)
+            return
+        }
+        if lr < 0 {
+            stage_const_err(ridx, slot, gen, ERR_INTERNAL, ka, false)
+            return
+        }
+        g_pass_had_writes = true
+
+        let a = &g_arenas[aid as i64]
+        let base = a.pos
+        let body_start = base + HTTP_HDR_RESERVE
+        var o = JsonOut { buf: a.buf, pos: body_start, cap: ARENA_SIZE }
+        var status: i32 = 200i32
+        if lr == 1 {
+            status = 201i32
+            jout_bytes(&o, "{\"liked\":true,\"already_liked\":false,\"post_id\":", 46)
+        } else {
+            jout_bytes(&o, "{\"liked\":true,\"already_liked\":true,\"post_id\":", 45)
+        }
+        jout_i64(&o, hw.post_id)
+        jout_byte(&o, '}' as u8)
+        let blen = o.pos - body_start
+        var rstart: i64 = 0; var rlen: i64 = 0
+        http_prepend_headers(a.buf, body_start, blen, status, ka, &rstart, &rlen)
+        a.pos = o.pos
+        a.refs += 1i32
+        stage_resp(ridx, slot, gen, (a.buf + rstart) as *const u8, rlen as i32, aid, !ka, true)
+        return
+    }
+
+    // ROUTE_NEW_POST
+    let aid = arena_ensure(16384)
+    if aid < 0i16 {
+        stage_const_err(ridx, slot, gen, ERR_INTERNAL, ka, false)
+        return
+    }
+    let body_ptr = (g_held_arena + (hw.body_off as i64)) as *const u8
+    let body_len = hw.body_len as i64
+    let uname_ptr = (g_held_arena + (hw.uname_off as i64)) as *const u8
+    let uname_len = hw.uname_len as i64
+
+    var ca: [24]u8
+    let new_id = db_create_post(hw.uid, body_ptr, body_len, g_pass_sec, g_pass_nsec, &ca[0])
+    if new_id <= 0 {
+        stage_const_err(ridx, slot, gen, ERR_INTERNAL, ka, false)
+        return
+    }
+    g_pass_had_writes = true
+
+    let a = &g_arenas[aid as i64]
+    let base = a.pos
+    let body_start = base + HTTP_HDR_RESERVE
+    var o = JsonOut { buf: a.buf, pos: body_start, cap: ARENA_SIZE }
+    jout_bytes(&o, "{\"post\":", 8)
+    jout_post(&o, new_id, body_ptr, body_len, (&ca[0]) as *const u8, 24, uname_ptr, uname_len, 0)
+    jout_byte(&o, '}' as u8)
+    let blen = o.pos - body_start
+    var rstart: i64 = 0; var rlen: i64 = 0
+    http_prepend_headers(a.buf, body_start, blen, 201i32, ka, &rstart, &rlen)
+    a.pos = o.pos
+    a.refs += 1i32
+    stage_resp(ridx, slot, gen, (a.buf + rstart) as *const u8, rlen as i32, aid, !ka, true)
+}
+
 // Execute at most ONE buffered request from conn.part_ptr.
 // Returns true if a request was executed (answers budget consumed).
 fn srv_run_conn_part(ridx: i64, slot: u32, now_ns: i64, now_sec: i64, now_ms: u32) -> bool {
     let rs = &g_rings[ridx]
     let c = &rs.conns[slot as i64]
     if (c.flags & CF_ALIVE) == 0u16 || (c.flags & CF_CLOSING) != 0u16 { return false }
-    if (c.flags & (CF_SEND_BUSY | CF_STAGED)) != 0u16 { return false }
+    if (c.flags & (CF_SEND_BUSY | CF_STAGED | CF_IN_HELD)) != 0u16 { return false }
     if (c.flags & CF_CLOSE_AFTER) != 0u16 {
         conn_close_now(ridx, slot)
         return false
@@ -873,10 +1073,16 @@ fn srv_run_conn_part(ridx: i64, slot: u32, now_ns: i64, now_sec: i64, now_ms: u3
         return true
     }
 
-    // Write gating: if write route and write window is closed (or checkpoint hold), move to held queue
+    // Write gating: validate once and enqueue compact HeldWrite (zero second http_parse!)
     if is_write_route(req.route) && !g_write_allowed {
-        held_push(ridx, slot, c.gen, now_ms)
-        return false
+        srv_validate_and_hold_write(ridx, slot, c.gen, c.part_ptr as *const u8, &req, now_sec)
+        conn_part_consume(c, req.total_len as i64)
+        if !req.keep_alive {
+            conn_part_free(c)
+        } else if c.part_len == 0i32 && (c.flags & CF_PEER_EOF) != 0u16 && (c.flags & CF_IN_HELD) == 0u16 {
+            c.flags = c.flags | CF_CLOSE_AFTER
+        }
+        return (c.flags & CF_IN_HELD) == 0u16
     }
 
     handle_request(ridx, slot, c.gen, c.part_ptr as *const u8, &req, now_ns, now_sec)
@@ -949,10 +1155,8 @@ fn srv_add_ring(now_ns: i64) -> bool {
     let rs = &g_rings[ridx]
     mem_set_bytes(rs as *u8, 0u8, sizeof(RingState))
 
-    // Ring 0 uses DEFER_TASKRUN; secondary rings omit DEFER_TASKRUN (keep COOP_TASKRUN)
-    // so kernel posts CQEs directly when r0 enters -> eliminates 5-7 wasted io_uring_enter/pass!
-    let use_defer = ridx == 0
-    let rc = ring_init(&rs.ring, 8192u32, 65536u32, g_max_slots_per_ring, g_bufs_per_ring, g_buf_size, use_defer)
+    // Every ring uses DEFER_TASKRUN so secondary rings NEVER send TIF_NOTIFY_SIGNAL wakeups while r0 sleeps!
+    let rc = ring_init(&rs.ring, 4096u32, 65536u32, g_max_slots_per_ring, g_bufs_per_ring, g_buf_size, true)
     if rc < 0 {
         g_ring_add_fail_ns = now_ns
         return false
@@ -1060,25 +1264,25 @@ fn srv_on_data(ridx: i64, slot: u32, data: *const u8, n: i64, now_ns: i64, now_s
     let c = &rs.conns[slot as i64]
     if (c.flags & CF_ALIVE) == 0u16 || (c.flags & CF_CLOSING) != 0u16 { return }
 
-    // Zero-copy fast path: idle connection with no buffered bytes, no send/staged in flight, budget & staging available
+    // Zero-copy fast path: idle connection with no buffered bytes, no send/staged/held in flight, budget available
     if c.part_len == 0i32 && (c.flags & (CF_IN_READY | CF_IN_HELD | CF_SEND_BUSY | CF_STAGED)) == 0u16 &&
-       g_answers_left > 0 && g_staged_len < MAX_STAGED - 64 {
+       g_answers_left > 0 {
         var req: HttpReq
         let pr = http_parse(data, n, &req)
         if pr == HTTP_OK {
             if is_write_route(req.route) && !g_write_allowed {
-                let arc = conn_part_append(c, data, n)
-                if arc != 0 {
-                    let eidx = if_oom_err(arc)
-                    stage_const_err(ridx, slot, c.gen, eidx, false, true)
-                    return
+                srv_validate_and_hold_write(ridx, slot, c.gen, data, &req, now_sec)
+                if (c.flags & CF_CLOSING) == 0u16 && req.keep_alive && (req.total_len as i64) < n {
+                    // Pipelined bytes remain: save them; UD_SEND completion (after Phase 2 commit) will wake!
+                    if conn_part_append(c, data + (req.total_len as i64), n - (req.total_len as i64)) != 0 {
+                        c.flags = c.flags | CF_CLOSE_AFTER
+                    }
                 }
-                held_push(ridx, slot, c.gen, now_ms)
                 return
             }
             handle_request(ridx, slot, c.gen, data, &req, now_ns, now_sec)
             g_answers_left -= 1
-            if req.keep_alive && (req.total_len as i64) < n {
+            if (c.flags & CF_CLOSING) == 0u16 && req.keep_alive && (req.total_len as i64) < n {
                 // Pipelined bytes remain: save them; UD_SEND completion will wake this connection!
                 if conn_part_append(c, data + (req.total_len as i64), n - (req.total_len as i64)) != 0 {
                     c.flags = c.flags | CF_CLOSE_AFTER
@@ -1184,9 +1388,9 @@ fn srv_process_cqe(ridx: i64, ud: u64, res: i32, flags: u32, now_ns: i64, now_se
             return
         }
         if res == 0i32 {
-            // Peer half-closed (EOF): finish any buffered request, else close
+            // Peer half-closed (EOF): finish any buffered or held request, else close
             c.flags = c.flags | CF_PEER_EOF
-            if c.part_len == 0i32 {
+            if c.part_len == 0i32 && (c.flags & CF_IN_HELD) == 0u16 {
                 conn_request_close(ridx, slot)
             } else if (c.flags & (CF_IN_READY | CF_IN_HELD | CF_SEND_BUSY | CF_STAGED)) == 0u16 {
                 ready_push(ridx, slot, c.gen, now_ms)
@@ -1288,7 +1492,7 @@ fn srv_process_cqe(ridx: i64, ud: u64, res: i32, flags: u32, now_ns: i64, now_se
         }
         if !more && rs.accept_enabled && lidx >= 0 && lidx < MAX_LISTENERS {
             let margin = ring_accept_margin(r.nslots)
-            if rs.open_conns + margin < r.nslots {
+            if res != -ERR_ENFILE as i32 && res != -ERR_EMFILE as i32 && rs.open_conns + margin < r.nslots {
                 let s = ring_sqe(r)
                 if s != null {
                     sqe_accept_multi(s, g_listen_fds[lidx] as i32, ud_pack(UD_ACCEPT, ridx, lidx as u32, 0u32))
@@ -1369,15 +1573,16 @@ fn srv_reap_ring(ridx: i64, max_cqes: u32, now_ns: i64, now_sec: i64, now_ms: u3
 // Main Event Loop Pass
 // =========================================================================
 
-fn srv_drain_held(now_ns: i64, now_sec: i64, now_ms: u32) {
+fn srv_drain_held(now_ns: i64) {
     if !g_write_allowed || g_held_len == 0u32 { return }
-    var budget: i64 = 2048
+    var budget: i64 = 1984 // strictly < MAX_STAGED (2048)
     let deadline_ns = now_ns + 4000000 // cap held-write burst pass to ~4 ms so post-hold bursts clear swiftly
     while g_held_len > 0u32 && budget > 0 && g_staged_len < MAX_STAGED - 64 {
-        let idx = (g_held_head & (MAX_QUEUE_MASK as u32)) as i64
-        let ridx = g_held_q[idx].ring_idx as i64
-        let slot = g_held_q[idx].slot
-        let gen = g_held_q[idx].gen
+        let idx = (g_held_head & (HELD_Q_MASK as u32)) as i64
+        let hw = &g_held_q[idx]
+        let ridx = hw.ring_idx as i64
+        let slot = hw.slot
+        let gen = hw.gen
         g_held_head += 1u32
         g_held_len -= 1u32
 
@@ -1388,41 +1593,49 @@ fn srv_drain_held(now_ns: i64, now_sec: i64, now_ms: u32) {
         if (c.flags & (CF_SEND_BUSY | CF_STAGED)) != 0u16 {
             continue
         }
+        srv_exec_held_write(hw)
+        budget -= 1
+        if (budget & 63) == 0 && sys_now_ns() > deadline_ns { break }
+    }
+    if g_held_len == 0u32 {
+        g_held_head = 0u32
+        g_held_tail = 0u32
+        g_held_arena_pos = 0
+    }
+}
+
+// Drain up to `limit` items from the OLDEST end of g_ready_q (FIFO aging / READY_FIFO=1).
+fn srv_drain_ready_oldest(now_ns: i64, now_sec: i64, now_ms: u32, limit: i64) {
+    var left = limit
+    while g_ready_len > 0u32 && g_answers_left > 0 && left > 0 {
+        let idx = (g_ready_head & (MAX_QUEUE_MASK as u32)) as i64
+        let ref_item = g_ready_q[idx]
+        g_ready_head += 1u32
+        g_ready_len -= 1u32
+
+        let ridx = ref_item.ring_idx as i64
+        let slot = ref_item.slot
+        let c = &g_rings[ridx].conns[slot as i64]
+        if (c.flags & CF_ALIVE) == 0u16 || (c.flags & CF_CLOSING) != 0u16 || c.gen != ref_item.gen { continue }
+        c.flags = c.flags & (~CF_IN_READY)
+
         if srv_run_conn_part(ridx, slot, now_ns, now_sec, now_ms) {
-            budget -= 1
-            if (budget & 63) == 0 && sys_now_ns() > deadline_ns { break }
+            g_answers_left -= 1
+            left -= 1
         }
     }
 }
 
+// Drain remaining answers budget from g_ready_q (newest-first LIFO, or oldest-first if READY_FIFO=1).
 fn srv_drain_ready(now_ns: i64, now_sec: i64, now_ms: u32) {
-    var alt: i64 = 0
-    let age_half = g_lifo_age_ms
-    let age_full = g_lifo_age_ms * 2u32
-    while g_ready_len > 0u32 && g_answers_left > 0 && g_staged_len < MAX_STAGED - 64 {
-        // LIFO + tight aging (default 250ms 50% / 500ms 100% FIFO, or strict FIFO if READY_FIFO=1)
-        var take_oldest = g_ready_fifo
-        if !take_oldest {
-            let oldest_idx = (g_ready_head & (MAX_QUEUE_MASK as u32)) as i64
-            let age_ms = now_ms - g_ready_q[oldest_idx].queued_at_ms
-            if age_ms >= age_full {
-                take_oldest = true
-            } else if age_ms >= age_half {
-                alt += 1
-                if (alt & 1) == 1 { take_oldest = true }
-            }
-        }
-
-        var ref_item: QueueRef
-        if take_oldest {
-            let idx = (g_ready_head & (MAX_QUEUE_MASK as u32)) as i64
-            ref_item = g_ready_q[idx]
-            g_ready_head += 1u32
-        } else {
-            g_ready_tail -= 1u32
-            let idx = (g_ready_tail & (MAX_QUEUE_MASK as u32)) as i64
-            ref_item = g_ready_q[idx]
-        }
+    if g_ready_fifo {
+        srv_drain_ready_oldest(now_ns, now_sec, now_ms, g_answers_left)
+        return
+    }
+    while g_ready_len > 0u32 && g_answers_left > 0 {
+        g_ready_tail -= 1u32
+        let idx = (g_ready_tail & (MAX_QUEUE_MASK as u32)) as i64
+        let ref_item = g_ready_q[idx]
         g_ready_len -= 1u32
 
         let ridx = ref_item.ring_idx as i64
@@ -1625,12 +1838,12 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
     // Tunables (all sensible defaults, overridable by env for testing)
     g_answers_cap = sys_parse_env_i64("ANSWERS", 256)
     g_wait_min = sys_parse_env_i64("WAIT_MIN", 128) as u32
-    g_wait_ns = sys_parse_env_i64("WAIT_US", 2000) * 1000
-    g_mr_wait = sys_parse_env_i64("MR_WAIT", 64) as u32
+    g_wait_ns = sys_parse_env_i64("WAIT_US", 1000) * 1000
+    g_mr_wait = sys_parse_env_i64("MR_WAIT", 128) as u32
     g_wwin_ns = sys_parse_env_i64("WWIN", 20) * 1000000
     g_wwin_batch = sys_parse_env_i64("WWIN_BATCH", 96) as u32
-    g_bufs_per_ring = sys_parse_env_i64("BUFS", 2048) as u32
-    g_lifo_age_ms = sys_parse_env_i64("LIFO_AGE", 250) as u32
+    g_bufs_per_ring = sys_parse_env_i64("BUFS", 1024) as u32
+    g_lifo_age_ms = sys_parse_env_i64("LIFO_AGE", 8000) as u32
     g_rcvbuf_normal = sys_parse_env_i64("RCVBUF", 16384) as i32
     g_rcvbuf_low = g_rcvbuf_normal / 2i32
     if g_rcvbuf_low < 4096i32 { g_rcvbuf_low = 4096i32 }
@@ -1654,13 +1867,15 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
     // Lock our small binary, libsqlite3td.so, and libc.so.6 r-xp (~3.2 MB <= 8 MB RLIMIT_MEMLOCK)
     sys_mlock_self()
 
-    // Allocate staging, global queues & 4 MiB demand-paged part-buffer slab (zero RSS until touched)
+    // Allocate staging, global queues, held-write bump arena & 4 MiB demand-paged part-buffer slab
     g_staged = sys_mmap_anon(MAX_STAGED * sizeof(StagedResp)) as *StagedResp
     g_ready_q = sys_mmap_anon(MAX_QUEUE_CAP * sizeof(QueueRef)) as *QueueRef
-    g_held_q = sys_mmap_anon(MAX_QUEUE_CAP * sizeof(QueueRef)) as *QueueRef
+    g_held_q = sys_mmap_anon(HELD_Q_CAP * sizeof(HeldWrite)) as *HeldWrite
+    g_held_arena = sys_mmap_anon(HELD_ARENA_CAP)
     g_body_scratch = sys_mmap_anon(16384)
     g_part_slab = sys_mmap_anon(PART_SLAB_BYTES)
-    if g_staged == null || g_ready_q == null || g_held_q == null || g_body_scratch == null || g_part_slab == null {
+    if g_staged == null || g_ready_q == null || g_held_q == null || g_held_arena == null ||
+       g_body_scratch == null || g_part_slab == null {
         io_eprintln("fatal: queue mmap failed")
         return 1
     }
@@ -1679,7 +1894,7 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
     }
     var li: i64 = 0
     while li < MAX_LISTENERS {
-        let fd = sys_listen_socket(ip, port, 4096, g_rcvbuf_cur, sndbuf, quickack, defer_acc)
+        let fd = sys_listen_socket(ip, port, 65535, g_rcvbuf_cur, sndbuf, quickack, defer_acc)
         if fd < 0 {
             io_eprintln("fatal: listen socket failed")
             return 1
@@ -1718,14 +1933,15 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
     // Main single-threaded io_uring event loop (Read-Then-Write phased passes!)
     var quiet_streak: u32 = 2u32
     var prev_waited: bool = true
+    g_last_rt_ns = g_start_ns - 10000000
     while ai32_load_relaxed(&g_stop) == 0i32 {
         g_stat_passes += 1
         let now_ns = sys_now_ns()
-        var now_sec: i64 = 0
-        var now_nsec: i64 = 0
-        sys_realtime(&now_sec, &now_nsec)
-        g_pass_sec = now_sec
-        g_pass_nsec = now_nsec
+        if (now_ns - g_last_rt_ns) >= 500000 {
+            sys_realtime(&g_pass_sec, &g_pass_nsec)
+            g_last_rt_ns = now_ns
+        }
+        let now_sec = g_pass_sec
         let now_ms = (now_ns / 1000000) as u32
 
         g_answers_left = g_answers_cap
@@ -1737,10 +1953,24 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
             zi += 1
         }
 
-        // Phase 1 (Reads only): execute queued & freshly reaped reads with carried-over B-tree cursors;
-        // any write routes enqueue cleanly into g_held_q (zero BTCF_Multiple / saveAllCursors overhead!).
+        // Phase 1 (Reads only): execute reads with carried-over B-tree cursors & direct zero-stage sends;
+        // any write routes validate once into g_held_q (zero BTCF_Multiple / saveAllCursors overhead!).
+        // Under LIFO (default), reap fresh arrivals FIRST so newcomers answer zero-copy (avoiding >40 ms
+        // delayed-ACK spirals), giving oldest queued items 50% share at LIFO_AGE (8s) and 100% at 2x!
         g_write_allowed = false
-        srv_drain_ready(now_ns, now_sec, now_ms)
+        if g_ready_len > 0u32 {
+            if g_ready_fifo {
+                srv_drain_ready_oldest(now_ns, now_sec, now_ms, g_answers_left)
+            } else {
+                let oldest_idx = (g_ready_head & (MAX_QUEUE_MASK as u32)) as i64
+                let age_ms = now_ms - g_ready_q[oldest_idx].queued_at_ms
+                if age_ms >= g_lifo_age_ms * 2u32 {
+                    srv_drain_ready_oldest(now_ns, now_sec, now_ms, g_answers_left)
+                } else if age_ms >= g_lifo_age_ms {
+                    srv_drain_ready_oldest(now_ns, now_sec, now_ms, g_answers_left >> 1)
+                }
+            }
+        }
 
         var hit_cq_cap = false
         let c0 = srv_reap_ring(0, 4096u32, now_ns, now_sec, now_ms)
@@ -1759,27 +1989,38 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
         // Bounded ENOBUFS recovery reads (still Phase 1)
         let rq_left = srv_read_rounds(now_ns, now_sec, now_ms)
 
+        // Drain any remaining answers budget from g_ready_q (newest-first LIFO)
+        if g_ready_len > 0u32 && g_answers_left > 0 {
+            srv_drain_ready(now_ns, now_sec, now_ms)
+        }
+
         // Phase 2 (Writes only): when write window elapsed or a full batch (>= g_wwin_batch) is ready,
         // close read cursors in LIFO O(1) order FIRST so SQLite never triggers saveAllCursors() during INSERTs!
-        let w_now_ns = sys_now_ns()
-        if !db_writes_held() && g_held_len > 0u32 &&
-           (g_wwin_ns == 0 || g_held_len >= g_wwin_batch || (w_now_ns - g_last_commit_ns) >= g_wwin_ns) {
-            db_close_cursors()
-            g_write_allowed = true
-            srv_drain_held(w_now_ns, now_sec, (w_now_ns / 1000000) as u32)
+        var cur_ns = now_ns
+        if !db_writes_held() && g_held_len > 0u32 {
+            cur_ns = sys_now_ns()
+            if g_wwin_ns == 0 || g_held_len >= g_wwin_batch || (cur_ns - g_last_commit_ns) >= g_wwin_ns {
+                sys_realtime(&g_pass_sec, &g_pass_nsec)
+                g_last_rt_ns = cur_ns
+                db_close_cursors()
+                g_write_allowed = true
+                srv_drain_held(cur_ns)
+            }
         }
 
-        // Phase 3: Commit pass transaction (group commit barrier!) & publish staged responses
+        // Phase 3: Commit pass transaction (group commit barrier!) & publish staged write responses
         let commit_ok = db_end_pass(false)
-        let post_commit_ns = sys_now_ns()
         if g_pass_had_writes {
-            g_last_commit_ns = post_commit_ns
+            cur_ns = sys_now_ns()
+            g_last_commit_ns = cur_ns
             g_stat_commits += 1
         }
-        srv_publish_staged(commit_ok)
+        if g_staged_len > 0 {
+            srv_publish_staged(commit_ok)
+        }
 
         // Step 5: Drive background checkpoint state machine, accept ring switching & housekeeping
-        db_ck_tick(post_commit_ns)
+        db_ck_tick(cur_ns)
         if !g_ck_efd_armed && !g_ck_efd_dead && g_ck_efd >= 0 {
             let s = ring_sqe(&g_rings[0].ring)
             if s != null {
@@ -1787,25 +2028,24 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
                 g_ck_efd_armed = true
             }
         }
-        srv_manage_accept_ring(post_commit_ns)
-        srv_housekeeping(post_commit_ns)
+        srv_manage_accept_ring(cur_ns)
+        srv_housekeeping(cur_ns)
 
-        // Step 6: Submit non-0 rings ONLY when active & needing enter; subtract expected synchronous
-        // UD_SEND + UD_CLOSE completions so sends never trigger false zero-wait busy-spins!
+        // Step 6: Submit & flush deferred task_work on non-0 rings ONLY when they have SQEs or TASKRUN;
+        // subtract expected synchronous UD_SEND + UD_CLOSE completions so sends never trigger false spins!
         var other_real_cq: u32 = 0u32
-        var active_rings: u32 = 1u32
         var sec_active: bool = g_accept_ring > 0
         var rj: i64 = 1
         while rj < g_num_rings {
             let rsj = &g_rings[rj]
-            if rsj.open_conns > 0u32 || rsj.accept_enabled {
+            let r = &rsj.ring
+            let needs = ring_needs_enter(r)
+            if rsj.open_conns > 0u32 || rsj.accept_enabled || needs {
                 sec_active = true
-                active_rings += 1u32
-                let r = &rsj.ring
                 let rj_pend = r.sq_local - r.sq_pushed
                 var rj_sync = g_ring_sync_sub[rj]
                 if rj_sync > rj_pend { rj_sync = rj_pend }
-                if ring_needs_enter(r) {
+                if needs {
                     ring_enter(r, 0u32, 0)
                 } else {
                     rj_sync = 0u32
@@ -1819,14 +2059,15 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
             rj += 1
         }
 
-        // Step 7: Enter ring 0: non-blocking if real work remains, else smart batched wait
+        // Step 7: Enter ring 0: non-blocking if queued work or a full batch awaits, else batched wait
+        // (with DEFER_TASKRUN on every ring, r1..rN never interrupt r0's sleep with spurious signals!)
         let r0 = &g_rings[0].ring
         let r0_cq_now = ring_cq_ready(r0)
         var r0_sync = g_ring_sync_sub[0]
         let r0_pend = r0.sq_local - r0.sq_pushed
         if r0_sync > r0_pend { r0_sync = r0_pend }
 
-        let end_now_ns = sys_now_ns()
+        let end_now_ns = cur_ns
         if tot_cqes >= 16u32 {
             quiet_streak = 0u32
         } else if prev_waited && quiet_streak < 2u32 {
@@ -1837,7 +2078,7 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
         let next_write_ready = !db_writes_held() &&
                                (g_wwin_ns == 0 || g_held_len >= g_wwin_batch || (end_now_ns - g_last_commit_ns) >= g_wwin_ns)
         let pending_real = other_real_cq + r0_cq_now
-        let cq_wake = (!active_load && pending_real > 0u32) || pending_real >= 16u32
+        let cq_wake = (!active_load && pending_real > 0u32) || pending_real >= g_mr_wait
         let more_work = g_ready_len > 0u32 || (next_write_ready && g_held_len > 0u32) ||
                         rq_left || hit_cq_cap || cq_wake
         if more_work {
@@ -1847,33 +2088,21 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
                 sys_sleep_us(200)
             }
         } else if g_held_len > 0u32 && !db_writes_held() {
-            // Writes waiting for write window -> sleep up to remaining window (no 1ms busy wake loop!)
+            // Writes waiting for write window -> sleep up to min(remaining window, batch wait)
             var rem = g_wwin_ns - (end_now_ns - g_last_commit_ns)
             if rem < 100000 { rem = 100000 }
             if rem > g_wwin_ns { rem = g_wwin_ns }
-            if sec_active && rem > g_wait_ns { rem = g_wait_ns }
+            if (sec_active || active_load) && rem > g_wait_ns { rem = g_wait_ns }
             var min_c: u32 = 1u32
             if active_load {
-                var wt = g_wait_min
-                if active_rings > 1u32 {
-                    wt = g_mr_wait / active_rings
-                    if wt < 4u32 { wt = 4u32 }
-                }
-                min_c = r0_sync + wt
+                min_c = r0_sync + g_wait_min
                 let mc_cap = r0.cq_entries >> 2
                 if min_c > mc_cap { min_c = mc_cap }
             }
             ring_enter(r0, min_c, rem)
             prev_waited = true
         } else if active_load {
-            // Active load: scale ring 0 wait target by 1 / active_rings and add synchronous send/close count
-            // (already-waiting r0_cq_now naturally counts toward wt!)
-            var wt = g_wait_min
-            if active_rings > 1u32 {
-                wt = g_mr_wait / active_rings
-                if wt < 4u32 { wt = 4u32 }
-            }
-            var mc = r0_sync + wt
+            var mc = r0_sync + g_wait_min
             let mc_cap = r0.cq_entries >> 2
             if mc > mc_cap { mc = mc_cap }
             ring_enter(r0, mc, g_wait_ns)

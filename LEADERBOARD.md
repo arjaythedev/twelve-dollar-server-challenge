@@ -1013,7 +1013,11 @@ on p95/p99 (1.05 / 1.27 s at 82 % CPU), all with 0 errors. #585 stays open. **#5
 held **285,000** (27,121 req/s, p95 38.3 / p99 529.2 ms, 0 err, 68 % CPU, 23 µs/req, 1,191 MB, 2026-12-07), below
 #486's 300,000, so not merged: 300,000 passed the 2-minute probe but failed the 5-minute hold on p99 (3.11 s at 73 %
 CPU); 310,000 failed the 2-minute probe on p95/p99 (1.68 / 3.17 s at 78 % CPU) and 320,000 on p95/p99 (812 ms / 1.21 s
-at 87 % CPU), all with 0 errors. #586 stays open.
+at 87 % CPU), all with 0 errors. #586 stays open. **#587** (`bcb1b37`: #486 with `BT_HOLD` keeping up to 1,024 extra
+`users` pager references until the transaction ends, on by default) held **290,000** (27,584 req/s, p95 34.0 / p99
+303.2 ms, 0 err, 71 % CPU, 23 µs/req, 851 MB, 2026-12-08), below #486's 300,000, so not merged: 300,000 failed the
+2-minute probe on p99 (2.31 s at 74 % CPU) and 320,000 on p95/p99 (706 ms / 1.53 s at 81 % CPU), all with 0 errors.
+#587 stays open.
 
 **Connection collapses in scored entries' failing probes.** v-epoll-i098 #191: 270,000 passed the 2-minute probe but
 failed the 5-minute hold with 60 % errors, nearly all `connection refused` from mid-hold on (an earlier attempt at

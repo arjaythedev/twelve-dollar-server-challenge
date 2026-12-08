@@ -113,7 +113,7 @@ fn pcache_rekey_cb(p: *void, pg: *void, old_key: u32, new_key: u32) {
 fn pcache_install(n_slots: i64) -> bool {
     // 1. Pre-allocate an exact 2 MiB-aligned MADV_COLLAPSE THP page cache arena.
     //    slot_sz = 4,416 B (69 x 64 B >= 4,096 + PgHdr ~272 B; gcd(69,64)=1 -> 64/64 L1d sets!).
-    //    Default n_slots = 11,872 -> 52,426,752 B -> exact 25 x 2.00 MiB (52,428,800 B, 0 4K tail pages!).
+    //    Default n_slots = 15,196 -> 67,105,536 B -> exact 32 x 2.00 MiB (67,108,864 B, 0 4K tail pages!).
     if n_slots > 0 {
         var hdrsz: i32 = 0i32
         sqlite3_config_ptr(SQLITE_CONFIG_PCACHE_HDRSZ, (&hdrsz) as *void)

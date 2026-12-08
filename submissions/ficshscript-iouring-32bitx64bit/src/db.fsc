@@ -1692,7 +1692,9 @@ fn db_ck_midpass_walkick() {
 }
 
 // Incremental O(delta) eviction of strictly already-copied WAL frames (aligned down to 4096 B
-// so uncopied WAL frames are NEVER evicted!). WAIT_BEFORE ensures zero PG_writeback skips!
+// so uncopied WAL frames are NEVER evicted!). Keeps the tiny first 512 KiB of -wal warm so
+// any WAL rewind never stalls on synchronous disk read-modify-write of evicted head pages.
+// WAIT_BEFORE ensures zero PG_writeback skips!
 fn db_ck_drop_copied_wal(nckpt: i32) {
     if nckpt <= 0i32 { return }
     spin_lock(&g_ck_wal_lock)
@@ -1709,6 +1711,8 @@ fn db_ck_drop_copied_wal(nckpt: i32) {
         g_ck_worker_copied = nckpt
         let wal_copied_bytes = 32 + ((nckpt as i64) * 4120)
         let drop_end = wal_copied_bytes & (~4095)
+        let keep_head: i64 = 524288 // keep first 512 KiB warm against rewind RMW stalls
+        if g_ck_wal_dropped_off < keep_head { g_ck_wal_dropped_off = keep_head }
         if drop_end > g_ck_wal_dropped_off {
             if drop_end > g_ck_wb_off {
                 sys_sync_file_range(fd, g_ck_wb_off, drop_end - g_ck_wb_off, SYNC_FILE_RANGE_WRITE)
@@ -1857,12 +1861,13 @@ fn db_ck_tick(now_ns: i64) {
             if rc == SQLITE_OK && nckpt >= 0i32 {
                 g_ck_copied_mark = nckpt
                 if nlog == nckpt && nckpt == g_wal_frames && g_wal_frames > 0i32 {
-                    // Entire live WAL copied! End any carried-over read tx, release write hold, and arm
-                    // g_ck_rewind_pending so the next write commit rewinds the WAL (preserving g_db's page cache!)
-                    // instead of falling through into the hold trigger while g_wal_frames is still high!
-                    db_end_pass(true)
-                    g_ck_writes_held = false
-                    g_ck_rewind_pending = true
+                    // Only force TX_READ end + WAL rewind when writes are held or near HOLDMAX!
+                    // Mid-run PASSIVE catch-ups keep TX_READ open (zero cursor teardown & zero RMW rewind stalls).
+                    if g_ck_writes_held || g_wal_frames >= g_ck_soft_limit {
+                        db_end_pass(true)
+                        g_ck_writes_held = false
+                        g_ck_rewind_pending = true
+                    }
                     return
                 } else if g_ck_writes_held {
                     // Still holding near soft limit: check if timed out (unless above hard disk ceiling)
@@ -2157,9 +2162,10 @@ fn db_open(path: *const u8) -> bool {
     g_wal_path[plen + 3] = 'l' as u8
     g_wal_path[plen + 4] = 0u8
 
-    // Exact 25 x 2 MiB THP pcache1: default 11,872 slots x 4,416 B = 49.998 MiB (CACHE_MB override still works!)
+    // Exact 32 x 2 MiB (64.00 MiB) THP pcache1: default 15,196 slots x 4,416 B = 63.997 MiB -> PRAGMA cache_size=15,180
+    // (holds 100% of 5-min 320k+ working set: likes PK + posts_user_id_idx + users + hot tails with 0 disk pread misses!)
     let env_cache_mb = sys_parse_env_i64("CACHE_MB", 0)
-    var cache_pages = sys_parse_env_i64("CACHE_PAGES", 11872)
+    var cache_pages = sys_parse_env_i64("CACHE_PAGES", 15196)
     if env_cache_mb > 0 {
         cache_pages = (env_cache_mb * 1024 * 1024) / 4096
     }

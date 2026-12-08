@@ -542,6 +542,7 @@ static void on_eventfd(struct io_uring_cqe *cqe) {
 
 static unsigned reap(unsigned ri) {
   struct ring *r = &R[ri].r;
+  ring_harvest(r);
   if (LOAD_RLX(r->sq_flags) & IORING_SQ_CQ_OVERFLOW) S.cq_overflow++;
   unsigned head = *r->cq_head, tail = LOAD_ACQ(r->cq_tail), n = 0;
   while (head != tail) {
@@ -1071,6 +1072,8 @@ int main(int argc, char **argv) {
   accept_next = nslots / 8 < ACCEPT_NEXT_MAX ? nslots / 8 : ACCEPT_NEXT_MAX;
   if (accept_stop < 16) accept_stop = 16;
   if (accept_next <= accept_stop) accept_next = accept_stop + 16;
+  taskrun_harvest = env_long("TASKRUN_HARVEST", 1) != 0;
+  fprintf(stderr, "taskrun_harvest=%d\n", taskrun_harvest);
   recv_bufs = (unsigned)env_long("RECV_BUFS", 8192);
   answers_per_pass = (unsigned)env_long("ANSWERS_PER_PASS", 2048);
   reap_every = (unsigned)env_long("REAP_EVERY", 512);

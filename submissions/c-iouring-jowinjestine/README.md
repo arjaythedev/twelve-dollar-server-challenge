@@ -407,3 +407,38 @@ seed and PGO binary, preferably from a separate k6 host, and collect
 p95/p99, errors, CPU/request, RAM, `enobufs`, retransmissions and TCP
 memory. A smaller receive window may hurt throughput, so **do not enable
 without an A/B win**. No performance claim until the official benchmark.
+
+
+## December 8 experiment: harvest deferred ring work before reaping
+
+Request additional deferred completions with bounded, zero-timeout harvest-only enters before draining each CQ. Enable COOP_TASKRUN/TASKRUN_FLAG on deferred rings. Each harvest submits zero SQEs, avoiding duplicate sends on fallback. Keep the original 2,048-answer budget, FIFO policy, SQLite and TCP settings.
+
+Default: `TASKRUN_HARVEST=1`. Control: `TASKRUN_HARVEST=0` restores the original behavior.
+This branch starts independently from merged #486 (official 300K); it does not
+stack the previous #585–#591 experiments, which failed to improve sustained capacity.
+No score improvement is claimed before official benchmarking.
+
+Rationale and credit: #592's public design demonstrates checkpoint-cache handling
+and explicit deferred-ring harvesting in a submission that officially reached 310K.
+The C implementation here is new and isolates one mechanism from that bundled change.
+Kernel task-work budgets vary by release/backport: this does not assume every 6.8
+kernel has the same 20-item budget. See the upstream budget change:
+https://git.zx2c4.com/linux-rng/commit/?id=f46b9cdb22f7a167c36b6bcddaef7e8aee2598fa
+
+Verify 42/42 correctness, mixed traffic during forced checkpoint cycles, recovery
+after a process pause, and acknowledged-write durability after SIGKILL. Compare
+the default and control on fresh database copies. For capacity, use the official
+workload on the same server, a separate load generator, 60-second ramps and full
+five-minute holds at 300K, 310K and 320K. Record p95/p99, errors, memory, CPU/request
+and checkpoint/recovery counters. Repeat close comparisons. Local tests establish
+correctness only; they cannot establish an official #1 score.
+
+Additional recovery check (Linux, on a disposable database copy created by the test):
+
+```bash
+python3 tests/multiring.py --seed /path/to/pristine/feed.db --output /tmp/ring-recovery-results
+```
+
+The output directory must be new. This opens 4,600 keep-alive connections, lowers
+the server child's descriptor limit to force several rings, restricts receive buffers,
+and sends a feed burst across a 100 ms process pause. It tests both controls.

@@ -1056,7 +1056,12 @@ new entries) held **290,000** (27,588 req/s, p95 31.1 / p99 274.4 ms, 0 err, 70 
 start ring when a burst exceeds the answer budget) held **300,000** (28,383 req/s, p95 199.6 / p99 692.4 ms, 0 err,
 76 % CPU, 24 µs/req, 1,659 MB, 2026-12-08), level with #486's 300,000, so not merged: 310,000 failed the 2-minute
 probe on p95/p99 (735 ms / 2.71 s at 81 % CPU) and 320,000 on p95/p99 (1.16 / 2.07 s at 83 % CPU), all with 0
-errors. #598 stays open.
+errors. #598 stays open. **#599** (`5f6e460`: #486 with `AUTHOR_CURSORS`, on by default, reusing 32 SQLite users-table
+cursors chosen by post id within each transaction) held **266,000** (25,479 req/s, p95 19.8 / p99 905.8 ms, 0 err,
+63 % CPU, 22 µs/req, 674 MB, 2026-12-08), below #486's 300,000, so not merged: 280,000 passed the 2-minute probe but
+failed the 5-minute hold on p99 (1.95 s at 68 % CPU); 290,000 failed the 2-minute probe on p99 (1.71 s at 68 % CPU),
+300,000 on p95/p99 (639 ms / 1.46 s at 72 % CPU) and 320,000 on p95/p99 (1.00 / 2.17 s at 83 % CPU), all with 0
+errors. #599 stays open.
 
 **Connection collapses in scored entries' failing probes.** v-epoll-i098 #191: 270,000 passed the 2-minute probe but
 failed the 5-minute hold with 60 % errors, nearly all `connection refused` from mid-hold on (an earlier attempt at

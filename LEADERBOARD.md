@@ -1862,7 +1862,10 @@ checkpoint VFS, 50 MiB THP page cache, split-phase `DEFER_TASKRUN`, LTO + PGO bu
 CPU, 0 errors, 654 MB; 320,000 failed the 2-minute probe on p99 (3.99 s). Before that it was scored at PR **#583**
 (`6c92a20`, 2026-12-07): 300,000 held at 70 % CPU, 1,207 MB. Follow-up PR **#593** (`456ba17`, P99 tail fixes,
 2026-12-08): **300,000** held 5 min (28,437 req/s, p95 22.4 / p99 236.4 ms, 69 % CPU, 0 errors, 709 MB; 310,000 failed
-the 2-minute probe on p99 (2.87 s)), so it's below the merged row and isn't merged.
+the 2-minute probe on p99 (2.87 s)), so it's below the merged row and isn't merged. Re-run at #593's next head
+(`762c255`, pure-LIFO shield, bounded taskrun flush, 2026-12-08): **300,000** held 5 min (28,420 req/s, p95 21.1 / p99
+89.2 ms, 69 % CPU, 0 errors, 1,122 MB; 310,000 failed the 2-minute probe on p99 (3.40 s)), still below the merged row,
+so not merged.
 
 ## Patches (ᵖ) and failures
 

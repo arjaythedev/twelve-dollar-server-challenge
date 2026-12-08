@@ -1051,7 +1051,12 @@ on p95/p99 (1.28 / 1.52 s at 88 % CPU) with 0 errors. #596 stays open. **#597** 
 recomputing the outstanding count from the kernel's SQ head after a short submission and publishing the tail only for
 new entries) held **290,000** (27,588 req/s, p95 31.1 / p99 274.4 ms, 0 err, 70 % CPU, 23 µs/req, 716 MB,
 2026-12-08), below #486's 300,000, so not merged: 300,000 failed the 2-minute probe on p95/p99 (971 ms / 1.58 s at
-76 % CPU) and 320,000 on p95/p99 (1.00 / 2.20 s at 87 % CPU), all with 0 errors. #597 stays open.
+76 % CPU) and 320,000 on p95/p99 (1.00 / 2.20 s at 87 % CPU), all with 0 errors. #597 stays open. **#598**
+(`f0ae4f8`: #486 with `FAIR_CQ_REAP`, on by default, serving busy completion rings in 64-entry turns from a rotating
+start ring when a burst exceeds the answer budget) held **300,000** (28,383 req/s, p95 199.6 / p99 692.4 ms, 0 err,
+76 % CPU, 24 µs/req, 1,659 MB, 2026-12-08), level with #486's 300,000, so not merged: 310,000 failed the 2-minute
+probe on p95/p99 (735 ms / 2.71 s at 81 % CPU) and 320,000 on p95/p99 (1.16 / 2.07 s at 83 % CPU), all with 0
+errors. #598 stays open.
 
 **Connection collapses in scored entries' failing probes.** v-epoll-i098 #191: 270,000 passed the 2-minute probe but
 failed the 5-minute hold with 60 % errors, nearly all `connection refused` from mid-hold on (an earlier attempt at

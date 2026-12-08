@@ -1021,7 +1021,11 @@ at 87 % CPU), all with 0 errors. #586 stays open. **#587** (`bcb1b37`: #486 with
 across passes while checkpoints are idle, on by default) held **295,000** (27,995 req/s, p95 35.3 / p99 366.2 ms, 0
 err, 73 % CPU, 23 µs/req, 1,522 MB, 2026-12-08), below #486's 300,000, so not merged: 310,000 passed the 2-minute
 probe but failed the 5-minute hold on p95/p99 (639 ms / 2.57 s at 82 % CPU); 320,000 failed the 2-minute probe on
-p95/p99 (1.08 / 1.91 s at 82 % CPU), all with 0 errors. #588 stays open.
+p95/p99 (1.08 / 1.91 s at 82 % CPU), all with 0 errors. #588 stays open. **#589** (`cf8ea91`: #486 with
+`HELD_ANSWERS` releasing at most 1,024 held write connections at the start of a pass, on by default) held **295,000**
+(27,972 req/s, p95 56.4 / p99 438.1 ms, 0 err, 73 % CPU, 23 µs/req, 1,477 MB, 2026-12-08), below #486's 300,000, so
+not merged: 310,000 passed the 2-minute probe but failed the 5-minute hold on p95/p99 (504 ms / 1.38 s at 80 % CPU);
+320,000 failed the 2-minute probe on p95/p99 (1.65 / 2.29 s at 84 % CPU), all with 0 errors. #589 stays open.
 
 **Connection collapses in scored entries' failing probes.** v-epoll-i098 #191: 270,000 passed the 2-minute probe but
 failed the 5-minute hold with 60 % errors, nearly all `connection refused` from mid-hold on (an earlier attempt at

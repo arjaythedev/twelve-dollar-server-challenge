@@ -184,8 +184,8 @@ var g_wait_ns: i64 = 2000000  // active-load batch wait timeout (2.0 ms default,
 var g_mr_wait: u32 = 128u32   // aggregate multi-ring pending-CQE wake threshold (tunable via MR_WAIT)
 var g_wwin_ns: i64 = 20000000 // 20 ms default write batching window (~50 commits/s -> ~48 writes/commit!)
 var g_wwin_batch: u32 = 96u32 // early commit threshold when a full write batch is ready
-var g_lifo_age_ms: u32 = 2000u32       // 50% FIFO aging threshold (monotonic escalation, zero 950ms cliff!)
-var g_lifo_failsafe_ms: u32 = 8000u32  // 100% FIFO failsafe threshold (hard anti-starvation guarantee)
+var g_lifo_age_ms: u32 = 8000u32       // 50% FIFO aging threshold (matches #583 & fsharp-uring-delneg #437)
+var g_lifo_failsafe_ms: u32 = 16000u32 // 100% FIFO failsafe threshold (hard anti-timeout guarantee)
 var g_last_commit_ns: i64 = 0
 var g_ring_add_fail_ns: i64 = 0
 var g_ready_fifo: bool = false
@@ -1322,9 +1322,10 @@ fn srv_add_ring(now_ns: i64) -> bool {
     let rs = &g_rings[ridx]
     mem_set_bytes(rs as *u8, 0u8, sizeof(RingState))
 
-    // Order-8 (1 MiB) CQ=32768 on every ring, SQ=2048 everywhere -> 2x burst headroom on 65k-conn rings (+2.5 MiB total kmem).
+    // Order-8 (1 MiB) CQ=32768 on r0, Order-7 (0.5 MiB) CQ=16384 on r1..rN, SQ=2048 everywhere -> lean kmem!
     // Every ring uses DEFER_TASKRUN + IOU_PBUF_RING_MMAP (0 B MEMLOCK) + 2048x512B pbufs (lazy on r1..rN).
-    let cq_sz: u32 = 32768u32
+    var cq_sz: u32 = 16384u32
+    if ridx == 0 { cq_sz = 32768u32 }
     let rc = ring_init(&rs.ring, 2048u32, cq_sz, g_max_slots_per_ring, g_bufs_per_ring, g_buf_size, true, ridx == 0)
     if rc < 0 {
         g_ring_add_fail_ns = now_ns
@@ -1874,15 +1875,15 @@ fn srv_drain_ready_oldest(now_ns: i64, now_sec: i64, now_ms: u32, limit: i64) {
 }
 
 // Compute adaptive DelACK-shielded head quota based on queue depth & oldest live head age:
-//   Sub-overload shallow queue (oldest < 35 ms AND g_ready_len <= 2048):
+//   Sub-overload shallow queue (oldest < 35 ms AND g_ready_len <= 1024):
 //     Drain 50% of budget FIFO from head -> clears transient spills in ~2-15 ms below 40 ms TCP_DELACK_MIN.
-//   Genuine overload / burst (oldest >= 35 ms OR g_ready_len > 2048):
-//     Protects fresh < 35 ms arrivals from the 40 ms TCP_DELACK_MIN bare-ACK spiral while guaranteeing
-//     strictly MONOTONIC head salvage (NEVER collapsing at > 950 ms, eliminating the 3.99s P99 cliff!):
-//       [0 .. 399 ms]:     0 pre-reap (100% DelACK Shield; spare post-reap capacity drains HEAD via Step E!)
-//       [400 .. 2000 ms):  25% of budget (steady monotonic salvage across the 500 ms p95 & 1000 ms p99 SLOs!)
-//       [2000 .. 8000 ms): 50% of budget (strong escalation against multi-second tail buildup)
-//       >= 8000 ms:        100% of budget (hard anti-timeout guarantee)
+//   Genuine overload / burst (oldest >= 35 ms OR g_ready_len > 1024):
+//     Pure LIFO DelACK Shield (matches #583's 79.9 ms p99 @ 300k & fsharp-uring-delneg #437):
+//     Draining aging head items prematurely (e.g., at 400 ms or 2 s) steals pass budget from fresh
+//     < 35 ms arrivals, pushing newcomers past the 40 ms TCP_DELACK_MIN timer (+20-30% bare-ACK
+//     softirq CPU tax on 1 vCPU -> self-sustaining queue spiral). Keeping 100% of pass capacity on
+//     fresh arrivals drains transient bursts at full speed via Step (E) tail-first LIFO, while
+//     LIFO_AGE (8 s -> 50%) and LIFO_FAILSAFE (16 s -> 100%) guarantee a hard upper bound!
 @inline(always)
 @no_bounds_check
 fn slo_head_quota(now_ms: u32, budget: i64) -> i64 {
@@ -1895,7 +1896,7 @@ fn slo_head_quota(now_ms: u32, budget: i64) -> i64 {
     let qms = rq[hidx].queued_at_ms
     var oldest_age: u32 = 0u32
     if now_ms >= qms { oldest_age = now_ms - qms }
-    if oldest_age < 35u32 && g_ready_len <= 2048u32 {
+    if oldest_age < 35u32 && g_ready_len <= 1024u32 {
         var share = budget >> 1
         if share < 1 { share = 1 }
         return share
@@ -1908,18 +1909,13 @@ fn slo_head_quota(now_ms: u32, budget: i64) -> i64 {
         if share < 1 { share = 1 }
         return share
     }
-    if oldest_age >= 400u32 {
-        var share = budget >> 2
-        if share < 1 { share = 1 }
-        return share
-    }
     return 0
 }
 
-// Post-reap slo_salvage scheduler on remaining g_answers_left:
-//   Reserves head_quota (if Phase 1 did not already run salvage this pass) BEFORE Step (A)
-//   so fresh < 35 ms arrivals at tail can NEVER starve aging head items, and drains all remaining
-//   >= 35 ms items in Step (E) from HEAD (oldest first!) instead of tail!
+// Post-reap DelACK-shielded LIFO scheduler on remaining g_answers_left:
+//   Drains fresh < 35 ms tail items first (reserving head_quota only at deep age >= LIFO_AGE),
+//   then drains any spare capacity LIFO from g_ready_tail so transient bursts clear without
+//   amplifying p99 or triggering TCP_DELACK_MIN spirals!
 @no_bounds_check
 fn srv_drain_ready(now_ns: i64, now_sec: i64, now_ms: u32, head_salvaged: bool) {
     if g_ready_fifo {
@@ -1952,16 +1948,22 @@ fn srv_drain_ready(now_ns: i64, now_sec: i64, now_ms: u32, head_salvaged: bool) 
     }
     ready_reset_if_empty()
 
-    // (B/C/D) Guaranteed head salvage / aging quota
+    // (B/C/D) Deep-age head aging quota (>= LIFO_AGE / >= LIFO_FAILSAFE)
     if hq > 0 && g_ready_len > 0u32 && g_answers_left > 0 {
         srv_drain_ready_oldest(now_ns, now_sec, now_ms, hq)
     }
 
-    // (E) Spare capacity remainder: every remaining item is already >= 35 ms old, so drain OLDEST FIRST
-    // from g_ready_head -> zero extra DelACKs, strictly minimizes p99 & max latency!
-    if g_ready_len > 0u32 && g_answers_left > 0 {
-        srv_drain_ready_oldest(now_ns, now_sec, now_ms, g_answers_left)
+    // (E) LIFO remainder from tail: drains newest burst items first (lowest latency & zero p99 amplification!)
+    while g_ready_len > 0u32 && g_answers_left > 0 {
+        g_ready_tail -= 1u32
+        let tidx = (g_ready_tail & (MAX_QUEUE_MASK as u32)) as i64
+        let item = rq[tidx]
+        g_ready_len -= 1u32
+        if srv_dispatch_ready_item(item, now_ns, now_sec, now_ms) {
+            g_answers_left -= 1
+        }
     }
+    ready_reset_if_empty()
 }
 
 // Bounded ENOBUFS single-shot recovery reads (up to 8 rounds, coupled to SQ=2048: max_per <= 1024)
@@ -2195,12 +2197,12 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
     g_wwin_batch = sys_parse_env_i64("WWIN_BATCH", 96) as u32
     g_bufs_per_ring = sys_parse_env_i64("BUFS", 2048) as u32
     g_buf_size = sys_parse_env_i64("BUFSZ", 512) as u32
-    g_lifo_age_ms = sys_parse_env_i64("LIFO_AGE", 2000) as u32
-    g_lifo_failsafe_ms = sys_parse_env_i64("LIFO_FAILSAFE", 8000) as u32
+    g_lifo_age_ms = sys_parse_env_i64("LIFO_AGE", 8000) as u32
+    g_lifo_failsafe_ms = sys_parse_env_i64("LIFO_FAILSAFE", 16000) as u32
     let rcvbuf = sys_parse_env_i64("RCVBUF", 16384) as i32
     let sndbuf = sys_parse_env_i64("SNDBUF", 0) as i32
     let quickack = sys_parse_env_i64("QUICKACK", 0) as i32
-    let defer_acc = sys_parse_env_i64("DEFACC", 0) as i32
+    let defer_acc = sys_parse_env_i64("DEFACC", 1) as i32
     g_ready_fifo = sys_parse_env_i64("READY_FIFO", 0) != 0
     g_stats_enabled = sys_parse_env_i64("STATS", 0) != 0
 
@@ -2314,8 +2316,8 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
             zi += 1
         }
 
-        // Phase 1 (Reads only): pre-reap slo_salvage head quota so sustained overload NEVER starves
-        // aging items in g_ready_q, while keeping 100% DelACK shield when oldest_age < 400 ms!
+        // Phase 1 (Reads only): pre-reap deep-age LIFO quota (shallow < 35 ms spill or >= LIFO_AGE),
+        // keeping 100% DelACK shield for fresh arrivals under bursts!
         g_write_allowed = false
         var head_salvaged = false
         if g_ready_len > 0u32 {
@@ -2360,7 +2362,7 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
             if ring_cq_ready(&g_rings[ri].ring) > 0u32 {
                 if use_slice && rem_cq_rings > 1 && g_answers_left > 0 {
                     var slice = g_answers_left / rem_cq_rings
-                    if slice < 16 { slice = 16 }
+                    if slice < 32 { slice = 32 }
                     if slice > g_answers_left { slice = g_answers_left }
                     let saved_rem = g_answers_left - slice
                     g_answers_left = slice

@@ -340,9 +340,9 @@ fn ring_submit_only(r: *Ring) -> i64 {
 // Pure RX-harvest flush: drains deferred DEFER_TASKRUN task_work / CQ_OVERFLOW BEFORE reap
 // with ZERO syscalls when neither flag is set and ZERO voluntary context switches / hrtimer sleeps!
 // Passing min_complete = min(cq_ready, cq_entries >> 1) (NEVER > cq_ready) guarantees Linux's
-// io_cqring_wait() ALWAYS returns immediately without calling schedule_hrtimeout() / schedule(),
-// draining 100% of work_llist in 1 syscall on Linux 6.8 and exponentially (20 -> 40 -> 80 -> 160...)
-// on Linux 6.10+/7.x kernels that cap io_run_local_work() at max(IO_LOCAL_TW_DEFAULT_MAX, min_events)!
+// io_cqring_wait() ALWAYS returns immediately without calling schedule_hrtimeout() / schedule().
+// Bounded to rdy < 512 and it < 4: finishes in 1 single syscall on Linux 6.8 (no 20-item cap),
+// drains exponentially on Linux 6.10+/7.x, and never spins under RX IRQ storms or causes ENOBUFS!
 @inline(always)
 @no_bounds_check
 fn ring_flush_taskrun(r: *Ring) -> i64 {
@@ -351,12 +351,11 @@ fn ring_flush_taskrun(r: *Ring) -> i64 {
     var fl = @atomic_load(sf, acquire)
     if (fl & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) == 0u32 { return 0 }
     let flags = r.enter_flags | IORING_ENTER_GETEVENTS
-    let mc_cap = r.cq_entries >> 1
     var rc: i64 = 0
     var it: i64 = 0
-    while (fl & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) != 0u32 && it < 16 {
+    while (fl & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) != 0u32 && it < 4 {
         let rdy = ring_cq_ready(r)
-        if rdy >= mc_cap { break }
+        if rdy >= 512u32 { break }
         rc = @syscall(SYS_IO_URING_ENTER, r.enter_fd, 0, rdy as i64, flags as i64, 0, 0)
         fl = @atomic_load(sf, acquire)
         it += 1

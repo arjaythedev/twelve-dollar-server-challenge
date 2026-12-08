@@ -1861,13 +1861,12 @@ fn db_ck_tick(now_ns: i64) {
             if rc == SQLITE_OK && nckpt >= 0i32 {
                 g_ck_copied_mark = nckpt
                 if nlog == nckpt && nckpt == g_wal_frames && g_wal_frames > 0i32 {
-                    // Only force TX_READ end + WAL rewind when writes are held or near HOLDMAX!
-                    // Mid-run PASSIVE catch-ups keep TX_READ open (zero cursor teardown & zero RMW rewind stalls).
-                    if g_ck_writes_held || g_wal_frames >= g_ck_soft_limit {
-                        db_end_pass(true)
-                        g_ck_writes_held = false
-                        g_ck_rewind_pending = true
-                    }
+                    // Entire live WAL copied! End any carried-over read tx, release write hold, and arm
+                    // g_ck_rewind_pending so the next write commit rewinds & truncates the WAL (journal_size_limit=0)
+                    // keeping -wal/-shm compact while keep_head (512 KiB) prevents rewind RMW stalls!
+                    db_end_pass(true)
+                    g_ck_writes_held = false
+                    g_ck_rewind_pending = true
                     return
                 } else if g_ck_writes_held {
                     // Still holding near soft limit: check if timed out (unless above hard disk ceiling)

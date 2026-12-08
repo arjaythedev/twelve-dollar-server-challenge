@@ -1042,7 +1042,12 @@ stays open. **#595** (`f7d5b04`: #486 with `WAL_RECLAIM` advising away the page 
 after each checkpoint, on by default) held **276,000** (26,380 req/s, p95 31.7 / p99 122.6 ms, 0 err, 70 % CPU,
 24 µs/req, 1,039 MB, 2026-12-08), below #486's 300,000, so not merged: 290,000 passed the 2-minute probe but failed the
 5-minute hold on p95/p99 (335 ms / 1.00 s at 78 % CPU); 300,000 failed the 2-minute probe on p95/p99 (633 ms / 1.32 s
-at 82 % CPU) and 320,000 on p95/p99 (2.05 / 2.29 s at 93 % CPU), all with 0 errors. #595 stays open.
+at 82 % CPU) and 320,000 on p95/p99 (2.05 / 2.29 s at 93 % CPU), all with 0 errors. #595 stays open. **#596**
+(`863b8dc`: #486 with `CHECKPOINT_STREAM` buffering the checkpoint's main-database writes into larger runs and
+flushing and evicting each clean 1 MiB slice, on by default) held **295,000** (27,992 req/s, p95 35.7 / p99 341.6 ms,
+0 err, 74 % CPU, 24 µs/req, 1,518 MB, 2026-12-08), below #486's 300,000, so not merged: 310,000 passed the 2-minute
+probe but failed the 5-minute hold on p99 (3.40 s at 79 % CPU, 1 connection reset); 320,000 failed the 2-minute probe
+on p95/p99 (1.28 / 1.52 s at 88 % CPU) with 0 errors. #596 stays open.
 
 **Connection collapses in scored entries' failing probes.** v-epoll-i098 #191: 270,000 passed the 2-minute probe but
 failed the 5-minute hold with 60 % errors, nearly all `connection refused` from mid-hold on (an earlier attempt at

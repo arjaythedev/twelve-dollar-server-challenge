@@ -52,6 +52,10 @@ for mode in 0 1; do
   rm -f "bin/test-sha256-$mode"
 done
 
+$CC -std=gnu11 -O2 -I src tests/sq_retry.c -Wl,--wrap=syscall -o bin/test-sq-retry
+bin/test-sq-retry
+rm -f bin/test-sq-retry
+
 $CC -std=gnu11 -O2 -I src -o bin/train src/train.c
 # Both passes compile to the same object name: the profile's file name is derived from it.
 if [ "${PGO:-1}" = 1 ]; then

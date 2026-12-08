@@ -1034,7 +1034,11 @@ reserving a quarter of each 2,048-answer pass for older ready-queue work before 
 **285,000** (27,136 req/s, p95 63.6 / p99 309.2 ms, 0 err, 72 % CPU, 24 µs/req, 1,198 MB, 2026-12-08), below #486's
 300,000, so not merged: 300,000 passed the 2-minute probe but failed the 5-minute hold on p95/p99 (1.43 / 2.73 s at
 81 % CPU); 310,000 failed the 2-minute probe on p95/p99 (796 ms / 1.06 s at 83 % CPU), all with 0 errors. #591 stays
-open.
+open. **#594** (`daf9a0b`: #486 with `TASKRUN_HARVEST` zero-SQE harvest enters before each completion reap and
+COOP_TASKRUN on deferred rings, on by default) held **300,000** (28,410 req/s, p95 90.9 / p99 596.4 ms, 0 err, 74 % CPU,
+23 µs/req, 1,291 MB, 2026-12-08), level with #486's 300,000, so not merged: 310,000 failed the 2-minute probe on
+p95/p99 (962 ms / 1.73 s at 77 % CPU) and 320,000 on p95/p99 (585 ms / 1.49 s at 85 % CPU), all with 0 errors. #594
+stays open.
 
 **Connection collapses in scored entries' failing probes.** v-epoll-i098 #191: 270,000 passed the 2-minute probe but
 failed the 5-minute hold with 60 % errors, nearly all `connection refused` from mid-hold on (an earlier attempt at

@@ -1038,7 +1038,11 @@ open. **#594** (`daf9a0b`: #486 with `TASKRUN_HARVEST` zero-SQE harvest enters b
 COOP_TASKRUN on deferred rings, on by default) held **300,000** (28,410 req/s, p95 90.9 / p99 596.4 ms, 0 err, 74 % CPU,
 23 µs/req, 1,291 MB, 2026-12-08), level with #486's 300,000, so not merged: 310,000 failed the 2-minute probe on
 p95/p99 (962 ms / 1.73 s at 77 % CPU) and 320,000 on p95/p99 (585 ms / 1.49 s at 85 % CPU), all with 0 errors. #594
-stays open.
+stays open. **#595** (`f7d5b04`: #486 with `WAL_RECLAIM` advising away the page cache of the checkpointed WAL prefix
+after each checkpoint, on by default) held **276,000** (26,380 req/s, p95 31.7 / p99 122.6 ms, 0 err, 70 % CPU,
+24 µs/req, 1,039 MB, 2026-12-08), below #486's 300,000, so not merged: 290,000 passed the 2-minute probe but failed the
+5-minute hold on p95/p99 (335 ms / 1.00 s at 78 % CPU); 300,000 failed the 2-minute probe on p95/p99 (633 ms / 1.32 s
+at 82 % CPU) and 320,000 on p95/p99 (2.05 / 2.29 s at 93 % CPU), all with 0 errors. #595 stays open.
 
 **Connection collapses in scored entries' failing probes.** v-epoll-i098 #191: 270,000 passed the 2-minute probe but
 failed the 5-minute hold with 60 % errors, nearly all `connection refused` from mid-hold on (an earlier attempt at

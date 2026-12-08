@@ -1047,7 +1047,11 @@ at 82 % CPU) and 320,000 on p95/p99 (2.05 / 2.29 s at 93 % CPU), all with 0 erro
 flushing and evicting each clean 1 MiB slice, on by default) held **295,000** (27,992 req/s, p95 35.7 / p99 341.6 ms,
 0 err, 74 % CPU, 24 µs/req, 1,518 MB, 2026-12-08), below #486's 300,000, so not merged: 310,000 passed the 2-minute
 probe but failed the 5-minute hold on p99 (3.40 s at 79 % CPU, 1 connection reset); 320,000 failed the 2-minute probe
-on p95/p99 (1.28 / 1.52 s at 88 % CPU) with 0 errors. #596 stays open.
+on p95/p99 (1.28 / 1.52 s at 88 % CPU) with 0 errors. #596 stays open. **#597** (`7ad5859`: #486 with `ring_enter`
+recomputing the outstanding count from the kernel's SQ head after a short submission and publishing the tail only for
+new entries) held **290,000** (27,588 req/s, p95 31.1 / p99 274.4 ms, 0 err, 70 % CPU, 23 µs/req, 716 MB,
+2026-12-08), below #486's 300,000, so not merged: 300,000 failed the 2-minute probe on p95/p99 (971 ms / 1.58 s at
+76 % CPU) and 320,000 on p95/p99 (1.00 / 2.20 s at 87 % CPU), all with 0 errors. #597 stays open.
 
 **Connection collapses in scored entries' failing probes.** v-epoll-i098 #191: 270,000 passed the 2-minute probe but
 failed the 5-minute hold with 60 % errors, nearly all `connection refused` from mid-hold on (an earlier attempt at

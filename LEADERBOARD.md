@@ -102,11 +102,11 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 |---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | 1 | rust-iouring-kensac | #264 | Rust (io_uring, SQLite B-tree reads) | **310,000** | 29,284 | 62 | 190 | 0.00 | 82 | 25 | 1,114 | 2026-11-02 |
 | 1 | fsharp-uring-delneg | #437 | F# (.NET 11, io_uring, SQLite B-tree reads) | **310,000** ᴱ | 29,243 | 35.7 | 483.9 | 0.00 | 83 | 25 | 823 | 2026-11-18 |
-| 3 | mojo-iouring-oh-meh | #257 | Mojo (io_uring, SQLite B-tree reads) | **304,000** | 28,705 | 159 | 545 | 0.00 | 82 | 26 | 726 | 2026-11-01 |
-| 4 | rust-iouring-rkkautsar | #355 | Rust (io_uring, SQLite B-tree reads) | **300,000** ᴿ | 28,417 | 107.7 | 345.0 | 0.00 | 96 | 30 | 1,159 | 2026-11-09 |
-| 4 | swift-iouring-akbashev | #376 | Swift (io_uring, SQLite B-tree reads) | **300,000** ᴬ | 28,183 | 112.1 | 942.5 | 0.00 | 92 | 29 | 1,240 | 2026-11-09 |
-| 4 | c-iouring-jowinjestine | #486 | C (io_uring, SQLite B-tree reads) | **300,000** ᴸ | 28,394 | 199.6 | 425.2 | 0.00 | 83 | 26 | 1,503 | 2026-11-17 |
-| 4 | ficshscript-iouring-32bitx64bit | #583 | FicshScript (io_uring, SQLite B-tree reads) | **300,000** | 28,453 | 21.1 | 79.9 | 0.00 | 70 | 22 | 1,207 | 2026-12-07 |
+| 1 | ficshscript-iouring-32bitx64bit | #592 | FicshScript (io_uring, SQLite B-tree reads) | **310,000** ᵜ | 29,240 | 26.0 | 836.5 | 0.00 | 72 | 22 | 654 | 2026-12-08 |
+| 4 | mojo-iouring-oh-meh | #257 | Mojo (io_uring, SQLite B-tree reads) | **304,000** | 28,705 | 159 | 545 | 0.00 | 82 | 26 | 726 | 2026-11-01 |
+| 5 | rust-iouring-rkkautsar | #355 | Rust (io_uring, SQLite B-tree reads) | **300,000** ᴿ | 28,417 | 107.7 | 345.0 | 0.00 | 96 | 30 | 1,159 | 2026-11-09 |
+| 5 | swift-iouring-akbashev | #376 | Swift (io_uring, SQLite B-tree reads) | **300,000** ᴬ | 28,183 | 112.1 | 942.5 | 0.00 | 92 | 29 | 1,240 | 2026-11-09 |
+| 5 | c-iouring-jowinjestine | #486 | C (io_uring, SQLite B-tree reads) | **300,000** ᴸ | 28,394 | 199.6 | 425.2 | 0.00 | 83 | 26 | 1,503 | 2026-11-17 |
 | 8 | c-iouring-pavlyhalim | #245 | C (io_uring, SQLite B-tree reads) | **295,000** | 28,013 | 28 | 117 | 0.00 | 81 | 26 | 1,536 | 2026-11-01 |
 | 8 | cpp-io_uring-0329-at | #526 | C++ (io_uring, SQLite B-tree reads) | **295,000** ᴹ | 28,011 | 21.1 | 178.9 | 0.00 | 74 | 24 | 1,135 | 2026-11-30 |
 | 10 | rust-native-scooter1337 | #267 | Rust (io_uring, SQLite B-tree reads) | **290,000** | 27,580 | 26.5 | 514 | 0.00 | 80 | 26 | 1,035 | 2026-11-02 |
@@ -1856,6 +1856,11 @@ so it's below the merged row and isn't merged. Re-run at `f9170f8` (`\r\n` after
 pools, 2026-12-05): **0**, 42/42 tests; every 2-minute probe from 20,000 down to 500 users still failed with ~5.6 %
 errors (`EOF` on `POST /posts/:id/like` and `POST /posts`, a few HTTP 500s; 500 users: 45 req/s, p95 10.1 / p99 13.6 ms,
 3 % CPU, 48 MB), so it's below the merged row and isn't merged.
+
+ᵜ **ficshscript-iouring-32bitx64bit** is scored at its follow-up PR **#592** (`7df841c`, merged 2026-12-08: streaming
+checkpoint VFS, 50 MiB THP page cache, split-phase `DEFER_TASKRUN`, LTO + PGO built on the box): 310,000 held at 72 %
+CPU, 0 errors, 654 MB; 320,000 failed the 2-minute probe on p99 (3.99 s). Before that it was scored at PR **#583**
+(`6c92a20`, 2026-12-07): 300,000 held at 70 % CPU, 1,207 MB.
 
 ## Patches (ᵖ) and failures
 

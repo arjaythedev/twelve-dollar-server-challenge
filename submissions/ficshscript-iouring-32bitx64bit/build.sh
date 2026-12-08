@@ -25,11 +25,13 @@ fi
 SQLITE_CCFLAGS=(
   -O3 -march=x86-64-v3 -mtune=native -mprefer-vector-width=256
   -fPIC -fno-semantic-interposition -fno-plt -fno-stack-protector
+  -fno-asynchronous-unwind-tables -fno-unwind-tables
   -fcf-protection=none -fno-stack-clash-protection -U_FORTIFY_SOURCE
   -fomit-frame-pointer -DNDEBUG
   -DSQLITE_PRIVATE=
   -DSQLITE_THREADSAFE=2
   -DSQLITE_DEFAULT_MEMSTATUS=0
+  -DSQLITE_DEFAULT_LOOKASIDE=512,32
   -DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1
   -DSQLITE_MAX_MMAP_SIZE=0
   -DSQLITE_DQS=0
@@ -97,15 +99,16 @@ if [ "$PGO" = "1" ]; then
   if gcc "${SQLITE_CCFLAGS[@]}" -fprofile-generate -fprofile-update=prefer-atomic -fprofile-dir="$PGO_DIR" \
       -c "deps/$SQLITE/sqlite3.c" -o bin/sqlite3.o && \
      gcc -shared -Wl,-Bsymbolic -Wl,-O1 -Wl,-u,__gcov_dump -fprofile-generate \
-      -o bin/libsqlite3td.so bin/sqlite3.o -lm -lpthread && \
+      -o bin/libsqlite3td.so bin/sqlite3.o -lpthread && \
      "$FICSHC" -O2 --cpu=x86-64-v3 --memory=fast -I src src/train.fsc -o bin/train; then
     TRAIN_DB="$PGO_DIR/train.db"
     TRAIN_PORT=$((18500 + ($$ % 1000)))
     if timeout 60 env LD_LIBRARY_PATH="$PWD/bin" TRAIN_MODE=seed SQLITE_PATH="$TRAIN_DB" ./bin/train; then
-      # Discard seeding profile counts so GCC PGO reflects 100% live server workload (reads, writes, checkpoints)!
+      # Discard seeding profile counts so GCC PGO reflects 100% live server workload (reads, writes, fsc-ck checkpoints)!
       rm -f "$PGO_DIR"/*.gcda
       LD_LIBRARY_PATH="$PWD/bin" SQLITE_PATH="$TRAIN_DB" JWT_SECRET="pgo-train-secret" \
-        HOST="127.0.0.1" PORT="$TRAIN_PORT" PRE_RINGS=1 WWIN=0 CKPASS=200 ./bin/server > "$PGO_DIR/srv.log" 2>&1 &
+        HOST="127.0.0.1" PORT="$TRAIN_PORT" PRE_RINGS=1 WWIN=20 WWIN_BATCH=96 CKPASS=2000 WALKICK_MB=2 OSSL_SHA=0 \
+        ./bin/server > "$PGO_DIR/srv.log" 2>&1 &
       SRV_PID=$!
       ready=0
       for _ in $(seq 100); do
@@ -114,7 +117,7 @@ if [ "$PGO" = "1" ]; then
       done
       train_ok=0
       if [ "$ready" = "1" ]; then
-        if timeout 60 env LD_LIBRARY_PATH="$PWD/bin" TRAIN_MODE=run PORT="$TRAIN_PORT" JWT_SECRET="pgo-train-secret" ./bin/train; then
+        if timeout 30 env LD_LIBRARY_PATH="$PWD/bin" TRAIN_MODE=run PORT="$TRAIN_PORT" JWT_SECRET="pgo-train-secret" ./bin/train; then
           train_ok=1
         fi
       fi
@@ -123,18 +126,18 @@ if [ "$PGO" = "1" ]; then
       SRV_PID=""
 
       if [ "$train_ok" = "1" ] && [ -n "$(find "$PGO_DIR" -name '*.gcda' -print -quit)" ]; then
-        # Try LTO + PGO + version-script first; fall back to non-LTO PGO if needed
-        if gcc "${SQLITE_CCFLAGS[@]}" -flto=auto -fprofile-use -fprofile-dir="$PGO_DIR" -fprofile-partial-training -Wno-missing-profile \
+        # Try LTO + PGO + block-partitioning + version-script + -z,now + strip first; fall back cleanly if needed
+        if gcc "${SQLITE_CCFLAGS[@]}" -flto=auto -fprofile-use -fprofile-dir="$PGO_DIR" -fprofile-partial-training -freorder-blocks-and-partition -Wno-missing-profile \
             -c "deps/$SQLITE/sqlite3.c" -o bin/sqlite3.o && \
-           gcc "${SQLITE_CCFLAGS[@]}" -flto=auto -fprofile-use -fprofile-dir="$PGO_DIR" -fprofile-partial-training -Wno-missing-profile \
-            -shared -Wl,-Bsymbolic -Wl,-O1 -Wl,--version-script="$PGO_DIR/sqlite.map" \
-            -o bin/libsqlite3td.so bin/sqlite3.o -lm -lpthread; then
+           gcc "${SQLITE_CCFLAGS[@]}" -flto=auto -fprofile-use -fprofile-dir="$PGO_DIR" -fprofile-partial-training -freorder-blocks-and-partition -Wno-missing-profile \
+            -shared -Wl,-Bsymbolic -Wl,-O1 -Wl,-z,now -Wl,-s -Wl,--version-script="$PGO_DIR/sqlite.map" \
+            -o bin/libsqlite3td.so bin/sqlite3.o -lpthread; then
           pgo_ok=1
           echo "built bin/libsqlite3td.so (LTO+PGO, $(stat -c %s bin/libsqlite3td.so) bytes)"
-        elif gcc "${SQLITE_CCFLAGS[@]}" -fprofile-use -fprofile-dir="$PGO_DIR" -fprofile-partial-training -Wno-missing-profile \
+        elif gcc "${SQLITE_CCFLAGS[@]}" -fprofile-use -fprofile-dir="$PGO_DIR" -fprofile-partial-training -freorder-blocks-and-partition -Wno-missing-profile \
             -c "deps/$SQLITE/sqlite3.c" -o bin/sqlite3.o && \
-           gcc -shared -Wl,-Bsymbolic -Wl,-O1 -Wl,--version-script="$PGO_DIR/sqlite.map" \
-            -o bin/libsqlite3td.so bin/sqlite3.o -lm -lpthread; then
+           gcc -shared -Wl,-Bsymbolic -Wl,-O1 -Wl,-z,now -Wl,-s -Wl,--version-script="$PGO_DIR/sqlite.map" \
+            -o bin/libsqlite3td.so bin/sqlite3.o -lpthread; then
           pgo_ok=1
           echo "built bin/libsqlite3td.so (PGO, $(stat -c %s bin/libsqlite3td.so) bytes)"
         fi
@@ -146,8 +149,8 @@ if [ "$PGO" = "1" ]; then
 fi
 
 if [ "$pgo_ok" != "1" ]; then
-  gcc "${SQLITE_CCFLAGS[@]}" -flto=auto -shared -Wl,-Bsymbolic -Wl,-O1 -Wl,--version-script="$PGO_DIR/sqlite.map" \
-    -o bin/libsqlite3td.so "deps/$SQLITE/sqlite3.c" -lm -lpthread
+  gcc "${SQLITE_CCFLAGS[@]}" -flto=auto -shared -Wl,-Bsymbolic -Wl,-O1 -Wl,-z,now -Wl,-s -Wl,--version-script="$PGO_DIR/sqlite.map" \
+    -o bin/libsqlite3td.so "deps/$SQLITE/sqlite3.c" -lpthread
   echo "built bin/libsqlite3td.so (LTO, $(stat -c %s bin/libsqlite3td.so) bytes)"
 fi
 echo "built bin/server ($(stat -c %s bin/server) bytes)"

@@ -1017,7 +1017,11 @@ at 87 % CPU), all with 0 errors. #586 stays open. **#587** (`bcb1b37`: #486 with
 `users` pager references until the transaction ends, on by default) held **290,000** (27,584 req/s, p95 34.0 / p99
 303.2 ms, 0 err, 71 % CPU, 23 µs/req, 851 MB, 2026-12-08), below #486's 300,000, so not merged: 300,000 failed the
 2-minute probe on p99 (2.31 s at 74 % CPU) and 320,000 on p95/p99 (706 ms / 1.53 s at 81 % CPU), all with 0 errors.
-#587 stays open.
+#587 stays open. **#588** (`56c180a`: #486 with `READ_TX_REUSE` keeping a read-only transaction open for up to 20 ms
+across passes while checkpoints are idle, on by default) held **295,000** (27,995 req/s, p95 35.3 / p99 366.2 ms, 0
+err, 73 % CPU, 23 µs/req, 1,522 MB, 2026-12-08), below #486's 300,000, so not merged: 310,000 passed the 2-minute
+probe but failed the 5-minute hold on p95/p99 (639 ms / 2.57 s at 82 % CPU); 320,000 failed the 2-minute probe on
+p95/p99 (1.08 / 1.91 s at 82 % CPU), all with 0 errors. #588 stays open.
 
 **Connection collapses in scored entries' failing probes.** v-epoll-i098 #191: 270,000 passed the 2-minute probe but
 failed the 5-minute hold with 60 % errors, nearly all `connection refused` from mid-hold on (an earlier attempt at

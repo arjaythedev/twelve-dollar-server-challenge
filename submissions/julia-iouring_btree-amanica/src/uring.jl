@@ -784,7 +784,7 @@ function serve_uring(U::Uring)
                     " max_pass_ms=$(U.max_pass_ns ÷ 1_000_000) backlog_passes=$(U.backlogs) nobufs=$(U.nobufs)" *
                     " ring_cqes=$(join(U.ring_cqes[1:length(U.rings)], '/')) arenas=$(length(U.arenas))" *
                     " loop_wait_pct=$(round(Int, U.wait_ns / 1e7 / (now - st.at)))" *
-                    " ckpts=$(ccall((:jr_ckpt_count, LIBJR), Clong, ())) holds=$(ccall((:jr_ckpt_holds, LIBJR), Clong, ())) tail_holds=$(ccall((:jr_ckpt_tail_holds, LIBJR), Clong, ()))" *
+                    " ckpts=$(ccall((:jr_ckpt_count, LIBJR), Clong, ())) holds=$(ccall((:jr_ckpt_holds, LIBJR), Clong, ())) tail_holds=$(ccall((:jr_ckpt_tail_holds, LIBJR), Clong, ())) kicks=$(ccall((:jr_ckpt_kicks, LIBJR), Clong, ())) majflt=$(ccall((:jr_majflt, LIBJR), Clong, ()))" *
                     " hold_timeouts=$(ccall((:jr_ckpt_hold_timeouts, LIBJR), Clong, ()))" *
                     " hold_ms=$(ccall((:jr_ckpt_hold_ms, LIBJR), Clong, ()))" *
                     " wal_max_pages=$(ccall((:jr_ckpt_max_pages, LIBJR), Clong, ()))" *

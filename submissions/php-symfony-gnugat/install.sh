@@ -3,15 +3,15 @@
 # extensions the app needs), provenance-verified, and Composer, checksum-verified.
 set -euo pipefail
 
-FRANKENPHP_VERSION=1.13.5
-COSIGN_VERSION=3.1.4
+FRANKENPHP_VERSION=1.13.6
+COSIGN_VERSION=3.1.6
 case "$(uname -m)" in
-  x86_64) COSIGN_ARCH=amd64; COSIGN_SHA256=424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa ;;
-  aarch64) COSIGN_ARCH=arm64; COSIGN_SHA256=ade83b7aac62e131cacfe96d958948b2150cc9efec46a570a2649b8e27dedad2 ;;
+  x86_64) COSIGN_ARCH=amd64; COSIGN_SHA256=318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6 ;;
+  aarch64) COSIGN_ARCH=arm64; COSIGN_SHA256=bbb2ebc765f483cf9fac42da8763dddc2b55b350ee12ea0c44a520a6d6d52334 ;;
   *) echo "unsupported architecture: $(uname -m)"; exit 1 ;;
 esac
-COMPOSER_VERSION=2.11.1
-COMPOSER_SHA256=6f1b891e1d4927d62740276c540fb490e47689e19e102c49e8da849794882f8c
+COMPOSER_VERSION=2.11.3
+COMPOSER_SHA256=04f8b003da4e3a2459056591fbfebd02b4dc3e5adeb158616b90cf55a65113ec
 
 apt-get update
 apt-get install -y --no-install-recommends ca-certificates curl jq unzip

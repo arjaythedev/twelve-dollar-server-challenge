@@ -27,8 +27,7 @@ use std::time::Duration;
 
 use uring_http::http::{parse, ParseError};
 use uring_http::json;
-use uring_kit::engine::{Engine, Cqe};
-use uring_kit::net;
+use uring_kit::engine::{Engine, Cqe};use uring_kit::net;
 use uring_kit::token::{Op, Token};
 
 use crate::config::Config;
@@ -129,8 +128,12 @@ enum QueuedKind {
     Health,
     Feed,
     PostGet(i64),
-    /// username/body live in `Server::scratch` as (start,end) ranges
-    PostCreate { user: i64, username: (u32, u32), body: (u32, u32) },
+    /// Owned bytes: username + body concatenated (split at
+    /// username_len). The pass cap (MAX_PASS_BATCH) can leave items
+    /// queued across the scratch arena's per-pass clear — ranges into
+    /// that arena were the 109k ladder's 1-in-9 create failures
+    /// (SCRATCH RACE 500s + per-fire stderr stalls).
+    PostCreate { user: i64, username_body: Vec<u8>, username_len: usize },
     PostLike { user: i64, post: i64 },
     Error((u16, &'static str)),
 }
@@ -173,6 +176,16 @@ pub struct Server {
     stats_write_cqes: u64,
     stats_close_cqes: u64,
     stats_accept_cqes: u64,
+    /// write-failure accounting (the 114k ladder's 1-in-7 write 500s):
+    /// busy = SQLITE_BUSY / BUSY_SNAPSHOT (the checkpoint-vs-upgrade
+    /// race), other = any other SQL error; commit_* the same for COMMIT
+    stats_write_busy: u64,
+    stats_write_other: u64,
+    stats_commit_busy: u64,
+    stats_commit_fail: u64,
+    /// passes that split at MAX_PASS_BATCH (the tail deferred to the
+    /// next window — the batch-window health instrument)
+    stats_pass_splits: u64,
     /// recycled response-body buffers (single-threaded free-list): the
     /// 6KB feed bodies were ~40% of the allocation volume under load
     /// (_mi_page_malloc_zero 3.3% + mi_free 1.3% in the live profile)
@@ -185,7 +198,13 @@ pub struct Server {
     results_scratch: Vec<(u16, Vec<u8>)>,
     /// per-pass byte arena: JWT usernames + PostCreate bodies as (start,end)
     /// ranges into this buffer; cleared after each work_pass drains the queue
+    /// (queued creates COPY their bytes out at enqueue time — the pass cap
+    /// can leave items queued across this clear)
     scratch: Vec<u8>,
+    /// env flags read once at startup (per-send getenv walks the whole
+    /// environment at request rate)
+    loop_debug: bool,
+    resp_log: bool,
 }
 
 impl Server {
@@ -258,6 +277,13 @@ impl Server {
             stats_write_cqes: 0,
             stats_close_cqes: 0,
             stats_accept_cqes: 0,
+            stats_write_busy: 0,
+            stats_write_other: 0,
+            stats_commit_busy: 0,
+            stats_commit_fail: 0,
+            stats_pass_splits: 0,
+            loop_debug: std::env::var_os("LOOP_DEBUG").is_some(),
+            resp_log: std::env::var_os("RESP_LOG").is_some(),
             body_pool: Vec::new(),
             head_pool: Vec::new(),
             results_scratch: Vec::new(),
@@ -333,7 +359,7 @@ impl Server {
                 self.stats_next_log_ms = self.now_ms + 5_000;
                 let n = self.stats_passes.max(1);
                 eprintln!(
-                    "STATS conns={} queue_max={} cycles/5s={} cqes/5s={} (read={} write={} close={} accept={}) passes/5s={} pass_avg_us={} pass_max_us={}",
+                    "STATS conns={} queue_max={} cycles/5s={} cqes/5s={} (read={} write={} close={} accept={}) passes/5s={} pass_avg_us={} pass_max_us={} wr_busy={} wr_other={} commit_busy={} commit_fail={} splits={}",
                     self.conns.len(),
                     self.stats_queue_max,
                     self.stats_cycles,
@@ -344,7 +370,12 @@ impl Server {
                     self.stats_accept_cqes,
                     self.stats_passes,
                     self.stats_pass_us_sum / n,
-                    self.stats_pass_us_max
+                    self.stats_pass_us_max,
+                    self.stats_write_busy,
+                    self.stats_write_other,
+                    self.stats_commit_busy,
+                    self.stats_commit_fail,
+                    self.stats_pass_splits
                 );
                 self.stats_cycles = 0;
                 self.stats_cqes = 0;
@@ -356,6 +387,11 @@ impl Server {
                 self.stats_write_cqes = 0;
                 self.stats_close_cqes = 0;
                 self.stats_accept_cqes = 0;
+                self.stats_write_busy = 0;
+                self.stats_write_other = 0;
+                self.stats_commit_busy = 0;
+                self.stats_commit_fail = 0;
+                self.stats_pass_splits = 0;
             }
             self.idle_close();
         }
@@ -365,8 +401,33 @@ impl Server {
         match cqe.token.op() {
             Op::Accept => {
                 self.stats_accept_cqes += 1;
-                if let Ok(fd32) = cqe.result {
-                    self.admit(fd32 as RawFd);
+                match &cqe.result {
+                    Ok(fd32) => {
+                        self.admit(*fd32 as RawFd);
+                    }
+                    Err(e) => {
+                        // EMFILE/ENFILE: the fd table is full — accept
+                        // the oldest idle connection's fd away (the
+                        // standard nginx pattern: the server keeps
+                        // accepting, shedding the oldest idle conns) and
+                        // re-arm via the drain path. Without this the
+                        // failed accepts are silently dropped and every
+                        // subsequent client connect stalls until timeout
+                        // (the NOFILE=65535 fd wall at scale).
+                        let raw = e.raw_os_error().unwrap_or(0);
+                        if raw == libc::EMFILE || raw == libc::ENFILE {
+                            if let Some((&oldest_fd, oldest)) = self
+                                .conns
+                                .iter()
+                                .min_by_key(|(_, c)| c.last_active)
+                            {
+                                let old_gen = oldest.generation;
+                                drop(oldest);
+                                self.close_conn(oldest_fd, old_gen);
+                            }
+                        }
+                        // other accept errors: the drain path re-arms
+                    }
                 }
                 // the engine re-arms the listener itself (drain path)
             }
@@ -743,9 +804,15 @@ impl Server {
     /// 1,436MB peak at 65k users was pass bodies + write backlog at
     /// saturation, not the per-connection state).
     fn work_pass(&mut self) {
-        const MAX_PASS_BATCH: usize = 512;
+        // 2048: the >512 windows at 109k+ users left items queued across
+        // scratch.clear() (the CL-025 SCRATCH RACE — fixed by owned
+        // bytes) AND deferred the tail to the next 20ms window. A
+        // 2048-item txn is ~ms-scale (prepared statements, one COMMIT);
+        // the cap now only bounds pathological bursts.
+        const MAX_PASS_BATCH: usize = 2048;
         let queue = if self.queue.len() > MAX_PASS_BATCH {
             let rest = self.queue.split_off(MAX_PASS_BATCH);
+            self.stats_pass_splits += 1;
             std::mem::replace(&mut self.queue, rest)
         } else {
             std::mem::take(&mut self.queue)
@@ -867,29 +934,56 @@ impl Server {
         // prepared statements cache the query plan, not the data
         // (rule 5 explicitly allows them) — the per-call SQL parse
         // showed as sqlite3RunParser+yy_reduce in the live profile
-        let _ = self.store.writer.prepare_cached("BEGIN DEFERRED").map(|mut s| {
-            let _ = s.execute([]);
+        //
+        // BEGIN IMMEDIATE, not DEFERRED: the ladder's 1-in-7 write 500s
+        // (114k run: 40k "database is locked") were read→write upgrades.
+        // A DEFERRED txn takes its snapshot at the first read (the like
+        // existence SELECT); if the checkpoint thread's TRUNCATE resets
+        // the WAL before the first INSERT upgrades, the upgrade fails
+        // with BUSY/BUSY_SNAPSHOT — and SQLite deliberately skips the
+        // busy handler there (deadlock avoidance), so busy_timeout=5000
+        // never engaged. Every write in the pass then died. IMMEDIATE
+        // acquires the write lock at BEGIN (busy_timeout applies), and
+        // the snapshot is taken AFTER the lock is held — no upgrade, no
+        // snapshot invalidation, the checkpoint thread can't interleave.
+        let has_writes = queue.iter().any(|q| {
+            matches!(q.kind, QueuedKind::PostCreate { .. } | QueuedKind::PostLike { .. })
         });
+        let mut txn_open = false;
+        if has_writes {
+            // begin, retrying once after a ROLLBACK (a stale open txn
+            // from a previous failed COMMIT would make BEGIN itself fail)
+            for attempt in 0..2 {
+                match self
+                    .store
+                    .writer
+                    .prepare_cached("BEGIN IMMEDIATE")
+                    .map(|mut s| s.execute([]))
+                {
+                    Ok(Ok(_)) => {
+                        txn_open = true;
+                        break;
+                    }
+                    _ if attempt == 0 => {
+                        let _ = self.store.writer.execute_batch("ROLLBACK");
+                    }
+                    _ => {}
+                }
+            }
+            if !txn_open {
+                self.stats_write_busy += 1;
+            }
+        }
         for (i, q) in queue.iter().enumerate() {
             match &q.kind {
-                QueuedKind::PostCreate { user, username: (us, ue), body: (bs, be) } => {
-                    let (us, ue) = (*us as usize, *ue as usize);
-                    let (bs, be) = (*bs as usize, *be as usize);
-                    // RANGE-INVALIDATION GUARD: if a queued range exceeds the
-                    // arena, the arena was cleared with this item still
-                    // queued — the response is unrecoverable; log the exact
-                    // state (the sequence that clears live ranges is the
-                    // actual bug) and answer 500 instead of dying.
-                    if ue > self.scratch.len() || be > self.scratch.len() {
-                        eprintln!(
-                            "SCRATCH RACE: queued range {us}..{ue}/{bs}..{be} vs arena len {} — item survived a clear; dropping response",
-                            self.scratch.len()
-                        );
-                        results[i] = (500, b"{\"error\":\"internal\"}".to_vec());
+                QueuedKind::PostCreate { user, username_body, username_len } => {
+                    if !txn_open {
+                        // BEGIN failed: the response is 500 (set below by
+                        // the txn-open sweep); skip the autocommit write
                         continue;
                     }
-                    let username = &self.scratch[us..ue];
-                    let body = &self.scratch[bs..be];
+                    let username = &username_body[..*username_len];
+                    let body = &username_body[*username_len..];
                     match handlers::insert_post(&self.store.writer, *user, body) {
                         Ok((pid, created)) => {
                             let pref = json::PostRef {
@@ -908,10 +1002,23 @@ impl Server {
                             wrapped.push(b'}');
                             results[i] = (201, wrapped);
                         }
-                        Err(_) => results[i] = (500, error_body(errors::INTERNAL)),
+                        Err(e) => {
+                            if is_busy_str(&e) {
+                                self.stats_write_busy += 1;
+                            } else {
+                                self.stats_write_other += 1;
+                                eprintln!("post insert failed: {e}");
+                            }
+                            results[i] = (500, error_body(errors::INTERNAL))
+                        }
                     }
                 }
                 QueuedKind::PostLike { user, post } => {
+                    if !txn_open {
+                        // BEGIN failed: the response is 500 (set below by
+                        // the txn-open sweep); skip the autocommit write
+                        continue;
+                    }
                     // existence inside the txn: 404 precedence
                     let exists = self
                         .store
@@ -940,7 +1047,12 @@ impl Server {
                             .into_bytes(),
                         ),
                         Err(e) => {
-                            eprintln!("like insert failed: {e}");
+                            if is_busy_str(&e) {
+                                self.stats_write_busy += 1;
+                            } else {
+                                self.stats_write_other += 1;
+                                eprintln!("like insert failed: {e}");
+                            }
                             (500, error_body(errors::INTERNAL))
                         }
                     };
@@ -948,10 +1060,41 @@ impl Server {
                 _ => {}
             }
         }
-        let commit_ok = self.store.writer.prepare_cached("COMMIT").map(|mut s| {
-            s.execute([]).is_ok()
-        }).unwrap_or(false);
-        if !commit_ok {
+        // COMMIT with retry: in WAL mode a COMMIT can return BUSY once
+        // (the WAL wrap needs a checkpoint-restart and a reader held a
+        // mark); the txn stays open on BUSY, so a retry is safe. Any
+        // other COMMIT error rolls the txn back — those writes are 500.
+        let mut commit_ok = !has_writes;
+        if has_writes && txn_open {
+            for _ in 0..4 {
+                match self
+                    .store
+                    .writer
+                    .prepare_cached("COMMIT")
+                    .map(|mut s| s.execute([]))
+                {
+                    Ok(Ok(_)) => {
+                        commit_ok = true;
+                        break;
+                    }
+                    Ok(Err(ref e)) if is_busy(e) => {
+                        self.stats_commit_busy += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if !commit_ok {
+                self.stats_commit_fail += 1;
+                let _ = self.store.writer.execute_batch("ROLLBACK");
+                for (i, q) in queue.iter().enumerate() {
+                    if matches!(q.kind, QueuedKind::PostCreate { .. } | QueuedKind::PostLike { .. })
+                    {
+                        results[i] = (500, error_body(errors::INTERNAL));
+                    }
+                }
+            }
+        } else if has_writes && !txn_open {
+            // BEGIN never opened: every write is 500 (statements were skipped)
             for (i, q) in queue.iter().enumerate() {
                 if matches!(q.kind, QueuedKind::PostCreate { .. } | QueuedKind::PostLike { .. }) {
                     results[i] = (500, error_body(errors::INTERNAL));
@@ -970,7 +1113,7 @@ impl Server {
         // the outbox frames (the old path copied every body — at
         // saturation that was a second live copy of every response).
         for (q, (status, body)) in queue.into_iter().zip(results.into_iter()) {
-            if std::env::var_os("LOOP_DEBUG").is_some() {
+            if self.loop_debug {
                 eprintln!("send fd={} status={} len={}", q.fd, status, body.len());
             }
             self.send_response(q.fd, q.generation, status, body);
@@ -1051,10 +1194,10 @@ impl Server {
         status: u16,
         body: Vec<u8>,
     ) {
-        if status >= 400 && std::env::var_os("RESP_LOG").is_some() {
+        if status >= 400 && self.resp_log {
             eprintln!("resp: status={status} bytes={}", body.len());
         }
-        if std::env::var_os("LOOP_DEBUG").is_some() {
+        if self.loop_debug {
             eprintln!("send_response fd {fd} status {status} len {}", body.len());
         }
         // E06: head and body stay separate pieces (writev sends both; the
@@ -1097,7 +1240,14 @@ impl Server {
         // 500ms-idle conns churn (the safety net; send_response's
         // per-response `Connection: close` handles the main churn).
         // Under 45k conns the scan skips entirely (keep-alive).
-        const IDLE_MS: u64 = 500;
+        // The fd-pressure governor's safety tier: above 60k conns the
+        // 500ms-idle conns churn (the emergency net). The normal churn
+        // is per-response `Connection: close` (send_response); this scan
+        // catches conns closed between passes without a response.
+        // 30s: matches the VU model's longest gap (idle 5-15s + think
+        // 3-8s) minus margin — no mid-think closes at the benchmark's
+        // load model.
+        const IDLE_MS: u64 = 30_000;
         // throttle: scanning ALL connections is O(conns) cache-miss-bound
         // work — every cycle at 65k connections burned more CPU than the
         // read path (the #569 benchmark's unexplained 145 µs/req vs the
@@ -1132,6 +1282,24 @@ impl Server {
             }
         }
     }
+}
+
+/// True for SQLITE_BUSY / SQLITE_BUSY_SNAPSHOT — rusqlite 0.32 maps both
+/// to SqliteFailure with ErrorCode::DatabaseBusy (no dedicated variant).
+fn is_busy(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(ffi_err, _)
+            if ffi_err.code == rusqlite::ErrorCode::DatabaseBusy
+    )
+}
+
+/// The handlers return `String` errors (rusqlite Display), so busy is
+/// classified by the error text ("database is locked" covers both BUSY
+/// and BUSY_SNAPSHOT — the exact string seen in the 114k ladder's 40k
+/// write failures).
+fn is_busy_str(e: &str) -> bool {
+    e.contains("database is locked") || e.contains("database table is locked")
 }
 
 fn status_line(status: u16) -> &'static [u8] {
@@ -1214,7 +1382,20 @@ fn route_kind(
                 Ok(BodyExtract::Missing) => Err(errors::BODY_REQUIRED),
                 Ok(BodyExtract::TooLong) => Err(errors::BODY_TOO_LONG),
                 Ok(BodyExtract::Body(brange)) => {
-                    Ok(QueuedKind::PostCreate { user, username: urange, body: brange })
+                    // OWN the bytes here: the pass cap (MAX_PASS_BATCH)
+                    // can leave this item queued across the arena's
+                    // per-pass clear — ranges into the retired arena were
+                    // the 109k ladder's 1-in-9 create failures
+                    let (us, ue) = (urange.0 as usize, urange.1 as usize);
+                    let (bs, be) = (brange.0 as usize, brange.1 as usize);
+                    let mut ub = Vec::with_capacity((ue - us) + (be - bs));
+                    ub.extend_from_slice(&scratch[us..ue]);
+                    ub.extend_from_slice(&scratch[bs..be]);
+                    Ok(QueuedKind::PostCreate {
+                        user,
+                        username_len: ue - us,
+                        username_body: ub,
+                    })
                 }
             }
         }

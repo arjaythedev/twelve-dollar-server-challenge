@@ -342,7 +342,7 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 | 240 | c-iouring-Elephantpanda6 | #478 | C (io_uring, SQLite B-tree reads) | **19,500** | 1,921 | 0.4 | 0.6 | 0.00 | 13 | 63 | 109 | 2026-11-16 |
 | 241 | csharp-aspnetcore-larsholm | #47 | C# (ASP.NET Core) | **19,000** | 1,854 | 381 | 943 | 0.00 | 57 | 286 | 439 | 2026-10-26 |
 | 241 | crystal-kemal-krthr | #146 | Crystal (Kemal) | **19,000** ᵐ | 1,869 | 27 | 153 | 0.00 | 24 | 119 | 1,631 | 2026-10-28 |
-| 241 | php-symfony-gnugat | #338 | PHP (Symfony, FrankenPHP) | **19,000** | 1,863 | 253 | 608 | 0.00 | 92 | 459 | 1,090 | 2026-11-06 |
+| 241 | php-symfony-gnugat | #338 | PHP (Symfony, FrankenPHP) | **19,000** ᵔ | 1,863 | 253 | 608 | 0.00 | 92 | 459 | 1,090 | 2026-11-06 |
 | 244 | octave-sockets-unorig-username | #458 | GNU Octave (interpreted server.m, C++ oct-file for epoll sockets + SQLite) | **18,500** | 1,806 | 352.0 | 639.4 | 0.00 | 95 | 488 | 117 | 2026-11-15 |
 | 245 | kotlin-springboot-Mindstorm1750 | #66 | Kotlin (Spring Boot, Tomcat, virtual threads) | **18,000** | 1,760 | 397 | 870 | 0.00 | 61 | 323 | 792 | 2026-10-27 |
 | 246 | python-litestar-przwr | #23 | Python (Litestar) | **16,000** | 1,569 | 259 | 788 | 0.00 | 66 | 391 | 256 | 2026-10-26 |
@@ -1897,6 +1897,11 @@ so not merged. Re-run at #593's next head (`3e54fb9`, 3-tier SRPT/EDF scheduler,
 periodic `malloc_trim`, 2026-12-09): **230,000** held 5 min (22,370 req/s, p95 18.7 / p99 170.2 ms, 71 % CPU, 0 errors,
 1,080 MB; 240,000 failed the 2-minute probe on p99 (1.08 s)), so it's below the merged row and isn't merged. (Its
 earlier commit `d51eb9f`, Nish 0.62.0, scored 235,000.)
+
+ᵔ **php-symfony-gnugat** is scored at PR **#338** (`9c22b83`). Follow-up PR **#602** (`d42bc11`, Symfony 8.2.0 stable,
+FrankenPHP 1.13.6, dependency updates, 2026-12-09): **18,000** held 5 min (1,770 req/s, p95 125.0 / p99 341.6 ms, 88 %
+CPU, 0 errors, 1,044 MB; 18,500 and 19,000 failed the 2-minute probe on p95/p99), 42/42 tests, so it's below the merged
+row and isn't merged.
 
 ## Patches (ᵖ) and failures
 

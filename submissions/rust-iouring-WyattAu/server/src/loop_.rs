@@ -142,9 +142,9 @@ pub struct Server {
     cfg: Config,
     store: Store,
     engine: uring_kit::uring::UringEngine,
-    #[allow(dead_code)]
-    listener: std::net::TcpListener,
-    accept_fd: RawFd,
+    /// SO_REUSEPORT listeners: the kernel load-balances SYNs across them
+    /// (each keeps its own accept backlog); fds stay alive here
+    listeners: Vec<std::net::TcpListener>,
     conns: HashMap<RawFd, Conn>,
     /// generation -> fd; generations are monotonic per admitted conn
     next_generation: u32,
@@ -251,15 +251,30 @@ impl Server {
         let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port)
             .parse()
             .map_err(|e| format!("bind addr: {e}"))?;
-        let listener =
-            net::tcp_listener(addr, false, 65_535).map_err(|e| format!("listen: {e}"))?;
-        let accept_fd = listener.as_raw_fd();
+        // SO_REUSEPORT listeners (4): the kernel load-balances SYNs across
+        // them, each with its own accept backlog — 4x the SYN burst
+        // absorption and 4x the concurrent accept SQEs. The ladder's
+        // close-per-response churn (forced by the NOFILE fd wall at
+        // scale) makes every request a connect: at 135k+ users the
+        // ~12.7k connects/s bursts overflowed the single listener's
+        // accept queue (clamped to 4096 by somaxconn) -> silent SYN
+        // drops -> 1s client retries -> the 2s p99 timeouts that now
+        // fail the probes (84fdd63's run: 135k failed 584ms/2.0s with
+        // 0.015% timeouts — response latency was NOT the cause; the
+        // nodelay head's p95/p99 at the held count was 232/366ms).
+        const LISTENER_COUNT: usize = 4;
+        let mut listeners = Vec::with_capacity(LISTENER_COUNT);
+        for _ in 0..LISTENER_COUNT {
+            listeners.push(
+                net::tcp_listener(addr, true, 65_535)
+                    .map_err(|e| format!("listen: {e}"))?,
+            );
+        }
         Ok(Self {
             cfg,
             store,
             engine,
-            listener,
-            accept_fd,
+            listeners,
             conns: HashMap::new(),
             next_generation: 1,
             graveyard: Vec::new(),
@@ -292,8 +307,13 @@ impl Server {
     }
 
     pub fn run(&mut self) -> io::Result<()> {
-        let accept_token = Token::accept(0);
-        self.engine.add_listener(self.accept_fd, accept_token)?;
+        // one add_listener per SO_REUSEPORT listener: each gets its own
+        // ACCEPT_CONCURRENCY in-flight accepts and its own drain path;
+        // the accept CQEs all land in the same ring (token-routed)
+        for (i, l) in self.listeners.iter().enumerate() {
+            let token = Token::accept(i as u16);
+            self.engine.add_listener(l.as_raw_fd(), token)?;
+        }
         let mut cqes: Vec<Cqe> = Vec::with_capacity(256);
         let dbg = std::env::var_os("LOOP_DEBUG").is_some();
         let stats_on = std::env::var_os("LOOP_STATS").is_some();

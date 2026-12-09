@@ -183,6 +183,9 @@ pub struct Server {
     stats_write_other: u64,
     stats_commit_busy: u64,
     stats_commit_fail: u64,
+    /// passes that split at MAX_PASS_BATCH (the tail deferred to the
+    /// next window — the batch-window health instrument)
+    stats_pass_splits: u64,
     /// recycled response-body buffers (single-threaded free-list): the
     /// 6KB feed bodies were ~40% of the allocation volume under load
     /// (_mi_page_malloc_zero 3.3% + mi_free 1.3% in the live profile)
@@ -278,6 +281,7 @@ impl Server {
             stats_write_other: 0,
             stats_commit_busy: 0,
             stats_commit_fail: 0,
+            stats_pass_splits: 0,
             loop_debug: std::env::var_os("LOOP_DEBUG").is_some(),
             resp_log: std::env::var_os("RESP_LOG").is_some(),
             body_pool: Vec::new(),
@@ -355,7 +359,7 @@ impl Server {
                 self.stats_next_log_ms = self.now_ms + 5_000;
                 let n = self.stats_passes.max(1);
                 eprintln!(
-                    "STATS conns={} queue_max={} cycles/5s={} cqes/5s={} (read={} write={} close={} accept={}) passes/5s={} pass_avg_us={} pass_max_us={} wr_busy={} wr_other={} commit_busy={} commit_fail={}",
+                    "STATS conns={} queue_max={} cycles/5s={} cqes/5s={} (read={} write={} close={} accept={}) passes/5s={} pass_avg_us={} pass_max_us={} wr_busy={} wr_other={} commit_busy={} commit_fail={} splits={}",
                     self.conns.len(),
                     self.stats_queue_max,
                     self.stats_cycles,
@@ -370,7 +374,8 @@ impl Server {
                     self.stats_write_busy,
                     self.stats_write_other,
                     self.stats_commit_busy,
-                    self.stats_commit_fail
+                    self.stats_commit_fail,
+                    self.stats_pass_splits
                 );
                 self.stats_cycles = 0;
                 self.stats_cqes = 0;
@@ -386,6 +391,7 @@ impl Server {
                 self.stats_write_other = 0;
                 self.stats_commit_busy = 0;
                 self.stats_commit_fail = 0;
+                self.stats_pass_splits = 0;
             }
             self.idle_close();
         }
@@ -798,9 +804,15 @@ impl Server {
     /// 1,436MB peak at 65k users was pass bodies + write backlog at
     /// saturation, not the per-connection state).
     fn work_pass(&mut self) {
-        const MAX_PASS_BATCH: usize = 512;
+        // 2048: the >512 windows at 109k+ users left items queued across
+        // scratch.clear() (the CL-025 SCRATCH RACE — fixed by owned
+        // bytes) AND deferred the tail to the next 20ms window. A
+        // 2048-item txn is ~ms-scale (prepared statements, one COMMIT);
+        // the cap now only bounds pathological bursts.
+        const MAX_PASS_BATCH: usize = 2048;
         let queue = if self.queue.len() > MAX_PASS_BATCH {
             let rest = self.queue.split_off(MAX_PASS_BATCH);
+            self.stats_pass_splits += 1;
             std::mem::replace(&mut self.queue, rest)
         } else {
             std::mem::take(&mut self.queue)

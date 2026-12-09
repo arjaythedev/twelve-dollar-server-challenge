@@ -55,6 +55,14 @@ pub struct ShimReader {
     posts: Option<TableCursor>,
     users: Option<TableCursor>,
     likes: Option<IndexCursor>,
+    /// Row-byte arena: feed/post-get fields (body, created_at, username)
+    /// copy here as (start,end) ranges instead of per-field Vec
+    /// allocations (~65 heap allocs per feed request before this — the
+    /// to_vec()s existed only to free the 8KB payload scratch before its
+    /// reuse for the users row). Reused across calls: clear() keeps the
+    /// capacity, so steady state is zero allocations. Lives within one
+    /// emit call — nothing queued references it (the CL-025 lesson).
+    pub arena: Vec<u8>,
     /// A read txn is currently open (arjay's diagnosis: the first pass
     /// called end_read before any begin_read -> SQLITE_ERROR -> the
     /// shim disabled itself at startup).
@@ -89,6 +97,7 @@ impl ShimReader {
             posts: None,
             users: None,
             likes: None,
+            arena: Vec::with_capacity(16 * 1024),
             txn_open: false,
             path: path.to_string(),
             roots: Roots {
@@ -299,6 +308,14 @@ fn like_count_at(shim: &mut ShimReader, post_id: i64) -> i64 {
 /// counts likes via ONE merged range walk of the likes index (the
 /// per-post seek×25 showed as TableMoveto+IndexMoveto ~12% of the feed
 /// cost in the 2026-12-03 profile), and emits the exact feed bytes.
+/// Copies a record field into the row arena, returning its (start,end)
+/// range (the arena replaces the per-field Vec allocations).
+fn push_arena(arena: &mut Vec<u8>, payload: &[u8], f: &Field) -> (u32, u32) {
+    let s = arena.len() as u32;
+    arena.extend_from_slice(field_bytes(payload, f));
+    (s, arena.len() as u32)
+}
+
 pub fn feed_emit(shim: &mut ShimReader, max: usize, out: &mut Vec<u8>) -> Result<(), String> {
     if !shim.active() {
         return Err("shim: no read txn this pass".into());
@@ -307,13 +324,17 @@ pub fn feed_emit(shim: &mut ShimReader, max: usize, out: &mut Vec<u8>) -> Result
     out.extend_from_slice(b"{\"posts\":[");
     let mut buf = Scratch::<8192>::new();
     let mut esc = Scratch::<3072>::new(); // 500-char body worst case: 500x6
-    // phase A: collect the rows (backward, newest first), JOIN applied
+    // phase A: collect the rows (backward, newest first), JOIN applied.
+    // Field bytes land in shim.arena as ranges — the 8KB payload scratch
+    // is freed (NLL) right after each copy, so its reuse for the users
+    // row needs no intermediate to_vec().
     struct Row {
         id: i64,
-        body: Vec<u8>,
-        created: Vec<u8>,
-        username: Vec<u8>,
+        body: (u32, u32),
+        created: (u32, u32),
+        username: (u32, u32),
     }
+    shim.arena.clear();
     let mut rows: Vec<Row> = Vec::with_capacity(max);
     if shim.posts.as_ref().unwrap().last() == 1 {
         loop {
@@ -334,8 +355,8 @@ pub fn feed_emit(shim: &mut ShimReader, max: usize, out: &mut Vec<u8>) -> Result
                 return Err("shim: posts record shape".into());
             }
             let user_id = field_int(payload, &f[1]).ok_or("shim: user_id type")?;
-            let created = field_bytes(payload, &f[3]).to_vec();
-            let body = field_bytes(payload, &f[2]).to_vec();
+            let created = push_arena(&mut shim.arena, payload, &f[3]);
+            let body = push_arena(&mut shim.arena, payload, &f[2]);
             // author resolve (users seek by rowid); JOIN drops author-less posts
             if !shim.users.as_ref().unwrap().moveto(user_id) {
                 if shim.posts.as_ref().unwrap().prev() != 1 {
@@ -354,7 +375,7 @@ pub fn feed_emit(shim: &mut ShimReader, max: usize, out: &mut Vec<u8>) -> Result
             if unf < 2 {
                 return Err("shim: users record short".into());
             }
-            let username = field_bytes(upayload, &uf[1]).to_vec();
+            let username = push_arena(&mut shim.arena, upayload, &uf[1]);
             rows.push(Row { id, body, created, username });
             if rows.len() == max || shim.posts.as_ref().unwrap().prev() != 1 {
                 break;
@@ -416,12 +437,13 @@ pub fn feed_emit(shim: &mut ShimReader, max: usize, out: &mut Vec<u8>) -> Result
         let nd = uring_http::json::write_decimal(&mut num, 0, row.id);
         out.extend_from_slice(&num[..nd]);
         out.extend_from_slice(b",\"body\":\"");
-        let nesc = uring_http::json::write_escaped(esc.as_mut_slice(esc.cap()), &row.body);
+        let body = &shim.arena[row.body.0 as usize..row.body.1 as usize];
+        let nesc = uring_http::json::write_escaped(esc.as_mut_slice(esc.cap()), body);
         out.extend_from_slice(esc.written(nesc));
         out.extend_from_slice(b"\",\"created_at\":\"");
-        out.extend_from_slice(&row.created);
+        out.extend_from_slice(&shim.arena[row.created.0 as usize..row.created.1 as usize]);
         out.extend_from_slice(b"\",\"author\":\"");
-        out.extend_from_slice(&row.username);
+        out.extend_from_slice(&shim.arena[row.username.0 as usize..row.username.1 as usize]);
         out.extend_from_slice(b"\",\"like_count\":");
         let nd2 = uring_http::json::write_decimal(&mut num, 0, like_count);
         out.extend_from_slice(&num[..nd2]);
@@ -460,8 +482,9 @@ pub fn post_get_emit(
         return Err("shim: posts record shape".into());
     }
     let user_id = field_int(payload, &f[1]).ok_or("shim: user_id type")?;
-    let created = field_bytes(payload, &f[3]).to_vec();
-    let body = field_bytes(payload, &f[2]).to_vec();
+    shim.arena.clear();
+    let created = push_arena(&mut shim.arena, payload, &f[3]);
+    let body = push_arena(&mut shim.arena, payload, &f[2]);
     if !shim.users.as_ref().unwrap().moveto(user_id) {
         return Ok(false);
     }
@@ -476,19 +499,20 @@ pub fn post_get_emit(
     if unf < 2 {
         return Err("shim: users record short".into());
     }
-    let username = field_bytes(upayload, &uf[1]).to_vec();
+    let username = push_arena(&mut shim.arena, upayload, &uf[1]);
     let like_count = like_count_at(shim, id);
     out.extend_from_slice(b"{\"post\":{\"id\":");
     let mut num = [0u8; 20];
     let nd = uring_http::json::write_decimal(&mut num, 0, id);
     out.extend_from_slice(&num[..nd]);
     out.extend_from_slice(b",\"body\":\"");
-    let nesc = uring_http::json::write_escaped(esc.as_mut_slice(esc.cap()), &body);
+    let body_b = &shim.arena[body.0 as usize..body.1 as usize];
+    let nesc = uring_http::json::write_escaped(esc.as_mut_slice(esc.cap()), body_b);
     out.extend_from_slice(esc.written(nesc));
     out.extend_from_slice(b"\",\"created_at\":\"");
-    out.extend_from_slice(&created);
+    out.extend_from_slice(&shim.arena[created.0 as usize..created.1 as usize]);
     out.extend_from_slice(b"\",\"author\":\"");
-    out.extend_from_slice(&username);
+    out.extend_from_slice(&shim.arena[username.0 as usize..username.1 as usize]);
     out.extend_from_slice(b"\",\"like_count\":");
     let nd2 = uring_http::json::write_decimal(&mut num, 0, like_count);
     out.extend_from_slice(&num[..nd2]);

@@ -25,6 +25,11 @@ machine) or in instructions a request:
   probes this cut app cgroup CPU from 48.5% to 45.2–46.6% (`sys` 31.1% →
   28.1–29.7%) and machine busy from 65.7% to 61.7–63.5%.
 
+- **`BATCH_US=1000` default** (`src/main.ts`): with Nish 0.62.1's early
+  `nr_poll_wait` returns, a 250 µs batch window served half-sized passes
+  (~9,100 passes/10 s vs ~4,800 on 0.61.0); raising it to 1,000 µs restores
+  full pass sizes, cutting 230K app CPU by -4.0 points (51.0% → 47.0%,
+  `sys` 28.7%) and 240K best-rep CPU to 44.2% (`machine busy` 60.7%).
 - **Periodic `malloc_trim(0)` (`TRIM_MS`, 15 s)**: returns freed glibc heap
   pages from ramp bursts back to the OS.
 - **One transaction per pass for reads and writes (`ONE_TX`)**: when a pass
@@ -232,7 +237,7 @@ writes), `BATCH_MIN` (64), `BATCH_MS`
 (1; 0 never waits), `PASS_ROUNDS` (1; extra non-blocking waits per pass), `WORKERS` (1 on rings, 5 on descriptors), `SLOTS`
 (350000 on rings, 60000 on descriptors) per process, `CACHE_KIB` (65536 on
 rings, 16384 on descriptors) SQLite page cache per process, `MMAP_MIB` (0),
-`BATCH_US` (250; 0 uses `BATCH_MS`),
+`BATCH_US` (1000; 0 uses `BATCH_MS`),
 `CHECKPOINT_MS` (250), `RESTART_FRAMES` (16384), `AUTOCHECKPOINT` (4 × `RESTART_FRAMES`),
 `CHECKPOINT_NICE` (19; the checkpointer's `nice`), `CKPT_SPLIT` (1; 0 runs the
 RESTART in the checkpointer), `AUTHOR_CURSORS` and `POST_CURSORS` (1; 0 reads

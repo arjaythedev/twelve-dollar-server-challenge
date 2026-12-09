@@ -1,0 +1,2401 @@
+// db.fsc - SQLite B-tree cursor read plans (tail-walk + index + SQL fallback),
+// prepared SQL writes, read-transaction carry-over, and background PASSIVE checkpoint thread.
+import sys
+import json
+import sqlite
+import std.mem
+import std.sync
+import std.io
+
+const TX_NONE   = 0i32
+const TX_READ   = 1i32
+const TX_WRITE  = 2i32
+const TX_BROKEN = 3i32
+
+// Cursor slots:
+//   0=top_idx, 1=posts(single/index), 2=users(single), 3=likes_idx(feed), 4=posts_tail(parked at Last!),
+//   5..36=post_pool[pid & 31] (32 shared posts cursors -> 0 collisions across feed & GET /posts/:id!),
+//   37..68=post_user[pid & 31] (32 shared users cursors -> 0 collisions across feed & GET /posts/:id!),
+//   69..100=post_likes[pid & 31] (32 ping-pong bidirectional likes_post_id_idx cursors -> 0 root-to-leaf seeks!)
+const CUR_TOP        = 0
+const CUR_POSTS      = 1
+const CUR_USERS      = 2
+const CUR_LIKES      = 3
+const CUR_POSTS_TAIL = 4
+const CUR_POST_POOL  = 5
+const CUR_POST_USER  = 37
+const CUR_POST_LIKES = 69
+const CUR_POOL_N     = 32
+const CUR_POOL_MASK  = 31
+const CUR_COUNT      = 101
+
+const LIKES_SPAN_MAX = 256
+
+// Serial type integer byte widths for types 0..9
+const INT_WIDTHS: [10]i32 = [0i32, 1i32, 2i32, 3i32, 4i32, 6i32, 8i32, 8i32, 0i32, 0i32]
+
+// Main DB state (event-loop thread only)
+var g_db: *void = null
+var g_bt: *void = null
+var g_loop_tid: i64 = 0
+var g_tx_state: i32 = 0i32
+var g_use_bt: bool = false
+var g_posts_tail_ok: bool = false
+var g_max_created_at: [24]u8
+var g_has_max_ca: bool = false
+
+var g_schema_cookie: u32 = 0u32
+var g_root_posts: u32 = 0u32
+var g_root_users: u32 = 0u32
+var g_root_top: u32 = 0u32
+var g_root_likes: u32 = 0u32
+var g_ki_top: *u8 = null
+var g_ki_likes: *u8 = null
+
+// Prepared statements
+var g_st_begin: *void = null
+var g_st_commit: *void = null
+var g_st_rollback: *void = null
+var g_st_health: *void = null
+var g_st_create: *void = null
+var g_st_like: *void = null
+var g_st_feed: *void = null
+var g_st_post: *void = null
+
+// Cursors & search keys
+var g_cur_size: i64 = 0
+var g_cur_mem: *u8 = null
+var g_cur_open: [101]u8
+var g_open_cur_stack: [128]u8
+var g_open_cur_cnt: i64 = 0
+// Ping-pong cursor parking hints for CUR_POST_LIKES[0..31] & CUR_LIKES (NOT data caches — only cursor edge direction!):
+//   0 = unparked, 1 = parked on first entry > hi/pid (right edge), -1 = parked on last entry < lo/pid (left edge), 2 = at EOF > pid
+var g_likes_dir: [32]i8
+var g_feed_likes_dir: i8 = 0i8
+// Parsed-cell cursor hints for CUR_POST_POOL[0..31] & CUR_POST_USER[0..31] (NOT data caches!):
+// Records only that SQLite's cursor already ran getCellInfo on this local non-overflow row in the current
+// TX_READ, allowing sqlite3BtreePayloadFetch directly after an exact O(1) TableMoveto hit without a redundant
+// sqlite3BtreePayloadSize -> getCellInfo FFI call. Cleared on any key mismatch, write, or cursor close!
+var g_cur_post_parsed_pid: [32]i64
+var g_cur_user_parsed_uid: [32]i64
+var g_search_mem: [56]u8
+var g_search_unpacked: [40]u8
+
+// Feed scratch buffers (L1-resident, zero per-request alloc; zero-copy posts in db_bt_feed_tail!)
+var g_feed_ids: [20]i64
+var g_feed_likes: [20]i64
+var g_likes_tally: [256]i64
+
+// WAL tracking & background checkpoint thread state
+var g_db_path: [512]u8
+var g_wal_path: [520]u8
+var g_ck_db_fd: i64 = -1   // persistent O_RDONLY fd (never closed mid-run -> never drops POSIX fcntl locks!)
+var g_ck_wal_fd: i64 = -1  // worker-exclusive persistent O_RDONLY fd for -wal
+var g_ck_sync_wal_fd: i64 = -1 // fallback-only (main thread) persistent O_RDONLY fd for -wal
+var g_wal_frames: i32 = 0i32
+var g_wal_frames_atomic: AtomicI32
+var g_ck_gate: i32 = 16000i32
+var g_ck_soft_limit: i32 = 1048576i32 // ~4 GiB or half free disk
+var g_ck_hard_limit: i32 = 1310720i32 // 1.25x soft limit: unconditional hold before disk fills
+var g_ck_hold_ms: i64 = 1500
+var g_ck_nice: i64 = 19
+var g_ck_db: *void = null
+var g_ck_efd: i64 = -1
+var g_ck_mu: Mutex
+var g_ck_cv: CondVar
+var g_ck_wal_lock: SpinLock
+var g_ck_req: i32 = 0i32         // 0=idle, 1=run_passive, 2=run_sync_tail, 3=wal_writeback+cache_drop, -1=stop
+var g_ck_cur_req: i32 = 0i32     // event-loop record of in-flight request type
+var g_ck_done_flag: AtomicI32    // 1 when thread finished a pass
+var g_ck_last_log: AtomicI32
+var g_ck_last_ckpt: AtomicI32
+var g_ck_last_rc: AtomicI32
+var g_ck_running: bool = false
+var g_ck_writes_held: bool = false
+var g_ck_rewind_pending: bool = false
+var g_ck_hold_t0_ns: i64 = 0
+var g_ck_hold_cooldown_until_ns: i64 = 0
+var g_ck_copied_mark: i32 = 0i32
+var g_ck_walkick_frames: i32 = 512i32   // ~2 MiB async WAL writeback stride (WALKICK_MB=2)
+var g_ck_walkick_bytes: i64 = 2097152   // 2 MiB stride for mid-checkpoint fsc-ck slice hook
+var g_ck_wb_frames: AtomicI32           // worker-published WAL frame count already handed to sync_file_range
+var g_ck_wb_off: i64 = 0                // worker-side byte offset already handed to sync_file_range
+var g_ck_wal_dropped_off: i64 = 0       // worker-side 4096-aligned byte offset already evicted via WAIT_BEFORE+DONTNEED
+var g_ck_worker_copied: i32 = 0i32      // worker-side last backfilled frame count
+var g_ck_db_drop_ns: i64 = 2000000000   // periodic clean feed.db sweep (DBDROP_MS=2000)
+var g_ck_last_drop_kick_ns: i64 = 0
+var g_ck_last_db_drop_ns: i64 = 0
+var g_ck_thread: Thread
+var g_ck_dummy: i64 = 0
+var g_ck_sync_fallback: bool = false
+
+// Persistent static SQLite bind buffers (satisfy SQLITE_STATIC lifetime across sqlite3_reset!)
+var g_bind_ca_create: [24]u8
+var g_bind_ca_like: [24]u8
+var g_bind_post_body: [2048]u8
+
+// Record column scratch for general decoder fallback
+struct RecCol {
+    ptr: *const u8,
+    len: i64,
+    stype: u32,
+    ival: i64,
+}
+var g_rec_cols: [8]RecCol
+var g_cur_ptrs: [128]*void
+
+fn db_wal_hook_cb(arg: *void, d: *void, name: *const u8, frames: i32) -> i32 {
+    g_wal_frames = frames
+    ai32_store_release(&g_wal_frames_atomic, frames)
+    return SQLITE_OK
+}
+
+@inline(always)
+@no_bounds_check
+fn db_cur_ptr(i: i64) -> *void {
+    return g_cur_ptrs[i]
+}
+
+@no_bounds_check
+fn db_open_cur_slow(i: i64) -> *void {
+    let c = g_cur_ptrs[i]
+    var root: u32 = g_root_posts
+    var ki: *void = null
+    if i == CUR_TOP {
+        root = g_root_top
+        ki = g_ki_top as *void
+    } else if i == CUR_LIKES || i >= CUR_POST_LIKES {
+        root = g_root_likes
+        ki = g_ki_likes as *void
+    } else if i == CUR_USERS || (i >= CUR_POST_USER && i < CUR_POST_LIKES) {
+        root = g_root_users
+    }
+    sqlite3BtreeCursorZero(c)
+    if sqlite3BtreeCursor(g_bt, root, 0i32, ki, c) != SQLITE_OK {
+        return null
+    }
+    g_cur_open[i] = 1u8
+    if g_open_cur_cnt < 128 {
+        g_open_cur_stack[g_open_cur_cnt] = i as u8
+        g_open_cur_cnt += 1
+    }
+    return c
+}
+
+@inline(always)
+@no_bounds_check
+fn db_get_cur(i: i64) -> *void {
+    if g_cur_open[i] != 0u8 { return g_cur_ptrs[i] }
+    return db_open_cur_slow(i)
+}
+
+// Close one specific cursor cleanly in O(1) when on top of the LIFO open stack
+// (with exact removal fallback so g_open_cur_stack never duplicates entries or overflows)
+@no_bounds_check
+fn db_close_one_cur(i: i64) {
+    if i >= CUR_POST_POOL && i < CUR_POST_USER {
+        g_cur_post_parsed_pid[i - CUR_POST_POOL] = 0
+    } else if i >= CUR_POST_USER && i < CUR_POST_LIKES {
+        g_cur_user_parsed_uid[i - CUR_POST_USER] = 0
+    }
+    if g_cur_open[i] != 0u8 {
+        sqlite3BtreeCloseCursor(g_cur_ptrs[i])
+        g_cur_open[i] = 0u8
+        if g_open_cur_cnt > 0 && (g_open_cur_stack[g_open_cur_cnt - 1] as i64) == i {
+            g_open_cur_cnt -= 1
+        } else {
+            var k = g_open_cur_cnt - 1
+            while k >= 0 {
+                if (g_open_cur_stack[k] as i64) == i {
+                    while k + 1 < g_open_cur_cnt {
+                        g_open_cur_stack[k] = g_open_cur_stack[k + 1]
+                        k += 1
+                    }
+                    g_open_cur_cnt -= 1
+                    break
+                }
+                k -= 1
+            }
+        }
+    }
+}
+
+// LIFO O(1)-per-cursor close: unlinks from the HEAD of SQLite's BtShared.pCursor linked list (avoids O(N^2)!)
+@no_bounds_check
+fn db_close_cursors() {
+    while g_open_cur_cnt > 0 {
+        g_open_cur_cnt -= 1
+        let idx = g_open_cur_stack[g_open_cur_cnt] as i64
+        if g_cur_open[idx] != 0u8 {
+            sqlite3BtreeCloseCursor(g_cur_ptrs[idx])
+            g_cur_open[idx] = 0u8
+        }
+    }
+    let q = (&g_likes_dir[0]) as *u64
+    q[0] = 0u64; q[1] = 0u64; q[2] = 0u64; q[3] = 0u64
+    g_feed_likes_dir = 0i8
+    mem_set_bytes((&g_cur_post_parsed_pid[0]) as *u8, 0u8, 256)
+    mem_set_bytes((&g_cur_user_parsed_uid[0]) as *u8, 0u8, 256)
+}
+
+fn db_step_reset(st: *void) -> i32 {
+    let rc = sqlite3_step(st)
+    sqlite3_reset(st)
+    return rc
+}
+
+// Ensure an active read transaction on g_db. Keeps existing TX_READ / TX_WRITE open across passes!
+fn db_ensure_read() -> bool {
+    if g_tx_state == TX_BROKEN { return false }
+    if g_tx_state == TX_READ || g_tx_state == TX_WRITE {
+        if sqlite3_get_autocommit(g_db) == 0i32 { return true }
+        db_close_cursors()
+        g_tx_state = TX_BROKEN
+        return false
+    }
+    if db_step_reset(g_st_begin) != SQLITE_DONE {
+        g_tx_state = TX_BROKEN
+        return false
+    }
+    if g_use_bt {
+        if sqlite3BtreeBeginTrans(g_bt, 0i32, null as *i32) != SQLITE_OK {
+            db_step_reset(g_st_rollback)
+            g_tx_state = TX_BROKEN
+            return false
+        }
+        var c: u32 = 0u32
+        sqlite3BtreeGetMeta(g_bt, BTREE_SCHEMA_VERSION, &c)
+        if c != g_schema_cookie {
+            g_use_bt = false
+        }
+    }
+    g_tx_state = TX_READ
+    return true
+}
+
+fn db_ensure_write() -> bool {
+    if !db_ensure_read() { return false }
+    if g_tx_state != TX_WRITE {
+        mem_set_bytes((&g_cur_post_parsed_pid[0]) as *u8, 0u8, 256)
+        mem_set_bytes((&g_cur_user_parsed_uid[0]) as *u8, 0u8, 256)
+    }
+    g_tx_state = TX_WRITE
+    return true
+}
+
+// End pass: commits if any writes ran, or keeps TX_READ open for zero-overhead carry-over.
+// Returns true on success, false if a write transaction rolled back / failed commit.
+fn db_end_pass(force_end_read: bool) -> bool {
+    if g_tx_state == TX_BROKEN {
+        db_close_cursors()
+        if sqlite3_get_autocommit(g_db) == 0i32 {
+            db_step_reset(g_st_rollback)
+        }
+        g_tx_state = TX_NONE
+        return false
+    }
+    if g_tx_state == TX_NONE { return true }
+    if g_tx_state == TX_WRITE {
+        db_close_cursors()
+        vfs_commit_enter(g_loop_tid)
+        let rc = sqlite3_step(g_st_commit)
+        let vrc = vfs_commit_leave()
+        sqlite3_reset(g_st_commit)
+        g_tx_state = TX_NONE
+        if rc != SQLITE_DONE || vrc != SQLITE_OK {
+            if sqlite3_get_autocommit(g_db) == 0i32 {
+                db_step_reset(g_st_rollback)
+            }
+            return false
+        }
+        return true
+    }
+    // TX_READ
+    if force_end_read {
+        db_close_cursors()
+        db_step_reset(g_st_commit)
+        g_tx_state = TX_NONE
+    }
+    return true
+}
+
+// =========================================================================
+// SQLite Record Decoding (pure FicshScript, never writes private SQLite structs)
+// =========================================================================
+
+@inline(always)
+@no_bounds_check
+fn rec_varint(p: *const u8, off: i64, out_v: *u32) -> i64 {
+    let b0 = p[off]
+    if b0 < 0x80u8 {
+        out_v[0] = b0 as u32
+        return 1
+    }
+    var x: u64 = 0u64
+    var k: i64 = 0
+    while k < 9 {
+        let b = p[off + k]
+        if k == 8 {
+            x = (x << 8) | (b as u64)
+            k += 1
+            break
+        }
+        x = (x << 7) | ((b & 0x7Fu8) as u64)
+        k += 1
+        if b < 0x80u8 { break }
+    }
+    if x > 0xFFFFFFFFu64 { out_v[0] = 0xFFFFFFFFu32 } else { out_v[0] = x as u32 }
+    return k
+}
+
+@inline(always)
+@no_bounds_check
+fn rec_code12(p: *const u8, h: *i64) -> u32 {
+    let i = h[0]
+    let b0 = p[i]
+    if b0 < 0x80u8 {
+        h[0] = i + 1
+        return b0 as u32
+    }
+    let b1 = p[i + 1]
+    if b1 < 0x80u8 {
+        h[0] = i + 2
+        return (((b0 & 0x7Fu8) as u32) << 7) | (b1 as u32)
+    }
+    return 0xFFFFFFFFu32
+}
+
+@inline(always)
+@no_bounds_check
+fn rec_width(t: u32) -> i64 {
+    if t >= 12u32 { return ((t - 12u32) >> 1) as i64 }
+    return INT_WIDTHS[t as i64] as i64
+}
+
+@inline(always)
+fn rec_is_int(t: u32) -> bool {
+    return (t >= 1u32 && t <= 6u32) || t == 8u32 || t == 9u32
+}
+
+@inline(always)
+fn rec_is_text(t: u32) -> bool {
+    return t >= 13u32 && (t & 1u32) == 1u32
+}
+
+@inline(always)
+@no_bounds_check
+fn rec_read_int(p: *const u8, d: i64, t: u32) -> i64 {
+    if t == 8u32 { return 0 }
+    if t == 9u32 { return 1 }
+    if t == 1u32 { return (p[d] as i8) as i64 }
+    if t == 2u32 {
+        return (((p[d] as i8) as i64) << 8) | (p[d + 1] as i64)
+    }
+    if t == 3u32 {
+        return (((p[d] as i8) as i64) << 16) | ((p[d + 1] as i64) << 8) | (p[d + 2] as i64)
+    }
+    if t == 4u32 {
+        let u = @bswap32(((p + d) as *const u32)[0])
+        return (u as i32) as i64
+    }
+    let n = INT_WIDTHS[t as i64] as i64
+    var x: i64 = (p[d] as i8) as i64
+    var k: i64 = 1
+    while k < n {
+        x = (x << 8) | (p[d + k] as i64)
+        k += 1
+    }
+    return x
+}
+
+// General local record decoder (fallback when header >= 128 or serial types > 2 bytes)
+@no_bounds_check
+fn rec_decode_general(c: *void, ncols: i64) -> bool {
+    let sz = sqlite3BtreePayloadSize(c)
+    var amt: u32 = 0u32
+    let p = sqlite3BtreePayloadFetch(c, &amt)
+    if p == null || amt < sz || sz < 1u32 { return false }
+    var hdr: u32 = 0u32
+    var h = rec_varint(p, 0, &hdr)
+    if hdr > sz || (hdr as i64) < h { return false }
+    let e = sz as i64
+    var d = hdr as i64
+    var i: i64 = 0
+    while i < ncols {
+        if h >= (hdr as i64) { return false }
+        var t: u32 = 0u32
+        h += rec_varint(p, h, &t)
+        if t == 10u32 || t == 11u32 { return false }
+        let len = rec_width(t)
+        if d + len > e { return false }
+        var v: i64 = 0
+        if rec_is_int(t) { v = rec_read_int(p, d, t) }
+        g_rec_cols[i].ptr = p + d
+        g_rec_cols[i].len = len
+        g_rec_cols[i].stype = t
+        g_rec_cols[i].ival = v
+        d += len
+        i += 1
+    }
+    return true
+}
+
+// Cold fallback for rare non-standard posts record headers (called < 0.1% of rows)
+@no_bounds_check
+fn db_decode_post_buf_slow(c: *void, p: *const u8, sz: i64, out_uid: *i64, out_body: **const u8, out_blen: *i64,
+                           out_ca: **const u8, out_calen: *i64) -> bool {
+    if p == null || out_uid == null || out_body == null || out_blen == null || out_ca == null || out_calen == null {
+        return false
+    }
+    let hdr_b = p[0]
+    let t0_b = p[1]
+    // Short bodies (< 58 bytes, 5-byte header, 24-byte created_at, user_id 1..8M)
+    if hdr_b == 5u8 && t0_b == 0u8 && sz >= 30 {
+        let t1_b = p[2]
+        let b3 = p[3]
+        let b4 = p[4]
+        if t1_b >= 1u8 && t1_b <= 3u8 && b3 >= 13u8 && b3 < 0x80u8 && (b3 & 1u8) == 1u8 && b4 == 61u8 {
+            let blen = ((b3 - 12u8) >> 1) as i64
+            let d2 = 5 + (t1_b as i64)
+            let d3 = d2 + blen
+            if d3 + 24 <= sz {
+                var uid: i64 = 0
+                if t1_b == 2u8 {
+                    uid = (((p[5] as i8) as i64) << 8) | (p[6] as i64)
+                } else if t1_b == 1u8 {
+                    uid = (p[5] as i8) as i64
+                } else {
+                    uid = (((p[5] as i8) as i64) << 16) | ((p[6] as i64) << 8) | (p[7] as i64)
+                }
+                out_uid[0] = uid
+                out_body[0] = p + d2
+                out_blen[0] = blen
+                out_ca[0] = p + d3
+                out_calen[0] = 24
+                return true
+            }
+        }
+    }
+    // General inline varint header path
+    if hdr_b < 0x80u8 && (hdr_b as i64) <= sz {
+        let hdr = hdr_b as i64
+        var h: i64 = 1
+        let t0 = rec_code12(p, &h)
+        let t1 = rec_code12(p, &h)
+        let t2 = rec_code12(p, &h)
+        let t3 = rec_code12(p, &h)
+        if t3 != 0xFFFFFFFFu32 && h <= hdr && (t0 == 0u32 || rec_is_int(t0)) &&
+           rec_is_int(t1) && rec_is_text(t2) && rec_is_text(t3) {
+            let d1 = hdr + rec_width(t0)
+            let d2 = d1 + rec_width(t1)
+            let blen = rec_width(t2)
+            let d3 = d2 + blen
+            let clen = rec_width(t3)
+            if d3 + clen <= sz {
+                out_uid[0] = rec_read_int(p, d1, t1)
+                out_body[0] = p + d2
+                out_blen[0] = blen
+                out_ca[0] = p + d3
+                out_calen[0] = clen
+                return true
+            }
+        }
+    }
+    if !rec_decode_general(c, 4) { return false }
+    if !rec_is_int(g_rec_cols[1].stype) || !rec_is_text(g_rec_cols[2].stype) || !rec_is_text(g_rec_cols[3].stype) {
+        return false
+    }
+    out_uid[0] = g_rec_cols[1].ival
+    out_body[0] = g_rec_cols[2].ptr
+    out_blen[0] = g_rec_cols[2].len
+    out_ca[0] = g_rec_cols[3].ptr
+    out_calen[0] = g_rec_cols[3].len
+    return true
+}
+
+// Tiny hot inlineable decoder for 99.9%+ posts rows (zero &h stack spills!)
+@inline(always)
+@no_bounds_check
+fn db_decode_post_buf(c: *void, p: *const u8, sz: i64, out_uid: *i64, out_body: **const u8, out_blen: *i64,
+                      out_ca: **const u8, out_calen: *i64) -> bool {
+    if p == null || out_uid == null || out_body == null || out_blen == null || out_ca == null || out_calen == null {
+        return false
+    }
+    if p[0] == 6u8 && p[1] == 0u8 && sz >= 31 {
+        let t1_b = p[2]
+        let b3 = p[3]
+        let b4 = p[4]
+        if t1_b >= 1u8 && t1_b <= 3u8 && b3 >= 0x80u8 && b4 < 0x80u8 && p[5] == 61u8 {
+            let t2 = (((b3 & 0x7Fu8) as u32) << 7) | (b4 as u32)
+            if (t2 & 1u32) == 1u32 && t2 >= 13u32 {
+                let blen = ((t2 - 12u32) >> 1) as i64
+                let d2 = 6 + (t1_b as i64)
+                let d3 = d2 + blen
+                if d3 + 24 <= sz {
+                    var uid: i64 = 0
+                    if t1_b == 2u8 {
+                        uid = (((p[6] as i8) as i64) << 8) | (p[7] as i64)
+                    } else if t1_b == 1u8 {
+                        uid = (p[6] as i8) as i64
+                    } else {
+                        uid = (((p[6] as i8) as i64) << 16) | ((p[7] as i64) << 8) | (p[8] as i64)
+                    }
+                    out_uid[0] = uid
+                    out_body[0] = p + d2
+                    out_blen[0] = blen
+                    out_ca[0] = p + d3
+                    out_calen[0] = 24
+                    return true
+                }
+            }
+        }
+    }
+    return db_decode_post_buf_slow(c, p, sz, out_uid, out_body, out_blen, out_ca, out_calen)
+}
+
+// Decode posts row (full: calls sqlite3BtreePayloadSize to parse cell info & verifies amt >= sz non-overflow)
+@no_bounds_check
+fn db_decode_post_row_full(c: *void, out_uid: *i64, out_body: **const u8, out_blen: *i64,
+                           out_ca: **const u8, out_calen: *i64, out_local: *bool) -> bool {
+    if out_local == null { return false }
+    out_local[0] = false
+    let sz = sqlite3BtreePayloadSize(c)
+    var amt: u32 = 0u32
+    let p = sqlite3BtreePayloadFetch(c, &amt)
+    if p == null || amt < sz || sz < 5u32 { return false }
+    if !db_decode_post_buf(c, p, sz as i64, out_uid, out_body, out_blen, out_ca, out_calen) {
+        return false
+    }
+    out_local[0] = true
+    return true
+}
+
+// Decode posts row on a parked TX_READ cursor whose cell info is already parsed & proven local (amt == sz)!
+@no_bounds_check
+fn db_decode_post_row_parsed(c: *void, out_uid: *i64, out_body: **const u8, out_blen: *i64,
+                             out_ca: **const u8, out_calen: *i64) -> bool {
+    var amt: u32 = 0u32
+    let p = sqlite3BtreePayloadFetch(c, &amt)
+    if p == null || amt < 5u32 { return false }
+    return db_decode_post_buf(c, p, amt as i64, out_uid, out_body, out_blen, out_ca, out_calen)
+}
+
+@no_bounds_check
+fn db_decode_post_row(c: *void, out_uid: *i64, out_body: **const u8, out_blen: *i64,
+                      out_ca: **const u8, out_calen: *i64) -> bool {
+    var loc = false
+    return db_decode_post_row_full(c, out_uid, out_body, out_blen, out_ca, out_calen, &loc)
+}
+
+// Cold fallback for rare non-standard users record headers
+@no_bounds_check
+fn db_decode_user_buf_slow(c: *void, p: *const u8, sz: i64, out_au: **const u8, out_alen: *i64) -> bool {
+    if p == null || out_au == null || out_alen == null { return false }
+    let hdr_b = p[0]
+    if hdr_b < 0x80u8 && (hdr_b as i64) <= sz {
+        let hdr = hdr_b as i64
+        var h: i64 = 1
+        let t0 = rec_code12(p, &h)
+        let t1 = rec_code12(p, &h)
+        if t1 != 0xFFFFFFFFu32 && h <= hdr && (t0 == 0u32 || rec_is_int(t0)) && rec_is_text(t1) {
+            let d1 = hdr + rec_width(t0)
+            let alen = rec_width(t1)
+            if d1 + alen <= sz {
+                out_au[0] = p + d1
+                out_alen[0] = alen
+                return true
+            }
+        }
+    }
+    if !rec_decode_general(c, 2) { return false }
+    if !rec_is_text(g_rec_cols[1].stype) { return false }
+    out_au[0] = g_rec_cols[1].ptr
+    out_alen[0] = g_rec_cols[1].len
+    return true
+}
+
+// Tiny hot inlineable decoder for 99.9%+ users rows (zero &h stack spills!)
+@inline(always)
+@no_bounds_check
+fn db_decode_user_buf(c: *void, p: *const u8, sz: i64, out_au: **const u8, out_alen: *i64) -> bool {
+    if p == null || out_au == null || out_alen == null { return false }
+    if p[0] == 4u8 && p[1] == 0u8 && sz >= 5 {
+        let t1_b = p[2]
+        if t1_b >= 13u8 && t1_b < 0x80u8 && (t1_b & 1u8) == 1u8 {
+            let alen = ((t1_b - 12u8) >> 1) as i64
+            if 4 + alen <= sz {
+                out_au[0] = p + 4
+                out_alen[0] = alen
+                return true
+            }
+        }
+    }
+    return db_decode_user_buf_slow(c, p, sz, out_au, out_alen)
+}
+
+@no_bounds_check
+fn db_decode_user_row_full(c: *void, out_au: **const u8, out_alen: *i64, out_local: *bool) -> bool {
+    if out_local == null { return false }
+    out_local[0] = false
+    let sz = sqlite3BtreePayloadSize(c)
+    var amt: u32 = 0u32
+    let p = sqlite3BtreePayloadFetch(c, &amt)
+    if p == null || amt < sz || sz < 3u32 { return false }
+    if !db_decode_user_buf(c, p, sz as i64, out_au, out_alen) {
+        return false
+    }
+    out_local[0] = true
+    return true
+}
+
+@no_bounds_check
+fn db_decode_user_row_parsed(c: *void, out_au: **const u8, out_alen: *i64) -> bool {
+    var amt: u32 = 0u32
+    let p = sqlite3BtreePayloadFetch(c, &amt)
+    if p == null || amt < 3u32 { return false }
+    return db_decode_user_buf(c, p, amt as i64, out_au, out_alen)
+}
+
+@no_bounds_check
+fn db_decode_user_row(c: *void, out_au: **const u8, out_alen: *i64) -> bool {
+    var loc = false
+    return db_decode_user_row_full(c, out_au, out_alen, &loc)
+}
+
+// Decode posts_created_at_id_idx entry (created_at=text, id=int)
+@no_bounds_check
+fn db_decode_top_id(c: *void, out_id: *i64) -> bool {
+    let sz = sqlite3BtreePayloadSize(c)
+    var amt: u32 = 0u32
+    let p = sqlite3BtreePayloadFetch(c, &amt)
+    if p == null || amt < sz || sz < 3u32 { return false }
+    let hdr_b = p[0]
+    if hdr_b < 0x80u8 && (hdr_b as u32) <= sz {
+        let hdr = hdr_b as i64
+        var h: i64 = 1
+        let t0 = rec_code12(p, &h)
+        let t1 = rec_code12(p, &h)
+        if t1 != 0xFFFFFFFFu32 && h <= hdr && rec_is_text(t0) && rec_is_int(t1) {
+            let d1 = hdr + rec_width(t0)
+            if d1 + rec_width(t1) <= (sz as i64) {
+                out_id[0] = rec_read_int(p, d1, t1)
+                return true
+            }
+        }
+    }
+    if !rec_decode_general(c, 2) { return false }
+    if !rec_is_int(g_rec_cols[1].stype) { return false }
+    out_id[0] = g_rec_cols[1].ival
+    return true
+}
+
+// Cold fallback for db_decode_first_int (rare integer widths != 2,3 or large headers)
+@no_bounds_check
+fn db_decode_first_int_slow(c: *void, p: *const u8, amt: u32, out_v: *i64) -> bool {
+    if p != null && amt >= 3u32 {
+        let hdr = p[0]
+        let t = p[1] as u32
+        if hdr < 0x80u8 && hdr >= 2u8 && rec_is_int(t) {
+            let w = rec_width(t)
+            if (hdr as i64) + w <= (amt as i64) {
+                out_v[0] = rec_read_int(p, hdr as i64, t)
+                return true
+            }
+        }
+    }
+    if !rec_decode_general(c, 1) { return false }
+    if !rec_is_int(g_rec_cols[0].stype) { return false }
+    out_v[0] = g_rec_cols[0].ival
+    return true
+}
+
+// Decode leading integer column of likes_post_id_idx (post_id).
+// Jump-table-free inline fast path for 3-byte (32768..8388607) and 2-byte (128..32767) post_ids!
+@inline(always)
+@no_bounds_check
+fn db_decode_first_int(c: *void, out_v: *i64) -> bool {
+    sqlite3BtreePayloadSize(c)
+    var amt: u32 = 0u32
+    let p = sqlite3BtreePayloadFetch(c, &amt)
+    if p != null && amt >= 5u32 {
+        let hdr = p[0] as i64
+        let t = p[1]
+        if t == 3u8 && hdr >= 2 && hdr < 0x80 && hdr + 3 <= (amt as i64) {
+            out_v[0] = (((p[hdr] as i8) as i64) << 16) | ((p[hdr + 1] as i64) << 8) | (p[hdr + 2] as i64)
+            return true
+        }
+        if t == 2u8 && hdr >= 2 && hdr < 0x80 && hdr + 2 <= (amt as i64) {
+            out_v[0] = (((p[hdr] as i8) as i64) << 8) | (p[hdr + 1] as i64)
+            return true
+        }
+    }
+    return db_decode_first_int_slow(c, p, amt, out_v)
+}
+
+// Seek likes_post_id_idx to first entry with post_id >= target.
+// Returns: 1 = on valid entry, 0 = none (past end), -1 = error
+@no_bounds_check
+fn db_likes_seek_ge(c: *void, target: i64) -> i64 {
+    // Only touch our own search Mem & UnpackedRecord (never SQLite's internal cursor fields)
+    ((&g_search_mem[0]) as *i64)[0] = target
+    ((&g_search_mem[20]) as *u16)[0] = MEM_INT_FLAG
+    ((&g_search_unpacked[0]) as *u64)[0] = g_ki_likes as u64
+    ((&g_search_unpacked[8]) as *u64)[0] = (&g_search_mem[0]) as u64
+    ((&g_search_unpacked[28]) as *u16)[0] = 1u16
+    ((&g_search_unpacked[30]) as *i8)[0] = 1i8 // default_rc = +1 (land on first equal)
+
+    var res: i32 = 0i32
+    if sqlite3BtreeIndexMoveto(c, (&g_search_unpacked[0]) as *void, &res) != SQLITE_OK {
+        return -1
+    }
+    if sqlite3BtreeEof(c) != 0i32 { return 0 }
+    if res < 0i32 {
+        let rc = sqlite3BtreeNext(c, 0i32)
+        if rc == SQLITE_DONE { return 0 }
+        if rc != SQLITE_OK { return -1 }
+    }
+    return 1
+}
+
+// Ping-pong bidirectional B-tree index like counter on CUR_POST_LIKES[slot]:
+// Walks EVERY matching row freshly in SQLite's likes_post_id_idx (ZERO data cached across requests!),
+// alternating forward (left-edge -> right-edge) and backward (right-edge -> left-edge) to avoid
+// 3-level root-to-leaf sqlite3BtreeIndexMoveto descents on repeated reads of recent posts!
+@no_bounds_check
+fn db_count_likes_pingpong(slot: i64, c: *void, pid: i64, out_cnt: *i64) -> i64 {
+    let dir = g_likes_dir[slot]
+    var v: i64 = 0
+
+    // Case 1: parked at RIGHT edge (on first entry > pid) -> walk BACKWARDS to left edge
+    if dir == 1i8 && sqlite3BtreeEof(c) == 0i32 {
+        if db_decode_first_int(c, &v) && v > pid {
+            let rc0 = sqlite3BtreePrevious(c, 0i32)
+            if rc0 == SQLITE_DONE {
+                g_likes_dir[slot] = 0i8
+                out_cnt[0] = 0
+                return 0
+            }
+            if rc0 != SQLITE_OK { g_likes_dir[slot] = 0i8; return -1 }
+            if !db_decode_first_int(c, &v) { g_likes_dir[slot] = 0i8; return -1 }
+            if v < pid {
+                // Proven adjacent: v_prev < pid < v_cur -> 0 likes, now parked at LEFT edge!
+                g_likes_dir[slot] = -1i8
+                out_cnt[0] = 0
+                return 0
+            }
+            if v == pid {
+                var cnt: i64 = 0
+                loop {
+                    cnt += 1
+                    let rc = sqlite3BtreePrevious(c, 0i32)
+                    if rc == SQLITE_DONE {
+                        g_likes_dir[slot] = 0i8
+                        out_cnt[0] = cnt
+                        return 0
+                    }
+                    if rc != SQLITE_OK { g_likes_dir[slot] = 0i8; return -1 }
+                    if !db_decode_first_int(c, &v) { g_likes_dir[slot] = 0i8; return -1 }
+                    if v != pid {
+                        g_likes_dir[slot] = -1i8
+                        out_cnt[0] = cnt
+                        return 0
+                    }
+                }
+            }
+            // v > pid (different pid hashed to this slot): fall through to seek_ge
+        }
+    } else if dir == -1i8 && sqlite3BtreeEof(c) == 0i32 {
+        // Case 2: parked at LEFT edge (on last entry < pid) -> walk FORWARDS to right edge
+        if db_decode_first_int(c, &v) && v < pid {
+            let rc0 = sqlite3BtreeNext(c, 0i32)
+            if rc0 == SQLITE_DONE {
+                g_likes_dir[slot] = 2i8
+                out_cnt[0] = 0
+                return 0
+            }
+            if rc0 != SQLITE_OK { g_likes_dir[slot] = 0i8; return -1 }
+            if !db_decode_first_int(c, &v) { g_likes_dir[slot] = 0i8; return -1 }
+            if v > pid {
+                // Proven adjacent: v_cur < pid < v_next -> 0 likes, now parked at RIGHT edge!
+                g_likes_dir[slot] = 1i8
+                out_cnt[0] = 0
+                return 0
+            }
+            if v == pid {
+                var cnt: i64 = 0
+                loop {
+                    cnt += 1
+                    let rc = sqlite3BtreeNext(c, 0i32)
+                    if rc == SQLITE_DONE {
+                        g_likes_dir[slot] = 2i8
+                        out_cnt[0] = cnt
+                        return 0
+                    }
+                    if rc != SQLITE_OK { g_likes_dir[slot] = 0i8; return -1 }
+                    if !db_decode_first_int(c, &v) { g_likes_dir[slot] = 0i8; return -1 }
+                    if v != pid {
+                        g_likes_dir[slot] = 1i8
+                        out_cnt[0] = cnt
+                        return 0
+                    }
+                }
+            }
+            // v < pid (different pid hashed to this slot): fall through to seek_ge
+        }
+    } else if dir == 2i8 {
+        // Case 3: parked at EOF past pid (e.g. newest post in DB!) -> jump to Last & walk BACKWARDS
+        var empty: i32 = 0i32
+        if sqlite3BtreeLast(c, &empty) != SQLITE_OK { g_likes_dir[slot] = 0i8; return -1 }
+        if empty != 0i32 {
+            g_likes_dir[slot] = 2i8
+            out_cnt[0] = 0
+            return 0
+        }
+        if !db_decode_first_int(c, &v) { g_likes_dir[slot] = 0i8; return -1 }
+        if v < pid {
+            g_likes_dir[slot] = -1i8
+            out_cnt[0] = 0
+            return 0
+        }
+        if v == pid {
+            var cnt: i64 = 0
+            loop {
+                cnt += 1
+                let rc = sqlite3BtreePrevious(c, 0i32)
+                if rc == SQLITE_DONE {
+                    g_likes_dir[slot] = 0i8
+                    out_cnt[0] = cnt
+                    return 0
+                }
+                if rc != SQLITE_OK { g_likes_dir[slot] = 0i8; return -1 }
+                if !db_decode_first_int(c, &v) { g_likes_dir[slot] = 0i8; return -1 }
+                if v != pid {
+                    g_likes_dir[slot] = -1i8
+                    out_cnt[0] = cnt
+                    return 0
+                }
+            }
+        }
+        // v > pid: fall through to seek_ge
+    }
+
+    // Fallback / first probe on this slot: seek >= pid and walk forwards
+    let s = db_likes_seek_ge(c, pid)
+    if s < 0 { g_likes_dir[slot] = 0i8; return -1 }
+    if s == 0 {
+        g_likes_dir[slot] = 2i8
+        out_cnt[0] = 0
+        return 0
+    }
+    var cnt: i64 = 0
+    loop {
+        if !db_decode_first_int(c, &v) { g_likes_dir[slot] = 0i8; return -1 }
+        if v != pid {
+            g_likes_dir[slot] = 1i8
+            break
+        }
+        cnt += 1
+        let rc = sqlite3BtreeNext(c, 0i32)
+        if rc == SQLITE_DONE {
+            g_likes_dir[slot] = 2i8
+            break
+        }
+        if rc != SQLITE_OK { g_likes_dir[slot] = 0i8; return -1 }
+    }
+    out_cnt[0] = cnt
+    return 0
+}
+
+// Count likes for a single post_id into out_cnt. Returns 0 ok, -1 error.
+@no_bounds_check
+fn db_count_likes_one(c: *void, pid: i64, out_cnt: *i64) -> i64 {
+    let s = db_likes_seek_ge(c, pid)
+    if s < 0 { return -1 }
+    if s == 0 { out_cnt[0] = 0; return 0 }
+    var cnt: i64 = 0
+    var v: i64 = 0
+    loop {
+        if !db_decode_first_int(c, &v) { return -1 }
+        if v != pid { break }
+        cnt += 1
+        let rc = sqlite3BtreeNext(c, 0i32)
+        if rc == SQLITE_DONE { break }
+        if rc != SQLITE_OK { return -1 }
+    }
+    out_cnt[0] = cnt
+    return 0
+}
+
+// Count likes for all post_ids in [lo..hi] (hi - lo < LIKES_SPAN_MAX) into g_likes_tally[0..(hi-lo)].
+// Uses bidirectional ping-pong walking on CUR_LIKES (ZERO data cached across requests — every matching
+// B-tree index entry is decoded fresh on every call!) to eliminate 50% of root-to-leaf sqlite3BtreeLast descents.
+@no_bounds_check
+fn db_count_likes_range(c: *void, lo: i64, hi: i64) -> i64 {
+    let span = (hi - lo) + 1
+    var z: i64 = 0
+    while z < span { g_likes_tally[z] = 0; z += 1 }
+
+    var v: i64 = 0
+    let dir = g_feed_likes_dir
+
+    // Ping-pong Case 1: parked at LEFT edge (largest entry < lo) -> walk FORWARDS without root descent!
+    if dir == -1i8 && sqlite3BtreeEof(c) == 0i32 {
+        if db_decode_first_int(c, &v) && v < lo {
+            let rc0 = sqlite3BtreeNext(c, 0i32)
+            if rc0 == SQLITE_DONE {
+                g_feed_likes_dir = 0i8
+                return 0
+            }
+            if rc0 != SQLITE_OK { g_feed_likes_dir = 0i8; return -1 }
+            if !db_decode_first_int(c, &v) { g_feed_likes_dir = 0i8; return -1 }
+            if v > hi {
+                // Proven adjacent: prev < lo <= hi < v -> 0 likes in [lo..hi], parked at RIGHT edge!
+                g_feed_likes_dir = 1i8
+                return 0
+            }
+            if v >= lo {
+                // Proven adjacent: prev < lo <= v <= hi -> walk forwards to > hi or EOF!
+                loop {
+                    g_likes_tally[v - lo] += 1
+                    let rc = sqlite3BtreeNext(c, 0i32)
+                    if rc == SQLITE_DONE {
+                        g_feed_likes_dir = 0i8
+                        return 0
+                    }
+                    if rc != SQLITE_OK { g_feed_likes_dir = 0i8; return -1 }
+                    if !db_decode_first_int(c, &v) { g_feed_likes_dir = 0i8; return -1 }
+                    if v > hi {
+                        g_feed_likes_dir = 1i8
+                        return 0
+                    }
+                }
+            }
+            // v < lo: not adjacent (range shifted); g_likes_tally is still 0 -> fall through to tail/seek
+        }
+        g_feed_likes_dir = 0i8
+    } else if dir == 1i8 && sqlite3BtreeEof(c) == 0i32 {
+        // Ping-pong Case 2: parked at RIGHT edge (first entry > hi) -> walk BACKWARDS without root descent!
+        if db_decode_first_int(c, &v) && v > hi {
+            let rc0 = sqlite3BtreePrevious(c, 0i32)
+            if rc0 == SQLITE_DONE {
+                g_feed_likes_dir = 0i8
+                return 0
+            }
+            if rc0 != SQLITE_OK { g_feed_likes_dir = 0i8; return -1 }
+            if !db_decode_first_int(c, &v) { g_feed_likes_dir = 0i8; return -1 }
+            if v < lo {
+                // Proven adjacent: v < lo <= hi < prev -> 0 likes in [lo..hi], parked at LEFT edge!
+                g_feed_likes_dir = -1i8
+                return 0
+            }
+            if v <= hi {
+                loop {
+                    g_likes_tally[v - lo] += 1
+                    let rc = sqlite3BtreePrevious(c, 0i32)
+                    if rc == SQLITE_DONE {
+                        g_feed_likes_dir = 0i8
+                        return 0
+                    }
+                    if rc != SQLITE_OK { g_feed_likes_dir = 0i8; return -1 }
+                    if !db_decode_first_int(c, &v) { g_feed_likes_dir = 0i8; return -1 }
+                    if v < lo {
+                        g_feed_likes_dir = -1i8
+                        return 0
+                    }
+                }
+            }
+        }
+        g_feed_likes_dir = 0i8
+    }
+
+    // Unparked / EOF: jump to tail of likes_post_id_idx and walk backwards
+    var empty: i32 = 0i32
+    if sqlite3BtreeLast(c, &empty) != SQLITE_OK { g_feed_likes_dir = 0i8; return -1 }
+    if empty != 0i32 { g_feed_likes_dir = 0i8; return 0 }
+
+    if !db_decode_first_int(c, &v) { g_feed_likes_dir = 0i8; return -1 }
+    if v < lo {
+        g_feed_likes_dir = -1i8
+        return 0
+    }
+
+    if v <= hi + 64 {
+        var above_skips: i64 = 0
+        loop {
+            if v < lo {
+                g_feed_likes_dir = -1i8
+                return 0
+            }
+            if v <= hi {
+                g_likes_tally[v - lo] += 1
+            } else {
+                above_skips += 1
+                if above_skips > 64 { break }
+            }
+            let rc = sqlite3BtreePrevious(c, 0i32)
+            if rc == SQLITE_DONE { g_feed_likes_dir = 0i8; return 0 }
+            if rc != SQLITE_OK { g_feed_likes_dir = 0i8; return -1 }
+            if !db_decode_first_int(c, &v) { g_feed_likes_dir = 0i8; return -1 }
+        }
+        // Only reached if >64 likes existed above hi -> reset tally and fall through to seek
+        z = 0
+        while z < span { g_likes_tally[z] = 0; z += 1 }
+    }
+
+    // Fallback: seek lo and walk forwards
+    g_feed_likes_dir = 0i8
+    let s = db_likes_seek_ge(c, lo)
+    if s < 0 { return -1 }
+    if s == 0 { return 0 }
+    loop {
+        if !db_decode_first_int(c, &v) { return -1 }
+        if v > hi {
+            g_feed_likes_dir = 1i8
+            return 0
+        }
+        if v >= lo {
+            g_likes_tally[v - lo] += 1
+        }
+        let rc = sqlite3BtreeNext(c, 0i32)
+        if rc == SQLITE_DONE { return 0 }
+        if rc != SQLITE_OK { return -1 }
+    }
+}
+
+// =========================================================================
+// Fast B-tree /feed & /posts/:id Readers (with SQL fallbacks)
+// =========================================================================
+
+// General tail-walk fallback for db_bt_feed_tail (used when < 20 posts or deleted-post ID gaps exist)
+@no_bounds_check
+fn db_bt_feed_tail_walk(o: *JsonOut, pc: *void, lc: *void, lo: i64, hi: i64, start_pos: i64) -> bool {
+    o.pos = start_pos
+    var empty: i32 = 0i32
+    if sqlite3BtreeLast(pc, &empty) != SQLITE_OK { return false }
+    if empty != 0i32 {
+        jout_bytes(o, "{\"posts\":[]}", 12)
+        return !jout_overflowed(o)
+    }
+    jout_bytes(o, "{\"posts\":[", 10)
+    var n: i64 = 0
+    var pid = hi
+    while n < 20 {
+        if n > 0 { pid = sqlite3BtreeIntegerKey(pc) }
+        var uid: i64 = 0
+        var bp: *const u8 = null
+        var blen: i64 = 0
+        var cap: *const u8 = null
+        var calen: i64 = 0
+        if !db_decode_post_row(pc, &uid, &bp, &blen, &cap, &calen) {
+            o.pos = start_pos; return false
+        }
+        let uslot = pid & CUR_POOL_MASK
+        let uc = db_get_cur(CUR_POST_USER + uslot)
+        if uc == null { o.pos = start_pos; return false }
+        var res: i32 = 0i32
+        if sqlite3BtreeTableMoveto(uc, uid, 0i32, &res) != SQLITE_OK || res != 0i32 {
+            g_cur_user_parsed_uid[uslot] = 0
+            o.pos = start_pos; return false
+        }
+        var au: *const u8 = null
+        var alen: i64 = 0
+        if g_cur_user_parsed_uid[uslot] == uid {
+            if !db_decode_user_row_parsed(uc, &au, &alen) {
+                g_cur_user_parsed_uid[uslot] = 0
+                o.pos = start_pos; return false
+            }
+        } else {
+            g_cur_user_parsed_uid[uslot] = 0
+            var uloc = false
+            if !db_decode_user_row_full(uc, &au, &alen, &uloc) {
+                o.pos = start_pos; return false
+            }
+            if uloc { g_cur_user_parsed_uid[uslot] = uid }
+        }
+        var likes: i64 = 0
+        if pid >= lo && pid <= hi {
+            likes = g_likes_tally[pid - lo]
+        } else {
+            g_feed_likes_dir = 0i8
+            if db_count_likes_one(lc, pid, &likes) != 0 {
+                o.pos = start_pos; return false
+            }
+        }
+        if n > 0 { jout_byte(o, ',' as u8) }
+        jout_post(o, pid, bp, blen, cap, calen, au, alen, likes)
+        if jout_overflowed(o) { o.pos = start_pos; return false }
+        n += 1
+        if n < 20 {
+            let rc = sqlite3BtreePrevious(pc, 0i32)
+            if rc == SQLITE_DONE { break }
+            if rc != SQLITE_OK { o.pos = start_pos; return false }
+        }
+    }
+    jout_bytes(o, "]}", 2)
+    if jout_overflowed(o) { o.pos = start_pos; return false }
+    return true
+}
+
+// Zero-copy /feed via permanently-Last-parked CUR_POSTS_TAIL + shared O(1)-parked CUR_POST_POOL[pid & 31]
+// and CUR_POST_USER[pid & 31] + ping-pong CUR_LIKES tally!
+// Keeps CUR_POSTS_TAIL permanently at BTCF_AtLast (3-inst O(1) sqlite3BtreeLast), avoids 20 Previous/getCellInfo
+// calls per /feed, eliminates 20 duplicate author cursors, and warms GET /posts/:id cursors for free!
+@no_bounds_check
+fn db_bt_feed_tail(o: *JsonOut) -> bool {
+    let start_pos = o.pos
+    let tail = db_get_cur(CUR_POSTS_TAIL)
+    let lc = db_get_cur(CUR_LIKES)
+    if tail == null || lc == null { return false }
+
+    var empty: i32 = 0i32
+    if sqlite3BtreeLast(tail, &empty) != SQLITE_OK { return false }
+    if empty != 0i32 {
+        jout_bytes(o, "{\"posts\":[]}", 12)
+        return !jout_overflowed(o)
+    }
+
+    let hi = sqlite3BtreeIntegerKey(tail)
+    var lo = hi - 19
+    if lo < 1 { lo = 1 }
+    if db_count_likes_range(lc, lo, hi) != 0 { return false }
+
+    if hi < 20 {
+        return db_bt_feed_tail_walk(o, tail, lc, lo, hi, start_pos)
+    }
+
+    // Fast contiguous-ID tail loop: CUR_POSTS_TAIL stays parked at BTCF_AtLast, and
+    // CUR_POST_POOL[pid & 31] + CUR_POST_USER[pid & 31] hit SQLite's O(1) nKey==intKey fast path
+    // AND skip 40x sqlite3BtreePayloadSize -> getCellInfo FFI calls on parked local rows!
+    jout_bytes(o, "{\"posts\":[", 10)
+    var k: i64 = 0
+    while k < 20 {
+        let pid = hi - k
+        let slot = pid & CUR_POOL_MASK
+        let pidx = CUR_POST_POOL + slot
+        let uidx = CUR_POST_USER + slot
+        var pc: *void = null
+        if g_cur_open[pidx] != 0u8 { pc = g_cur_ptrs[pidx] } else { pc = db_open_cur_slow(pidx) }
+        var uc: *void = null
+        if g_cur_open[uidx] != 0u8 { uc = g_cur_ptrs[uidx] } else { uc = db_open_cur_slow(uidx) }
+        if pc == null || uc == null { o.pos = start_pos; return false }
+
+        var res: i32 = 0i32
+        if sqlite3BtreeTableMoveto(pc, pid, 0i32, &res) != SQLITE_OK {
+            g_cur_post_parsed_pid[slot] = 0
+            o.pos = start_pos; return false
+        }
+        if res != 0i32 {
+            g_cur_post_parsed_pid[slot] = 0
+            // Non-contiguous ID gap (deleted post): fall back cleanly to tail walk!
+            return db_bt_feed_tail_walk(o, tail, lc, lo, hi, start_pos)
+        }
+
+        var uid: i64 = 0
+        var bp: *const u8 = null
+        var blen: i64 = 0
+        var cap: *const u8 = null
+        var calen: i64 = 0
+        if g_cur_post_parsed_pid[slot] == pid {
+            // Inline fast path: direct PayloadFetch + 6-byte scalar header decode (0 helper calls, 0 &h spills!)
+            var pamt: u32 = 0u32
+            let pp = sqlite3BtreePayloadFetch(pc, &pamt)
+            if pp == null || pamt < 5u32 {
+                g_cur_post_parsed_pid[slot] = 0
+                o.pos = start_pos; return false
+            }
+            var decoded = false
+            if pp[0] == 6u8 && pp[1] == 0u8 && pamt >= 31u32 {
+                let t1_b = pp[2]
+                let b3 = pp[3]
+                let b4 = pp[4]
+                if t1_b >= 1u8 && t1_b <= 3u8 && b3 >= 0x80u8 && b4 < 0x80u8 && pp[5] == 61u8 {
+                    let t2 = (((b3 & 0x7Fu8) as u32) << 7) | (b4 as u32)
+                    if (t2 & 1u32) == 1u32 && t2 >= 13u32 {
+                        let bl = ((t2 - 12u32) >> 1) as i64
+                        let d2 = 6 + (t1_b as i64)
+                        let d3 = d2 + bl
+                        if d3 + 24 <= (pamt as i64) {
+                            if t1_b == 2u8 {
+                                uid = (((pp[6] as i8) as i64) << 8) | (pp[7] as i64)
+                            } else if t1_b == 1u8 {
+                                uid = (pp[6] as i8) as i64
+                            } else {
+                                uid = (((pp[6] as i8) as i64) << 16) | ((pp[7] as i64) << 8) | (pp[8] as i64)
+                            }
+                            bp = pp + d2; blen = bl; cap = pp + d3; calen = 24
+                            decoded = true
+                        }
+                    }
+                }
+            }
+            if !decoded {
+                if !db_decode_post_buf_slow(pc, pp, pamt as i64, &uid, &bp, &blen, &cap, &calen) {
+                    g_cur_post_parsed_pid[slot] = 0
+                    o.pos = start_pos; return false
+                }
+            }
+        } else {
+            g_cur_post_parsed_pid[slot] = 0
+            var ploc = false
+            if !db_decode_post_row_full(pc, &uid, &bp, &blen, &cap, &calen, &ploc) {
+                o.pos = start_pos; return false
+            }
+            if ploc { g_cur_post_parsed_pid[slot] = pid }
+        }
+
+        if sqlite3BtreeTableMoveto(uc, uid, 0i32, &res) != SQLITE_OK || res != 0i32 {
+            g_cur_user_parsed_uid[slot] = 0
+            o.pos = start_pos; return false
+        }
+        var au: *const u8 = null
+        var alen: i64 = 0
+        if g_cur_user_parsed_uid[slot] == uid {
+            var uamt: u32 = 0u32
+            let up = sqlite3BtreePayloadFetch(uc, &uamt)
+            if up == null || uamt < 3u32 {
+                g_cur_user_parsed_uid[slot] = 0
+                o.pos = start_pos; return false
+            }
+            var udec = false
+            if up[0] == 4u8 && up[1] == 0u8 && uamt >= 5u32 {
+                let ut1 = up[2]
+                if ut1 >= 13u8 && ut1 < 0x80u8 && (ut1 & 1u8) == 1u8 {
+                    let ul = ((ut1 - 12u8) >> 1) as i64
+                    if 4 + ul <= (uamt as i64) {
+                        au = up + 4; alen = ul; udec = true
+                    }
+                }
+            }
+            if !udec {
+                if !db_decode_user_buf_slow(uc, up, uamt as i64, &au, &alen) {
+                    g_cur_user_parsed_uid[slot] = 0
+                    o.pos = start_pos; return false
+                }
+            }
+        } else {
+            g_cur_user_parsed_uid[slot] = 0
+            var uloc = false
+            if !db_decode_user_row_full(uc, &au, &alen, &uloc) {
+                o.pos = start_pos; return false
+            }
+            if uloc { g_cur_user_parsed_uid[slot] = uid }
+        }
+
+        let likes = g_likes_tally[pid - lo]
+        if k > 0 { jout_byte(o, ',' as u8) }
+        jout_post(o, pid, bp, blen, cap, calen, au, alen, likes)
+        if jout_overflowed(o) { o.pos = start_pos; return false }
+        k += 1
+    }
+    jout_bytes(o, "]}", 2)
+    if jout_overflowed(o) { o.pos = start_pos; return false }
+    return true
+}
+
+// General B-tree /feed via posts_created_at_id_idx (used if timestamps ever go non-monotonic)
+@no_bounds_check
+fn db_bt_feed_index(o: *JsonOut) -> bool {
+    let start_pos = o.pos
+    let top = db_get_cur(CUR_TOP)
+    let lc = db_get_cur(CUR_LIKES)
+    let pc = db_get_cur(CUR_POSTS)
+    if top == null || lc == null || pc == null { return false }
+
+    var empty: i32 = 0i32
+    if sqlite3BtreeFirst(top, &empty) != SQLITE_OK { return false }
+    var n: i64 = 0
+    var lo: i64 = 9223372036854775807
+    var hi: i64 = -9223372036854775807
+
+    if empty == 0i32 {
+        while n < 20 {
+            var pid: i64 = 0
+            if !db_decode_top_id(top, &pid) { return false }
+            g_feed_ids[n] = pid
+            if pid < lo { lo = pid }
+            if pid > hi { hi = pid }
+            n += 1
+            if n < 20 {
+                let rc = sqlite3BtreeNext(top, 0i32)
+                if rc == SQLITE_DONE { break }
+                if rc != SQLITE_OK { return false }
+            }
+        }
+    }
+
+    if n > 0 {
+        if hi - lo <= 200 {
+            if db_count_likes_range(lc, lo, hi) != 0 { return false }
+            var i: i64 = 0
+            while i < n {
+                g_feed_likes[i] = g_likes_tally[g_feed_ids[i] - lo]
+                i += 1
+            }
+        } else {
+            g_feed_likes_dir = 0i8
+            var i: i64 = 0
+            while i < n {
+                var cnt: i64 = 0
+                if db_count_likes_one(lc, g_feed_ids[i], &cnt) != 0 { return false }
+                g_feed_likes[i] = cnt
+                i += 1
+            }
+        }
+    }
+
+    jout_bytes(o, "{\"posts\":[", 10)
+    var i: i64 = 0
+    while i < n {
+        var res: i32 = 0i32
+        if sqlite3BtreeTableMoveto(pc, g_feed_ids[i], 0i32, &res) != SQLITE_OK || res != 0i32 {
+            o.pos = start_pos; return false
+        }
+        var uid: i64 = 0
+        var bp: *const u8 = null; var blen: i64 = 0
+        var cap: *const u8 = null; var calen: i64 = 0
+        if !db_decode_post_row(pc, &uid, &bp, &blen, &cap, &calen) { o.pos = start_pos; return false }
+        let uslot = g_feed_ids[i] & CUR_POOL_MASK
+        let uc = db_get_cur(CUR_POST_USER + uslot)
+        if uc == null { o.pos = start_pos; return false }
+        if sqlite3BtreeTableMoveto(uc, uid, 0i32, &res) != SQLITE_OK || res != 0i32 {
+            g_cur_user_parsed_uid[uslot] = 0
+            o.pos = start_pos; return false
+        }
+        var au: *const u8 = null; var alen: i64 = 0
+        if g_cur_user_parsed_uid[uslot] == uid {
+            if !db_decode_user_row_parsed(uc, &au, &alen) {
+                g_cur_user_parsed_uid[uslot] = 0
+                o.pos = start_pos; return false
+            }
+        } else {
+            g_cur_user_parsed_uid[uslot] = 0
+            var uloc = false
+            if !db_decode_user_row_full(uc, &au, &alen, &uloc) { o.pos = start_pos; return false }
+            if uloc { g_cur_user_parsed_uid[uslot] = uid }
+        }
+        if i > 0 { jout_byte(o, ',' as u8) }
+        jout_post(o, g_feed_ids[i], bp, blen, cap, calen, au, alen, g_feed_likes[i])
+        if jout_overflowed(o) { o.pos = start_pos; return false }
+        i += 1
+    }
+    jout_bytes(o, "]}", 2)
+    if jout_overflowed(o) { o.pos = start_pos; return false }
+    return true
+}
+
+@no_bounds_check
+fn db_sql_feed(o: *JsonOut) -> bool {
+    let start_pos = o.pos
+    jout_bytes(o, "{\"posts\":[", 10)
+    var rc = sqlite3_step(g_st_feed)
+    var n: i64 = 0
+    while rc == SQLITE_ROW {
+        if n > 0 { jout_byte(o, ',' as u8) }
+        let id = sqlite3_column_int64(g_st_feed, 0i32)
+        let bp = sqlite3_column_text(g_st_feed, 1i32)
+        let blen = sqlite3_column_bytes(g_st_feed, 1i32) as i64
+        let cap = sqlite3_column_text(g_st_feed, 2i32)
+        let calen = sqlite3_column_bytes(g_st_feed, 2i32) as i64
+        let au = sqlite3_column_text(g_st_feed, 3i32)
+        let alen = sqlite3_column_bytes(g_st_feed, 3i32) as i64
+        let likes = sqlite3_column_int64(g_st_feed, 4i32)
+        jout_post(o, id, bp, blen, cap, calen, au, alen, likes)
+        n += 1
+        rc = sqlite3_step(g_st_feed)
+    }
+    sqlite3_reset(g_st_feed)
+    if rc == SQLITE_DONE {
+        jout_bytes(o, "]}", 2)
+        if !jout_overflowed(o) { return true }
+    }
+    o.pos = start_pos
+    return false
+}
+
+// Public GET /feed entry point
+fn db_read_feed(o: *JsonOut) -> bool {
+    if !db_ensure_read() { return false }
+    if g_use_bt {
+        if g_posts_tail_ok {
+            if db_bt_feed_tail(o) { return true }
+        } else {
+            if db_bt_feed_index(o) { return true }
+        }
+    }
+    return db_sql_feed(o)
+}
+
+// Fast B-tree GET /posts/:id using 32-slot pid-indexed post/user/ping-pong-likes cursor pools.
+// 32 consecutive post IDs (including all 20 /feed posts) have ZERO cursor collisions -> 0 root-to-leaf descents!
+// Safe zero-copy page-pointer lifetime: pc, uc, and lc are three distinct read cursors on single-threaded
+// unshared g_db; pc and uc keep their leaf pages pinned (DbPage.nRef >= 1) across the read-only
+// db_count_likes_pingpong(lc) walk until jout_post finishes copying bp, cap, and au into the output arena.
+// Returns: 1=found & written, 0=not found, -1=use SQL fallback
+@no_bounds_check
+fn db_bt_post(pid: i64, o: *JsonOut) -> i64 {
+    let start_pos = o.pos
+    let slot = pid & CUR_POOL_MASK
+    let pidx = CUR_POST_POOL + slot
+    let uidx = CUR_POST_USER + slot
+    let lidx = CUR_POST_LIKES + slot
+    var pc: *void = null
+    if g_cur_open[pidx] != 0u8 { pc = g_cur_ptrs[pidx] } else { pc = db_open_cur_slow(pidx) }
+    var uc: *void = null
+    if g_cur_open[uidx] != 0u8 { uc = g_cur_ptrs[uidx] } else { uc = db_open_cur_slow(uidx) }
+    var lc: *void = null
+    if g_cur_open[lidx] != 0u8 { lc = g_cur_ptrs[lidx] } else { lc = db_open_cur_slow(lidx) }
+    if pc == null || uc == null || lc == null { return -1 }
+
+    var res: i32 = 0i32
+    if sqlite3BtreeTableMoveto(pc, pid, 0i32, &res) != SQLITE_OK {
+        g_cur_post_parsed_pid[slot] = 0
+        return -1
+    }
+    if res != 0i32 {
+        g_cur_post_parsed_pid[slot] = 0
+        return 0
+    }
+
+    var uid: i64 = 0
+    var bp: *const u8 = null; var blen: i64 = 0
+    var cap: *const u8 = null; var calen: i64 = 0
+    if g_cur_post_parsed_pid[slot] == pid {
+        if !db_decode_post_row_parsed(pc, &uid, &bp, &blen, &cap, &calen) {
+            g_cur_post_parsed_pid[slot] = 0
+            return -1
+        }
+    } else {
+        g_cur_post_parsed_pid[slot] = 0
+        var ploc = false
+        if !db_decode_post_row_full(pc, &uid, &bp, &blen, &cap, &calen, &ploc) { return -1 }
+        if ploc { g_cur_post_parsed_pid[slot] = pid }
+    }
+
+    if sqlite3BtreeTableMoveto(uc, uid, 0i32, &res) != SQLITE_OK {
+        g_cur_user_parsed_uid[slot] = 0
+        return -1
+    }
+    if res != 0i32 {
+        g_cur_user_parsed_uid[slot] = 0
+        return 0 // no author => JOIN returns 0 rows
+    }
+    var au: *const u8 = null; var alen: i64 = 0
+    if g_cur_user_parsed_uid[slot] == uid {
+        if !db_decode_user_row_parsed(uc, &au, &alen) {
+            g_cur_user_parsed_uid[slot] = 0
+            return -1
+        }
+    } else {
+        g_cur_user_parsed_uid[slot] = 0
+        var uloc = false
+        if !db_decode_user_row_full(uc, &au, &alen, &uloc) { return -1 }
+        if uloc { g_cur_user_parsed_uid[slot] = uid }
+    }
+
+    var likes: i64 = 0
+    if db_count_likes_pingpong(slot, lc, pid, &likes) != 0 { return -1 }
+
+    jout_bytes(o, "{\"post\":", 8)
+    jout_post(o, pid, bp, blen, cap, calen, au, alen, likes)
+    jout_byte(o, '}' as u8)
+    if jout_overflowed(o) { o.pos = start_pos; return -1 }
+    return 1
+}
+
+fn db_sql_post(pid: i64, o: *JsonOut) -> i64 {
+    if sqlite3_bind_int64(g_st_post, 1i32, pid) != SQLITE_OK {
+        sqlite3_reset(g_st_post)
+        return -1
+    }
+    let rc = sqlite3_step(g_st_post)
+    var ret: i64 = -1
+    if rc == SQLITE_ROW {
+        let id = sqlite3_column_int64(g_st_post, 0i32)
+        let bp = sqlite3_column_text(g_st_post, 1i32)
+        let blen = sqlite3_column_bytes(g_st_post, 1i32) as i64
+        let cap = sqlite3_column_text(g_st_post, 2i32)
+        let calen = sqlite3_column_bytes(g_st_post, 2i32) as i64
+        let au = sqlite3_column_text(g_st_post, 3i32)
+        let alen = sqlite3_column_bytes(g_st_post, 3i32) as i64
+        let likes = sqlite3_column_int64(g_st_post, 4i32)
+        jout_bytes(o, "{\"post\":", 8)
+        jout_post(o, id, bp, blen, cap, calen, au, alen, likes)
+        jout_byte(o, '}' as u8)
+        if jout_overflowed(o) { ret = -1 } else { ret = 1 }
+    } else if rc == SQLITE_DONE {
+        ret = 0
+    }
+    sqlite3_reset(g_st_post)
+    return ret
+}
+
+// Public GET /posts/:id entry point: 1=found, 0=not found, -1=error
+fn db_read_post(pid: i64, o: *JsonOut) -> i64 {
+    if !db_ensure_read() { return -1 }
+    if g_use_bt {
+        let r = db_bt_post(pid, o)
+        if r >= 0 { return r }
+    }
+    return db_sql_post(pid, o)
+}
+
+// =========================================================================
+// Writes (Prepared SQL inside pass transaction, group-committed)
+// =========================================================================
+
+// POST /posts: returns new post id (> 0) and writes 24-byte UTC created_at into out_ca24, or -1 on error
+@no_bounds_check
+fn db_create_post(uid: i64, body: *const u8, body_len: i64, now_sec: i64, now_nsec: i64, out_ca24: *u8) -> i64 {
+    if !db_ensure_write() { return -1 }
+    sys_format_utc_from(now_sec, now_nsec, &g_bind_ca_create[0])
+    mem_copy_bytes(out_ca24, (&g_bind_ca_create[0]) as *const u8, 24)
+
+    // Guard the posts-tail invariant: if wall clock ever jumped backwards relative to max seen, disable tail path
+    if g_posts_tail_ok && g_has_max_ca {
+        if mem_cmp_bytes((&g_bind_ca_create[0]) as *const u8, (&g_max_created_at[0]) as *const u8, 24) < 0 {
+            g_posts_tail_ok = false
+        } else {
+            mem_copy_bytes(&g_max_created_at[0], (&g_bind_ca_create[0]) as *const u8, 24)
+        }
+    } else if !g_has_max_ca {
+        mem_copy_bytes(&g_max_created_at[0], (&g_bind_ca_create[0]) as *const u8, 24)
+        g_has_max_ca = true
+    }
+
+    // Bind from persistent static storage (satisfies SQLITE_STATIC lifetime across sqlite3_reset;
+    // max valid body is 500 UTF-8 code points <= 2000 bytes, so 2048 always fits).
+    if body_len < 0 || body_len > 2048 { return -1 }
+    mem_copy_bytes(&g_bind_post_body[0], body, body_len)
+    if sqlite3_bind_int64(g_st_create, 1i32, uid) != SQLITE_OK ||
+       sqlite3_bind_text(g_st_create, 2i32, (&g_bind_post_body[0]) as *const u8, body_len as i32, null) != SQLITE_OK ||
+       sqlite3_bind_text(g_st_create, 3i32, (&g_bind_ca_create[0]) as *const u8, 24i32, null) != SQLITE_OK {
+        sqlite3_reset(g_st_create)
+        return -1
+    }
+    // Ensure zero open B-tree cursors on posts before INSERT so SQLite never sets BTCF_Multiple / calls saveAllCursors()
+    db_close_one_cur(CUR_POSTS)
+    let rc = sqlite3_step(g_st_create)
+    sqlite3_reset(g_st_create)
+    if rc != SQLITE_DONE {
+        if sqlite3_get_autocommit(g_db) != 0i32 {
+            db_close_cursors()
+            g_tx_state = TX_BROKEN
+        }
+        return -1
+    }
+    return sqlite3_last_insert_rowid(g_db)
+}
+
+// Check if post exists via B-tree seek (fast path) or SQL fallback: 1=exists, 0=missing, -1=error
+fn db_post_exists(pid: i64) -> i64 {
+    if g_use_bt {
+        let pc = db_get_cur(CUR_POSTS)
+        if pc != null {
+            var res: i32 = 0i32
+            if sqlite3BtreeTableMoveto(pc, pid, 0i32, &res) == SQLITE_OK {
+                if res == 0i32 { return 1 }
+                return 0
+            }
+        }
+    }
+    if sqlite3_bind_int64(g_st_post, 1i32, pid) != SQLITE_OK {
+        sqlite3_reset(g_st_post)
+        return -1
+    }
+    let rc = sqlite3_step(g_st_post)
+    sqlite3_reset(g_st_post)
+    if rc == SQLITE_ROW { return 1 }
+    if rc == SQLITE_DONE { return 0 }
+    return -1
+}
+
+// POST /posts/:id/like: returns 1=new like (201), 0=repeat (200), 2=post not found (404), -1=error
+// Checks post existence under TX_READ first so 404 misses never force a COMMIT or close cursors!
+fn db_like_post(uid: i64, pid: i64, now_sec: i64, now_nsec: i64) -> i64 {
+    if !db_ensure_read() { return -1 }
+    let ex = db_post_exists(pid)
+    if ex == 0 { return 2 }
+    if ex < 0 { return -1 }
+    if !db_ensure_write() { return -1 }
+
+    // Format into persistent static buffer (satisfies SQLITE_STATIC lifetime across sqlite3_reset)
+    sys_format_utc_from(now_sec, now_nsec, &g_bind_ca_like[0])
+    if sqlite3_bind_int64(g_st_like, 1i32, uid) != SQLITE_OK ||
+       sqlite3_bind_int64(g_st_like, 2i32, pid) != SQLITE_OK ||
+       sqlite3_bind_text(g_st_like, 3i32, (&g_bind_ca_like[0]) as *const u8, 24i32, null) != SQLITE_OK {
+        sqlite3_reset(g_st_like)
+        return -1
+    }
+    let rc = sqlite3_step(g_st_like)
+    sqlite3_reset(g_st_like)
+    if rc != SQLITE_DONE {
+        if sqlite3_get_autocommit(g_db) != 0i32 {
+            db_close_cursors()
+            g_tx_state = TX_BROKEN
+        }
+        return -1
+    }
+    if sqlite3_changes(g_db) == 1i32 {
+        // Invalidate ping-pong direction hints so any intra-pass reads re-seek freshly
+        let q = (&g_likes_dir[0]) as *u64
+        q[0] = 0u64; q[1] = 0u64; q[2] = 0u64; q[3] = 0u64
+        g_feed_likes_dir = 0i8
+        return 1
+    }
+    return 0
+}
+
+// GET /health: runs SELECT 1
+fn db_health_check() -> bool {
+    let rc = sqlite3_step(g_st_health)
+    sqlite3_reset(g_st_health)
+    return rc == SQLITE_ROW
+}
+
+// =========================================================================
+// Background Checkpoint Thread (nice 19, PASSIVE on "fsc-ck", O(delta) WAL drop, mid-pass WALKICK)
+// =========================================================================
+
+// Worker-side async WAL writeback kick: callable BOTH from "fsc-ck" mid-checkpoint on every 1 MiB
+// DB slice roll (eliminating the WALKICK_MB blackout during long checkpoints!) and from req==3!
+fn db_ck_worker_walkick(min_delta: i64) {
+    let live_frames = ai32_load_acquire(&g_wal_frames_atomic)
+    if live_frames <= 0i32 { return }
+    spin_lock(&g_ck_wal_lock)
+    if g_ck_wal_fd < 0 {
+        g_ck_wal_fd = sys_open_rdonly_cloexec((&g_wal_path[0]) as *const u8)
+    }
+    let fd = g_ck_wal_fd
+    if fd >= 0 {
+        let wal_end = 32 + ((live_frames as i64) * 4120)
+        if wal_end < g_ck_wb_off {
+            // WAL rewound! Reset all worker-side WAL watermarks cleanly
+            g_ck_wb_off = 0
+            g_ck_wal_dropped_off = 0
+            g_ck_worker_copied = 0i32
+            ai32_store_release(&g_ck_wb_frames, 0i32)
+        }
+        if wal_end - g_ck_wb_off >= min_delta {
+            sys_sync_file_range(fd, g_ck_wb_off, wal_end - g_ck_wb_off, SYNC_FILE_RANGE_WRITE)
+            g_ck_wb_off = wal_end
+            ai32_store_release(&g_ck_wb_frames, live_frames)
+        }
+    }
+    spin_unlock(&g_ck_wal_lock)
+}
+
+// Callback invoked by "fsc-ck" streaming checkpoint VFS on every 1 MiB DB slice roll & CKPT_DONE
+fn db_ck_midpass_walkick() {
+    if g_ck_walkick_bytes > 0 {
+        db_ck_worker_walkick(g_ck_walkick_bytes)
+    }
+}
+
+// Incremental O(delta) eviction of strictly already-copied WAL frames (aligned down to 4096 B
+// so uncopied WAL frames are NEVER evicted!). WAIT_BEFORE ensures zero PG_writeback skips!
+fn db_ck_drop_copied_wal(nckpt: i32) {
+    if nckpt <= 0i32 { return }
+    spin_lock(&g_ck_wal_lock)
+    if g_ck_wal_fd < 0 {
+        g_ck_wal_fd = sys_open_rdonly_cloexec((&g_wal_path[0]) as *const u8)
+    }
+    let fd = g_ck_wal_fd
+    if fd >= 0 {
+        if nckpt < g_ck_worker_copied {
+            g_ck_wal_dropped_off = 0
+            g_ck_wb_off = 0
+            ai32_store_release(&g_ck_wb_frames, 0i32)
+        }
+        g_ck_worker_copied = nckpt
+        let wal_copied_bytes = 32 + ((nckpt as i64) * 4120)
+        let drop_end = wal_copied_bytes & (~4095)
+        if drop_end > g_ck_wal_dropped_off {
+            if drop_end > g_ck_wb_off {
+                sys_sync_file_range(fd, g_ck_wb_off, drop_end - g_ck_wb_off, SYNC_FILE_RANGE_WRITE)
+                g_ck_wb_off = drop_end
+                ai32_store_release(&g_ck_wb_frames, nckpt)
+            }
+            let span = drop_end - g_ck_wal_dropped_off
+            sys_sync_file_range(fd, g_ck_wal_dropped_off, span, SYNC_FILE_RANGE_WAIT_BEFORE)
+            sys_fadvise_dontneed(fd, g_ck_wal_dropped_off, span)
+            g_ck_wal_dropped_off = drop_end
+        }
+    }
+    spin_unlock(&g_ck_wal_lock)
+}
+
+// Lightweight worker maintenance pass (req==3 or pre-checkpoint)
+fn db_ck_worker_flush_cache(now_ns: i64, force_db_drop: bool) {
+    db_ck_worker_walkick(262144)
+    spin_lock(&g_ck_wal_lock)
+    let copied = g_ck_worker_copied
+    spin_unlock(&g_ck_wal_lock)
+    if copied > 0i32 {
+        db_ck_drop_copied_wal(copied)
+    }
+    if g_ck_db_fd >= 0 && g_ck_db_drop_ns > 0 &&
+       (force_db_drop || (now_ns - g_ck_last_db_drop_ns) >= g_ck_db_drop_ns) {
+        g_ck_last_db_drop_ns = now_ns
+        // Belt-and-suspenders sweep for any read-side clean feed.db pages (checkpoint writes are
+        // already evicted slice-by-slice inside "fsc-ck"!)
+        sys_fadvise_dontneed(g_ck_db_fd, 0, 0)
+    }
+}
+
+fn db_ck_worker(dummy: *i64) {
+    // nice 19 (overridable via CKNICE) keeps background checkpoint strictly subservient to the event loop;
+    // when writes are held >15 ms under saturation, the event loop yields 200 us/pass so tail passes finish fast.
+    sys_set_nice(sys_gettid(), g_ck_nice)
+    // Register "fsc-ck" hooks strictly on this worker thread (proves zero cross-thread aliasing to ficshc!)
+    vfs_ck_set_hooks(g_ck_db_fd, db_ck_midpass_walkick)
+    var one: u64 = 1u64
+    loop {
+        mutex_lock(&g_ck_mu)
+        while g_ck_req == 0i32 {
+            cond_wait(&g_ck_cv, &g_ck_mu)
+        }
+        let req = g_ck_req
+        g_ck_req = 0i32
+        mutex_unlock(&g_ck_mu)
+
+        if req < 0i32 { break }
+
+        // Lightweight async WAL writeback + clean page-cache drop pass (no checkpoint, no eventfd wake)
+        if req == 3i32 {
+            db_ck_worker_flush_cache(sys_now_ns(), false)
+            ai32_store_release(&g_ck_done_flag, 1i32)
+            continue
+        }
+
+        // Before a normal PASSIVE pass, kick any pending WAL tail writeback
+        if req == 1i32 {
+            db_ck_worker_walkick(262144)
+        }
+
+        var nlog: i32 = -1i32
+        var nckpt: i32 = -2i32
+        var rc = sqlite3_wal_checkpoint_v2(g_ck_db, "main", SQLITE_CHECKPOINT_PASSIVE, &nlog, &nckpt)
+        let vfs_err = vfs_ck_take_err()
+        if rc == SQLITE_OK && vfs_err != SQLITE_OK {
+            rc = vfs_err
+        }
+
+        // O(delta) eviction of newly copied WAL frames (WAIT_BEFORE + DONTNEED on [dropped_off .. drop_end])
+        // and final DB sync/drop if pre-rewind (req==2) or full catch-up.
+        // Note: "fsc-ck" already drained & evicted every written 1 MiB feed.db slice on CKPT_DONE!
+        if rc == SQLITE_OK && nckpt > 0i32 {
+            db_ck_drop_copied_wal(nckpt)
+            if g_ck_db_fd >= 0 {
+                let live_frames = ai32_load_acquire(&g_wal_frames_atomic)
+                if nlog == nckpt && nckpt == live_frames {
+                    sys_fadvise_dontneed(g_ck_db_fd, 0, 0)
+                    g_ck_last_db_drop_ns = sys_now_ns()
+                } else if req == 2i32 {
+                    sys_fdatasync(g_ck_db_fd)
+                    sys_fadvise_dontneed(g_ck_db_fd, 0, 0)
+                    g_ck_last_db_drop_ns = sys_now_ns()
+                }
+            }
+        }
+
+        ai32_store_relaxed(&g_ck_last_rc, rc)
+        ai32_store_relaxed(&g_ck_last_log, nlog)
+        ai32_store_relaxed(&g_ck_last_ckpt, nckpt)
+        ai32_store_release(&g_ck_done_flag, 1i32)
+
+        if g_ck_efd >= 0 {
+            @syscall(SYS_WRITE, g_ck_efd, &one, 8)
+        }
+    }
+}
+
+fn db_ck_kick(kind: i32) {
+    g_ck_running = true
+    g_ck_cur_req = kind
+    ai32_store_relaxed(&g_ck_done_flag, 0i32)
+    mutex_lock(&g_ck_mu)
+    g_ck_req = kind
+    cond_notify_one(&g_ck_cv)
+    mutex_unlock(&g_ck_mu)
+}
+
+// Called between passes (with no write transaction open) to drive background checkpointing
+// (or synchronous PASSIVE fallback if background checkpoint initialization failed)
+fn db_ck_tick(now_ns: i64) {
+    if g_ck_sync_fallback {
+        if g_wal_frames < g_ck_copied_mark { g_ck_copied_mark = 0i32 }
+        let uncopied = g_wal_frames - g_ck_copied_mark
+        if uncopied >= g_ck_gate || (g_wal_frames >= g_ck_soft_limit && uncopied > 0i32) {
+            db_end_pass(true)
+            var nlog: i32 = -1i32
+            var nckpt: i32 = -2i32
+            let rc = sqlite3_wal_checkpoint_v2(g_db, "main", SQLITE_CHECKPOINT_PASSIVE, &nlog, &nckpt)
+            if rc == SQLITE_OK && nckpt > 0i32 {
+                g_ck_copied_mark = nckpt
+                if g_ck_sync_wal_fd < 0 {
+                    g_ck_sync_wal_fd = sys_open_rdonly_cloexec((&g_wal_path[0]) as *const u8)
+                }
+                if g_ck_sync_wal_fd >= 0 {
+                    sys_fadvise_dontneed(g_ck_sync_wal_fd, 0, 32 + ((nckpt as i64) * 4120))
+                }
+                if nlog == nckpt && g_ck_db_fd >= 0 {
+                    sys_fadvise_dontneed(g_ck_db_fd, 0, 0)
+                }
+            }
+        }
+        return
+    }
+    if g_ck_db == null { return }
+
+    // Check if background worker finished (checkpoint pass or lightweight req==3 writeback/cache-drop)
+    if g_ck_running && ai32_load_acquire(&g_ck_done_flag) != 0i32 {
+        g_ck_running = false
+        if g_ck_cur_req != 3i32 {
+            let rc = ai32_load_relaxed(&g_ck_last_rc)
+            let nlog = ai32_load_relaxed(&g_ck_last_log)
+            let nckpt = ai32_load_relaxed(&g_ck_last_ckpt)
+            if rc == SQLITE_OK && nckpt >= 0i32 {
+                g_ck_copied_mark = nckpt
+                if nlog == nckpt && nckpt == g_wal_frames && g_wal_frames > 0i32 {
+                    // Entire live WAL copied! End any carried-over read tx, release write hold, and arm
+                    // g_ck_rewind_pending so the next write commit rewinds the WAL (preserving g_db's page cache!)
+                    // instead of falling through into the hold trigger while g_wal_frames is still high!
+                    db_end_pass(true)
+                    g_ck_writes_held = false
+                    g_ck_rewind_pending = true
+                    return
+                } else if g_ck_writes_held {
+                    // Still holding near soft limit: check if timed out (unless above hard disk ceiling)
+                    if g_wal_frames < g_ck_hard_limit && (now_ns - g_ck_hold_t0_ns) > g_ck_hold_ms * 1000000 {
+                        g_ck_writes_held = false
+                        g_ck_hold_cooldown_until_ns = now_ns + 500000000
+                        return
+                    } else {
+                        // Run one more quick tail pass while writes are held
+                        db_end_pass(true)
+                        db_ck_kick(2i32)
+                        return
+                    }
+                }
+            } else {
+                // Any checkpoint error (whether writes were held or not): release hold & apply 500 ms backoff
+                // so we never spin-retry failing checkpoints on every pass.
+                g_ck_writes_held = false
+                g_ck_hold_cooldown_until_ns = now_ns + 500000000
+                return
+            }
+        }
+    }
+
+    // Timeout check on write hold (only release if below hard disk ceiling)
+    if g_ck_writes_held && g_wal_frames < g_ck_hard_limit && (now_ns - g_ck_hold_t0_ns) > g_ck_hold_ms * 1000000 {
+        g_ck_writes_held = false
+        g_ck_hold_cooldown_until_ns = now_ns + 500000000
+        return
+    }
+
+    // Detect WAL rewind (g_wal_frames dropped below g_ck_copied_mark) or forward drift past rewind
+    if g_wal_frames < g_ck_copied_mark {
+        g_ck_copied_mark = 0i32
+        g_ck_rewind_pending = false
+    } else if g_ck_rewind_pending && g_wal_frames != g_ck_copied_mark {
+        g_ck_rewind_pending = false
+    }
+
+    if g_ck_running || g_ck_rewind_pending { return }
+
+    // Near disk soft/hard limit: hold writes briefly to finish copying & rewind WAL cleanly
+    let uncopied = g_wal_frames - g_ck_copied_mark
+    if now_ns >= g_ck_hold_cooldown_until_ns &&
+       (g_wal_frames >= g_ck_hard_limit || (g_wal_frames >= g_ck_soft_limit && uncopied <= 2000i32)) {
+        g_ck_writes_held = true
+        g_ck_hold_t0_ns = now_ns
+        db_end_pass(true)
+        db_ck_kick(2i32)
+        return
+    }
+    if now_ns >= g_ck_hold_cooldown_until_ns && g_wal_frames >= g_ck_soft_limit && uncopied > 0i32 {
+        // Approaching rewind hold: sync DB now so the held tail pass only syncs a few dozen frames!
+        db_ck_kick(2i32)
+        return
+    }
+
+    // Normal operation: kick background PASSIVE checkpoint every g_ck_gate frames (never holds writes!)
+    if now_ns >= g_ck_hold_cooldown_until_ns && uncopied >= g_ck_gate {
+        g_ck_last_drop_kick_ns = now_ns
+        db_ck_kick(1i32)
+        return
+    }
+
+    // Periodic async WAL writeback (every WALKICK_MB=2 -> ~512 frames; reads worker-published watermark!)
+    // and clean feed.db page-cache sweep (every DBDROP_MS=2000) when no checkpoint is currently running.
+    let wb_done = ai32_load_acquire(&g_ck_wb_frames)
+    var wb_delta = g_wal_frames - wb_done
+    if g_wal_frames < wb_done { wb_delta = g_wal_frames }
+    let need_wb = g_ck_walkick_frames > 0i32 && wb_delta >= g_ck_walkick_frames
+    let need_db_drop = g_ck_db_drop_ns > 0 && g_ck_copied_mark > 0i32 &&
+                       (now_ns - g_ck_last_drop_kick_ns) >= g_ck_db_drop_ns
+    if need_wb || need_db_drop {
+        if need_db_drop { g_ck_last_drop_kick_ns = now_ns }
+        db_ck_kick(3i32)
+    }
+}
+
+@inline(always)
+fn db_writes_held() -> bool {
+    return g_ck_writes_held
+}
+
+// When writes are held >15 ms waiting for nice-19 checkpoint tail pass under 1-vCPU saturation,
+// hint the event loop to briefly nanosleep (200 us) on busy passes so the worker gets CPU to finish!
+@inline(always)
+fn db_ck_should_yield(now_ns: i64) -> bool {
+    return g_ck_writes_held && g_ck_running && (now_ns - g_ck_hold_t0_ns) >= 15000000
+}
+
+// =========================================================================
+// Startup helpers & Self-Test
+// =========================================================================
+
+fn db_exec(d: *void, sql: *const u8) -> bool {
+    return sqlite3_exec(d, sql, null, null, null as **u8) == SQLITE_OK
+}
+
+fn db_prep(d: *void, sql: *const u8) -> *void {
+    var st: *void = null
+    if sqlite3_prepare_v3(d, sql, -1i32, SQLITE_PREPARE_PERSISTENT, &st, null as **const u8) != SQLITE_OK {
+        return null
+    }
+    return st
+}
+
+fn db_scalar_i64(d: *void, sql: *const u8) -> i64 {
+    let st = db_prep(d, sql)
+    if st == null { return -1 }
+    var v: i64 = -1
+    if sqlite3_step(st) == SQLITE_ROW {
+        v = sqlite3_column_int64(st, 0i32)
+    }
+    sqlite3_finalize(st)
+    return v
+}
+
+fn db_rootpage(d: *void, name: *const u8) -> u32 {
+    let st = db_prep(d, "SELECT rootpage FROM sqlite_schema WHERE name = ?1")
+    if st == null { return 0u32 }
+    sqlite3_bind_text(st, 1i32, name, -1i32, null)
+    var r: u32 = 0u32
+    if sqlite3_step(st) == SQLITE_ROW {
+        r = sqlite3_column_int64(st, 0i32) as u32
+    }
+    sqlite3_finalize(st)
+    return r
+}
+
+fn db_check_layout(d: *void, sql: *const u8, want: *const u8) -> bool {
+    let st = db_prep(d, sql)
+    if st == null { return false }
+    var got: [256]u8
+    var pos: i64 = 0
+    while sqlite3_step(st) == SQLITE_ROW {
+        let t = sqlite3_column_text(st, 0i32)
+        let n = sqlite3_column_bytes(st, 0i32) as i64
+        if pos > 0 && pos < 255 { got[pos] = ',' as u8; pos += 1 }
+        if t != null && pos + n < 255 {
+            mem_copy_bytes(&got[pos], t, n)
+            pos += n
+        }
+    }
+    got[pos] = 0u8
+    sqlite3_finalize(st)
+    return str_equal((&got[0]) as *const u8, want)
+}
+
+fn db_make_keyinfo(d: *void, nkey: i32, nextra: i32, desc: bool) -> *u8 {
+    let k = sqlite3KeyInfoAlloc(d, nkey, nextra)
+    if k == null { return null as *u8 }
+    // Verified offsets for SQLite 3.54.1: sqlite3.pDfltColl @16, KeyInfo.aSortFlags @24, KeyInfo.aColl @32
+    let dflt_coll = ((((d as *u8) + 16) as *u64)[0])
+    let sort_flags = ((((k + 24) as *u64)[0]) as *u8)
+    let a_coll = (k + 32) as *u64
+    let total = (nkey + nextra) as i64
+    var i: i64 = 0
+    while i < total {
+        a_coll[i] = dflt_coll
+        i += 1
+    }
+    if sort_flags != null {
+        var j: i64 = 0
+        while j < (nkey as i64) {
+            if desc { sort_flags[j] = KEYINFO_ORDER_DESC } else { sort_flags[j] = 0u8 }
+            j += 1
+        }
+    }
+    return k
+}
+
+// Check if posts table tail order matches posts_created_at_id_idx top 20 (and initialize g_max_created_at)
+fn db_check_posts_tail_invariant() -> bool {
+    let st_idx = db_prep(g_db, "SELECT id, created_at FROM posts ORDER BY created_at DESC, id DESC LIMIT 20")
+    let st_row = db_prep(g_db, "SELECT id, created_at FROM posts ORDER BY id DESC LIMIT 20")
+    if st_idx == null || st_row == null {
+        if st_idx != null { sqlite3_finalize(st_idx) }
+        if st_row != null { sqlite3_finalize(st_row) }
+        return false
+    }
+    var ok = true
+    var first = true
+    loop {
+        let r1 = sqlite3_step(st_idx)
+        let r2 = sqlite3_step(st_row)
+        if r1 != r2 { ok = false; break }
+        if r1 == SQLITE_DONE { break }
+        if r1 != SQLITE_ROW { ok = false; break }
+        let id1 = sqlite3_column_int64(st_idx, 0i32)
+        let id2 = sqlite3_column_int64(st_row, 0i32)
+        if id1 != id2 { ok = false; break }
+        if first {
+            let ca = sqlite3_column_text(st_idx, 1i32)
+            let calen = sqlite3_column_bytes(st_idx, 1i32) as i64
+            if ca == null || calen != 24 {
+                ok = false; break
+            }
+            mem_copy_bytes(&g_max_created_at[0], ca, 24)
+            g_has_max_ca = true
+            first = false
+        }
+    }
+    sqlite3_finalize(st_idx)
+    sqlite3_finalize(st_row)
+    return ok
+}
+
+// Byte-for-byte self-test comparing B-tree output vs reference SQL output at startup.
+// Dynamically queries representative post IDs (min, mid, max, and a nonexistent ID) directly from SQLite.
+fn db_self_test() -> bool {
+    let b1 = sys_mmap_anon(65536)
+    let b2 = sys_mmap_anon(65536)
+    if b1 == null || b2 == null {
+        if b1 != null { sys_munmap(b1, 65536) }
+        if b2 != null { sys_munmap(b2, 65536) }
+        return false
+    }
+    var o1 = JsonOut { buf: b1, pos: 0, cap: 65536 }
+    var o2 = JsonOut { buf: b2, pos: 0, cap: 65536 }
+
+    // Obtain representative probe IDs dynamically from the opened database (no hardcoded DB constants)
+    let min_id = db_scalar_i64(g_db, "SELECT coalesce(min(id), 0) FROM posts")
+    let max_id = db_scalar_i64(g_db, "SELECT coalesce(max(id), 0) FROM posts")
+    var probes: [4]i64
+    var nprobes: i64 = 0
+    if max_id > 0 && min_id > 0 {
+        probes[0] = min_id
+        probes[1] = min_id + ((max_id - min_id) / 2)
+        probes[2] = max_id
+        probes[3] = max_id + 999999 // nonexistent 404 probe
+        nprobes = 4
+    } else {
+        probes[0] = 1 // empty DB 404 probe
+        nprobes = 1
+    }
+
+    var ok = false
+    if db_ensure_read() {
+        let sq_ok = db_sql_feed(&o2)
+        if sq_ok {
+            // Verify /feed 3x in a row (exercises ping-pong CUR_LIKES directions & parked CUR_POST_POOL!)
+            ok = true
+            var frep: i64 = 0
+            while frep < 3 && ok {
+                o1.pos = 0; o1.cap = 65536
+                let bt_ok = if_bt_feed(&o1)
+                if !bt_ok || o1.pos != o2.pos || mem_cmp_bytes(b1 as *const u8, b2 as *const u8, o1.pos) != 0 {
+                    ok = false
+                }
+                frep += 1
+            }
+            // Verify each dynamic probe ID 3x in a row (exercises all ping-pong cursor directions & 404!)
+            var rep: i64 = 0
+            while rep < 3 && ok {
+                var pi: i64 = 0
+                while pi < nprobes && ok {
+                    o1.pos = 0; o1.cap = 65536; o2.pos = 0; o2.cap = 65536
+                    let r1 = db_bt_post(probes[pi], &o1)
+                    let r2 = db_sql_post(probes[pi], &o2)
+                    if r1 != r2 || o1.pos != o2.pos || mem_cmp_bytes(b1 as *const u8, b2 as *const u8, o1.pos) != 0 {
+                        ok = false
+                    }
+                    pi += 1
+                }
+                rep += 1
+            }
+        }
+        db_end_pass(true)
+    }
+
+    sys_munmap(b1, 65536)
+    sys_munmap(b2, 65536)
+    return ok
+}
+
+fn if_bt_feed(o: *JsonOut) -> bool {
+    if g_posts_tail_ok { return db_bt_feed_tail(o) }
+    return db_bt_feed_index(o)
+}
+
+fn db_open(path: *const u8) -> bool {
+    g_loop_tid = sys_gettid()
+
+    // Save db path and wal path ("<path>-wal")
+    let plen = str_len(path)
+    if plen <= 0 || plen >= 500 { return false }
+    mem_copy_bytes(&g_db_path[0], path, plen + 1)
+    mem_copy_bytes(&g_wal_path[0], path, plen)
+    g_wal_path[plen]     = '-' as u8
+    g_wal_path[plen + 1] = 'w' as u8
+    g_wal_path[plen + 2] = 'a' as u8
+    g_wal_path[plen + 3] = 'l' as u8
+    g_wal_path[plen + 4] = 0u8
+
+    // Exact 25 x 2 MiB THP pcache1: default 11,872 slots x 4,416 B = 49.998 MiB (CACHE_MB override still works!)
+    let env_cache_mb = sys_parse_env_i64("CACHE_MB", 0)
+    var cache_pages = sys_parse_env_i64("CACHE_PAGES", 11872)
+    if env_cache_mb > 0 {
+        cache_pages = (env_cache_mb * 1024 * 1024) / 4096
+    }
+    let use_pcache = sys_parse_env_i64("PCACHE", 1) != 0
+    let use_walbuf = sys_parse_env_i64("WALBUF", 1) != 0
+    let use_ckvfs  = sys_parse_env_i64("CKVFS", 1) != 0
+    let want_bt = sys_parse_env_i64("BTREE", 1) != 0
+    let want_tail = sys_parse_env_i64("POSTS_TAIL", 1) != 0
+    g_ck_gate = sys_parse_env_i64("CKPASS", 8000) as i32
+    g_ck_hold_ms = sys_parse_env_i64("HOLDRIDE", 1500)
+    g_ck_nice = sys_parse_env_i64("CKNICE", 19)
+    let walkick_mb = sys_parse_env_i64("WALKICK_MB", 2)
+    if walkick_mb > 0 {
+        g_ck_walkick_frames = (walkick_mb * 256) as i32
+        g_ck_walkick_bytes = walkick_mb * 1048576
+    } else {
+        g_ck_walkick_frames = 0i32
+        g_ck_walkick_bytes = 0
+    }
+    g_ck_db_drop_ns = sys_parse_env_i64("DBDROP_MS", 2000) * 1000000
+
+    // Compute WAL soft/hard bounds: min(8 GiB, free_disk / 2) in 4120-byte frames (prevents minute-4.5 rewind hold!)
+    var max_wal_bytes: i64 = 8589934592 // 8 GiB
+    let free_disk = sys_disk_free_bytes(path)
+    if free_disk > 0 && (free_disk / 2) < max_wal_bytes {
+        max_wal_bytes = free_disk / 2
+        if max_wal_bytes < 8388608 { max_wal_bytes = 8388608 } // floor 8 MiB
+    }
+    let env_holdmax = sys_parse_env_i64("HOLDMAX", 0)
+    if env_holdmax > 0 {
+        g_ck_soft_limit = env_holdmax as i32
+    } else {
+        g_ck_soft_limit = (max_wal_bytes / 4120) as i32
+    }
+    g_ck_hard_limit = g_ck_soft_limit + (g_ck_soft_limit / 4i32)
+    if g_ck_hard_limit <= g_ck_soft_limit { g_ck_hard_limit = g_ck_soft_limit + 4096i32 }
+
+    if use_pcache {
+        pcache_install(cache_pages)
+    }
+
+    if sqlite3_initialize() != SQLITE_OK {
+        io_eprintln("sqlite3_initialize failed")
+        return false
+    }
+
+    var vfs_name: *const u8 = "unix-excl"
+    if use_walbuf && vfs_register_walbuf() {
+        vfs_name = "fsc-wal"
+    }
+
+    let open_flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX
+    if sqlite3_open_v2(path, &g_db, open_flags, vfs_name) != SQLITE_OK {
+        io_eprintln("sqlite3_open_v2 failed")
+        return false
+    }
+
+    // Open persistent O_RDONLY fd for DB file (kept open forever -> fadvise/fdatasync NEVER drop POSIX locks!)
+    g_ck_db_fd = sys_open_rdonly_cloexec(path)
+
+    // Set 64 MiB DB growth chunk size to eliminate ext4 allocation journal stalls during checkpoints
+    var chunk_sz: i32 = 67108864i32
+    sqlite3_file_control(g_db, "main", SQLITE_FCNTL_CHUNK_SIZE, (&chunk_sz) as *void)
+
+    let page_sz = db_scalar_i64(g_db, "PRAGMA page_size")
+    if use_pcache { pcache_enable_4k(page_sz) }
+
+    if !db_exec(g_db, "PRAGMA journal_mode = WAL") ||
+       !db_exec(g_db, "PRAGMA synchronous = NORMAL") ||
+       !db_exec(g_db, "PRAGMA temp_store = MEMORY") ||
+       !db_exec(g_db, "PRAGMA mmap_size = 0") ||
+       !db_exec(g_db, "PRAGMA journal_size_limit = 0") ||
+       !db_exec(g_db, "PRAGMA wal_autocheckpoint = 0") {
+        io_eprintln("sqlite pragmas failed")
+        return false
+    }
+    // Positive page count: reserve exact 16 pages for g_ck_db -> 0 dead slots & 0 bUnderPressure!
+    var main_pages = cache_pages - 16
+    if main_pages < 256 { main_pages = 256 }
+    var cs_buf: [64]u8
+    var cs_o = JsonOut { buf: &cs_buf[0], pos: 0, cap: 63 }
+    jout_bytes(&cs_o, "PRAGMA cache_size = ", 20)
+    jout_i64(&cs_o, main_pages)
+    cs_buf[cs_o.pos] = 0u8
+    db_exec(g_db, (&cs_buf[0]) as *const u8)
+
+    // Start clean: truncate any leftover WAL from an earlier run
+    var init_log: i32 = 0i32
+    var init_ckpt: i32 = 0i32
+    sqlite3_wal_checkpoint_v2(g_db, "main", SQLITE_CHECKPOINT_TRUNC, &init_log, &init_ckpt)
+    g_wal_frames = 0i32
+    ai32_store_release(&g_wal_frames_atomic, 0i32)
+
+    sqlite3_wal_hook(g_db, db_wal_hook_cb, null)
+
+    // Prepare statements
+    g_st_begin    = db_prep(g_db, "BEGIN")
+    g_st_commit   = db_prep(g_db, "COMMIT")
+    g_st_rollback = db_prep(g_db, "ROLLBACK")
+    g_st_health   = db_prep(g_db, "SELECT 1")
+    g_st_create   = db_prep(g_db, "INSERT INTO posts (user_id, body, created_at) VALUES (?1, ?2, ?3)")
+    g_st_like     = db_prep(g_db, "INSERT INTO likes (user_id, post_id, created_at) VALUES (?1, ?2, ?3) ON CONFLICT (user_id, post_id) DO NOTHING")
+    g_st_feed     = db_prep(g_db, "SELECT p.id, p.body, p.created_at, u.username, (SELECT count(*) FROM likes l WHERE l.post_id = p.id) FROM posts p JOIN users u ON u.id = p.user_id ORDER BY p.created_at DESC, p.id DESC LIMIT 20")
+    g_st_post     = db_prep(g_db, "SELECT p.id, p.body, p.created_at, u.username, (SELECT count(*) FROM likes l WHERE l.post_id = p.id) FROM posts p JOIN users u ON u.id = p.user_id WHERE p.id = ?1")
+    if g_st_begin == null || g_st_commit == null || g_st_rollback == null || g_st_health == null ||
+       g_st_create == null || g_st_like == null || g_st_feed == null || g_st_post == null {
+        io_eprintln("sqlite prepare failed")
+        return false
+    }
+
+    // Validate schema layout for B-tree cursor reads
+    if want_bt {
+        let enc = ((g_db as *u8) + 100)[0] // SQLITE_UTF8 = 1
+        let schema_ok = enc == 1u8 &&
+            db_check_layout(g_db, "SELECT name FROM pragma_table_info('posts')", "id,user_id,body,created_at") &&
+            db_check_layout(g_db, "SELECT name FROM pragma_table_info('users')", "id,username,created_at") &&
+            db_check_layout(g_db, "SELECT name FROM pragma_index_info('posts_created_at_id_idx')", "created_at,id") &&
+            db_check_layout(g_db, "SELECT name FROM pragma_index_info('likes_post_id_idx')", "post_id") &&
+            db_check_layout(g_db, "SELECT desc FROM pragma_index_xinfo('posts_created_at_id_idx') WHERE key", "1,1")
+
+        if schema_ok {
+            g_bt = sqlite3DbNameToBtree(g_db, "main")
+            g_root_posts = db_rootpage(g_db, "posts")
+            g_root_users = db_rootpage(g_db, "users")
+            g_root_top   = db_rootpage(g_db, "posts_created_at_id_idx")
+            g_root_likes = db_rootpage(g_db, "likes_post_id_idx")
+            g_ki_top   = db_make_keyinfo(g_db, 2i32, 1i32, true)
+            g_ki_likes = db_make_keyinfo(g_db, 1i32, 1i32, false)
+            g_cur_size = (sqlite3BtreeCursorSize() as i64)
+            // Align cursor stride to 64 bytes for clean cacheline isolation
+            g_cur_size = (g_cur_size + 63) & (~63)
+
+            if g_bt != null && g_root_posts != 0u32 && g_root_users != 0u32 &&
+               g_root_top != 0u32 && g_root_likes != 0u32 && g_ki_top != null && g_ki_likes != null {
+                g_cur_mem = sys_mmap_anon(g_cur_size * CUR_COUNT)
+                if g_cur_mem != null {
+                    var ci: i64 = 0
+                    while ci < CUR_COUNT {
+                        g_cur_ptrs[ci] = (g_cur_mem + (ci * g_cur_size)) as *void
+                        ci += 1
+                    }
+                    // Record schema cookie cleanly inside BEGIN..COMMIT
+                    if db_step_reset(g_st_begin) == SQLITE_DONE {
+                        if sqlite3BtreeBeginTrans(g_bt, 0i32, null as *i32) == SQLITE_OK {
+                            sqlite3BtreeGetMeta(g_bt, BTREE_SCHEMA_VERSION, &g_schema_cookie)
+                        }
+                        db_step_reset(g_st_commit)
+                    }
+                    g_use_bt = true
+                    if want_tail {
+                        g_posts_tail_ok = db_check_posts_tail_invariant()
+                    }
+                    // Byte-for-byte self-test against reference SQL
+                    if !db_self_test() {
+                        io_eprintln("warning: B-tree self-test mismatch, falling back to SQL")
+                        g_use_bt = false
+                        g_posts_tail_ok = false
+                    }
+                }
+            }
+        }
+    }
+
+    // Warm SQLite's page cache (64 MiB default -> ~60.5 MiB usable) in MRU-preserving order
+    // (largest random-access index first, hottest small working sets last so they sit at MRU!):
+    // 1. sqlite_autoindex_likes_1 PK (user_id, post_id) (~30 MiB) — random probes on POST /like
+    // 2. posts_user_id_idx (~5.3 MiB) — random leaf inserts on POST /posts
+    // 3. users table leaf pages (~2.5 MiB) — read by every /feed & /posts/:id (kept hot at MRU!)
+    // 4. hot feed tail (~200 newest posts table rows & index tail, kept hottest at MRU!)
+    // Then drop OS page cache via persistent g_ck_db_fd so 249 MB DB isn't duplicated in kernel RAM!
+    db_scalar_i64(g_db, "SELECT sum(user_id + post_id) FROM likes")
+    db_scalar_i64(g_db, "SELECT count(user_id) FROM posts")
+    db_scalar_i64(g_db, "SELECT sum(length(created_at)) FROM users")
+    db_scalar_i64(g_db, "SELECT sum(length(body)) FROM (SELECT body FROM posts ORDER BY created_at DESC, id DESC LIMIT 200)")
+    if g_ck_db_fd >= 0 {
+        sys_fadvise_dontneed(g_ck_db_fd, 0, 0)
+    }
+
+    // Open checkpoint connection on "fsc-ck" streaming checkpoint VFS & start background checkpoint thread.
+    // Validate connection, eventfd, and thread creation; if any fails, install synchronous fallback!
+    var ck_vfs_name: *const u8 = "unix-excl"
+    if use_ckvfs && vfs_register_ck() {
+        ck_vfs_name = "fsc-ck"
+    }
+    var ck_ok = false
+    if sqlite3_open_v2(path, &g_ck_db, open_flags, ck_vfs_name) == SQLITE_OK {
+        // Set 64 MiB chunk size on g_ck_db (the connection that actually grows the DB file during checkpoints!)
+        // Safe and instant because build.sh compiles SQLite with -DHAVE_POSIX_FALLOCATE=1.
+        sqlite3_file_control(g_ck_db, "main", SQLITE_FCNTL_CHUNK_SIZE, (&chunk_sz) as *void)
+        db_exec(g_ck_db, "PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 0; PRAGMA journal_size_limit = 0; PRAGMA cache_size = 16")
+        // Blocking eventfd (EFD_CLOEXEC only, NO EFD_NONBLOCK!): io_uring polls eventfd natively via
+        // poll_wait without spawning iou-wrk, AND avoids immediate -EAGAIN spin on Ubuntu 6.8 kernels!
+        g_ck_efd = sys_eventfd(false)
+        if g_ck_efd >= 0 {
+            mem_enable_mt()
+            g_ck_thread = thread_spawn[i64](db_ck_worker, &g_ck_dummy)
+            if thread_valid(g_ck_thread) {
+                ck_ok = true
+            }
+        }
+    }
+    if !ck_ok {
+        if g_ck_db != null {
+            sqlite3_close_v2(g_ck_db)
+            g_ck_db = null
+        }
+        sys_close_fd(g_ck_efd)
+        g_ck_efd = -1
+        g_ck_sync_fallback = true
+        io_eprintln("warning: background checkpoint worker init failed; using synchronous WAL checkpoint fallback")
+    }
+
+    return true
+}
+
+fn db_close() {
+    db_end_pass(true)
+    if g_ck_db != null {
+        mutex_lock(&g_ck_mu)
+        g_ck_req = -1i32
+        cond_notify_one(&g_ck_cv)
+        mutex_unlock(&g_ck_mu)
+        if thread_valid(g_ck_thread) {
+            thread_join(&g_ck_thread)
+        }
+        sqlite3_close_v2(g_ck_db)
+        g_ck_db = null
+    }
+    if g_db != null {
+        sqlite3_close_v2(g_db)
+        g_db = null
+    }
+    sys_close_fd(g_ck_efd); g_ck_efd = -1
+    spin_lock(&g_ck_wal_lock)
+    sys_close_fd(g_ck_wal_fd); g_ck_wal_fd = -1
+    spin_unlock(&g_ck_wal_lock)
+    sys_close_fd(g_ck_sync_wal_fd); g_ck_sync_wal_fd = -1
+    sys_close_fd(g_ck_db_fd); g_ck_db_fd = -1
+}

@@ -1,0 +1,854 @@
+// uring.fsc - Raw Linux io_uring ABI via @syscall (no liburing dependency)
+// Supports SINGLE_ISSUER, DEFER_TASKRUN, COOP_TASKRUN, TASKRUN_FLAG, NO_SQARRAY,
+// sparse direct-descriptor tables, provided-buffer rings (+ Launchpad #2162843 retry
+// and legacy IORING_OP_PROVIDE_BUFFERS fallback).
+import sys
+import std.mem
+
+// io_uring_setup flags
+const IORING_SETUP_CQSIZE        = 1u32 << 3
+const IORING_SETUP_SUBMIT_ALL    = 1u32 << 7
+const IORING_SETUP_COOP_TASKRUN  = 1u32 << 8
+const IORING_SETUP_TASKRUN_FLAG  = 1u32 << 9
+const IORING_SETUP_SINGLE_ISSUER = 1u32 << 12
+const IORING_SETUP_DEFER_TASKRUN = 1u32 << 13
+const IORING_SETUP_NO_SQARRAY    = 1u32 << 16
+
+const IORING_SQ_CQ_OVERFLOW      = 1u32 << 1
+const IORING_SQ_TASKRUN          = 1u32 << 2
+const IORING_FEAT_SINGLE_MMAP    = 1u32
+const IORING_FEAT_EXT_ARG        = 1u32 << 8
+
+const IORING_OFF_SQ_RING         = 0
+const IORING_OFF_SQES            = 0x10000000
+const IORING_OFF_PBUF_RING       = 0x80000000
+
+// io_uring_enter flags
+const IORING_ENTER_GETEVENTS     = 1u32
+const IORING_ENTER_EXT_ARG       = 8u32
+const IORING_ENTER_REGISTERED_RING = 16u32
+
+// io_uring_register ops
+const IORING_REGISTER_FILES2     = 13u32
+const IORING_REGISTER_IOWQ_MAX_WORKERS = 19u32
+const IORING_REGISTER_RING_FDS   = 20u32
+const IORING_REGISTER_PBUF_RING  = 22u32
+const IOU_PBUF_RING_MMAP         = 1u16
+const IORING_RSRC_REG_SPARSE     = 1u32
+const IORING_ASYNC_CANCEL_ALL    = 1u32 << 0
+const IORING_ASYNC_CANCEL_FD     = 1u32 << 1
+
+// SQE opcodes
+const IORING_OP_ACCEPT           = 13u8
+const IORING_OP_ASYNC_CANCEL     = 14u8
+const IORING_OP_CLOSE            = 19u8
+const IORING_OP_READ             = 22u8
+const IORING_OP_SEND             = 26u8
+const IORING_OP_RECV             = 27u8
+const IORING_OP_PROVIDE_BUFFERS  = 31u8
+const IORING_OP_SHUTDOWN         = 34u8
+
+// SQE flags
+const IOSQE_FIXED_FILE           = 1u8 << 0
+const IOSQE_IO_HARDLINK          = 1u8 << 3
+const IOSQE_BUFFER_SELECT        = 1u8 << 5
+const IOSQE_CQE_SKIP_SUCCESS     = 1u8 << 6
+
+// CQE flags
+const IORING_CQE_F_BUFFER        = 1u32 << 0
+const IORING_CQE_F_MORE          = 1u32 << 1
+const IORING_CQE_BUFFER_SHIFT    = 16
+
+// Op-specific flags
+const IORING_ACCEPT_MULTISHOT    = 1u16
+const IORING_RECV_MULTISHOT      = 2u16
+const IORING_FILE_INDEX_ALLOC    = 0xFFFFFFFFu32
+
+const MSG_DONTWAIT_SYS           = 0x40u32
+const MSG_WAITALL_SYS            = 0x100u32
+const MSG_NOSIGNAL_SYS           = 0x4000u32
+const SHUT_RDWR_SYS              = 2u32
+
+struct IoUringSqOffsets {
+    head: u32,
+    tail: u32,
+    ring_mask: u32,
+    ring_entries: u32,
+    flags: u32,
+    dropped: u32,
+    array: u32,
+    resv1: u32,
+    user_addr: u64,
+}
+
+struct IoUringCqOffsets {
+    head: u32,
+    tail: u32,
+    ring_mask: u32,
+    ring_entries: u32,
+    overflow: u32,
+    cqes: u32,
+    flags: u32,
+    resv1: u32,
+    user_addr: u64,
+}
+
+struct IoUringParams {
+    sq_entries: u32,
+    cq_entries: u32,
+    flags: u32,
+    sq_thread_cpu: u32,
+    sq_thread_idle: u32,
+    features: u32,
+    wq_fd: u32,
+    resv0: u32,
+    resv1: u32,
+    resv2: u32,
+    sq_off: IoUringSqOffsets,
+    cq_off: IoUringCqOffsets,
+}
+
+struct IoUringRsrcRegister {
+    nr: u32,
+    flags: u32,
+    resv2: u64,
+    data: u64,
+    tags: u64,
+}
+
+struct IoUringRsrcUpdate {
+    offset: u32,
+    resv: u32,
+    data: u64,
+}
+
+struct IoUringBufReg {
+    ring_addr: u64,
+    ring_entries: u32,
+    bgid: u16,
+    flags: u16,
+    resv0: u64,
+    resv1: u64,
+    resv2: u64,
+}
+
+struct IoUringGeteventsArg {
+    sigmask: u64,
+    sigmask_sz: u32,
+    pad: u32,
+    ts: u64,
+}
+
+struct IoUringCqe {
+    user_data: u64,
+    res: i32,
+    flags: u32,
+}
+
+struct Ring {
+    fd: i64,
+    enter_fd: i64,
+    enter_flags: u32,
+    sq_entries: u32,
+    cq_entries: u32,
+    sq_mask: u32,
+    cq_mask: u32,
+    no_sqarray: bool,
+    use_legacy_pbuf: bool,
+    defer_taskrun: bool,
+
+    sq_head: *u32,
+    sq_tail: *u32,
+    sq_flags: *u32,
+    sq_array: *u32,
+    cq_head: *u32,
+    cq_tail: *u32,
+    cq_overflow: *u32,
+    sqes: *u8,
+    cqes: *IoUringCqe,
+
+    sq_local: u32,
+    sq_pushed: u32,
+    sq_head_cached: u32,
+    nslots: u32,
+
+    // Provided buffer ring (group 0)
+    br: *u8,
+    br_entries: u32,
+    br_mask: u32,
+    br_tail: u16,
+    br_pending: u32,
+    bufs: *u8,
+    buf_size: u32,
+
+    // Backing mappings (for clean teardown / accounting)
+    ring_mem: *u8,
+    ring_mem_sz: i64,
+    sqes_mem_sz: i64,
+    br_mem_sz: i64,
+    bufs_mem_sz: i64,
+}
+
+@inline(always)
+@no_bounds_check
+fn ring_wr8(p: *u8, off: i64, v: u8) {
+    if p == null { return }
+    p[off] = v
+}
+
+@inline(always)
+@no_bounds_check
+fn ring_wr16(p: *u8, off: i64, v: u16) {
+    if p == null { return }
+    ((p + off) as *u16)[0] = v
+}
+
+@inline(always)
+@no_bounds_check
+fn ring_wr32(p: *u8, off: i64, v: u32) {
+    if p == null { return }
+    ((p + off) as *u32)[0] = v
+}
+
+@inline(always)
+@no_bounds_check
+fn ring_wri32(p: *u8, off: i64, v: i32) {
+    if p == null { return }
+    ((p + off) as *i32)[0] = v
+}
+
+@inline(always)
+@no_bounds_check
+fn ring_wr64(p: *u8, off: i64, v: u64) {
+    if p == null { return }
+    ((p + off) as *u64)[0] = v
+}
+
+@inline(always)
+@no_bounds_check
+fn ring_buf_ptr(r: *Ring, bid: u32) -> *u8 {
+    return r.bufs + ((bid as i64) * (r.buf_size as i64))
+}
+
+@inline(always)
+@no_bounds_check
+fn ring_buf_add(r: *Ring, bid: u32) {
+    if r.use_legacy_pbuf {
+        let s = ring_sqe(r)
+        if s == null { return }
+        ring_wr8(s, 0, IORING_OP_PROVIDE_BUFFERS)
+        ring_wr8(s, 1, IOSQE_CQE_SKIP_SUCCESS)
+        ring_wri32(s, 4, 1i32) // count = 1
+        ring_wr64(s, 8, bid as u64) // offset = bid
+        ring_wr64(s, 16, ring_buf_ptr(r, bid) as u64)
+        ring_wr32(s, 24, r.buf_size)
+        ring_wr64(s, 32, 0u64)
+        ring_wr16(s, 40, 0u16) // bgid = 0
+        return
+    }
+    let br = r.br
+    if br == null { return }
+    let idx = ((r.br_tail as u32) & r.br_mask) as i64
+    let off = idx * 16
+    ((br + off) as *u64)[0] = ring_buf_ptr(r, bid) as u64
+    ((br + off + 8) as *u32)[0] = r.buf_size
+    ((br + off + 12) as *u16)[0] = bid as u16
+    r.br_tail = r.br_tail + 1u16
+    r.br_pending += 1u32
+}
+
+@inline(always)
+@no_bounds_check
+fn ring_buf_publish(r: *Ring) {
+    if r.use_legacy_pbuf || r.br_pending == 0u32 { return }
+    let br = r.br
+    if br == null { return }
+    let tail_ptr = (br + 14) as *u16
+    @atomic_store(tail_ptr, r.br_tail, release)
+    r.br_pending = 0u32
+}
+
+@inline(always)
+@no_bounds_check
+fn ring_cq_ready(r: *Ring) -> u32 {
+    let ct = r.cq_tail
+    let ch = r.cq_head
+    if ct == null || ch == null { return 0u32 }
+    let t = @atomic_load(ct, acquire)
+    let h = ch[0]
+    return t - h
+}
+
+@inline(always)
+@no_bounds_check
+fn ring_has_pending_taskrun(r: *Ring) -> bool {
+    let sf = r.sq_flags
+    if sf == null { return false }
+    let fl = @atomic_load(sf, acquire)
+    return (fl & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) != 0u32
+}
+
+@inline(always)
+@no_bounds_check
+fn ring_has_work(r: *Ring) -> bool {
+    if r.sq_local != r.sq_pushed { return true }
+    let sf = r.sq_flags
+    if sf != null {
+        let fl = @atomic_load(sf, acquire)
+        if (fl & IORING_SQ_CQ_OVERFLOW) != 0u32 { return true }
+        if r.defer_taskrun && (fl & IORING_SQ_TASKRUN) != 0u32 { return true }
+    }
+    return ring_cq_ready(r) != 0u32
+}
+
+@inline(always)
+@no_bounds_check
+fn ring_needs_enter(r: *Ring) -> bool {
+    if r.sq_local != r.sq_pushed { return true }
+    let sf = r.sq_flags
+    if sf != null {
+        let fl = @atomic_load(sf, acquire)
+        if (fl & IORING_SQ_CQ_OVERFLOW) != 0u32 { return true }
+        if r.defer_taskrun && (fl & IORING_SQ_TASKRUN) != 0u32 { return true }
+    }
+    return false
+}
+
+// Pure TX-burst submit: submits queued SQEs WITHOUT IORING_ENTER_GETEVENTS (unless CQ_OVERFLOW),
+// so DEFER_TASKRUN RX task_work is NOT interleaved with TX sends across rings!
+@inline(always)
+@no_bounds_check
+fn ring_submit_only(r: *Ring) -> i64 {
+    let n = r.sq_local - r.sq_pushed
+    if n == 0u32 { return 0 }
+    let st = r.sq_tail
+    let sh = r.sq_head
+    let sf = r.sq_flags
+    if st == null || sh == null || sf == null { return -ERR_EINVAL }
+    @atomic_store(st, r.sq_local, release)
+    var flags = r.enter_flags
+    if (@atomic_load(sf, acquire) & IORING_SQ_CQ_OVERFLOW) != 0u32 {
+        flags = flags | IORING_ENTER_GETEVENTS
+    }
+    let rc = @syscall(SYS_IO_URING_ENTER, r.enter_fd, n as i64, 0, flags as i64, 0, 0)
+    let head_now = @atomic_load(sh, acquire)
+    r.sq_head_cached = head_now
+    r.sq_pushed = head_now
+    return rc
+}
+
+// Pure RX-harvest flush: drains ALL deferred DEFER_TASKRUN task_work / CQ_OVERFLOW BEFORE reap
+// with ZERO syscalls when neither flag is set!
+// Passes min_complete = cq_ready + 256 with a zero EXT_ARG timeout so Linux's io_run_local_work()
+// drains up to 256+ task_work items in ONE single syscall instead of capping at IO_LOCAL_TW_DEFAULT_MAX (20)!
+@inline(always)
+@no_bounds_check
+fn ring_flush_taskrun(r: *Ring) -> i64 {
+    let sf = r.sq_flags
+    if sf == null { return 0 }
+    var fl = @atomic_load(sf, acquire)
+    if (fl & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) == 0u32 { return 0 }
+    var ts: SysTimespec
+    ts.tv_sec = 0
+    ts.tv_nsec = 0
+    var arg: IoUringGeteventsArg
+    arg.sigmask = 0u64
+    arg.sigmask_sz = 0u32
+    arg.pad = 0u32
+    arg.ts = (&ts) as u64
+    let flags = r.enter_flags | IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG
+    let mc_cap = r.cq_entries >> 1
+    var rc: i64 = 0
+    var it: i64 = 0
+    while (fl & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) != 0u32 && it < 4 {
+        var mc = ring_cq_ready(r) + 256u32
+        if mc > mc_cap { mc = mc_cap }
+        rc = @syscall(SYS_IO_URING_ENTER, r.enter_fd, 0, mc as i64,
+                      flags as i64, &arg, sizeof(IoUringGeteventsArg))
+        if rc == -ERR_EINVAL {
+            // Fallback for kernels rejecting zero timeout: plain GETEVENTS
+            rc = @syscall(SYS_IO_URING_ENTER, r.enter_fd, 0, 0,
+                          (r.enter_flags | IORING_ENTER_GETEVENTS) as i64, 0, 0)
+        }
+        fl = @atomic_load(sf, acquire)
+        it += 1
+    }
+    return rc
+}
+
+// Combined TX-submit + RX-flush for r0 when more_work is true:
+// Linux __do_sys_io_uring_enter submits ALL `n` TX SQEs BEFORE running GETEVENTS task_work,
+// so r0's TX burst still completes before RX harvest while saving 1 full syscall/pass!
+@inline(always)
+@no_bounds_check
+fn ring_submit_and_flush(r: *Ring) -> i64 {
+    let n = r.sq_local - r.sq_pushed
+    let st = r.sq_tail
+    let sh = r.sq_head
+    let sf = r.sq_flags
+    if st == null || sh == null || sf == null { return -ERR_EINVAL }
+    let fl = @atomic_load(sf, acquire)
+    let has_tr = (fl & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) != 0u32
+    if n == 0u32 {
+        if has_tr { return ring_flush_taskrun(r) }
+        return 0
+    }
+    @atomic_store(st, r.sq_local, release)
+    var rc: i64 = 0
+    if has_tr {
+        var ts: SysTimespec
+        ts.tv_sec = 0
+        ts.tv_nsec = 0
+        var arg: IoUringGeteventsArg
+        arg.sigmask = 0u64
+        arg.sigmask_sz = 0u32
+        arg.pad = 0u32
+        arg.ts = (&ts) as u64
+        let mc_cap = r.cq_entries >> 1
+        var mc = ring_cq_ready(r) + 256u32
+        if mc > mc_cap { mc = mc_cap }
+        rc = @syscall(SYS_IO_URING_ENTER, r.enter_fd, n as i64, mc as i64,
+                      (r.enter_flags | IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG) as i64,
+                      &arg, sizeof(IoUringGeteventsArg))
+        if rc == -ERR_EINVAL {
+            rc = @syscall(SYS_IO_URING_ENTER, r.enter_fd, n as i64, 0,
+                          (r.enter_flags | IORING_ENTER_GETEVENTS) as i64, 0, 0)
+        }
+    } else {
+        rc = @syscall(SYS_IO_URING_ENTER, r.enter_fd, n as i64, 0, r.enter_flags as i64, 0, 0)
+    }
+    let head_now = @atomic_load(sh, acquire)
+    r.sq_head_cached = head_now
+    r.sq_pushed = head_now
+    return rc
+}
+
+// Submit any queued SQEs and optionally wait for completions.
+// Tracks exact kernel-consumed sq_head so -ETIME / partial submits / -EBUSY NEVER drift or livelock!
+@inline(always)
+@no_bounds_check
+fn ring_enter(r: *Ring, min_complete: u32, timeout_ns: i64) -> i64 {
+    let st = r.sq_tail
+    let sh = r.sq_head
+    let sf = r.sq_flags
+    if st == null || sh == null || sf == null { return -ERR_EINVAL }
+    let n = r.sq_local - r.sq_pushed
+    if n != 0u32 {
+        @atomic_store(st, r.sq_local, release)
+    }
+    var flags = r.enter_flags
+    if r.defer_taskrun || min_complete > 0u32 || timeout_ns > 0 ||
+       (@atomic_load(sf, acquire) & IORING_SQ_CQ_OVERFLOW) != 0u32 {
+        flags = flags | IORING_ENTER_GETEVENTS
+    }
+    var rc: i64 = 0
+    if timeout_ns > 0 {
+        var ts: SysTimespec
+        ts.tv_sec = timeout_ns / 1000000000
+        ts.tv_nsec = timeout_ns % 1000000000
+        var arg: IoUringGeteventsArg
+        arg.ts = (&ts) as u64
+        rc = @syscall(SYS_IO_URING_ENTER, r.enter_fd, n as i64, min_complete as i64,
+                      (flags | IORING_ENTER_EXT_ARG) as i64,
+                      &arg, sizeof(IoUringGeteventsArg))
+    } else {
+        rc = @syscall(SYS_IO_URING_ENTER, r.enter_fd, n as i64, min_complete as i64,
+                      flags as i64, 0, 0)
+    }
+    let head_now = @atomic_load(sh, acquire)
+    r.sq_head_cached = head_now
+    r.sq_pushed = head_now
+    return rc
+}
+
+// Ensure at least `need` contiguous SQEs are free (prevents hardlinked SQE splits!).
+// Uses pure ring_submit_only() so mid-pass SQ flushes never interleave DEFER_TASKRUN RX harvests!
+@inline(always)
+@no_bounds_check
+fn ring_ensure_sqes(r: *Ring, need: u32) -> bool {
+    if (r.sq_entries - (r.sq_local - r.sq_head_cached)) >= need {
+        return true
+    }
+    let sh = r.sq_head
+    if sh == null { return false }
+    r.sq_head_cached = @atomic_load(sh, acquire)
+    var tries: i64 = 0
+    while (r.sq_entries - (r.sq_local - r.sq_head_cached)) < need {
+        let rc = ring_submit_only(r)
+        r.sq_head_cached = @atomic_load(sh, acquire)
+        if (r.sq_entries - (r.sq_local - r.sq_head_cached)) >= need {
+            return true
+        }
+        tries += 1
+        if tries >= 16 || (rc < 0 && rc != -ERR_EINTR && rc != -ERR_EAGAIN && rc != -ERR_EBUSY) {
+            return false
+        }
+    }
+    return true
+}
+
+@inline(always)
+@no_bounds_check
+fn ring_sqe_unchecked(r: *Ring) -> *u8 {
+    let idx = r.sq_local & r.sq_mask
+    if !r.no_sqarray {
+        let sa = r.sq_array
+        if sa != null { sa[idx as i64] = idx }
+    }
+    r.sq_local += 1u32
+    let sqes = r.sqes
+    if sqes == null { return null as *u8 }
+    let off = (idx as i64) * 64
+    // Zero 64 bytes in 8 x u64 stores (much faster than memset call)
+    ((sqes + off) as *u64)[0] = 0u64
+    ((sqes + off + 8) as *u64)[0] = 0u64
+    ((sqes + off + 16) as *u64)[0] = 0u64
+    ((sqes + off + 24) as *u64)[0] = 0u64
+    ((sqes + off + 32) as *u64)[0] = 0u64
+    ((sqes + off + 40) as *u64)[0] = 0u64
+    ((sqes + off + 48) as *u64)[0] = 0u64
+    ((sqes + off + 56) as *u64)[0] = 0u64
+    return sqes + off
+}
+
+@inline(always)
+@no_bounds_check
+fn ring_sqe(r: *Ring) -> *u8 {
+    if !ring_ensure_sqes(r, 1u32) { return null }
+    return ring_sqe_unchecked(r)
+}
+
+@inline(always)
+fn sqe_accept_multi(s: *u8, lfd: i32, ud: u64) {
+    ring_wr8(s, 0, IORING_OP_ACCEPT)
+    ring_wr16(s, 2, IORING_ACCEPT_MULTISHOT)
+    ring_wri32(s, 4, lfd)
+    ring_wr64(s, 32, ud)
+    ring_wr32(s, 44, IORING_FILE_INDEX_ALLOC)
+}
+
+@inline(always)
+fn sqe_cancel_fd_all(s: *u8, fd: i32, ud: u64) {
+    ring_wr8(s, 0, IORING_OP_ASYNC_CANCEL)
+    ring_wri32(s, 4, fd)
+    ring_wr32(s, 28, IORING_ASYNC_CANCEL_FD | IORING_ASYNC_CANCEL_ALL)
+    ring_wr64(s, 32, ud)
+}
+
+@inline(always)
+fn sqe_accept_oneshot(s: *u8, lfd: i32, ud: u64) {
+    ring_wr8(s, 0, IORING_OP_ACCEPT)
+    ring_wri32(s, 4, lfd)
+    ring_wr64(s, 32, ud)
+    ring_wr32(s, 44, IORING_FILE_INDEX_ALLOC)
+}
+
+@inline(always)
+fn sqe_recv_multi(s: *u8, slot: u32, ud: u64) {
+    ring_wr8(s, 0, IORING_OP_RECV)
+    ring_wr8(s, 1, IOSQE_FIXED_FILE | IOSQE_BUFFER_SELECT)
+    ring_wr16(s, 2, IORING_RECV_MULTISHOT)
+    ring_wri32(s, 4, slot as i32)
+    ring_wr64(s, 32, ud)
+    ring_wr16(s, 40, 0u16) // buf_group = 0
+}
+
+@inline(always)
+fn sqe_recv_once(s: *u8, slot: u32, ud: u64) {
+    ring_wr8(s, 0, IORING_OP_RECV)
+    ring_wr8(s, 1, IOSQE_FIXED_FILE | IOSQE_BUFFER_SELECT)
+    ring_wri32(s, 4, slot as i32)
+    ring_wr32(s, 28, MSG_DONTWAIT_SYS)
+    ring_wr64(s, 32, ud)
+    ring_wr16(s, 40, 0u16)
+}
+
+@inline(always)
+fn sqe_send(s: *u8, slot: u32, ptr: *const u8, len: u32, ud: u64) {
+    ring_wr8(s, 0, IORING_OP_SEND)
+    ring_wr8(s, 1, IOSQE_FIXED_FILE)
+    ring_wri32(s, 4, slot as i32)
+    ring_wr64(s, 16, ptr as u64)
+    ring_wr32(s, 24, len)
+    ring_wr32(s, 28, MSG_NOSIGNAL_SYS | MSG_WAITALL_SYS)
+    ring_wr64(s, 32, ud)
+}
+
+@inline(always)
+fn sqe_read_eventfd(s: *u8, efd: i32, dst: *u8, ud: u64) {
+    ring_wr8(s, 0, IORING_OP_READ)
+    ring_wri32(s, 4, efd)
+    ring_wr64(s, 8, 0xFFFFFFFFFFFFFFFFu64) // offset -1
+    ring_wr64(s, 16, dst as u64)
+    ring_wr32(s, 24, 8u32)
+    ring_wr64(s, 32, ud)
+}
+
+@inline(always)
+fn sqe_shutdown_close(r: *Ring, slot: u32, ud_shutdown: u64, ud_close: u64) -> bool {
+    // Guarantee both linked SQEs are allocated in the same submission (never split across ring_enter!)
+    if !ring_ensure_sqes(r, 2u32) { return false }
+    let s1 = ring_sqe_unchecked(r)
+    ring_wr8(s1, 0, IORING_OP_SHUTDOWN)
+    ring_wr8(s1, 1, IOSQE_FIXED_FILE | IOSQE_IO_HARDLINK | IOSQE_CQE_SKIP_SUCCESS)
+    ring_wri32(s1, 4, slot as i32)
+    ring_wr32(s1, 24, SHUT_RDWR_SYS)
+    ring_wr64(s1, 32, ud_shutdown)
+
+    let s2 = ring_sqe_unchecked(r)
+    ring_wr8(s2, 0, IORING_OP_CLOSE)
+    ring_wr32(s2, 44, slot + 1u32) // fixed-file index + 1
+    ring_wr64(s2, 32, ud_close)
+    return true
+}
+
+fn ring_destroy(r: *Ring) {
+    if r.br != null && r.br_mem_sz > 0 { sys_munmap(r.br, r.br_mem_sz) }
+    if r.bufs != null && r.bufs_mem_sz > 0 { sys_munmap(r.bufs, r.bufs_mem_sz) }
+    if r.sqes != null && r.sqes_mem_sz > 0 { sys_munmap(r.sqes, r.sqes_mem_sz) }
+    if r.ring_mem != null && r.ring_mem_sz > 0 { sys_munmap(r.ring_mem, r.ring_mem_sz) }
+    if r.fd >= 0 { @syscall(SYS_CLOSE, r.fd) }
+    r.fd = -1
+    r.br = null; r.bufs = null; r.sqes = null; r.ring_mem = null
+}
+
+fn ring_limit_iowq(r: *Ring, bounded: u32, unbounded: u32) -> i64 {
+    var vals: [2]u32
+    vals[0] = bounded
+    vals[1] = unbounded
+    return @syscall(SYS_IO_URING_REG, r.fd, IORING_REGISTER_IOWQ_MAX_WORKERS as i64, &vals[0], 2)
+}
+
+fn ring_register_pbuf(r: *Ring, entries: u32) -> bool {
+    let bytes = (entries as i64) * 16
+    // 1. Prefer IOU_PBUF_RING_MMAP (Linux 6.4+): kernel allocates & mmaps pbuf ring -> 0 B RLIMIT_MEMLOCK!
+    var mreg: IoUringBufReg
+    mreg.ring_addr = 0u64
+    mreg.ring_entries = entries
+    mreg.bgid = 0u16
+    mreg.flags = IOU_PBUF_RING_MMAP
+    var mrc = @syscall(SYS_IO_URING_REG, r.fd, IORING_REGISTER_PBUF_RING as i64, &mreg, 1)
+    if mrc == -ERR_EINVAL {
+        // Ubuntu 6.8.0-136+ Launchpad #2162843 inverted reserved-field check
+        mreg.resv0 = 1u64
+        mrc = @syscall(SYS_IO_URING_REG, r.fd, IORING_REGISTER_PBUF_RING as i64, &mreg, 1)
+    }
+    if mrc == 0 {
+        let km = sys_mmap_fd(bytes, r.fd, IORING_OFF_PBUF_RING)
+        if km != null {
+            r.br = km
+            r.br_mem_sz = bytes
+            r.br_entries = entries
+            r.br_mask = entries - 1u32
+            r.br_tail = 0u16
+            r.br_pending = 0u32
+            r.use_legacy_pbuf = false
+            return true
+        }
+    }
+
+    // 2. Fallback: user-allocated pbuf ring (for older kernels lacking IOU_PBUF_RING_MMAP)
+    let m = sys_mmap_anon(bytes)
+    if m == null { return false }
+    var reg: IoUringBufReg
+    reg.ring_addr = m as u64
+    reg.ring_entries = entries
+    reg.bgid = 0u16
+    var rc = @syscall(SYS_IO_URING_REG, r.fd, IORING_REGISTER_PBUF_RING as i64, &reg, 1)
+    if rc == -ERR_EINVAL {
+        reg.resv0 = 1u64
+        rc = @syscall(SYS_IO_URING_REG, r.fd, IORING_REGISTER_PBUF_RING as i64, &reg, 1)
+    }
+    if rc < 0 {
+        sys_munmap(m, bytes)
+        return false
+    }
+    r.br = m
+    r.br_mem_sz = bytes
+    r.br_entries = entries
+    r.br_mask = entries - 1u32
+    r.br_tail = 0u16
+    r.br_pending = 0u32
+    r.use_legacy_pbuf = false
+    return true
+}
+
+// Initialize an io_uring instance with graceful fallbacks for older kernels / low MEMLOCK / small NOFILE.
+// All rings use SINGLE_ISSUER | DEFER_TASKRUN | COOP_TASKRUN | TASKRUN_FLAG so secondary rings never
+// trigger TIF_NOTIFY_SIGNAL wakeups while ring 0 sleeps in io_cqring_wait.
+// Returns 0 on success, negative errno on failure.
+fn ring_init(r: *Ring, sq_entries_in: u32, cq_entries_in: u32, nslots_in: u32, nbufs: u32, bufsz: u32, use_defer: bool, prefault_bufs: bool) -> i64 {
+    mem_set_bytes(r as *u8, 0u8, sizeof(Ring))
+    r.fd = -1
+    r.enter_fd = -1
+    r.enter_flags = 0u32
+
+    var cq_try = cq_entries_in
+    var sq_try = sq_entries_in
+    var fd: i64 = -1
+    var p: IoUringParams
+    var zero_p: IoUringParams
+
+    let base_flags = IORING_SETUP_CQSIZE | IORING_SETUP_SUBMIT_ALL |
+                     IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG |
+                     IORING_SETUP_SINGLE_ISSUER
+    var defer_flag: u32 = 0u32
+    if use_defer { defer_flag = IORING_SETUP_DEFER_TASKRUN }
+
+    while cq_try >= 2048u32 {
+        p = zero_p
+        p.cq_entries = cq_try
+        p.flags = base_flags | defer_flag | IORING_SETUP_NO_SQARRAY
+        fd = @syscall(SYS_IO_URING_SETUP, sq_try as i64, &p)
+        if fd == -ERR_EINVAL {
+            p = zero_p
+            p.cq_entries = cq_try
+            p.flags = base_flags | defer_flag
+            fd = @syscall(SYS_IO_URING_SETUP, sq_try as i64, &p)
+        }
+        if fd >= 0 { break }
+        if fd == -ERR_ENOMEM {
+            cq_try = cq_try >> 1
+            if sq_try > 1024u32 { sq_try = sq_try >> 1 }
+        } else {
+            return fd
+        }
+    }
+    if fd < 0 { return fd }
+
+    if (p.features & IORING_FEAT_SINGLE_MMAP) == 0u32 || (p.features & IORING_FEAT_EXT_ARG) == 0u32 {
+        @syscall(SYS_CLOSE, fd)
+        return -ERR_EINVAL
+    }
+
+    r.fd = fd
+    r.enter_fd = fd
+    r.enter_flags = 0u32
+    r.defer_taskrun = (p.flags & IORING_SETUP_DEFER_TASKRUN) != 0u32
+    r.no_sqarray = (p.flags & IORING_SETUP_NO_SQARRAY) != 0u32
+    r.sq_entries = p.sq_entries
+    r.cq_entries = p.cq_entries
+
+    // Register ring fd to avoid per-enter fget/fput atomic refcount in the kernel
+    var rfd_up: IoUringRsrcUpdate
+    rfd_up.offset = 0xFFFFFFFFu32
+    rfd_up.resv = 0u32
+    rfd_up.data = fd as u64
+    if @syscall(SYS_IO_URING_REG, fd, IORING_REGISTER_RING_FDS as i64, &rfd_up, 1) == 1 {
+        r.enter_fd = rfd_up.offset as i64
+        r.enter_flags = IORING_ENTER_REGISTERED_RING
+    }
+
+    let sq_sz = (p.sq_off.array as i64) + (p.sq_entries as i64) * 4
+    let cq_sz = (p.cq_off.cqes as i64) + (p.cq_entries as i64) * 16
+    var ring_sz = sq_sz
+    if cq_sz > ring_sz { ring_sz = cq_sz }
+
+    let ring_mem = sys_mmap_fd(ring_sz, fd, IORING_OFF_SQ_RING)
+    if ring_mem == null {
+        @syscall(SYS_CLOSE, fd)
+        return -ERR_ENOMEM
+    }
+    let sqes_sz = (p.sq_entries as i64) * 64
+    let sqes_mem = sys_mmap_fd(sqes_sz, fd, IORING_OFF_SQES)
+    if sqes_mem == null {
+        sys_munmap(ring_mem, ring_sz)
+        @syscall(SYS_CLOSE, fd)
+        return -ERR_ENOMEM
+    }
+
+    r.ring_mem = ring_mem
+    r.ring_mem_sz = ring_sz
+    r.sqes_mem_sz = sqes_sz
+    r.sqes = sqes_mem
+
+    r.sq_head = (ring_mem + (p.sq_off.head as i64)) as *u32
+    r.sq_tail = (ring_mem + (p.sq_off.tail as i64)) as *u32
+    r.sq_mask = ((ring_mem + (p.sq_off.ring_mask as i64)) as *u32)[0]
+    r.sq_flags = (ring_mem + (p.sq_off.flags as i64)) as *u32
+    r.sq_array = (ring_mem + (p.sq_off.array as i64)) as *u32
+
+    r.cq_head = (ring_mem + (p.cq_off.head as i64)) as *u32
+    r.cq_tail = (ring_mem + (p.cq_off.tail as i64)) as *u32
+    r.cq_mask = ((ring_mem + (p.cq_off.ring_mask as i64)) as *u32)[0]
+    r.cq_overflow = (ring_mem + (p.cq_off.overflow as i64)) as *u32
+    r.cqes = (ring_mem + (p.cq_off.cqes as i64)) as *IoUringCqe
+
+    r.sq_local = r.sq_tail[0]
+    r.sq_pushed = r.sq_local
+    r.sq_head_cached = r.sq_head[0]
+
+    if !r.no_sqarray {
+        var i: u32 = 0u32
+        while i < r.sq_entries {
+            r.sq_array[i as i64] = i
+            i += 1u32
+        }
+    }
+
+    // Register sparse direct-descriptor table (fall back halving if EMFILE/ENOMEM)
+    var nslots = nslots_in
+    var reg_ok = false
+    while nslots >= 1024u32 {
+        var rr: IoUringRsrcRegister
+        rr.nr = nslots
+        rr.flags = IORING_RSRC_REG_SPARSE
+        let rrc = @syscall(SYS_IO_URING_REG, fd, IORING_REGISTER_FILES2 as i64, &rr, sizeof(IoUringRsrcRegister))
+        if rrc == 0 {
+            reg_ok = true
+            break
+        }
+        nslots = nslots >> 1
+    }
+    if !reg_ok {
+        sys_munmap(sqes_mem, sqes_sz)
+        sys_munmap(ring_mem, ring_sz)
+        @syscall(SYS_CLOSE, fd)
+        return -ERR_EMFILE
+    }
+    r.nslots = nslots
+
+    // Allocate receive buffers (no MADV_HUGEPAGE on 1 MiB < 2 MiB; lazy on idle secondary rings!)
+    let bufs_sz = (nbufs as i64) * (bufsz as i64)
+    let bufs = sys_mmap_anon(bufs_sz)
+    if bufs == null {
+        sys_munmap(sqes_mem, sqes_sz)
+        sys_munmap(ring_mem, ring_sz)
+        @syscall(SYS_CLOSE, fd)
+        return -ERR_ENOMEM
+    }
+    if prefault_bufs {
+        sys_prefault(bufs, bufs_sz)
+    }
+    r.bufs = bufs
+    r.bufs_mem_sz = bufs_sz
+    r.buf_size = bufsz
+
+    if ring_register_pbuf(r, nbufs) {
+        var bi: u32 = 0u32
+        while bi < nbufs {
+            ring_buf_add(r, bi)
+            bi += 1u32
+        }
+        ring_buf_publish(r)
+    } else {
+        // Fallback: legacy IORING_OP_PROVIDE_BUFFERS
+        r.use_legacy_pbuf = true
+        r.br_entries = nbufs
+        let s = ring_sqe(r)
+        if s == null {
+            ring_destroy(r)
+            return -ERR_ENOMEM
+        }
+        ring_wr8(s, 0, IORING_OP_PROVIDE_BUFFERS)
+        ring_wr8(s, 1, IOSQE_CQE_SKIP_SUCCESS)
+        ring_wri32(s, 4, nbufs as i32)
+        ring_wr64(s, 8, 0u64)
+        ring_wr64(s, 16, bufs as u64)
+        ring_wr32(s, 24, bufsz)
+        ring_wr64(s, 32, 0u64)
+        ring_wr16(s, 40, 0u16)
+        ring_enter(r, 0u32, 0)
+    }
+    return 0
+}

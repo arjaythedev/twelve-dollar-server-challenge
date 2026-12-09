@@ -1,0 +1,507 @@
+// train.fsc - Pure-FicshScript build-time PGO trainer for libsqlite3td.so
+// Generates a VACUUM-packed synthetic database (no seed data) matching schema.sql, then drives
+// 24 concurrent non-blocking keep-alive sockets across 1,000 synthetic JWT users (45% /feed,
+// 45% /posts/:id, 8.5% /like, 1.5% /posts + 404s) exercising WWIN=20 group commits & "fsc-ck" checkpoints.
+// Used ONLY during build.sh to generate on-box GCC PGO profiles for unmodified SQLite 3.54.1 (Rule 10).
+import sys
+import json
+import sha256
+import sqlite
+import std.mem
+import std.io
+
+const SYS_POLL_TR       = 7
+const SYS_CONNECT_TR    = 42
+const ERR_EINPROGRESS   = 115
+const POLLIN_TR         = 1i16
+const POLLOUT_TR        = 4i16
+const POLLERR_TR        = 8i16
+const POLLHUP_TR        = 16i16
+
+const TR_NCONNS         = 24
+const TR_NUSERS         = 1000
+const TR_TOK_STRIDE     = 256
+const TR_TARGET_REQS    = 40000
+const TR_RBUF_CAP       = 16384
+const TR_WBUF_CAP       = 1024
+
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+struct TrainConn {
+    fd: i64,
+    state: i32, // 0=connecting, 1=sending, 2=recving
+    req_len: i64,
+    req_sent: i64,
+    resp_got: i64,
+    hdr_end: i64,
+    need_body: i64,
+    status: i64,
+    kind: i32, // 0=feed, 1=post, 2=like, 3=create, 4=404
+    wbuf: *u8,
+    rbuf: *u8,
+}
+
+const B64_ENC: [64]u8 = [
+    65u8,66u8,67u8,68u8,69u8,70u8,71u8,72u8,73u8,74u8,75u8,76u8,77u8,78u8,79u8,80u8,
+    81u8,82u8,83u8,84u8,85u8,86u8,87u8,88u8,89u8,90u8,97u8,98u8,99u8,100u8,101u8,102u8,
+    103u8,104u8,105u8,106u8,107u8,108u8,109u8,110u8,111u8,112u8,113u8,114u8,115u8,116u8,117u8,118u8,
+    119u8,120u8,121u8,122u8,48u8,49u8,50u8,51u8,52u8,53u8,54u8,55u8,56u8,57u8,45u8,95u8,
+]
+
+@no_bounds_check
+fn b64url_encode(src: *const u8, len: i64, dst: *u8) -> i64 {
+    var i: i64 = 0
+    var o: i64 = 0
+    while i + 3 <= len {
+        let a = src[i] as u32
+        let b = src[i + 1] as u32
+        let c = src[i + 2] as u32
+        dst[o]     = B64_ENC[(a >> 2) as i64]
+        dst[o + 1] = B64_ENC[(((a & 3u32) << 4) | (b >> 4)) as i64]
+        dst[o + 2] = B64_ENC[(((b & 15u32) << 2) | (c >> 6)) as i64]
+        dst[o + 3] = B64_ENC[(c & 63u32) as i64]
+        i += 3; o += 4
+    }
+    let rem = len - i
+    if rem == 1 {
+        let a = src[i] as u32
+        dst[o]     = B64_ENC[(a >> 2) as i64]
+        dst[o + 1] = B64_ENC[((a & 3u32) << 4) as i64]
+        o += 2
+    } else if rem == 2 {
+        let a = src[i] as u32
+        let b = src[i + 1] as u32
+        dst[o]     = B64_ENC[(a >> 2) as i64]
+        dst[o + 1] = B64_ENC[(((a & 3u32) << 4) | (b >> 4)) as i64]
+        dst[o + 2] = B64_ENC[((b & 15u32) << 2) as i64]
+        o += 3
+    }
+    return o
+}
+
+fn tr_exec(d: *void, sql: *const u8) -> bool {
+    return sqlite3_exec(d, sql, null, null, null as **u8) == SQLITE_OK
+}
+
+fn tr_prep(d: *void, sql: *const u8) -> *void {
+    var st: *void = null
+    if sqlite3_prepare_v3(d, sql, -1i32, SQLITE_PREPARE_PERSISTENT, &st, null as **const u8) != SQLITE_OK {
+        return null
+    }
+    return st
+}
+
+// Mode "seed": create VACUUM-packed synthetic training DB (5000 users, 30000 posts, 120000 likes)
+fn make_synthetic_db(path: *const u8) -> i64 {
+    if sqlite3_initialize() != SQLITE_OK { return 1 }
+    var d: *void = null
+    if sqlite3_open_v2(path, &d, 0x00000006i32, null as *const u8) != SQLITE_OK { return 1 }
+
+    tr_exec(d, "PRAGMA synchronous = OFF")
+    tr_exec(d, "CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))")
+    tr_exec(d, "CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 500), created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))")
+    tr_exec(d, "CREATE TABLE likes (user_id INTEGER NOT NULL REFERENCES users(id), post_id INTEGER NOT NULL REFERENCES posts(id), created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), PRIMARY KEY (user_id, post_id))")
+
+    tr_exec(d, "BEGIN")
+    let su = tr_prep(d, "INSERT INTO users (id, username, created_at) VALUES (?1, ?2, '2025-01-01T00:00:00.000Z')")
+    var ubuf: [32]u8
+    var i: i64 = 1
+    while i <= 5000 {
+        var o = JsonOut { buf: &ubuf[0], pos: 0, cap: 32 }
+        jout_bytes(&o, "train_user_", 11)
+        jout_i64(&o, i)
+        sqlite3_bind_int64(su, 1i32, i)
+        sqlite3_bind_text(su, 2i32, (&ubuf[0]) as *const u8, o.pos as i32, null)
+        sqlite3_step(su); sqlite3_reset(su)
+        i += 1
+    }
+    sqlite3_finalize(su)
+
+    let sp = tr_prep(d, "INSERT INTO posts (id, user_id, body, created_at) VALUES (?1, ?2, ?3, ?4)")
+    var pbuf: [160]u8
+    var tbuf: [24]u8
+    var rng: u64 = 0x123456789ABCDEF0u64
+    var p: i64 = 1
+    while p <= 30000 {
+        rng = rng ^ (rng << 13); rng = rng ^ (rng >> 7); rng = rng ^ (rng << 17)
+        let uid = 1 + ((rng % 5000u64) as i64)
+        var o = JsonOut { buf: &pbuf[0], pos: 0, cap: 160 }
+        jout_bytes(&o, "Synthetic training post number ", 31)
+        jout_i64(&o, p)
+        jout_bytes(&o, " testing SQLite B-tree cursor traversal and JSON escaping for build-time PGO.", 77)
+        let sec = 1735689600 + (p * 10)
+        sys_format_utc_from(sec, (p % 1000) * 1000000, &tbuf[0])
+        sqlite3_bind_int64(sp, 1i32, p)
+        sqlite3_bind_int64(sp, 2i32, uid)
+        sqlite3_bind_text(sp, 3i32, (&pbuf[0]) as *const u8, o.pos as i32, null)
+        sqlite3_bind_text(sp, 4i32, (&tbuf[0]) as *const u8, 24i32, null)
+        sqlite3_step(sp); sqlite3_reset(sp)
+        p += 1
+    }
+    sqlite3_finalize(sp)
+
+    let sl = tr_prep(d, "INSERT OR IGNORE INTO likes (user_id, post_id, created_at) VALUES (?1, ?2, '2025-06-01T00:00:00.000Z')")
+    var l: i64 = 0
+    while l < 120000 {
+        rng = rng ^ (rng << 13); rng = rng ^ (rng >> 7); rng = rng ^ (rng << 17)
+        let uid = 1 + ((rng % 5000u64) as i64)
+        rng = rng ^ (rng << 13); rng = rng ^ (rng >> 7); rng = rng ^ (rng << 17)
+        var pid: i64 = 1 + ((rng % 30000u64) as i64)
+        if (l & 3) == 0 { pid = 29981 + (l % 20) }
+        sqlite3_bind_int64(sl, 1i32, uid)
+        sqlite3_bind_int64(sl, 2i32, pid)
+        sqlite3_step(sl); sqlite3_reset(sl)
+        l += 1
+    }
+    sqlite3_finalize(sl)
+
+    tr_exec(d, "CREATE INDEX posts_created_at_id_idx ON posts (created_at DESC, id DESC)")
+    tr_exec(d, "CREATE INDEX posts_user_id_idx ON posts (user_id)")
+    tr_exec(d, "CREATE INDEX likes_post_id_idx ON likes (post_id)")
+    tr_exec(d, "COMMIT")
+    // VACUUM packs B-tree leaves 99.8% dense to match real seed/feed.db page splits during PGO writes!
+    tr_exec(d, "VACUUM")
+    tr_exec(d, "PRAGMA journal_mode = WAL")
+    var nlog: i32 = 0i32; var nck: i32 = 0i32
+    sqlite3_wal_checkpoint_v2(d, "main", SQLITE_CHECKPOINT_TRUNC, &nlog, &nck)
+    sqlite3_close_v2(d)
+    return 0
+}
+
+fn tr_connect_nb(port: u16) -> i64 {
+    let fd = @syscall(SYS_SOCKET, AF_INET_SYS, SOCK_STREAM_CLOEXEC | SOCK_NONBLOCK_SYS, 0)
+    if fd < 0 { return -1 }
+    var one: i32 = 1i32
+    @syscall(SYS_SETSOCKOPT, fd, IPPROTO_TCP_SYS, TCP_NODELAY_SYS, &one, 4)
+    var addr: SysSockAddrIn
+    addr.sin_family = AF_INET_SYS as u16
+    addr.sin_port = sys_htons(port)
+    addr.sin_addr = 0x0100007Fu32 // 127.0.0.1 in network byte order
+    let r = @syscall(SYS_CONNECT_TR, fd, &addr, sizeof(SysSockAddrIn))
+    if r < 0 && r != -ERR_EINPROGRESS {
+        @syscall(SYS_CLOSE, fd)
+        return -1
+    }
+    return fd
+}
+
+@no_bounds_check
+fn tr_build_next_req(c: *TrainConn, rng_p: *u64, seq: i64, toks: *u8, tok_lens: *i32) {
+    var rng = rng_p[0]
+    rng = rng ^ (rng << 13); rng = rng ^ (rng >> 7); rng = rng ^ (rng << 17)
+    let r = (rng % 1000u64) as i64
+    rng = rng ^ (rng << 13); rng = rng ^ (rng >> 7); rng = rng ^ (rng << 17)
+    let u_idx = (rng % (TR_NUSERS as u64)) as i64
+    rng = rng ^ (rng << 13); rng = rng ^ (rng >> 7); rng = rng ^ (rng << 17)
+    rng_p[0] = rng
+
+    var wo = JsonOut { buf: c.wbuf, pos: 0, cap: TR_WBUF_CAP }
+    if r < 450 {
+        c.kind = 0i32
+        jout_bytes(&wo, "GET /feed HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 39)
+    } else if r < 895 {
+        c.kind = 1i32
+        var pid: i64 = 1 + ((rng % 30000u64) as i64)
+        if (seq % 5) != 0 {
+            pid = 29981 + ((rng % 20u64) as i64)
+        }
+        jout_bytes(&wo, "GET /posts/", 11)
+        jout_i64(&wo, pid)
+        jout_bytes(&wo, " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 30)
+    } else if r < 900 {
+        c.kind = 4i32
+        jout_bytes(&wo, "GET /posts/9999999 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 48)
+    } else if r < 985 {
+        c.kind = 2i32
+        let pid = 1 + ((rng % 30000u64) as i64)
+        let tptr = (toks + (u_idx * TR_TOK_STRIDE)) as *const u8
+        let tlen = tok_lens[u_idx] as i64
+        jout_bytes(&wo, "POST /posts/", 12)
+        jout_i64(&wo, pid)
+        jout_bytes(&wo, "/like HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ", 55)
+        jout_bytes(&wo, tptr, tlen)
+        jout_bytes(&wo, "\r\nContent-Length: 0\r\n\r\n", 23)
+    } else {
+        c.kind = 3i32
+        let tptr = (toks + (u_idx * TR_TOK_STRIDE)) as *const u8
+        let tlen = tok_lens[u_idx] as i64
+        var body: [128]u8
+        var bo = JsonOut { buf: &body[0], pos: 0, cap: 128 }
+        jout_bytes(&bo, "{\"body\":\"pgo multi-conn training post ", 38)
+        jout_i64(&bo, seq)
+        jout_bytes(&bo, " by user ", 9)
+        jout_i64(&bo, u_idx + 1)
+        jout_bytes(&bo, "\"}", 2)
+        jout_bytes(&wo, "POST /posts HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ", 61)
+        jout_bytes(&wo, tptr, tlen)
+        jout_bytes(&wo, "\r\nContent-Length: ", 18)
+        jout_i64(&wo, bo.pos)
+        jout_bytes(&wo, "\r\n\r\n", 4)
+        jout_bytes(&wo, (&body[0]) as *const u8, bo.pos)
+    }
+    c.req_len = wo.pos
+    c.req_sent = 0
+    c.resp_got = 0
+    c.hdr_end = -1
+    c.need_body = 0
+    c.status = 0
+    c.state = 1i32
+}
+
+@no_bounds_check
+fn tr_parse_hdr(c: *TrainConn) -> bool {
+    if c.hdr_end >= 0 { return true }
+    let rbuf = c.rbuf
+    let got = c.resp_got
+    if got < 12 { return false }
+    var i: i64 = 3
+    while i < got {
+        if rbuf[i] == '\n' as u8 && rbuf[i - 1] == '\r' as u8 &&
+           rbuf[i - 2] == '\n' as u8 && rbuf[i - 3] == '\r' as u8 {
+            c.hdr_end = i + 1
+            if c.hdr_end >= 12 {
+                c.status = ((rbuf[9] - ('0' as u8)) as i64) * 100 +
+                           ((rbuf[10] - ('0' as u8)) as i64) * 10 +
+                           ((rbuf[11] - ('0' as u8)) as i64)
+            }
+            var j: i64 = 0
+            var need: i64 = 0
+            while j + 16 < c.hdr_end {
+                if rbuf[j] == 'C' as u8 && rbuf[j + 8] == 'L' as u8 && rbuf[j + 14] == ':' as u8 {
+                    var k = j + 15
+                    while k < c.hdr_end && rbuf[k] == ' ' as u8 { k += 1 }
+                    while k < c.hdr_end && rbuf[k] >= '0' as u8 && rbuf[k] <= '9' as u8 {
+                        need = need * 10 + ((rbuf[k] - ('0' as u8)) as i64)
+                        k += 1
+                    }
+                    break
+                }
+                j += 1
+            }
+            c.need_body = need
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Mode "run": 24 concurrent non-blocking keep-alive sockets driving 40k mixed requests across 1000 users!
+@no_bounds_check
+fn run_training_traffic(port: u16, secret: *const u8) -> i64 {
+    sys_ignore_sigpipe()
+    sha_hmac_init(secret, str_len(secret))
+
+    // Pre-sign 1,000 synthetic HS256 JWT tokens (users 1..1000)
+    let toks = sys_mmap_anon(TR_NUSERS * TR_TOK_STRIDE)
+    if toks == null { return 1 }
+    var tok_lens: [1000]i32
+    var now_sec: i64 = 0; var now_nsec: i64 = 0
+    sys_realtime(&now_sec, &now_nsec)
+    let hdr_b64: *const u8 = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+    var pay_raw: [128]u8
+    var mac: [32]u8
+    var ui: i64 = 0
+    while ui < TR_NUSERS {
+        let uid = ui + 1
+        var po = JsonOut { buf: &pay_raw[0], pos: 0, cap: 128 }
+        jout_bytes(&po, "{\"sub\":\"", 8)
+        jout_i64(&po, uid)
+        jout_bytes(&po, "\",\"username\":\"train_user_", 25)
+        jout_i64(&po, uid)
+        jout_bytes(&po, "\",\"iat\":", 8)
+        jout_i64(&po, now_sec)
+        jout_bytes(&po, ",\"exp\":", 7)
+        jout_i64(&po, now_sec + 3600)
+        jout_byte(&po, '}' as u8)
+
+        let dst = toks + (ui * TR_TOK_STRIDE)
+        mem_copy_bytes(dst, hdr_b64, 36)
+        dst[36] = '.' as u8
+        let p_len = b64url_encode((&pay_raw[0]) as *const u8, po.pos, dst + 37)
+        let dot2 = 37 + p_len
+        sha_hmac_compute(dst as *const u8, dot2, &mac[0])
+        dst[dot2] = '.' as u8
+        let s_len = b64url_encode((&mac[0]) as *const u8, 32, dst + dot2 + 1)
+        tok_lens[ui] = (dot2 + 1 + s_len) as i32
+        ui += 1
+    }
+
+    let io_slab = sys_mmap_anon(TR_NCONNS * (TR_RBUF_CAP + TR_WBUF_CAP))
+    if io_slab == null { sys_munmap(toks, TR_NUSERS * TR_TOK_STRIDE); return 1 }
+
+    var conns: [24]TrainConn
+    var pfds: [24]PollFd
+    var rng: u64 = 0xCAFEBABE12345678u64
+    var seq: i64 = 0
+    var ci: i64 = 0
+    while ci < TR_NCONNS {
+        let fd = tr_connect_nb(port)
+        if fd < 0 { break }
+        conns[ci].fd = fd
+        conns[ci].wbuf = io_slab + (ci * (TR_RBUF_CAP + TR_WBUF_CAP))
+        conns[ci].rbuf = conns[ci].wbuf + TR_WBUF_CAP
+        tr_build_next_req(&conns[ci], &rng, seq, toks, &tok_lens[0])
+        conns[ci].state = 0i32 // wait for connect writable
+        seq += 1
+        ci += 1
+    }
+    let nopen = ci
+    if nopen < 1 {
+        sys_munmap(io_slab, TR_NCONNS * (TR_RBUF_CAP + TR_WBUF_CAP))
+        sys_munmap(toks, TR_NUSERS * TR_TOK_STRIDE)
+        return 1
+    }
+
+    let start_ns = sys_now_ns()
+    var last_prog_ns = start_ns
+    var ok_feed: i64 = 0
+    var ok_post: i64 = 0
+    var ok_like: i64 = 0
+    var ok_create: i64 = 0
+    var ok_total: i64 = 0
+    var errs: i64 = 0
+
+    // Triple anti-hang guard: 500 ms poll timeout, 3 s zero-progress abort, 12 s wall-clock cap!
+    while ok_total < TR_TARGET_REQS && errs < 16 {
+        let now = sys_now_ns()
+        if (now - start_ns) >= 12000000000 { break }
+        if (now - last_prog_ns) >= 3000000000 { errs += 1; break }
+
+        var i: i64 = 0
+        while i < nopen {
+            pfds[i].fd = conns[i].fd as i32
+            pfds[i].revents = 0i16
+            if conns[i].fd < 0 {
+                pfds[i].events = 0i16
+            } else if conns[i].state == 0i32 || conns[i].state == 1i32 {
+                pfds[i].events = POLLOUT_TR
+            } else {
+                pfds[i].events = POLLIN_TR
+            }
+            i += 1
+        }
+
+        let pr = @syscall(SYS_POLL_TR, &pfds[0], nopen, 500)
+        if pr < 0 {
+            if pr == -ERR_EINTR { continue }
+            errs += 1
+            break
+        }
+        if pr == 0 { continue }
+
+        var made_prog = false
+        i = 0
+        while i < nopen {
+            let rev = pfds[i].revents
+            if rev != 0i16 && conns[i].fd >= 0 {
+                if (rev & (POLLERR_TR | POLLHUP_TR)) != 0i16 {
+                    errs += 1
+                    @syscall(SYS_CLOSE, conns[i].fd)
+                    conns[i].fd = -1
+                } else if conns[i].state == 0i32 || conns[i].state == 1i32 {
+                    conns[i].state = 1i32
+                    let nw = @syscall(SYS_WRITE, conns[i].fd, conns[i].wbuf + conns[i].req_sent, conns[i].req_len - conns[i].req_sent)
+                    if nw > 0 {
+                        conns[i].req_sent += nw
+                        if conns[i].req_sent >= conns[i].req_len {
+                            conns[i].state = 2i32
+                        }
+                    } else if nw < 0 && nw != -ERR_EAGAIN && nw != -ERR_EINTR {
+                        errs += 1
+                        @syscall(SYS_CLOSE, conns[i].fd)
+                        conns[i].fd = -1
+                    }
+                } else if conns[i].state == 2i32 {
+                    loop {
+                        let nr = @syscall(SYS_READ, conns[i].fd, conns[i].rbuf + conns[i].resp_got, TR_RBUF_CAP - conns[i].resp_got)
+                        if nr > 0 {
+                            conns[i].resp_got += nr
+                            if tr_parse_hdr(&conns[i]) && conns[i].resp_got >= conns[i].hdr_end + conns[i].need_body {
+                                let st = conns[i].status
+                                let k = conns[i].kind
+                                var good = false
+                                if k == 0i32 && st == 200 { ok_feed += 1; good = true }
+                                else if k == 1i32 && st == 200 { ok_post += 1; good = true }
+                                else if k == 2i32 && (st == 200 || st == 201) { ok_like += 1; good = true }
+                                else if k == 3i32 && st == 201 { ok_create += 1; good = true }
+                                else if k == 4i32 && st == 404 { good = true }
+                                if good {
+                                    ok_total += 1
+                                    made_prog = true
+                                } else {
+                                    errs += 1
+                                }
+                                if ok_total < TR_TARGET_REQS {
+                                    tr_build_next_req(&conns[i], &rng, seq, toks, &tok_lens[0])
+                                    seq += 1
+                                    // Opportunistic immediate write to avoid an extra poll roundtrip!
+                                    let sw = @syscall(SYS_WRITE, conns[i].fd, conns[i].wbuf, conns[i].req_len)
+                                    if sw == conns[i].req_len {
+                                        conns[i].req_sent = conns[i].req_len
+                                        conns[i].state = 2i32
+                                    } else if sw > 0 {
+                                        conns[i].req_sent = sw
+                                        conns[i].state = 1i32
+                                    }
+                                }
+                                break
+                            }
+                            if conns[i].resp_got >= TR_RBUF_CAP {
+                                errs += 1
+                                @syscall(SYS_CLOSE, conns[i].fd)
+                                conns[i].fd = -1
+                                break
+                            }
+                        } else if nr == 0 {
+                            errs += 1
+                            @syscall(SYS_CLOSE, conns[i].fd)
+                            conns[i].fd = -1
+                            break
+                        } else {
+                            if nr != -ERR_EAGAIN && nr != -ERR_EINTR {
+                                errs += 1
+                                @syscall(SYS_CLOSE, conns[i].fd)
+                                conns[i].fd = -1
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+        if made_prog { last_prog_ns = sys_now_ns() }
+    }
+
+    var k: i64 = 0
+    while k < nopen {
+        if conns[k].fd >= 0 { @syscall(SYS_CLOSE, conns[k].fd) }
+        k += 1
+    }
+    sys_munmap(io_slab, TR_NCONNS * (TR_RBUF_CAP + TR_WBUF_CAP))
+    sys_munmap(toks, TR_NUSERS * TR_TOK_STRIDE)
+
+    if errs != 0 || ok_feed < 5000 || ok_post < 5000 || ok_like < 500 || ok_create < 100 {
+        io_eprintln("error: PGO training did not meet minimum verified endpoint thresholds")
+        return 1
+    }
+    return 0
+}
+
+fn main() -> i64 {
+    let mode = getenv("TRAIN_MODE")
+    if mode != null && mode[0] == 's' as u8 {
+        let p = getenv("SQLITE_PATH")
+        if p == null { return 1 }
+        return make_synthetic_db(p as *const u8)
+    }
+    let port = sys_parse_env_i64("PORT", 18999) as u16
+    var secret = getenv("JWT_SECRET") as *const u8
+    if secret == null || secret[0] == 0u8 { secret = "twelve-dollar-challenge" }
+    return run_training_traffic(port, secret)
+}

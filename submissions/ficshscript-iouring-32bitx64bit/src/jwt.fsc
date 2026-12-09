@@ -1,0 +1,357 @@
+// jwt.fsc - Strict HS256 JWT verification (canonical base64url, constant-time HMAC,
+// alg == "HS256", required unexpired exp, positive integer sub, string username).
+// No verification results are ever cached across requests (Rule 5).
+import sha256
+import json
+import std.mem
+
+// Base64url decode table: 0..63 for A-Z, a-z, 0-9, -, _; 0xFF for invalid
+const B64_DEC: [256]u8 = [
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8, 62u8,255u8,255u8,
+     52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 59u8, 60u8, 61u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,  0u8,  1u8,  2u8,  3u8,  4u8,  5u8,  6u8,  7u8,  8u8,  9u8, 10u8, 11u8, 12u8, 13u8, 14u8,
+     15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8,255u8,255u8,255u8,255u8, 63u8,
+    255u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8, 33u8, 34u8, 35u8, 36u8, 37u8, 38u8, 39u8, 40u8,
+     41u8, 42u8, 43u8, 44u8, 45u8, 46u8, 47u8, 48u8, 49u8, 50u8, 51u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+    255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,255u8,
+]
+
+@no_bounds_check
+fn jwt_b64url_decode(src: *const u8, len: i64, dst: *u8, dst_cap: i64, out_len: *i64) -> bool {
+    let rem = len & 3
+    if rem == 1 { return false }
+    let full = len - rem
+    let needed = (full / 4) * 3 + (if_b64_rem(rem))
+    if needed > dst_cap { return false }
+
+    var i: i64 = 0
+    var o: i64 = 0
+    while i < full {
+        let a = B64_DEC[src[i] as i64]
+        let b = B64_DEC[src[i + 1] as i64]
+        let c = B64_DEC[src[i + 2] as i64]
+        let d = B64_DEC[src[i + 3] as i64]
+        if ((a | b | c | d) & 0xC0u8) != 0u8 { return false }
+        dst[o]     = (a << 2) | (b >> 4)
+        dst[o + 1] = (b << 4) | (c >> 2)
+        dst[o + 2] = (c << 6) | d
+        i += 4
+        o += 3
+    }
+    if rem == 2 {
+        let a = B64_DEC[src[i] as i64]
+        let b = B64_DEC[src[i + 1] as i64]
+        if ((a | b) & 0xC0u8) != 0u8 { return false }
+        if (b & 0x0Fu8) != 0u8 { return false } // canonical check
+        dst[o] = (a << 2) | (b >> 4)
+        o += 1
+    } else if rem == 3 {
+        let a = B64_DEC[src[i] as i64]
+        let b = B64_DEC[src[i + 1] as i64]
+        let c = B64_DEC[src[i + 2] as i64]
+        if ((a | b | c) & 0xC0u8) != 0u8 { return false }
+        if (c & 0x03u8) != 0u8 { return false } // canonical check
+        dst[o]     = (a << 2) | (b >> 4)
+        dst[o + 1] = (b << 4) | (c >> 2)
+        o += 2
+    }
+    out_len[0] = o
+    return true
+}
+
+@inline(always)
+fn if_b64_rem(rem: i64) -> i64 {
+    if rem == 2 { return 1 }
+    if rem == 3 { return 2 }
+    return 0
+}
+
+@no_bounds_check
+fn jwt_parse_pos_int(s: *const u8, len: i64, out: *i64) -> bool {
+    if len <= 0 || len > 16 { return false }
+    if s[0] < '1' as u8 || s[0] > '9' as u8 { return false }
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < len {
+        let c = s[i]
+        if c < '0' as u8 || c > '9' as u8 { return false }
+        acc = acc * 10 + ((c - ('0' as u8)) as i64)
+        if acc > 9007199254740991 { return false } // 2^53 - 1
+        i += 1
+    }
+    if acc <= 0 { return false }
+    out[0] = acc
+    return true
+}
+
+// Parse JWT header JSON: strictly require {"alg":"HS256", ...} (last duplicate key wins)
+fn jwt_check_header_json(src: *const u8, len: i64) -> bool {
+    var p = JsonParser { src: src, len: len, pos: 0, depth: 0 }
+    jp_skip_ws(&p)
+    if p.pos >= p.len || p.src[p.pos] != '{' as u8 { return false }
+    p.pos += 1
+    jp_skip_ws(&p)
+    var alg_ok = false
+    if p.pos < p.len && p.src[p.pos] == '}' as u8 {
+        return false
+    }
+    var kbuf: [32]u8
+    var vbuf: [32]u8
+    loop {
+        jp_skip_ws(&p)
+        var klen: i64 = 0
+        let kstart = p.pos
+        var is_alg = false
+        if jp_parse_string(&p, &kbuf[0], 32, &klen) {
+            if klen == 3 && kbuf[0] == 'a' as u8 && kbuf[1] == 'l' as u8 && kbuf[2] == 'g' as u8 {
+                is_alg = true
+            }
+        } else {
+            p.pos = kstart
+            if !jp_parse_string(&p, null as *u8, 0, null as *i64) { return false }
+        }
+        jp_skip_ws(&p)
+        if p.pos >= p.len || p.src[p.pos] != ':' as u8 { return false }
+        p.pos += 1
+        jp_skip_ws(&p)
+        if p.pos >= p.len { return false }
+        if is_alg {
+            if p.src[p.pos] == '"' as u8 {
+                var vlen: i64 = 0
+                let vstart = p.pos
+                if jp_parse_string(&p, &vbuf[0], 32, &vlen) {
+                    alg_ok = vlen == 5 && vbuf[0] == 'H' as u8 && vbuf[1] == 'S' as u8 &&
+                             vbuf[2] == '2' as u8 && vbuf[3] == '5' as u8 && vbuf[4] == '6' as u8
+                } else {
+                    p.pos = vstart
+                    if !jp_parse_string(&p, null as *u8, 0, null as *i64) { return false }
+                    alg_ok = false
+                }
+            } else {
+                alg_ok = false
+                if !jp_skip_value(&p) { return false }
+            }
+        } else {
+            if !jp_skip_value(&p) { return false }
+        }
+        jp_skip_ws(&p)
+        if p.pos >= p.len { return false }
+        if p.src[p.pos] == '}' as u8 { p.pos += 1; break }
+        if p.src[p.pos] != ',' as u8 { return false }
+        p.pos += 1
+    }
+    jp_skip_ws(&p)
+    return p.pos == p.len && alg_ok
+}
+
+// Parse JWT payload JSON:
+//   returns 0 = ok, 1 = invalid/expired token (bad json or missing/expired exp), 2 = invalid token payload (bad sub/username)
+fn jwt_check_payload_json(src: *const u8, len: i64, now_sec: i64,
+                          out_uid: *i64, out_user: *u8, user_cap: i64, out_user_len: *i64) -> i64 {
+    var p = JsonParser { src: src, len: len, pos: 0, depth: 0 }
+    jp_skip_ws(&p)
+    if p.pos >= p.len || p.src[p.pos] != '{' as u8 { return 1 }
+    p.pos += 1
+    jp_skip_ws(&p)
+
+    var has_exp = false
+    var exp_num = false
+    var exp_gt = false
+
+    var sub_valid = false
+    var uid_val: i64 = 0
+
+    var has_user = false
+    var user_is_str = false
+    var user_over_cap = false
+    var ulen: i64 = 0
+
+    if p.pos < p.len && p.src[p.pos] == '}' as u8 {
+        p.pos += 1
+    } else {
+        var kbuf: [32]u8
+        var sbuf: [32]u8
+        loop {
+            jp_skip_ws(&p)
+            var kind: i64 = 0 // 1=exp, 2=sub, 3=username
+            // Fast path for unescaped standard JWT claim names
+            if p.pos + 5 <= p.len && p.src[p.pos] == '"' as u8 && p.src[p.pos + 4] == '"' as u8 {
+                let k3 = ((p.src + p.pos + 1) as *const u32)[0] & 0x00FFFFFFu32
+                if k3 == 0x00707865u32 { // "exp"
+                    kind = 1; p.pos += 5
+                } else if k3 == 0x00627573u32 { // "sub"
+                    kind = 2; p.pos += 5
+                } else if k3 == 0x00746169u32 { // "iat"
+                    kind = 0; p.pos += 5
+                } else {
+                    if !jp_parse_string(&p, null as *u8, 0, null as *i64) { return 1 }
+                }
+            } else if p.pos + 10 <= p.len && p.src[p.pos] == '"' as u8 && p.src[p.pos + 9] == '"' as u8 &&
+                      ((p.src + p.pos + 1) as *const u64)[0] == 0x656d616e72657375u64 { // "username"
+                kind = 3; p.pos += 10
+            } else {
+                var klen: i64 = 0
+                let kstart = p.pos
+                if jp_parse_string(&p, &kbuf[0], 32, &klen) {
+                    if klen == 3 && kbuf[0] == 'e' as u8 && kbuf[1] == 'x' as u8 && kbuf[2] == 'p' as u8 {
+                        kind = 1
+                    } else if klen == 3 && kbuf[0] == 's' as u8 && kbuf[1] == 'u' as u8 && kbuf[2] == 'b' as u8 {
+                        kind = 2
+                    } else if klen == 8 && kbuf[0] == 'u' as u8 && kbuf[1] == 's' as u8 && kbuf[2] == 'e' as u8 &&
+                              kbuf[3] == 'r' as u8 && kbuf[4] == 'n' as u8 && kbuf[5] == 'a' as u8 &&
+                              kbuf[6] == 'm' as u8 && kbuf[7] == 'e' as u8 {
+                        kind = 3
+                    }
+                } else {
+                    p.pos = kstart
+                    if !jp_parse_string(&p, null as *u8, 0, null as *i64) { return 1 }
+                }
+            }
+            jp_skip_ws(&p)
+            if p.pos >= p.len || p.src[p.pos] != ':' as u8 { return 1 }
+            p.pos += 1
+            jp_skip_ws(&p)
+            if p.pos >= p.len { return 1 }
+
+            if kind == 1 {
+                has_exp = true
+                let c = p.src[p.pos]
+                if c == '-' as u8 || (c >= '0' as u8 && c <= '9' as u8) {
+                    if !jp_parse_exp_gt(&p, now_sec, &exp_gt) { return 1 }
+                    exp_num = true
+                } else {
+                    exp_num = false
+                    exp_gt = false
+                    if !jp_skip_value(&p) { return 1 }
+                }
+            } else if kind == 2 {
+                if p.src[p.pos] == '"' as u8 {
+                    var slen: i64 = 0
+                    let sstart = p.pos
+                    if jp_parse_string(&p, &sbuf[0], 32, &slen) {
+                        sub_valid = jwt_parse_pos_int(&sbuf[0] as *const u8, slen, &uid_val)
+                    } else {
+                        p.pos = sstart
+                        if !jp_parse_string(&p, null as *u8, 0, null as *i64) { return 1 }
+                        sub_valid = false
+                    }
+                } else {
+                    sub_valid = false
+                    if !jp_skip_value(&p) { return 1 }
+                }
+            } else if kind == 3 {
+                has_user = true
+                user_over_cap = false
+                if p.src[p.pos] == '"' as u8 {
+                    user_is_str = true
+                    let ustart = p.pos
+                    if !jp_parse_string(&p, out_user, user_cap, &ulen) {
+                        // Validate in case a later duplicate "username" overrides this one
+                        p.pos = ustart
+                        if !jp_parse_string(&p, null as *u8, 0, null as *i64) { return 1 }
+                        user_over_cap = true
+                        ulen = 0
+                    }
+                } else {
+                    user_is_str = false
+                    if !jp_skip_value(&p) { return 1 }
+                }
+            } else {
+                if !jp_skip_value(&p) { return 1 }
+            }
+
+            jp_skip_ws(&p)
+            if p.pos >= p.len { return 1 }
+            if p.src[p.pos] == '}' as u8 { p.pos += 1; break }
+            if p.src[p.pos] != ',' as u8 { return 1 }
+            p.pos += 1
+        }
+    }
+    jp_skip_ws(&p)
+    if p.pos != p.len { return 1 }
+
+    // Check expiration BEFORE payload fields (SPEC error precedence)
+    if !has_exp || !exp_num || !exp_gt { return 1 }
+    if !sub_valid || !has_user || !user_is_str || user_over_cap { return 2 }
+
+    out_uid[0] = uid_val
+    out_user_len[0] = ulen
+    return 0
+}
+
+// Verify an HS256 JWT token (without the "Bearer " prefix).
+// Returns: 0 = ok, 1 = invalid or expired token, 2 = invalid token payload
+@no_bounds_check
+fn jwt_verify(tok: *const u8, tok_len: i64, now_sec: i64,
+              out_uid: *i64, out_user: *u8, user_cap: i64, out_user_len: *i64) -> i64 {
+    if tok_len < 47 || tok_len > 4096 { return 1 } // minimum: "x.y.<43-char-sig>"
+
+    // Find the two dots
+    var dot1: i64 = -1
+    var dot2: i64 = -1
+    var i: i64 = 0
+    while i < tok_len {
+        if tok[i] == '.' as u8 {
+            if dot1 < 0 { dot1 = i }
+            else if dot2 < 0 { dot2 = i }
+            else { return 1 } // > 2 dots
+        }
+        i += 1
+    }
+    if dot1 <= 0 || dot2 <= dot1 + 1 { return 1 }
+    let sig_off = dot2 + 1
+    let sig_len = tok_len - sig_off
+    if sig_len != 43 { return 1 } // HS256 base64url signature is always exactly 43 chars (32 bytes)
+
+    // Decode signature strictly (canonical base64url)
+    var sig_bytes: [32]u8
+    var sig_n: i64 = 0
+    if !jwt_b64url_decode(tok + sig_off, sig_len, &sig_bytes[0], 32, &sig_n) || sig_n != 32 {
+        return 1
+    }
+
+    // Compute expected HMAC-SHA256 over header.payload
+    var exp_mac: [32]u8
+    sha_hmac_compute(tok, dot2, &exp_mac[0])
+
+    // Constant-time compare (4 x u64)
+    let a = (&sig_bytes[0]) as *u64
+    let b = (&exp_mac[0]) as *u64
+    let diff = (a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3])
+    if diff != 0u64 { return 1 }
+
+    // Validate header JSON: constant-literal fast path for exact standard HS256 header
+    // "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" (decodes to {"alg":"HS256","typ":"JWT"}).
+    // Any other spelling runs full base64url decode + JSON header check.
+    var hdr_ok = false
+    if dot1 == 36 {
+        let hq = tok as *const u64
+        if hq[0] == 0x69634762684a7965u64 && hq[1] == 0x31497a55494a694fu64 &&
+           hq[2] == 0x35526e497349694eu64 && hq[3] == 0x58706b4936494363u64 &&
+           ((tok + 32) as *const u32)[0] == 0x394a4356u32 {
+            hdr_ok = true
+        }
+    }
+    if !hdr_ok {
+        var hdr_buf: [512]u8
+        var hdr_len: i64 = 0
+        if !jwt_b64url_decode(tok, dot1, &hdr_buf[0], 512, &hdr_len) { return 1 }
+        if !jwt_check_header_json(&hdr_buf[0] as *const u8, hdr_len) { return 1 }
+    }
+
+    // Decode & validate payload JSON (3072 B handles full 4096-byte base64url token limit)
+    var pay_buf: [3072]u8
+    var pay_len: i64 = 0
+    let pay_b64_len = dot2 - (dot1 + 1)
+    if !jwt_b64url_decode(tok + (dot1 + 1), pay_b64_len, &pay_buf[0], 3072, &pay_len) { return 1 }
+    return jwt_check_payload_json(&pay_buf[0] as *const u8, pay_len, now_sec, out_uid, out_user, user_cap, out_user_len)
+}

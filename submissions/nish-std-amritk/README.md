@@ -12,17 +12,18 @@ written through prepared statements), `nish/json` and `nish/json-tokenizer`,
 `nish/bytes` and `nish/crypto/hmac`. No third-party package is used, and
 SQLite is unmodified.
 
-**Builds with Nish 0.62.0.** Changes since the version of this entry that
+**Builds with Nish 0.62.1.** Changes since the version of this entry that
 scored 250,000 (#566), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
 
-- **Nish 0.62.0 io_uring runtime improvements** (amritk/nish#2957): skips
-  redundant syscalls on zero-timeout `nish_uring_wait` polls and direct
+- **Nish 0.62.1 io_uring runtime improvements** (amritk/nish#2957, #2959): skips
+  redundant syscalls on zero-timeout `nish_uring_wait` polls (preserving
+  `fd_stale` when `ur_due` masks stale `IORING_SQ_TASKRUN`) and direct
   ring-only `nr_poll_wait` returns, and halves per-send chunk size (`UR_CHUNK`
   16 KiB → 8 KiB, `UR_SENDPOOL_MAX` 1,024 → 512 per ring). On 240K 2-minute
-  probes this cut app cgroup CPU from 48.5% to 45.2–46.0% (`sys` 31.1% →
-  28.1–28.7%) and machine busy from 65.7% to 62.5–63.5%.
+  probes this cut app cgroup CPU from 48.5% to 45.2–46.6% (`sys` 31.1% →
+  28.1–29.7%) and machine busy from 65.7% to 61.7–63.5%.
 
 - **Periodic `malloc_trim(0)` (`TRIM_MS`, 15 s)**: returns freed glibc heap
   pages from ramp bursts back to the OS.

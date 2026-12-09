@@ -313,6 +313,7 @@ export const main = (): i32 => {
   cfg.authorCursors = (getenv("AUTHOR_CURSORS") ?? "1") !== "0"
   cfg.likeSeek = (getenv("LIKE_SEEK") ?? "1") !== "0"
   cfg.oneTx = (getenv("ONE_TX") ?? "1") !== "0"
+  cfg.trimMs = (getenv("TRIM_MS") ?? "15000") === "0" ? 0 : envInt("TRIM_MS", 15000)
   cfg.stamp = (getenv("STAMP") ?? "1") !== "0"
   cfg.postCursors = (getenv("POST_CURSORS") ?? "1") !== "0"
   cfg.authorAfter = (getenv("AUTHOR_AFTER") ?? "2") === "0" ? 0 : envInt("AUTHOR_AFTER", 2)

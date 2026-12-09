@@ -40,6 +40,9 @@ import {
   parseHead,
 } from "./http"
 
+/** glibc's malloc_trim(3): returns free heap pages to the OS so ramp bursts do not hold RSS. */
+declare function malloc_trim(pad: u64): i32
+
 const R_NONE: i32 = 0
 const R_HEALTH: i32 = 1
 const R_FEED: i32 = 2
@@ -117,6 +120,8 @@ export class ServerConfig {
   likeSeek: boolean = false
   /** Share the pass's read transaction with its writes (`ONE_TX`). */
   oneTx: boolean = true
+  /** How often to call malloc_trim(0) in ms; 0 disables (`TRIM_MS`). */
+  trimMs: i32 = 15000
   /**
    * Return from the loop this many ms after it starts, so the process exits
    * normally (`EXIT_AFTER_MS`; 0, the default, never). Only build.sh's
@@ -237,6 +242,7 @@ export class FeedServer {
   useStamp: boolean
   likeSeek: boolean
   oneTx: boolean
+  trimMs: i32
   writeBusy: boolean = false
   writeBusyCode: i32 = 0
   /** The group's `created_at`, read once a group from the wall clock. */
@@ -394,6 +400,7 @@ export class FeedServer {
     this.useStamp = cfg.stamp
     this.likeSeek = cfg.likeSeek
     this.oneTx = cfg.oneTx
+    this.trimMs = cfg.trimMs
     this.stampNow = new Stamp()
     this.ping = db.prepare("SELECT 1").expect("ping")
     this.begin = db.prepare("BEGIN IMMEDIATE").expect("begin")
@@ -482,6 +489,7 @@ export class FeedServer {
     let sEmpty: i64 = 0
     let sAt: i64 = toI64(Date.now())
     const sAt0: i64 = sAt
+    let trimAt: i64 = sAt
     let sCommitNs: i64 = 0
     let sMaxCommitNs: i64 = 0
     let sMaxPassNs: i64 = 0
@@ -558,6 +566,10 @@ export class FeedServer {
       const napping: boolean = this.batchMs > 0 && total < this.batchMin && this.writes.length === 0
       if (napping) {
         pollWait(nap, napReady, this.batchMs)
+      }
+      if (this.trimMs > 0 && this.passMs - trimAt >= toI64(this.trimMs)) {
+        malloc_trim(toU64(0))
+        trimAt = this.passMs
       }
       if (this.stats) {
         sPasses++

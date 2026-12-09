@@ -1795,7 +1795,10 @@ tests: 40,000 failed the 2-minute probe on p95/p99 (1.21 / 4.15 s at 94 % CPU, 0
 ᶧ **rust-iouring-WyattAu: the row is now #576 at `c304744`** (per-call row arena on the read path, 2026-12-09): it
 held **143,000** (13,827 req/s, p95 325.0 / p99 639.4 ms, 0 err, 85 % CPU, 57 µs/req, 151 MB), 42/42 tests; 160,000
 and 155,000 failed the 2-minute probe on p95/p99, and 150,000 passed it but failed the 5-minute hold on p99 (1.04 s).
-It beats the merged #570 (`6e658da`, 115,000), so #576 is merged at `c304744`. Before that, #576 at `35ac7b4` (queued
+It beats the merged #570 (`6e658da`, 115,000), so #576 is merged at `c304744`. Its follow-up **#601** (`84fdd63`,
+`TCP_NODELAY` on accepted sockets; not merged: it scored below the merged row) held **130,000** (12,698 req/s, p95
+231.7 / p99 366.2 ms, 0 err, 81 % CPU, 59 µs/req, 159 MB, 2026-12-09), 42/42 tests; 135,000 failed the 2-minute probe
+on p95/p99 (584.6 ms / 2.0 s, 0.015 % timeouts), 140,000 on p95/p99 and 160,000 on p95/p99 and errors. Before that, #576 at `35ac7b4` (queued
 `POST /posts` own their bytes instead of pointing into the per-pass scratch arena, env flags read once at startup,
 2026-12-07) held **125,000** (12,160 req/s, p95 421.0 / p99 692.4 ms, 0 err, 77 % CPU, 59 µs/req, 153 MB), 42/42
 tests; 130,000, 140,000 and 160,000 failed the 2-minute probe on p95 (524 ms at 130,000). It beat the merged #570, but

@@ -47,6 +47,8 @@ const IORING_OP_SEND             = 26u8
 const IORING_OP_RECV             = 27u8
 const IORING_OP_PROVIDE_BUFFERS  = 31u8
 const IORING_OP_SHUTDOWN         = 34u8
+const IORING_OP_URING_CMD        = 46u8
+const SOCKET_URING_OP_SETSOCKOPT = 3u32
 
 // SQE flags
 const IOSQE_FIXED_FILE           = 1u8 << 0
@@ -61,6 +63,7 @@ const IORING_CQE_BUFFER_SHIFT    = 16
 
 // Op-specific flags
 const IORING_ACCEPT_MULTISHOT    = 1u16
+const IORING_RECVSEND_POLL_FIRST = 1u16 << 0
 const IORING_RECV_MULTISHOT      = 2u16
 const IORING_FILE_INDEX_ALLOC    = 0xFFFFFFFFu32
 
@@ -341,8 +344,8 @@ fn ring_submit_only(r: *Ring) -> i64 {
 // with ZERO syscalls when neither flag is set and ZERO voluntary context switches / hrtimer sleeps!
 // Passing min_complete = min(cq_ready, cq_entries >> 1) (NEVER > cq_ready) guarantees Linux's
 // io_cqring_wait() ALWAYS returns immediately without calling schedule_hrtimeout() / schedule().
-// Bounded to rdy < 512 and it < 4: finishes in 1 single syscall on Linux 6.8 (no 20-item cap),
-// drains exponentially on Linux 6.10+/7.x, and never spins under RX IRQ storms or causes ENOBUFS!
+// Never skips when rdy >= 512 (which otherwise trapped fresh RX task_work for an extra pass on bursts);
+// finishes in 1 single syscall on Linux 6.8 (no 20-item cap) and drains cleanly on Linux 6.13+/7.x.
 @inline(always)
 @no_bounds_check
 fn ring_flush_taskrun(r: *Ring) -> i64 {
@@ -351,12 +354,13 @@ fn ring_flush_taskrun(r: *Ring) -> i64 {
     var fl = @atomic_load(sf, acquire)
     if (fl & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) == 0u32 { return 0 }
     let flags = r.enter_flags | IORING_ENTER_GETEVENTS
+    let mc_cap = r.cq_entries >> 1
     var rc: i64 = 0
     var it: i64 = 0
     while (fl & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) != 0u32 && it < 4 {
-        let rdy = ring_cq_ready(r)
-        if rdy >= 512u32 { break }
-        rc = @syscall(SYS_IO_URING_ENTER, r.enter_fd, 0, rdy as i64, flags as i64, 0, 0)
+        var mc = ring_cq_ready(r)
+        if mc > mc_cap { mc = mc_cap }
+        rc = @syscall(SYS_IO_URING_ENTER, r.enter_fd, 0, mc as i64, flags as i64, 0, 0)
         fl = @atomic_load(sf, acquire)
         it += 1
     }
@@ -529,6 +533,16 @@ fn sqe_recv_multi(s: *u8, slot: u32, ud: u64) {
 }
 
 @inline(always)
+fn sqe_recv_multi_poll_first(s: *u8, slot: u32, ud: u64) {
+    ring_wr8(s, 0, IORING_OP_RECV)
+    ring_wr8(s, 1, IOSQE_FIXED_FILE | IOSQE_BUFFER_SELECT)
+    ring_wr16(s, 2, IORING_RECV_MULTISHOT | IORING_RECVSEND_POLL_FIRST)
+    ring_wri32(s, 4, slot as i32)
+    ring_wr64(s, 32, ud)
+    ring_wr16(s, 40, 0u16) // buf_group = 0
+}
+
+@inline(always)
 fn sqe_recv_once(s: *u8, slot: u32, ud: u64) {
     ring_wr8(s, 0, IORING_OP_RECV)
     ring_wr8(s, 1, IOSQE_FIXED_FILE | IOSQE_BUFFER_SELECT)
@@ -547,6 +561,21 @@ fn sqe_send(s: *u8, slot: u32, ptr: *const u8, len: u32, ud: u64) {
     ring_wr32(s, 24, len)
     ring_wr32(s, 28, MSG_NOSIGNAL_SYS | MSG_WAITALL_SYS)
     ring_wr64(s, 32, ud)
+}
+
+// setsockopt() on a fixed (direct) descriptor through IORING_OP_URING_CMD / SOCKET_URING_OP_SETSOCKOPT (Linux 6.7+).
+// IOSQE_CQE_SKIP_SUCCESS: only a failure posts a completion. `optval` must stay valid until the next submit.
+@inline(always)
+fn sqe_setsockopt_fixed(s: *u8, slot: u32, level: u32, optname: u32, optval: *const u8, optlen: u32, ud: u64) {
+    ring_wr8(s, 0, IORING_OP_URING_CMD)
+    ring_wr8(s, 1, IOSQE_FIXED_FILE | IOSQE_CQE_SKIP_SUCCESS)
+    ring_wri32(s, 4, slot as i32)
+    ring_wr32(s, 8, SOCKET_URING_OP_SETSOCKOPT)
+    ring_wr32(s, 16, level)
+    ring_wr32(s, 20, optname)
+    ring_wr64(s, 32, ud)
+    ring_wr32(s, 44, optlen)
+    ring_wr64(s, 48, optval as u64)
 }
 
 @inline(always)

@@ -116,8 +116,8 @@ var g_ck_rewind_pending: bool = false
 var g_ck_hold_t0_ns: i64 = 0
 var g_ck_hold_cooldown_until_ns: i64 = 0
 var g_ck_copied_mark: i32 = 0i32
-var g_ck_walkick_frames: i32 = 512i32   // ~2 MiB async WAL writeback stride (WALKICK_MB=2)
-var g_ck_walkick_bytes: i64 = 2097152   // 2 MiB stride for mid-checkpoint fsc-ck slice hook
+var g_ck_walkick_frames: i32 = 2048i32  // ~8 MiB async WAL writeback stride (WALKICK_MB=8)
+var g_ck_walkick_bytes: i64 = 8388608   // 8 MiB stride for mid-checkpoint fsc-ck slice hook
 var g_ck_wb_frames: AtomicI32           // worker-published WAL frame count already handed to sync_file_range
 var g_ck_wb_off: i64 = 0                // worker-side byte offset already handed to sync_file_range
 var g_ck_wal_dropped_off: i64 = 0       // worker-side 4096-aligned byte offset already evicted via WAIT_BEFORE+DONTNEED
@@ -2173,10 +2173,10 @@ fn db_open(path: *const u8) -> bool {
     let use_ckvfs  = sys_parse_env_i64("CKVFS", 1) != 0
     let want_bt = sys_parse_env_i64("BTREE", 1) != 0
     let want_tail = sys_parse_env_i64("POSTS_TAIL", 1) != 0
-    g_ck_gate = sys_parse_env_i64("CKPASS", 8000) as i32
+    g_ck_gate = sys_parse_env_i64("CKPASS", 16000) as i32
     g_ck_hold_ms = sys_parse_env_i64("HOLDRIDE", 1500)
     g_ck_nice = sys_parse_env_i64("CKNICE", 19)
-    let walkick_mb = sys_parse_env_i64("WALKICK_MB", 2)
+    let walkick_mb = sys_parse_env_i64("WALKICK_MB", 8)
     if walkick_mb > 0 {
         g_ck_walkick_frames = (walkick_mb * 256) as i32
         g_ck_walkick_bytes = walkick_mb * 1048576

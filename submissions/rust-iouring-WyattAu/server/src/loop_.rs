@@ -725,6 +725,14 @@ impl Server {
             unsafe { libc::close(fd) };
             return;
         }
+        // TCP_NODELAY: without it the accepted sockets run with Nagle ON
+        // (Linux default) — at keep-alive scale the next small response
+        // segment waits for the peer's delayed ACK (~40ms) whenever the
+        // previous segment is still unacked, which is the classic
+        // sub-second tail at connection scale (nginx/HAProxy default it
+        // on; the conformance suite can't see it — content, not timing).
+        // One setsockopt per accept (~2.9k/s churn) is free.
+        let _ = uring_kit::net::set_nodelay(fd);
         self.engine
             .add_stream(fd, Token::new(Op::Read, 0, 0, 0));
         let generation = self.next_generation;

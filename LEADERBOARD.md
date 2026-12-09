@@ -1895,10 +1895,10 @@ so not merged. Re-run at #593's next head (`3e54fb9`, 3-tier SRPT/EDF scheduler,
 (28,683 req/s, p95 29.3 / p99 652.2 ms, 68 % CPU, 0 errors, 757 MB; 320,000 passed the 2-minute probe but failed the
 5-minute hold on p99 (4.77 s)), still below the merged row, so not merged.
 
-ᵑ **nish-std-amritk** is scored at PR **#566** (`56c280d`). Follow-up PR **#600** (`1c498cc`, Nish 0.62.1 and a
-periodic `malloc_trim`, 2026-12-09): **230,000** held 5 min (22,370 req/s, p95 18.7 / p99 170.2 ms, 71 % CPU, 0 errors,
-1,080 MB; 240,000 failed the 2-minute probe on p99 (1.08 s)), so it's below the merged row and isn't merged. (Its
-earlier commit `d51eb9f`, Nish 0.62.0, scored 235,000.)
+ᵑ **nish-std-amritk** is scored at PR **#566** (`56c280d`). Follow-up PR **#600** (`a44df21`, Nish 0.62.1, a
+periodic `malloc_trim` and `BATCH_US` 1000, 2026-12-09): **210,000** held 5 min (20,583 req/s, p95 10.5 / p99 117.8 ms,
+59 % CPU, 0 errors, 866 MB; 220,000 failed the 2-minute probe on p99 (1.45 s)), so it's below the merged row and isn't
+merged. (Its earlier commits scored 235,000 (`d51eb9f`, Nish 0.62.0) and 230,000 (`1c498cc`).)
 
 ᵔ **php-symfony-gnugat** is scored at PR **#338** (`9c22b83`). Follow-up PR **#602** (`d42bc11`, Symfony 8.2.0 stable,
 FrankenPHP 1.13.6, dependency updates, 2026-12-09): **18,000** held 5 min (1,770 req/s, p95 125.0 / p99 341.6 ms, 88 %

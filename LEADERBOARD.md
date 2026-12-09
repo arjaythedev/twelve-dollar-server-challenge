@@ -146,7 +146,7 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 | 42 | c-rawuring-thehimalayanleo | #269 | C (io_uring, SQLite B-tree reads) | **250,000** | 24,014 | 220 | 359 | 0.00 | 79 | 30 | 970 | 2026-11-02 |
 | 42 | rust-iouring-not-my-segfault | #401 | Rust (io_uring, SQLite B-tree reads) | **250,000** | 24,071 | 138.1 | 678.7 | 0.00 | 79 | 30 | 1,297 | 2026-11-12 |
 | 42 | luajit-iouring-asxpi | #436 | LuaJIT (io_uring, SQLite B-tree reads) | **250,000** ᴵ | 24,064 | 149.6 | 460.4 | 0.00 | 78 | 30 | 1,187 | 2026-11-14 |
-| 42 | nish-std-amritk | #566 | Nish (TypeScript subset → LLVM native, io_uring, SQLite B-tree reads, PGO) | **250,000** | 24,125 | 42.3 | 355.5 | 0.00 | 72 | 27 | 1,642 | 2026-12-09 |
+| 42 | nish-std-amritk | #566 | Nish (TypeScript subset → LLVM native, io_uring, SQLite B-tree reads, PGO) | **250,000** ᵑ | 24,125 | 42.3 | 355.5 | 0.00 | 72 | 27 | 1,642 | 2026-12-09 |
 | 48 | fsharp-kestrel-delneg | #201 | F# (Kestrel, io_uring) | **247,000** | 23,884 | 14 | 72 | 0.00 | 71 | 27 | 750 | 2026-10-30 |
 | 48 | lisp-sbcl-heyitstony97-max | #283 | Common Lisp (SBCL, io_uring, SQLite B-tree reads) | **247,000** | 23,772 | 251 | 596 | 0.00 | 79 | 30 | 1,187 | 2026-11-03 |
 | 50 | asm-epoll-umitaltintas | #152 | x86-64 asm (io_uring) | **240,000** | 22,985 | 366 | 633 | 0.00 | 83 | 33 | 545 | 2026-10-28 |
@@ -1889,6 +1889,10 @@ the 2-minute probe on p99 (2.87 s)), so it's below the merged row and isn't merg
 so not merged. Re-run at #593's next head (`3e54fb9`, 3-tier SRPT/EDF scheduler, 2026-12-09): **304,000** held 5 min
 (28,683 req/s, p95 29.3 / p99 652.2 ms, 68 % CPU, 0 errors, 757 MB; 320,000 passed the 2-minute probe but failed the
 5-minute hold on p99 (4.77 s)), still below the merged row, so not merged.
+
+ᵑ **nish-std-amritk** is scored at PR **#566** (`56c280d`). Follow-up PR **#600** (`d51eb9f`, Nish 0.62.0 and a
+periodic `malloc_trim`, 2026-12-09): **235,000** held 5 min (22,770 req/s, p95 26.0 / p99 788.0 ms, 71 % CPU, 0 errors,
+1,098 MB; 247,000 failed the 5-minute hold on p99 (2.29 s)), so it's below the merged row and isn't merged.
 
 ## Patches (ᵖ) and failures
 

@@ -12,10 +12,31 @@ written through prepared statements), `nish/json` and `nish/json-tokenizer`,
 `nish/bytes` and `nish/crypto/hmac`. No third-party package is used, and
 SQLite is unmodified.
 
-**Builds with Nish 0.59.0.** Changes since the version of this entry that
+**Builds with Nish 0.61.0.** Changes since the version of this entry that
 scored 240,000, each measured on a replica of the box (same CPU model, kernel
 and limits, load from a separate machine) or in instructions a request:
 
+- **One transaction per pass for reads and writes (`ONE_TX`)**: when a pass
+  has both reads and writes, its read transaction stays open and upgrades on
+  the first write instead of committing and reopening with `BEGIN IMMEDIATE`,
+  cutting `sys` CPU by ~1.2% across 240K probes.
+- **Cheaper HTTP parsing and no `Date` header** (`src/http.ts`): `lineEnd`
+  checks `\r\n` directly (halving `skipJsonPlain` calls per line), only the
+  four used headers are scanned/trimmed, and dropping the `Date` header also
+  drops `nish/net/http1-server` (and 30+ unused stdlib modules) from the build.
+- **`PASS_ROUNDS=1` and `QUICKACK=0` defaults**: serving one 64-event wait per
+  pass eliminates extra `pollWait(..., 0)` empty-pump syscalls and cuts peak
+  ramp `maxPassMs` from 500–886 ms down to 12–34 ms; disabling `TCP_QUICKACK`
+  on the listener saves bare ACKs.
+- **Lower memory footprint** (`src/http.ts`, `src/main.ts`): `Conns`
+  pre-allocates `free` and grows `pend`/`out` on demand (`SLOTS=350000`), and
+  the checkpointer and restarter use `PRAGMA cache_size=16`. Together with the
+  CPU cuts above, 240K 2-minute probes dropped from 55.6% to 48.5% app cgroup
+  CPU (-7.1 points, matching `rust-iouring-kensac`) and WHOLE p99 from
+  1,803 ms to 1,093 ms with zero `TcpExtTCPMemoryPressures`.
+- **Startup lock wait (`src/main.ts`)**: `open()` sets `busy_timeout=5000`
+  before applying startup pragmas (then resets to 0 for serving/checkpointing)
+  so the three processes do not race on `PRAGMA journal_mode=WAL` at boot.
 - **The checkpointer at `nice` 19, every 250 ms** rather than at the serving
   process's priority every 50 ms: it copies the log in time the server leaves
   idle. At 250,000 users the 5-minute holds went from failing (p99 1.0–5.8 s)
@@ -195,9 +216,10 @@ No caches of responses, rows or tokens; no schema, kernel or CPU tuning. The
 process only raises its own soft descriptor limit to the hard one.
 
 Optional settings, with their defaults: `RING` (1; 0 keeps descriptors),
-`CURSORS` (1; 0 reads posts through SQL), `BATCH_MIN` (64), `BATCH_MS`
-(1; 0 never waits), `PASS_ROUNDS` (16; 1 takes one wait a pass), `WORKERS` (1 on rings, 5 on descriptors), `SLOTS`
-(400000 on rings, 60000 on descriptors) per process, `CACHE_KIB` (65536 on
+`CURSORS` (1; 0 reads posts through SQL), `ONE_TX` (1; 0 commits reads before
+writes), `BATCH_MIN` (64), `BATCH_MS`
+(1; 0 never waits), `PASS_ROUNDS` (1; extra non-blocking waits per pass), `WORKERS` (1 on rings, 5 on descriptors), `SLOTS`
+(350000 on rings, 60000 on descriptors) per process, `CACHE_KIB` (65536 on
 rings, 16384 on descriptors) SQLite page cache per process, `MMAP_MIB` (0),
 `BATCH_US` (250; 0 uses `BATCH_MS`),
 `CHECKPOINT_MS` (250), `RESTART_FRAMES` (16384), `AUTOCHECKPOINT` (4 × `RESTART_FRAMES`),
@@ -207,7 +229,8 @@ through one shared cursor), `STAMP` (1; 0 lets SQLite write `created_at` and
 reads it back with `RETURNING`), `LIKE_SEEK` (1; 0 looks the post up by SQL),
 `AUTHOR_AFTER` (2; the feeds a pass serves through the shared author cursor
 before the per-position ones), `RCVBUF` (16384; 0 keeps the kernel's
-default), `QUICKACK` (1; 0 turns `TCP_QUICKACK` off on the listener),
+default), `QUICKACK` (0; 1 leaves `TCP_QUICKACK` on), `RING_RESERVE` (0;
+pre-allocates rings for this many connections at startup),
 `ACCEPT_MAX` (0; on descriptors, the most connections accepted a readiness event, 0 for no limit), `STATS` (0; 1 prints the
 loop's and the checkpointer's counters every 10 s).
 

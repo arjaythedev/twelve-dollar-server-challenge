@@ -13,7 +13,6 @@
 import { netClose, netRead, netWrite, pollAdd, pollCreate, pollModify, pollWait, pollWaitBatchUs, tcpAccept } from "nish:net"
 import { monotonicNanos } from "nish:process"
 import { copyBytes } from "nish/bytes"
-import { HttpDate } from "nish/net/http1-server"
 import { Cursor, Database, SQLITE_BUSY, SQLITE_DONE, SQLITE_INTEGER, SQLITE_TEXT, Statement } from "nish/sqlite"
 import { Rec } from "./rec"
 import { Stamp } from "./stamp"
@@ -116,6 +115,8 @@ export class ServerConfig {
   stamp: boolean = true
   /** A like's post is looked up in the pass's read transaction (`LIKE_SEEK`). */
   likeSeek: boolean = false
+  /** Share the pass's read transaction with its writes (`ONE_TX`). */
+  oneTx: boolean = true
   /**
    * Return from the loop this many ms after it starts, so the process exits
    * normally (`EXIT_AFTER_MS`; 0, the default, never). Only build.sh's
@@ -218,7 +219,6 @@ export class FeedServer {
   pool: BufPool
   head: Head
   heads: Heads
-  date: HttpDate
   /** Where a read lands, and the request heads in it are parsed. */
   scratch: u8[]
   peer: u8[]
@@ -236,6 +236,9 @@ export class FeedServer {
   insertLikeAt: Statement
   useStamp: boolean
   likeSeek: boolean
+  oneTx: boolean
+  writeBusy: boolean = false
+  writeBusyCode: i32 = 0
   /** The group's `created_at`, read once a group from the wall clock. */
   stampNow: Stamp
   postExists: Statement
@@ -345,7 +348,6 @@ export class FeedServer {
     this.pool = new BufPool()
     this.head = new Head()
     this.heads = new Heads()
-    this.date = new HttpDate()
     this.scratch = new Array<u8>(65536)
     this.peer = new Array<u8>(32)
     this.errOut = new Out(1024)
@@ -391,6 +393,7 @@ export class FeedServer {
       .expect("insert like at")
     this.useStamp = cfg.stamp
     this.likeSeek = cfg.likeSeek
+    this.oneTx = cfg.oneTx
     this.stampNow = new Stamp()
     this.ping = db.prepare("SELECT 1").expect("ping")
     this.begin = db.prepare("BEGIN IMMEDIATE").expect("begin")
@@ -498,7 +501,6 @@ export class FeedServer {
         return 0
       }
       const t0: i64 = this.stats ? monotonicNanos() : toI64(0)
-      this.date.pin(this.passMs)
       for (let k: i32 = 0; k < n; k++) {
         this.ready(ready[2 * k], ready[2 * k + 1])
       }
@@ -520,7 +522,7 @@ export class FeedServer {
         }
         rounds++
       }
-      if (this.reading) {
+      if (this.reading && (!this.oneTx || this.writes.length === 0)) {
         this.endRead()
       }
       // Every pass tries the waiting writes, a group held by the write lock
@@ -532,10 +534,13 @@ export class FeedServer {
       const tc: i64 = this.stats ? monotonicNanos() : toI64(0)
       while (this.writes.length > 0 && groups < 8 && (groups === 0 || !this.held)) {
         this.commitWrites()
-        if (this.reading) {
+        if (this.reading && (!this.oneTx || this.writes.length === 0)) {
           this.endRead()
         }
         groups++
+      }
+      if (this.reading) {
+        this.endRead()
       }
       // After a small pass, with no write left waiting for the lock, let
       // requests gather for `batchMs` (the pass's responses are sent first),
@@ -613,6 +618,10 @@ export class FeedServer {
       }
       const c: i32 = conns.free[conns.free.length - 1]
       conns.free.pop()
+      while (toI32(conns.pend.length) <= c) {
+        conns.pend.push(conns.empty)
+        conns.out.push(conns.empty)
+      }
       taken++
       conns.set(c, C_FD, fd)
       conns.set(c, C_REQ, -1)
@@ -809,7 +818,7 @@ export class FeedServer {
     const out: Out = this.errOut
     out.open()
     out.bytes(this.badRequest, 0, toI32(this.badRequest.length))
-    const at: i32 = this.heads.write(out.buf, out.start, 400, out.end - out.start, this.date.current(), true)
+    const at: i32 = this.heads.write(out.buf, out.start, 400, out.end - out.start, true)
     if (this.send(c, out.buf, at, out.end - at)) {
       this.closeIfDone(c)
     }
@@ -896,7 +905,7 @@ export class FeedServer {
       return
     }
     const close: boolean = (conns.get(c, C_FLAGS) & F_CLOSE) !== 0
-    const at: i32 = this.heads.write(buf, start, status, len, this.date.current(), close)
+    const at: i32 = this.heads.write(buf, start, status, len, close)
     if (this.send(c, buf, at, start + len - at)) {
       this.closeIfDone(c)
     }
@@ -1702,24 +1711,73 @@ export class FeedServer {
    * millisecond later, tries again, while reads go on being answered.
    */
   commitWrites(): void {
-    const b = this.begin.step()
-    settle(this.begin)
+    let upgraded: boolean = false
     let ok: boolean = true
-    if (b.isErr()) {
-      if ((b.error & 255) === SQLITE_BUSY) {
-        if (!this.held) {
-          this.heldSince = this.passMs
-        }
-        this.held = true
-        return
+    if (this.oneTx && this.reading) {
+      // Upgrade the pass's open read transaction instead of ending and
+      // reopening with BEGIN IMMEDIATE, halving WAL shm lock calls.
+      this.cursorsOpen = false
+      this.passFeeds = 0
+      for (let k: i32 = 0; k < toI32(this.authorCurs.length); k++) {
+        this.authorOpen[k] = false
       }
-      ok = false
+      for (let k: i32 = 0; k < toI32(this.postCurs.length); k++) {
+        this.postCurOpen[k] = false
+      }
+      this.writeBusy = false
+      this.writeBusyCode = 0
+      if (this.useStamp) {
+        this.stampNow.at(toI64(Date.now()))
+      }
+      const batch: i32[] = this.writes
+      for (let k: i32 = 0; k < toI32(batch.length) && ok; k++) {
+        const r: Req = this.reqs[batch[k]]
+        ok = r.route === R_CREATE ? this.createPost(r) : this.like(r)
+      }
+      if (!ok && this.writeBusy) {
+        settle(this.rollback, this.rollback.step().isOk())
+        this.reading = false
+        if (this.writeBusyCode !== 517) {
+          if (!this.held) {
+            this.heldSince = this.passMs
+          }
+          this.held = true
+          return
+        }
+        // SQLITE_BUSY_SNAPSHOT (517): another worker committed since our
+        // read snapshot; retry immediately with BEGIN IMMEDIATE below.
+        ok = true
+      } else {
+        upgraded = true
+        if (ok) {
+          ok = this.commit.step().isOk()
+          settle(this.commit)
+        }
+        if (!ok) {
+          settle(this.rollback, this.rollback.step().isOk())
+        }
+        this.reading = false
+      }
+    }
+    if (!upgraded) {
+      const b = this.begin.step()
+      settle(this.begin)
+      if (b.isErr()) {
+        if ((b.error & 255) === SQLITE_BUSY) {
+          if (!this.held) {
+            this.heldSince = this.passMs
+          }
+          this.held = true
+          return
+        }
+        ok = false
+      }
     }
     if (this.held && this.passMs - this.heldSince > this.maxHeldMs) {
       this.maxHeldMs = this.passMs - this.heldSince
     }
     this.held = false
-    if (this.useStamp) {
+    if (!upgraded && this.useStamp) {
       this.stampNow.at(toI64(Date.now()))
     }
     // The batch is swapped out first: answering a slot drives it, and a
@@ -1727,7 +1785,7 @@ export class FeedServer {
     const batch: i32[] = this.writes
     this.writes = this.spare
     this.spare = batch
-    if (ok) {
+    if (!upgraded && ok) {
       for (let k: i32 = 0; k < toI32(batch.length) && ok; k++) {
         const r: Req = this.reqs[batch[k]]
         ok = r.route === R_CREATE ? this.createPost(r) : this.like(r)
@@ -1771,6 +1829,10 @@ export class FeedServer {
     }
     const s = st.step()
     if (s.isErr() || !s.value) {
+      if (s.isErr() && (s.error & 255) === SQLITE_BUSY) {
+        this.writeBusy = true
+        this.writeBusyCode = s.error
+      }
       settle(st)
       return false
     }
@@ -1825,6 +1887,10 @@ export class FeedServer {
     const s = st.step()
     settle(st)
     if (s.isErr()) {
+      if ((s.error & 255) === SQLITE_BUSY) {
+        this.writeBusy = true
+        this.writeBusyCode = s.error
+      }
       return false
     }
     const out: Out = r.out
@@ -1878,6 +1944,10 @@ export class FeedServer {
     const s = st.step()
     settle(st)
     if (s.isErr()) {
+      if ((s.error & 255) === SQLITE_BUSY) {
+        this.writeBusy = true
+        this.writeBusyCode = s.error
+      }
       return false
     }
     // Nothing inserted: the user has liked the post already.

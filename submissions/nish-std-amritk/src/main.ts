@@ -11,7 +11,7 @@
 // one serving process holds them all, past the 65,535 descriptors a process
 // gets. Where it does not, five processes on descriptors hold SLOTS (60,000)
 // each. README.md lists the other optional variables.
-import { NET_LISTEN_RING, NET_LISTEN_RING_WIDE, NET_SO_RCVBUF, NET_TCP_QUICKACK, netRingState, netSetOption, pollCreate, pollWait, tcpListenFlags } from "nish:net"
+import { NET_LISTEN_RING, NET_LISTEN_RING_WIDE, NET_RING_RESERVE, NET_SO_RCVBUF, NET_TCP_QUICKACK, netRingState, netSetOption, pollCreate, pollWait, tcpListenFlags } from "nish:net"
 import { fileOpen, fileReadAt } from "nish:fs"
 import { getenv, monotonicNanos } from "nish:process"
 import { PREFORK_STOPPED, PreforkConfig, preforkWith } from "nish/net/prefork"
@@ -67,7 +67,15 @@ const envInt = (name: string, fallback: i32): i32 => {
   return n > 0 ? n : fallback
 }
 
-/** Opens the database and applies `pragmas`; null, having said why, when it cannot. */
+/**
+ * Opens the database and applies `pragmas`; null, having said why, when it
+ * cannot. The serving process, the checkpointer and the restarter open it at
+ * the same moment, and the serving process's `journal_mode=WAL` needs the
+ * database to itself, so each first waits up to 5 s for a lock another holds
+ * (a `busy_timeout` in `pragmas`, applied after, sets the serving value).
+ * Without the wait, a start on a replica of the box had the serving process
+ * exit with "database is locked" and serve nothing.
+ */
 const open = (path: string, pragmas: string[]): Database | null => {
   const opened = openDatabase(path, OPEN_READWRITE)
   if (opened.isErr()) {
@@ -75,6 +83,11 @@ const open = (path: string, pragmas: string[]): Database | null => {
     return null
   }
   const db = opened.value
+  const waited = db.exec("PRAGMA busy_timeout=5000")
+  if (waited.isErr()) {
+    console.log(`feed: PRAGMA busy_timeout=5000: ${db.error(waited.error).message}`)
+    return null
+  }
   for (let k: i32 = 0; k < toI32(pragmas.length); k++) {
     const r = db.exec(pragmas[k])
     if (r.isErr()) {
@@ -106,7 +119,7 @@ const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32,
   // busy_timeout=0: a RESTART the server's read transaction blocks gives up
   // at once, letting go of the write lock, and is tried again a millisecond
   // later; SQLite's busy handler would sleep 1, 2, 5, 10, ... ms holding it.
-  const db = open(path, ["PRAGMA busy_timeout=0"])
+  const db = open(path, ["PRAGMA cache_size=16"])
   if (db === null) {
     return 1
   }
@@ -125,6 +138,7 @@ const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32,
   }
   const passive = db.prepare("PRAGMA wal_checkpoint(PASSIVE)").expect("checkpoint")
   const restart = db.prepare("PRAGMA wal_checkpoint(RESTART)").expect("checkpoint")
+  db.exec("PRAGMA busy_timeout=0").expect("busy_timeout")
   let nP: i64 = 0
   let pNs: i64 = 0
   let pMax: i64 = 0
@@ -208,7 +222,7 @@ const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32,
  * only that tail.
  */
 const restarter = (path: string, everyMs: i32, restartFrames: i64, tailFrames: i64, stats: boolean): i32 => {
-  const db = open(path, ["PRAGMA busy_timeout=0"])
+  const db = open(path, ["PRAGMA cache_size=16"])
   if (db === null) {
     return 1
   }
@@ -216,6 +230,7 @@ const restarter = (path: string, everyMs: i32, restartFrames: i64, tailFrames: i
   const ready: i32[] = new Array<i32>(2)
   const dbFd: i32 = openat(-100, path, 0)
   const restart = db.prepare("PRAGMA wal_checkpoint(RESTART)").expect("checkpoint")
+  db.exec("PRAGMA busy_timeout=0").expect("busy_timeout")
   const head: u8[] = new Array<u8>(104)
   let shm: i32 = -1
   let nR: i64 = 0
@@ -297,12 +312,13 @@ export const main = (): i32 => {
   cfg.cursors = (getenv("CURSORS") ?? "1") !== "0"
   cfg.authorCursors = (getenv("AUTHOR_CURSORS") ?? "1") !== "0"
   cfg.likeSeek = (getenv("LIKE_SEEK") ?? "1") !== "0"
+  cfg.oneTx = (getenv("ONE_TX") ?? "1") !== "0"
   cfg.stamp = (getenv("STAMP") ?? "1") !== "0"
   cfg.postCursors = (getenv("POST_CURSORS") ?? "1") !== "0"
   cfg.authorAfter = (getenv("AUTHOR_AFTER") ?? "2") === "0" ? 0 : envInt("AUTHOR_AFTER", 2)
   cfg.stats = (getenv("STATS") ?? "0") === "1"
   cfg.batchMin = envInt("BATCH_MIN", 64)
-  cfg.passRounds = envInt("PASS_ROUNDS", 16)
+  cfg.passRounds = envInt("PASS_ROUNDS", 1)
   cfg.acceptMax = (getenv("ACCEPT_MAX") ?? "0") === "0" ? 0 : envInt("ACCEPT_MAX", 0)
   cfg.exitAfterMs = envInt("EXIT_AFTER_MS", 0)
   cfg.batchUs = (getenv("BATCH_US") ?? "250") === "0" ? 0 : envInt("BATCH_US", 250)
@@ -312,7 +328,7 @@ export const main = (): i32 => {
   // workers fork after it, so every one listens the same way.
   const rings: boolean = (getenv("RING") ?? "1") !== "0" && ringsWork()
   const workers: i32 = envInt("WORKERS", rings ? 1 : 5)
-  cfg.slots = envInt("SLOTS", rings ? 400000 : 60000)
+  cfg.slots = envInt("SLOTS", rings ? 350000 : 60000)
   // One process on rings keeps a 64 MiB page cache, which measured 2.4% less
   // CPU a request than 16 MiB; five on descriptors keep 16 MiB each.
   cfg.cacheKib = envInt("CACHE_KIB", rings ? 65536 : 16384)
@@ -372,8 +388,12 @@ export const main = (): i32 => {
   if (rcvbuf > 0) {
     netSetOption(listener, NET_SO_RCVBUF, rcvbuf)
   }
-  if ((getenv("QUICKACK") ?? "1") === "0") {
+  if ((getenv("QUICKACK") ?? "0") === "0") {
     netSetOption(listener, NET_TCP_QUICKACK, 0)
+  }
+  const ringReserve: i32 = (getenv("RING_RESERVE") ?? "0") === "0" ? 0 : envInt("RING_RESERVE", 0)
+  if (rings && ringReserve > 0) {
+    netSetOption(listener, NET_RING_RESERVE, ringReserve)
   }
   if (index === 0) {
     const kind: string = rings && netRingState() === 1 ? "io_uring slots" : "descriptors"

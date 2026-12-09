@@ -106,9 +106,11 @@ impl Store {
             })
             .map_err(|e| format!("checkpoint thread: {e}"))?;
         // the writer re-reads its own recent pages for the fallback
-        // queries and the created_at read-backs — 16MB is plenty and
-        // mmap'd DB pages avoid a copy on the read side
-        writer.pragma_update(None, "cache_size", -16384).map_err(|e| e.to_string())?;
+        // queries and the created_at read-backs — the ladder's write
+        // share is ~14% and the read-backs touch the hot tail; 64MB
+        // covers it (CL-031: the leaders keep the whole DB resident;
+        // the writer's share stays small because the shim serves reads)
+        writer.pragma_update(None, "cache_size", -65536).map_err(|e| e.to_string())?;
         writer.pragma_update(None, "mmap_size", 0i64).map_err(|e| e.to_string())?;
 
         // layout verification: column order must match what the reader decodes

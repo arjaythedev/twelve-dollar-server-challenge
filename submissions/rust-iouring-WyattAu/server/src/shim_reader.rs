@@ -80,10 +80,13 @@ impl ShimReader {
         // The feed's working set is scattered (users/likes pages spread
         // across the whole DB) — the default 2MB page cache thrashes and
         // every miss is a 4KB pread copy (8% of CPU in rep_movs at 16k
-        // conns, the 2026-12-03 perf run). 64MB holds the hot pages;
-        // mmap lets fully-covered DB pages be read in place, zero-copy
-        // (rule 5: SQLite's own page cache and mmap are fine).
-        conn.exec("PRAGMA cache_size = -65536").map_err(|e| format!("shim: cache_size: {e}"))?;
+        // conns, the 2026-12-03 perf run). LEADERBOARD ANALYSIS
+        // (CL-031): the 310k tier runs 1.1-1.5GB RAM — the whole 253MB
+        // DB resident, every cursor move a memory hit, zero preads.
+        // Our 64MB cap (a misread "no room" constraint) left every cold
+        // page a syscall: the I/O stall is the µs/req gap's biggest
+        // single slice. 256MB covers the full DB.
+        conn.exec("PRAGMA cache_size = -262144").map_err(|e| format!("shim: cache_size: {e}"))?;
         // mmap OFF: mmap page reads bypass the kernel page lock — a
         // concurrent checkpoint fold's pwrite to the same page shows
         // torn bytes to the mmap reader (the pread path takes the page

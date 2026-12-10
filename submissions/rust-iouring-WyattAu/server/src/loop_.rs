@@ -1415,10 +1415,19 @@ impl Server {
     }
 
     fn idle_close(&mut self) {
-        // The fd-pressure governor's tightest tier: above 60k conns the
-        // 500ms-idle conns churn (the safety net; send_response's
-        // per-response `Connection: close` handles the main churn).
-        // Under 45k conns the scan skips entirely (keep-alive).
+        // Direct-descriptor mode: SKIP the sweep entirely. The slot
+        // table (not NOFILE) is the bound, so idle connections cost
+        // nothing to keep — and every swept close is a mid-request
+        // RST race: a close landing while the client's next request
+        // is in transit reads as EOF/reset on that request (the
+        // 63k ladder run's /feed-only failures — the sweep closed
+        // conns at the 30s boundary exactly when the post-idle
+        // requests arrived). The table bounds everything; a truly
+        // full table rejects at accept (a clean, retryable failure)
+        // instead of racing an in-flight request.
+        if self.engine.direct_files() {
+            return;
+        }
         // The fd-pressure governor's safety tier: above 60k conns the
         // 500ms-idle conns churn (the emergency net). The normal churn
         // is per-response `Connection: close` (send_response); this scan

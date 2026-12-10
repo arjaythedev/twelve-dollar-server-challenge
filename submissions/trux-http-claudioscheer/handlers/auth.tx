@@ -16,7 +16,7 @@ func requireUser(request int) (int, string, bool) {
     return 0, "", false
   }
   let exp int = jwt.getInt(claims, "exp")
-  if exp != 0 && time.nowUnixMillis() / 1000 >= exp {
+  if exp <= 0 || time.nowUnixMillis() / 1000 >= exp {
     let _ int = fail(request, 401, "invalid or expired token")
     return 0, "", false
   }

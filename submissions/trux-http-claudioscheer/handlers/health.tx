@@ -2,18 +2,8 @@ package handlers
 
 import "errors"
 import "http"
-import "io"
-import "json"
 import "sqlite"
 import "time"
-
-func readText(path string) string {
-  let text string, err error = io.readFile(path)
-  if err != nil {
-    return ""
-  }
-  return text
-}
 
 func degraded(request int, msg string) int {
   http.json(request, 503, "{\"status\":\"degraded\",\"db\":\"unreachable\",\"error\":\"" + msg + "\"}")
@@ -21,15 +11,15 @@ func degraded(request int, msg string) int {
 }
 
 func uptime() int {
-  let start int = parseInt(readText("/tmp/trux-feed-started"))
-  if start < 0 {
+  let start int = parseInt(setting("TRUX_STARTED_AT_MS"))
+  if start <= 0 {
     return 0
   }
-  let now int = time.monotonicNanos()
+  let now int = time.nowUnixMillis()
   if now <= start {
     return 0
   }
-  return (now - start) / 1000000000
+  return (now - start) / 1000
 }
 
 pub func health(request int) int {

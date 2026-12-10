@@ -35,6 +35,10 @@ static int ck_nice;
  * a long one when the WAL reaches HOLD_PAGES, which then waited for the whole backlog. Until the tail is that
  * small the thread keeps copying with writes going on. HOLD_PAGES stays as the bound. */
 static int ck_tail;
+/* JR_TAIL_MIN (0: any size): a tail hold only once the WAL has at least this many frames (nish-std-amritk #606:
+ * 16,384, within 1,024 of the end; the full hold at HOLD_PAGES then only as a cap, theirs 32,768). Below it the
+ * thread stops after one pass, as without tail holds. */
+static int ck_tail_min;
 /* JR_CKLOOP=on (dev A/B; the julia-iouring-amanica session's idea): with no hold, keep checkpointing every 1 ms
  * until every frame is copied, so a checkpoint lands in a write-free gap (the write window) and the next write
  * restarts the WAL, instead of one checkpoint per wake. */
@@ -101,7 +105,7 @@ static void *ck_main(void *arg) {
                 fprintf(stderr, "checkpoint failed: %s\n", sqlite3_errmsg(ck_db));
             if (!atomic_load(&ck_hold)) {
                 if (rc != SQLITE_OK || done >= log) break;                   /* all copied: the next write restarts */
-                if (ck_tail <= 0) {
+                if (ck_tail <= 0 || log < ck_tail_min) {
                     if (!ck_loop) break;
                     usleep(1000);
                     continue;
@@ -181,6 +185,8 @@ int jr_ckpt_start(sqlite3 *main_db, const char *path, int threshold_pages, int h
     ck_tail = tail_pages;
     const char *cl = getenv("JR_CKLOOP");
     ck_loop = cl && cl[0] == 'o' && cl[1] == 'n';
+    const char *tm = getenv("JR_TAIL_MIN");
+    ck_tail_min = tm && *tm ? atoi(tm) : 0;
     const char *km = getenv("JR_WALKICK_MB");
     ck_kick_pages = km && *km ? atoi(km) * 256 : 0;             /* MiB of 4 KiB frames */
     if (ck_kick_pages > 0) {

@@ -22,6 +22,18 @@ WAL reached 15,000 pages. With the window: WAL bytes per request ~690 → ~578 (
 2.5 min, p99 677-681 → 334-412 ms (2 runs each); at 300k without the cap p99 48 ms. Also tried, no gain: holding
 only the last 1,000 frames after a checkpoint (`TAIL_PAGES`), and checkpointing nonstop (`CKLOOP=on`).
 
+Since #573 (266,000 on the box; 280k held 2 minutes but not 5, refused connections): **all 5 io_uring rings
+are opened at startup**, and a ring other than ring 0 is entered only when it has work. Locally a 5-minute 280k
+run failed the same way, and its log showed why: each ring opened mid-ramp (at 180k and 242k connections: a 16 MB
+buffer pool, the slot arrays, the mmaps, on the loop thread) set off passes of 400-1,500 ms, receives that ran
+out of buffers (ENOBUFS, 164-568k), and clients timing out. The rings are now created with
+`IORING_SETUP_TASKRUN_FLAG`, and the loop enters ring 1-4 only when it has SQEs to submit, the kernel flags
+deferred work or overflowed completions, or every 8th pass, instead of one syscall per ring per pass. At 280k for
+5 minutes (2 runs each): rings on demand failed 2 of 2 (p99 5.9-6.2 s), 5 rings alone passed 1 of 2, 5 rings
+with the skip passed 2 of 2 (worst pass 40-81 ms, no ENOBUFS, p99 74-114 ms). Also tried: starting the disk's
+writeback of the WAL every 8 MB (`WALKICK_MB`): with the disk capped at 20 MB/s it halved the time writes were
+held, but with 300 write IOPS it stalled the checkpoint thread and the WAL grew to 245k pages; left off.
+
 Julia 1.13.3, compiled ahead of time (`juliac --trim`) · no framework · SQLite 3.54.1 (amalgamation compiled from source, called with `ccall`) ·
 JWT HMAC from Ubuntu's OpenSSL 3 (`libssl3t64`) · **direct** (no Nginx: serves `0.0.0.0:80`)
 
@@ -133,6 +145,10 @@ The code is our own, in Julia, but most of the design follows what other entries
 - **[fsharp-uring-delneg](../fsharp-uring-delneg/)** (#437): the write window (writes commit at most once per
   20 ms). With **[rust-iouring-kensac](../rust-iouring-kensac/)** (#264): the checkpoint thread at nice 19, and every connection opened with SQLite's `unix-excl` VFS
   (the WAL index in process memory, no `-shm` file, no file locks per transaction).
+- **[ficshscript-iouring-32bitx64bit](../ficshscript-iouring-32bitx64bit/)** (#583): opening the rings at
+  startup rather than mid-ramp, and entering a secondary ring only when it has work (`ring_needs_enter`:
+  SQEs, `IORING_SQ_TASKRUN`, `IORING_SQ_CQ_OVERFLOW`). The WAL writeback kick we tried and left off is theirs
+  too, after fsharp-uring-delneg and c-iouring-jowinjestine (#486).
 - **[rust-epoll-scooter1337](../rust-epoll-scooter1337/)**: the feed range scan: find the 20 newest ids,
   fetch rows and like counts with range scans when they are close together, and fall back to the plain
   query otherwise. Ours is a narrower variant (only consecutive ids; the counts come from one scan).
@@ -382,4 +398,8 @@ wrk users (`GEN=users`, think time per connection) are cheap, so they reach the 
 | kick A/B wiops300: 8mb | – | – | – |
 | kick A/B w20: 32mb | – | 220,000 (184 MB) | – |
 | 5m hold: 280k | – | – | – |
+| prering A/B 5m: 1 | – | – | – |
+| prering A/B 5m: 5 | – | 280,000 (241 MB) | – |
+| prering A/B 5m: 5+skip | – | 280,000 (223 MB) | – |
+| defaults 5m: prering+skip | – | 280,000 (230 MB) | – |
 <!-- results:end -->

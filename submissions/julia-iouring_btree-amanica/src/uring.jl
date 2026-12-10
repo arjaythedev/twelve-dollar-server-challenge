@@ -30,6 +30,16 @@ const SETUP_SUBMIT_ALL = UInt32(1) << 7
 const SETUP_COOP_TASKRUN = UInt32(1) << 8
 const SETUP_SINGLE_ISSUER = UInt32(1) << 12
 const SETUP_DEFER_TASKRUN = UInt32(1) << 13
+const SETUP_TASKRUN_FLAG = UInt32(1) << 9
+const SQ_CQ_OVERFLOW = UInt32(2)
+const SQ_TASKRUN = UInt32(4)
+# Secondary rings are entered only when they have SQEs, deferred work (the kernel sets IORING_SQ_TASKRUN with
+# SETUP_TASKRUN_FLAG) or overflowed completions, and at least every 8th pass (idea: ficshscript-iouring-32bitx64bit
+# #583, ring_needs_enter). Each idle enter was a syscall per ring per pass. With PRE_RINGS=5 at 280k for 5 min
+# (2 runs each): 5 rings alone passed 1 of 2, with this 2 of 2 (max pass 40-81 ms, no ENOBUFS, p99 74-114 ms).
+# JR_TASKRUN_SKIP: dev A/B only (dev/ct.sh TASKRUN_SKIP=off); empty: on.
+const TASKRUN_SKIP = get(ENV, "JR_TASKRUN_SKIP", "") != "off"
+const SKIP_ON = Ref(false)      # TASKRUN_SKIP, and the rings were set up with SETUP_TASKRUN_FLAG
 const FEAT_SINGLE_MMAP = UInt32(1)
 const FEAT_EXT_ARG = UInt32(1) << 8
 
@@ -74,8 +84,10 @@ const MAX_RINGS = 8
 # Rings opened at startup (idea: ficshscript-iouring-32bitx64bit #583, PRE_RINGS=6). Opening one mid-ramp (a 16 MB
 # buffer pool, the slot arrays, the mmaps) on the loop thread, while connections pour in, was where a 5-min 280k
 # run lost it: passes of 400-660 ms, ENOBUFS storms, connects timing out (PLAN). Rings with no connection, accept
-# or SQE are not entered. JR_PRE_RINGS: dev A/B only (dev/ct.sh PRE_RINGS=); empty: 1 (only ring 0).
-const PRE_RINGS = let v = get(ENV, "JR_PRE_RINGS", ""); isempty(v) ? 1 : clamp(parse(Int, v), 1, MAX_RINGS) end
+# or SQE are not entered. At 280k for 5 min, rings opened on demand failed 2 of 2 (passes up to 1.5 s, 164-568k
+# ENOBUFS, client timeouts). 5 rings: 327k slots at RLIMIT_NOFILE 65535; their buffer pools are only touched
+# once used. JR_PRE_RINGS: dev A/B only (dev/ct.sh PRE_RINGS=); empty: 5.
+const PRE_RINGS = let v = get(ENV, "JR_PRE_RINGS", ""); isempty(v) ? 5 : clamp(parse(Int, v), 1, MAX_RINGS) end
 const ACCEPT_ERR_SHOWN = Ref(false)
 
 @inline ud(op, ring, arena, gen, slot) = (UInt64(op) << 60) | (UInt64(ring) << 56) | (UInt64(arena) << 48) |
@@ -145,6 +157,19 @@ mutable struct Ring
     inlen::Vector{Int}
     held::Vector{Bool}          # waits in U.held: a POST in its inbuf until the write hold ends
     waiting::Vector{Bool}       # its reply waits for the writer thread: later requests stay in inbuf
+    sq_flags_p::Ptr{UInt32}
+    skipped::Int                # passes since this ring was last entered (TASKRUN_SKIP)
+end
+
+# Whether a secondary ring needs an enter this pass.
+@inline function needs_enter(q::Ring)
+    q.to_submit > 0 && return true
+    (q.open > 0 || q.accepts > 0) || return false
+    SKIP_ON[] || return true
+    f = unsafe_load(q.sq_flags_p, 1, :acquire)
+    (f & (SQ_TASKRUN | SQ_CQ_OVERFLOW) != 0 || q.skipped >= 8) && return true
+    q.skipped += 1
+    false
 end
 
 mutable struct Uring
@@ -251,7 +276,8 @@ function ring_setup(p::Vector{UInt8}, pp::Ptr{UInt8}, idx::Int, nslots::Int, fla
         nslots, 0, 0, true,
         zeros(UInt32, nslots), fill(false, nslots), fill(false, nslots), fill(false, nslots), fill(false, nslots),
         fill(Ptr{UInt8}(0), nslots), zeros(Int, nslots), zeros(Int, nslots),
-        fill(EMPTY, nslots), fill(EMPTY, nslots), zeros(Int, nslots), fill(EMPTY, nslots), zeros(Int, nslots), fill(false, nslots), fill(false, nslots))
+        fill(EMPTY, nslots), fill(EMPTY, nslots), zeros(Int, nslots), fill(EMPTY, nslots), zeros(Int, nslots), fill(false, nslots), fill(false, nslots),
+        Ptr{UInt32}(rp + gu32(pp, sq_off + 16)), 0)
     ring.sq_tail = unsafe_load(ring.sq_tail_p)
     for b in 0:NBUF-1
         give_buf!(ring, b)
@@ -680,7 +706,8 @@ end
 
 function uring_init(lfd::Cint)
     nslots = nofile_limit()
-    want = SETUP_CQSIZE | SETUP_SUBMIT_ALL | SETUP_COOP_TASKRUN | SETUP_SINGLE_ISSUER | SETUP_DEFER_TASKRUN
+    want = SETUP_CQSIZE | SETUP_SUBMIT_ALL | SETUP_COOP_TASKRUN | SETUP_SINGLE_ISSUER | SETUP_DEFER_TASKRUN |
+        (TASKRUN_SKIP ? SETUP_TASKRUN_FLAG : UInt32(0))
     r, flags = Ring(0, nslots, want)
     U = Uring(lfd, [r], 1, flags, [Arena(Vector{UInt8}(undef, ARENA_SIZE), 0, 0)], 1, Buf(1 << 16),
         Vector{UInt8}[], Dict{UInt64,Vector{UInt8}}(), Tuple{Int,Int,UInt32}[], 1, 0, Tuple{Int,Int,UInt32}[], Tuple{Int,Int,UInt32}[],
@@ -691,6 +718,8 @@ function uring_init(lfd::Cint)
         q.accepting = false
         push!(U.rings, q)
     end
+    SKIP_ON[] = TASKRUN_SKIP && flags & SETUP_TASKRUN_FLAG != 0
+    TASKRUN_SKIP && logln("io_uring: secondary rings entered only with work: $(SKIP_ON[])")
     PRE_RINGS > 1 && logln("io_uring: $PRE_RINGS rings opened at startup")
     logln("io_uring: flags=0x$(string(flags, base = 16)) slots/ring=$nslots buffers=$NBUF x $BUFSZ B")
     U
@@ -727,7 +756,7 @@ function serve_uring(U::Uring)
             @dbg U.wait_ns += time_ns() - tw
             for k in 2:length(rings)
                 q = rings[k]
-                (q.open > 0 || q.accepts > 0 || q.to_submit > 0) && enter(q, 0, ENTER_GETEVENTS)
+                needs_enter(q) && (q.skipped = 0; enter(q, 0, ENTER_GETEVENTS))
             end
         end
         if ret < 0

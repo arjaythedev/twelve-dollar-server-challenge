@@ -12,10 +12,31 @@ written through prepared statements), `nish/json` and `nish/json-tokenizer`,
 `nish/bytes` and `nish/crypto/hmac`. No third-party package is used, and
 SQLite is unmodified.
 
-**Builds with Nish 0.61.0.** Changes since the version of this entry that
-scored 240,000, each measured on a replica of the box (same CPU model, kernel
-and limits, load from a separate machine) or in instructions a request:
+**Builds with Nish 0.62.2.** Changes since the version of this entry that
+scored 250,000 (#566), and earlier changes since 240,000, each measured on a
+replica of the box (same CPU model, kernel and limits, load from a separate
+machine) or in instructions a request:
 
+- **Nish 0.62.2 io_uring send-chunk sizing** (amritk/nish#2957, #2961): halves
+  per-send chunk size (`UR_CHUNK` 16 KiB → 8 KiB, `UR_SENDPOOL_MAX` 1,024 → 512
+  per ring) while keeping the double-pump batching of 0.61.0 (~5,000 passes/10 s,
+  ~48 events/pass). On the grader box this cut peak memory by ~560 MB
+  (1,642 MB → ~1,080 MB).
+- **Table-tail feed scan (`FEED_TAIL`, default on for single-worker)**
+  (`src/server.ts`, `src/main.ts`): reads the 20 newest posts directly from the
+  tail of the `posts` table B-tree (`posts.last()` + `posts.previousRowid()`)
+  instead of scanning `posts_created_at_id_idx` and seeking back into `posts`
+  for every row. At startup `verifyFeedTail()` checks that the top 20 table-tail
+  rowids match `posts_created_at_id_idx` byte-for-byte, and `noteTailStamp()`
+  permanently falls back to the index path if any new post's `created_at`
+  steps backwards. Cuts `GET /feed` user instructions by 8.0% (45,478 → 41,824
+  instr/req).
+- **Periodic `malloc_trim(0)` (`TRIM_MS`, 15 s)**: returns freed glibc heap
+  pages from ramp bursts back to the OS. Together with `FEED_TAIL` and Nish
+  0.62.2, 3-rep strictly alternating 230K probes on the replica dropped from
+  18.49 to 17.28 µs/req (-6.6% total CPU) and peak memory from 749 to 676 MB,
+  and a 5-minute 230K hold passed with p95 7.93 ms / p99 70.74 ms (WHOLE
+  p99 113.92 ms, 0 errors, 40.6% app CPU / 16.69 µs/req).
 - **One transaction per pass for reads and writes (`ONE_TX`)**: when a pass
   has both reads and writes, its read transaction stays open and upgrades on
   the first write instead of committing and reopening with `BEGIN IMMEDIATE`,
@@ -221,7 +242,7 @@ writes), `BATCH_MIN` (64), `BATCH_MS`
 (1; 0 never waits), `PASS_ROUNDS` (1; extra non-blocking waits per pass), `WORKERS` (1 on rings, 5 on descriptors), `SLOTS`
 (350000 on rings, 60000 on descriptors) per process, `CACHE_KIB` (65536 on
 rings, 16384 on descriptors) SQLite page cache per process, `MMAP_MIB` (0),
-`BATCH_US` (250; 0 uses `BATCH_MS`),
+`BATCH_US` (1000; 0 uses `BATCH_MS`),
 `CHECKPOINT_MS` (250), `RESTART_FRAMES` (16384), `AUTOCHECKPOINT` (4 × `RESTART_FRAMES`),
 `CHECKPOINT_NICE` (19; the checkpointer's `nice`), `CKPT_SPLIT` (1; 0 runs the
 RESTART in the checkpointer), `AUTHOR_CURSORS` and `POST_CURSORS` (1; 0 reads
@@ -230,7 +251,8 @@ reads it back with `RETURNING`), `LIKE_SEEK` (1; 0 looks the post up by SQL),
 `AUTHOR_AFTER` (2; the feeds a pass serves through the shared author cursor
 before the per-position ones), `RCVBUF` (16384; 0 keeps the kernel's
 default), `QUICKACK` (0; 1 leaves `TCP_QUICKACK` on), `RING_RESERVE` (0;
-pre-allocates rings for this many connections at startup),
+pre-allocates rings for this many connections at startup), `TRIM_MS` (15000;
+`malloc_trim(0)` interval in ms, 0 disables),
 `ACCEPT_MAX` (0; on descriptors, the most connections accepted a readiness event, 0 for no limit), `STATS` (0; 1 prints the
 loop's and the checkpointer's counters every 10 s).
 
@@ -313,11 +335,35 @@ code:
   [c-iouring-jowinjestine](../c-iouring-jowinjestine) and
   [swift-iouring-akbashev](../swift-iouring-akbashev): a like's post found by
   a B-tree seek.
-- [c-iouring-jowinjestine](../c-iouring-jowinjestine): a 16 KiB `SO_RCVBUF`
-  on the listener.
+- [c-iouring-jowinjestine](../c-iouring-jowinjestine),
+  [fsharp-uring-delneg](../fsharp-uring-delneg) and
+  [cpp-io_uring-0329-at](../cpp-io_uring-0329-at): a 16 KiB `SO_RCVBUF` and
+  disabling `TCP_QUICKACK` on the listener.
 - [rust-iouring-kensac](../rust-iouring-kensac) and
   [fsharp-uring-delneg](../fsharp-uring-delneg): one io_uring wait with a
   minimum count of completions and a sub-millisecond bound.
+- [cpp-io_uring-0329-at](../cpp-io_uring-0329-at),
+  [objc-uring-delneg](../objc-uring-delneg),
+  [rust-iouring-kensac](../rust-iouring-kensac),
+  [c-iouring-jowinjestine](../c-iouring-jowinjestine),
+  [swift-iouring-akbashev](../swift-iouring-akbashev) and
+  [fsharp-uring-delneg](../fsharp-uring-delneg): sharing one transaction per
+  pass across reads and writes (`ONE_TX`).
+- [rust-iouring-kensac](../rust-iouring-kensac),
+  [fsharp-uring-delneg](../fsharp-uring-delneg),
+  [mojo-iouring-oh-meh](../mojo-iouring-oh-meh),
+  [c-iouring-pavlyhalim](../c-iouring-pavlyhalim) and
+  [cpp-io_uring-0329-at](../cpp-io_uring-0329-at): omitting the `Date`
+  response header.
+- [cpp-io_uring-0329-at](../cpp-io_uring-0329-at) and
+  [c-iouring-jowinjestine](../c-iouring-jowinjestine): periodic
+  `malloc_trim(0)` to return freed heap pages after ramp bursts.
+- [rust-iouring-kensac](../rust-iouring-kensac): a minimal SQLite page cache
+  (`cache_size=16`) on the checkpoint helper connections.
+- [mojo-iouring-oh-meh](../mojo-iouring-oh-meh) and
+  [cpp-io_uring-0329-at](../cpp-io_uring-0329-at): scanning the tail of the
+  `posts` table B-tree for `GET /feed` when `created_at` is monotonic with
+  `id` (`FEED_TAIL`).
 
 [c-iouring-pavlyhalim](../c-iouring-pavlyhalim) and
 [c-epoll-unorig-username](../c-epoll-unorig-username) were also built and run

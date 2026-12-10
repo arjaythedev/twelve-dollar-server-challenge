@@ -235,6 +235,10 @@ impl Server {
         // keep-alive scales past 65k and the churn governor retires.
         let off = |k: &str| std::env::var(k).as_deref() == Ok("0");
         let on = |k: &str| std::env::var(k).as_deref() == Ok("1");
+        // URING_DIRECT=0: the kill-switch for the direct-descriptor mode
+        // (falls back to normal fds + the churn governor; the conformance
+        // suite and any kernel < 5.19 run through this path).
+        let direct_on = !off("URING_DIRECT");
         let slots: u32 = std::env::var("URING_SLOTS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -244,7 +248,7 @@ impl Server {
             coop_taskrun: !off("URING_COOP"),
             single_issuer: !off("URING_ISSUER"),
             defer_taskrun: !off("URING_DEFER"),
-            registered_files: Some(slots),
+            registered_files: direct_on.then_some(slots),
         };
         let engine = {
             // SQPOLL historically caps usable entries lower; keep the

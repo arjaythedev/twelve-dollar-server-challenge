@@ -107,10 +107,10 @@ impl Store {
             .map_err(|e| format!("checkpoint thread: {e}"))?;
         // the writer re-reads its own recent pages for the fallback
         // queries and the created_at read-backs — the ladder's write
-        // share is ~14% and the read-backs touch the hot tail; 64MB
-        // covers it (CL-031: the leaders keep the whole DB resident;
-        // the writer's share stays small because the shim serves reads)
-        writer.pragma_update(None, "cache_size", -65536).map_err(|e| e.to_string())?;
+        // share is ~14% and its read-backs touch the hot tail, which
+        // the adaptive budget's tail share covers (CL-031/CL-032)
+        let writer_cache = crate::shim_reader::adaptive_cache_kib(path) / 4;
+        writer.pragma_update(None, "cache_size", writer_cache).map_err(|e| e.to_string())?;
         writer.pragma_update(None, "mmap_size", 0i64).map_err(|e| e.to_string())?;
 
         // layout verification: column order must match what the reader decodes

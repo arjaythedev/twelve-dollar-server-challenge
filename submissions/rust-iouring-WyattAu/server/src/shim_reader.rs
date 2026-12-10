@@ -77,16 +77,13 @@ impl ShimReader {
     /// opened here — begin_pass owns the cursor lifecycle.
     pub fn open(path: &str, roots: &Roots) -> Result<Self, String> {
         let conn = BtreeConn::open_readonly(path)?;
-        // The feed's working set is scattered (users/likes pages spread
-        // across the whole DB) — the default 2MB page cache thrashes and
-        // every miss is a 4KB pread copy (8% of CPU in rep_movs at 16k
-        // conns, the 2026-12-03 perf run). LEADERBOARD ANALYSIS
-        // (CL-031): the 310k tier runs 1.1-1.5GB RAM — the whole 253MB
-        // DB resident, every cursor move a memory hit, zero preads.
-        // Our 64MB cap (a misread "no room" constraint) left every cold
-        // page a syscall: the I/O stall is the µs/req gap's biggest
-        // single slice. 256MB covers the full DB.
-        conn.exec("PRAGMA cache_size = -262144").map_err(|e| format!("shim: cache_size: {e}"))?;
+        // Adaptive cache (CL-032): the pcache is both serving models in
+        // one knob — full-DB-resident on big-RAM boxes, hot-set LRU on
+        // small ones. See adaptive_cache_kib for the sizing rationale
+        // (the whole-DB analysis: CL-031; the OOM guard: CL-032).
+        let cache_kib = adaptive_cache_kib(path);
+        conn.exec(&format!("PRAGMA cache_size = {cache_kib}"))
+            .map_err(|e| format!("shim: cache_size: {e}"))?;
         // mmap OFF: mmap page reads bypass the kernel page lock — a
         // concurrent checkpoint fold's pwrite to the same page shows
         // torn bytes to the mmap reader (the pread path takes the page
@@ -317,6 +314,32 @@ fn push_arena(arena: &mut Vec<u8>, payload: &[u8], f: &Field) -> (u32, u32) {
     let s = arena.len() as u32;
     arena.extend_from_slice(field_bytes(payload, f));
     (s, arena.len() as u32)
+}
+
+/// Adaptive page-cache sizing (CL-032): SQLite's LRU pcache IS both
+/// serving models in one knob — on a big-RAM box it holds the whole DB
+/// (max latency), under pressure it degrades to hot-set-resident LRU
+/// (min memory, good latency). Size it to the DB (caching past the
+/// file is waste) and to a safe share of MemAvailable: a mid-hold OOM
+/// kill scores 0, and the 310k tier's 1.1-1.5GB on a 2GB no-swap box
+/// flirts with that cliff — we stay far below it.
+pub fn adaptive_cache_kib(db_path: &str) -> i64 {
+    const FLOOR_KIB: i64 = 64 * 1024; // the workload's hot set fits
+    const RESERVE_KIB: i64 = 256 * 1024; // process, rings, per-conn state
+    let db_kib =
+        (std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0) / 1024) as i64;
+    let avail_kib = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("MemAvailable:"))
+                .and_then(|l| {
+                    l.split_whitespace().nth(1).and_then(|n| n.parse::<i64>().ok())
+                })
+        })
+        .unwrap_or(i64::MAX);
+    let budget_kib = (avail_kib / 2 - RESERVE_KIB).max(FLOOR_KIB);
+    db_kib.clamp(FLOOR_KIB, budget_kib.max(FLOOR_KIB))
 }
 
 pub fn feed_emit(shim: &mut ShimReader, max: usize, out: &mut Vec<u8>) -> Result<(), String> {

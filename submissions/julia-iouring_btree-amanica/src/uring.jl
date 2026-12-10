@@ -71,6 +71,11 @@ const WAITN = let v = get(ENV, "JR_WAITN", ""); isempty(v) ? 64 : parse(Int, v) 
 const WAIT_NS = let v = get(ENV, "JR_WAIT_NS", ""); isempty(v) ? 1_000_000 : parse(Int, v) end
 const ARENA_SIZE = 1 << 20
 const MAX_RINGS = 8
+# Rings opened at startup (idea: ficshscript-iouring-32bitx64bit #583, PRE_RINGS=6). Opening one mid-ramp (a 16 MB
+# buffer pool, the slot arrays, the mmaps) on the loop thread, while connections pour in, was where a 5-min 280k
+# run lost it: passes of 400-660 ms, ENOBUFS storms, connects timing out (PLAN). Rings with no connection, accept
+# or SQE are not entered. JR_PRE_RINGS: dev A/B only (dev/ct.sh PRE_RINGS=); empty: 1 (only ring 0).
+const PRE_RINGS = let v = get(ENV, "JR_PRE_RINGS", ""); isempty(v) ? 1 : clamp(parse(Int, v), 1, MAX_RINGS) end
 const ACCEPT_ERR_SHOWN = Ref(false)
 
 @inline ud(op, ring, arena, gen, slot) = (UInt64(op) << 60) | (UInt64(ring) << 56) | (UInt64(arena) << 48) |
@@ -681,6 +686,12 @@ function uring_init(lfd::Cint)
         Vector{UInt8}[], Dict{UInt64,Vector{UInt8}}(), Tuple{Int,Int,UInt32}[], 1, 0, Tuple{Int,Int,UInt32}[], Tuple{Int,Int,UInt32}[],
         Int64[0, WAIT_NS], zeros(UInt64, 3), nslots, 0, 0, 0, 0, UInt64(0), zeros(Int, MAX_RINGS), 0, 0, UInt64(0), zeros(UInt64, 1))
     U.evarg[3] = UInt(pointer(U.timeout))                    # getevents_arg.ts
+    for k in 2:PRE_RINGS
+        q, _ = Ring(k - 1, nslots, flags)
+        q.accepting = false
+        push!(U.rings, q)
+    end
+    PRE_RINGS > 1 && logln("io_uring: $PRE_RINGS rings opened at startup")
     logln("io_uring: flags=0x$(string(flags, base = 16)) slots/ring=$nslots buffers=$NBUF x $BUFSZ B")
     U
 end
@@ -715,7 +726,8 @@ function serve_uring(U::Uring)
             ret = GC.@preserve U enter(r0, WAITN, ENTER_GETEVENTS | ENTER_EXT_ARG, Ptr{Cvoid}(pointer(U.evarg)), 24)
             @dbg U.wait_ns += time_ns() - tw
             for k in 2:length(rings)
-                enter(rings[k], 0, ENTER_GETEVENTS)
+                q = rings[k]
+                (q.open > 0 || q.accepts > 0 || q.to_submit > 0) && enter(q, 0, ENTER_GETEVENTS)
             end
         end
         if ret < 0

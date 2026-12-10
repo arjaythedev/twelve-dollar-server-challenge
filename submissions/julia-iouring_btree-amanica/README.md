@@ -374,4 +374,12 @@ wrk users (`GEN=users`, think time per connection) are cheap, so they reach the 
 | wwin A/B: 0 | – | – | – |
 | wwin A/B: 20 | – | 300,000 (210 MB) | – |
 | wwin A/B: 20+ckloop | – | 300,000 (225 MB) | – |
+| kick A/B w20: off | – | 220,000 (238 MB) | – |
+| kick A/B w20: 8mb | – | 220,000 (225 MB) | – |
+| kick A/B: off | – | 280,000 (202 MB) | – |
+| kick A/B: 8mb | – | 280,000 (208 MB) | – |
+| kick A/B wiops300: off | – | – | – |
+| kick A/B wiops300: 8mb | – | – | – |
+| kick A/B w20: 32mb | – | 220,000 (184 MB) | – |
+| 5m hold: 280k | – | – | – |
 <!-- results:end -->

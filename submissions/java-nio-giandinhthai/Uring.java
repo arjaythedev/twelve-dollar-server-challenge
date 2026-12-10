@@ -32,10 +32,10 @@ final class Uring {
     private static final int U_ACCEPT = 1, U_RECV = 2, U_SEND = 3, U_CLOSE = 4, U_CANCEL = 5, U_POLLRING = 6, U_WAKE = 7;
     private static final int MSG_NOSIGNAL = 0x4000, SOCK_NONBLOCK = 0x800;
 
-    static final int MAX_RINGS = 8;
+    static final int MAX_RINGS = 6;                // 6 x 65,000 = 390k connections; also stays inside the JVM's direct-memory limit
     static int TABLE = 65000;                      // fixed-file slots per ring (must stay under RLIMIT_NOFILE)
-    private static final int SQ_ENTRIES = 4096, CQ_ENTRIES = 16384;
-    private static final int BUFS = 16384, BUFSZ = 1024;      // provided receive buffers per ring
+    private static final int SQ_ENTRIES = 4096, CQ_ENTRIES = 16384;  // 32k needed larger contiguous blocks: ENOMEM on a fragmented box
+    private static final int BUFS = 8192, BUFSZ = 1024;     // provided receive buffers per ring
     private static final int SLABS = 8, SLAB_SIZE = 4 << 20; // send staging memory
 
     private static final Linker L = Linker.nativeLinker();
@@ -45,6 +45,10 @@ final class Uring {
     private static final MethodHandle SYS_BLOCKING = L.downcallHandle(L.defaultLookup().find("syscall").orElseThrow(),
             FunctionDescriptor.of(JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG),
             Linker.Option.firstVariadicArg(1));
+    private static final MethodHandle SYS_E = L.downcallHandle(L.defaultLookup().find("syscall").orElseThrow(),
+            FunctionDescriptor.of(JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG),
+            Linker.Option.firstVariadicArg(1), Linker.Option.captureCallState("errno"));
+    private static final java.lang.foreign.StructLayout CAP = Linker.Option.captureStateLayout();
     private static final MethodHandle MMAP = L.downcallHandle(L.defaultLookup().find("mmap").orElseThrow(),
             FunctionDescriptor.of(JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_LONG));
     private static final VarHandle VH_INT = MethodHandles.memorySegmentViewVarHandle(JAVA_INT);
@@ -53,7 +57,7 @@ final class Uring {
     static final class Ring {
         int idx, fd;
         MemorySegment map, sqes, bufRing, bufs;
-        long sqHeadOff, sqTailOff, cqHeadOff, cqTailOff, cqesOff;
+        long sqHeadOff, sqTailOff, cqHeadOff, cqTailOff, cqesOff, sqFlagsOff;
         int sqMask, cqMask, sqTail, pending, cqHead, bufTail;
         int open;                                  // connections in this ring
         boolean acceptArmed, bufDirty;
@@ -77,17 +81,67 @@ final class Uring {
         try { return (long) SYS.invokeExact(nr, a, b, c, d, e, f); } catch (Throwable t) { throw new IllegalStateException(t); }
     }
 
+    /** A system call that also reports errno (for the rare setup calls that can fail under memory pressure). */
+    private static long sysE(long nr, long a, long b, long c, long d, long e, long f) {
+        try (Arena ar = Arena.ofConfined()) {
+            MemorySegment cap = ar.allocate(CAP);
+            long r = (long) SYS_E.invokeExact(cap, nr, a, b, c, d, e, f);
+            lastErrno = r < 0 ? cap.get(JAVA_INT, CAP.byteOffset(java.lang.foreign.MemoryLayout.PathElement.groupElement("errno"))) : 0;
+            return r;
+        } catch (Throwable t) { throw new IllegalStateException(t); }
+    }
+    private static int lastErrno, partialFd = -1;
+
+    private static int armedRing = -1;               // the ring whose multishot accept is armed (-1: none)
+
+    /** For the STATS line: connections and accept state of every ring. */
+    static String ringState() {
+        StringBuilder sb = new StringBuilder("rings[");
+        for (int i = 0; i < ringCount; i++) sb.append(rings[i].open).append(rings[i].acceptArmed ? "A" : "-")
+                .append("(cqPending=").append((int) VH_INT.getAcquire(rings[i].map, rings[i].cqTailOff) - rings[i].cqHead)
+                .append(" sqPending=").append(rings[i].sqTail - (int) VH_INT.getAcquire(rings[i].map, rings[i].sqHeadOff)).append(") ");
+        return sb.append("] armedRing=").append(armedRing).append(" lastAcceptRes=").append(lastAcceptRes).toString();
+    }
+    static int lastAcceptRes;
+
     // ------------------------------------------------------------------ setup
     static void init(int listen, int wake) {
         listenFd = listen; wakeFd = wake;
         for (int i = 0; i < SLABS; i++) slab[i] = Arena.global().allocate(SLAB_SIZE, 64);
-        Ring r0 = newRing();
+        Ring r0 = newRingRetrying();
+        if (r0 == null) throw new IllegalStateException("io_uring is not available");
         armAccept(r0);
+        // All rings are made now, while memory is plentiful and not fragmented: creating one late (after ~130k sockets have
+        // eaten the large free blocks a ring needs) failed with ENOMEM. An unused ring costs about 1 MB.
+        for (int i = 1; i < MAX_RINGS; i++) if (newRingRetrying() == null) break;
         sqe(r0, OP_POLL_ADD, 0, wakeFd, 0, 1 /* IORING_POLL_ADD_MULTI */, 1 /* POLLIN */, ud(U_WAKE, 0, 0, 0), 0, 0, 0, 0);
         wakeArmed = true;
     }
 
+    /** At start: ring memory can be short for a moment (just after another process freed its rings), so try a few times. */
+    private static Ring newRingRetrying() {
+        Ring r = newRing();
+        for (int i = 0; r == null && i < 10; i++) {
+            try { Thread.sleep(200); } catch (InterruptedException e) { break; }
+            r = newRing();
+        }
+        return r;
+    }
+
     private static Ring newRing() {
+        try {
+            Ring r = newRing0();
+            partialFd = -1;
+            return r;
+        } catch (IllegalStateException e) {
+            System.err.println("could not create ring " + ringCount + ": " + e.getMessage() + " errno=" + lastErrno);
+            if (partialFd >= 0) sys(3, partialFd, 0, 0, 0, 0, 0);      // close the half-made ring
+            partialFd = -1;
+            return null;
+        }
+    }
+
+    private static Ring newRing0() {
         int idx = ringCount;
         if (idx >= MAX_RINGS) throw new IllegalStateException("out of rings");
         Ring r = new Ring();
@@ -96,9 +150,10 @@ final class Uring {
             MemorySegment p = a.allocate(120, 8);
             p.set(JAVA_INT, 8, 1 << 3);                  // IORING_SETUP_CQSIZE
             p.set(JAVA_INT, 4, CQ_ENTRIES);
-            int fd = (int) sys(425, SQ_ENTRIES, p.address(), 0, 0, 0, 0);
+            int fd = (int) sysE(425, SQ_ENTRIES, p.address(), 0, 0, 0, 0);
             if (fd < 0) throw new IllegalStateException("io_uring_setup failed");
             r.fd = fd;
+            partialFd = fd;
             int sqEntries = p.get(JAVA_INT, 0), cqEntries = p.get(JAVA_INT, 4), features = p.get(JAVA_INT, 20);
             long sqSize = p.get(JAVA_INT, 64) + 4L * sqEntries, cqSize = p.get(JAVA_INT, 100) + 16L * cqEntries;
             if ((features & 1) == 0) throw new IllegalStateException("kernel lacks IORING_FEAT_SINGLE_MMAP");
@@ -109,7 +164,7 @@ final class Uring {
             long sqes = (long) MMAP.invokeExact(0L, 64L * sqEntries, 3, 0x8001, fd, 0x10000000L);
             if (sqes == -1L) throw new IllegalStateException("mmap sqes failed");
             r.sqes = MemorySegment.ofAddress(sqes).reinterpret(64L * sqEntries);
-            r.sqHeadOff = p.get(JAVA_INT, 40); r.sqTailOff = p.get(JAVA_INT, 44);
+            r.sqHeadOff = p.get(JAVA_INT, 40); r.sqTailOff = p.get(JAVA_INT, 44); r.sqFlagsOff = p.get(JAVA_INT, 56);
             r.sqMask = r.map.get(JAVA_INT, p.get(JAVA_INT, 48));
             int arrayOff = p.get(JAVA_INT, 64);
             for (int i = 0; i < sqEntries; i++) r.map.set(JAVA_INT, arrayOff + 4L * i, i);   // slot i always uses SQE i
@@ -120,7 +175,7 @@ final class Uring {
             MemorySegment reg = a.allocate(32, 8);
             reg.set(JAVA_INT, 0, TABLE);
             reg.set(JAVA_INT, 4, 1);                     // IORING_RSRC_REGISTER_SPARSE
-            long rc = sys(427, fd, 13 /* REGISTER_FILES2 */, reg.address(), 32, 0, 0);
+            long rc = sysE(427, fd, 13 /* REGISTER_FILES2 */, reg.address(), 32, 0, 0);
             if (rc < 0) throw new IllegalStateException("registering " + TABLE + " fixed files failed");
             // provided receive buffers
             r.bufRing = Arena.global().allocate(16L * BUFS, 4096);
@@ -129,7 +184,7 @@ final class Uring {
             breg.set(JAVA_LONG, 0, r.bufRing.address());
             breg.set(JAVA_INT, 8, BUFS);
             breg.set(JAVA_SHORT, 12, (short) idx);       // buffer group = ring index
-            rc = sys(427, fd, 22 /* REGISTER_PBUF_RING */, breg.address(), 1, 0, 0);
+            rc = sysE(427, fd, 22 /* REGISTER_PBUF_RING */, breg.address(), 1, 0, 0);
             if (rc < 0) throw new IllegalStateException("registering the buffer ring failed");
             for (int i = 0; i < BUFS; i++) putBuf(r, i, i);
             r.bufTail = BUFS;
@@ -190,7 +245,24 @@ final class Uring {
         if (n > 0) r.pending -= (int) n;
     }
 
+    /**
+     * Only ONE ring accepts at a time. Two armed accepts on the same listen socket share its wake-ups (one waiter is woken
+     * per new connection): if the woken one belongs to a full ring it fails, the wake-up is gone, the other ring is never
+     * told, and the accept queue fills up and stalls (seen at ~160k-240k connections). Arming a ring checks the queue at
+     * once, so queued connections are picked up when the next ring is armed.
+     */
+    private static void armNextAccept() {
+        for (int i = 0; i < ringCount; i++) {
+            if (rings[i].open < TABLE - 16) { armAccept(rings[i]); return; }
+        }
+        if (ringCount < MAX_RINGS) {                     // a ring could not be made at start: try again now it is needed
+            Ring n = newRing();
+            if (n != null) armAccept(n);
+        }
+    }
+
     static void armAccept(Ring r) {
+        armedRing = r.idx;
         // multishot accept into a free fixed-file slot (file_index = ALLOC); accepted sockets inherit TCP_NODELAY
         sqe(r, OP_ACCEPT, 0, listenFd, 0, 0, SOCK_NONBLOCK, ud(U_ACCEPT, r.idx, 0, 0), 0, -1 /* IORING_FILE_INDEX_ALLOC */, 0, 1 /* MULTISHOT */);
         r.acceptArmed = true;
@@ -205,6 +277,7 @@ final class Uring {
     static void closeConn(int id) {
         Ring r = rings[id >>> 16];
         r.open--;
+        if (armedRing < 0) armAccept(r);                 // every table was full and a slot just opened up
         // cancel everything on this fixed fd (the multishot recv holds a reference), then close the slot whatever the cancel said
         sqe(r, OP_CANCEL, SQE_HARDLINK | SQE_SKIP_SUCCESS, id & 0xFFFF, 0, 0, (1 << 0) | (1 << 1) | (1 << 3), ud(U_CANCEL, 0, 0, id), 0, 0, 0, 0);
         sqe(r, OP_CLOSE, SQE_SKIP_SUCCESS, 0, 0, 0, 0, ud(U_CLOSE, 0, 0, id), 0, (id & 0xFFFF) + 1, 0, 0);
@@ -242,6 +315,13 @@ final class Uring {
         for (int i = 0; i < rearmN; i++) { long u = rearm[i]; recvMulti((int) u, (int) (u >>> 32)); }
         rearmN = 0;
         for (int i = ringCount - 1; i >= 1; i--) flush(rings[i]);
+        // A full completion queue parks new completions in a kernel overflow list (IORING_SQ_CQ_OVERFLOW). They only come
+        // back through io_uring_enter(GETEVENTS) on THAT ring; waiting on ring 0 alone left the other rings' connections
+        // stranded for good after a stall (a slow disk made ~16k completions pile up).
+        for (int i = 0; i < ringCount; i++) {
+            Ring o = rings[i];
+            if (((int) VH_INT.getAcquire(o.map, o.sqFlagsOff) & 2 /* IORING_SQ_CQ_OVERFLOW */) != 0) sys(426, o.fd, 0, 0, 1L /* GETEVENTS */, 0, 0);
+        }
         Ring r0 = rings[0];
         boolean ready = false;
         for (int i = 0; i < ringCount && !ready; i++) ready = (int) VH_INT.getAcquire(rings[i].map, rings[i].cqTailOff) != rings[i].cqHead;
@@ -283,11 +363,13 @@ final class Uring {
                             int cid = (r.idx << 16) | res;
                             r.open++;
                             NioServer.onAccept(cid);
-                            if (r.open > TABLE - 512 && r.idx + 1 == ringCount && ringCount < MAX_RINGS) armAccept(newRing());
                         }
+                        if (res < 0) lastAcceptRes = res;
                         if ((fl & CQE_F_MORE) == 0) {
                             r.acceptArmed = false;
-                            if (res != -23 && res != -24) armAccept(r);      // not "table full": re-arm at once
+                            if (armedRing == r.idx) armedRing = -1;
+                            if (res == -23 || res == -24) armNextAccept();   // this ring's table is full: accept on one that has room
+                            else armAccept(r);                               // any other end of the multishot: re-arm at once
                         }
                     }
                     case U_WAKE -> {
@@ -303,7 +385,6 @@ final class Uring {
             r.cqHead = head;
             VH_INT.setRelease(r.map, r.cqHeadOff, head);
             if (r.bufDirty) publishBufs(r);
-            if (!r.acceptArmed && r.open < TABLE - 1024) armAccept(r);   // slots were freed
         }
     }
 

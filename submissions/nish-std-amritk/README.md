@@ -12,22 +12,104 @@ written through prepared statements), `nish/json` and `nish/json-tokenizer`,
 `nish/bytes` and `nish/crypto/hmac`. No third-party package is used, and
 SQLite is unmodified.
 
-**Builds with Nish 0.53.0**: this version reads rows with `Cursor.record`,
-`RowRecord` and `Database.reopenCursor`, writes JSON strings with
-`jsonPutString`, and relies on that release's io_uring runtime (below),
-whose wide rings (`NET_LISTEN_RING_WIDE`) are new in 0.48.0. Two changes
-since the last version of this entry:
+**Builds with Nish 0.62.2.** Changes since the version of this entry that
+scored 257,000 (#600), and earlier changes since 240,000, each measured on a
+replica of the box (same CPU model, kernel and limits, load from a separate
+machine) or in instructions a request:
 
-- 0.52.0: the page cache that spares a commit after a B-tree split a walk
-  of the whole hash table is now a layer over SQLite's own, installed
-  through the public `SQLITE_CONFIG_PCACHE2` interface. It keeps its own
-  count of the pages it holds and touches no SQLite struct or field (0.49.0
-  wrote `PCache1.iMaxKey`, which ruling 8 forbids).
-- 0.53.0: closing a ring slot cancels its pending receive and send by their
-  tags, not by the descriptor. Cancelling by descriptor made the kernel
-  walk every request on the ring, up to 65,536, for each close, so when the
-  load test's ramp-down closed its connections the server stalled for
-  seconds.
+- **Passive-only WAL restart (`WAL_HOLD_FRAMES=16384`, `WAL_HOLD_MAX_MS=400`)**
+  (`src/server.ts`, `src/main.ts`): removes the separate `RESTART` checkpointer
+  process and never runs `PRAGMA wal_checkpoint(RESTART)`. Instead, the single
+  `nice 19` checkpointer runs `PASSIVE` checkpoints only; once the WAL reaches
+  `16,384` frames and the checkpointer has backfilled within `1,024` frames of
+  the tail (or past `32,768` frames), the serving loop briefly holds incoming
+  writes while reads keep serving at full speed until `nBackfill >= mxFrame`
+  (capped at `400 ms`), after which the next normal write batch restarts the
+  WAL at frame 1 inside SQLite's own `walRestartLog`. Eliminates `RESTART`
+  write-lock stalls (`maxHeldMs=0` across every 10 s window); on strictly
+  alternating 250K probes this cut `HOLD p99` from `1,136–1,843 ms` to
+  `732–745 ms` and `sys` CPU by `1.0–6.9` points (`19.20–22.62` →
+  `18.70–19.29 µs/req`).
+- **Nish 0.62.2 io_uring send-chunk sizing** (amritk/nish#2957, #2961): halves
+  per-send chunk size (`UR_CHUNK` 16 KiB → 8 KiB, `UR_SENDPOOL_MAX` 1,024 → 512
+  per ring) while keeping the double-pump batching of 0.61.0 (~5,000 passes/10 s,
+  ~48 events/pass). On the grader box this cut peak memory by ~560 MB
+  (1,642 MB → ~1,080 MB).
+- **Table-tail feed scan (`FEED_TAIL`, default on for single-worker)**
+  (`src/server.ts`, `src/main.ts`): reads the 20 newest posts directly from the
+  tail of the `posts` table B-tree (`posts.last()` + `posts.previousRowid()`)
+  instead of scanning `posts_created_at_id_idx` and seeking back into `posts`
+  for every row. At startup `verifyFeedTail()` checks that the top 20 table-tail
+  rowids match `posts_created_at_id_idx` byte-for-byte, and `noteTailStamp()`
+  permanently falls back to the index path if any new post's `created_at`
+  steps backwards. Cuts `GET /feed` user instructions by 8.0% (45,478 → 41,824
+  instr/req).
+- **Periodic `malloc_trim(0)` (`TRIM_MS`, 15 s)**: returns freed glibc heap
+  pages from ramp bursts back to the OS. Together with `FEED_TAIL` and Nish
+  0.62.2, 3-rep strictly alternating 230K probes on the replica dropped from
+  18.49 to 17.28 µs/req (-6.6% total CPU) and peak memory from 749 to 676 MB,
+  and a 5-minute 230K hold passed with p95 7.93 ms / p99 70.74 ms (WHOLE
+  p99 113.92 ms, 0 errors, 40.6% app CPU / 16.69 µs/req).
+- **One transaction per pass for reads and writes (`ONE_TX`)**: when a pass
+  has both reads and writes, its read transaction stays open and upgrades on
+  the first write instead of committing and reopening with `BEGIN IMMEDIATE`,
+  cutting `sys` CPU by ~1.2% across 240K probes.
+- **Cheaper HTTP parsing and no `Date` header** (`src/http.ts`): `lineEnd`
+  checks `\r\n` directly (halving `skipJsonPlain` calls per line), only the
+  four used headers are scanned/trimmed, and dropping the `Date` header also
+  drops `nish/net/http1-server` (and 30+ unused stdlib modules) from the build.
+- **`PASS_ROUNDS=1` and `QUICKACK=0` defaults**: serving one 64-event wait per
+  pass eliminates extra `pollWait(..., 0)` empty-pump syscalls and cuts peak
+  ramp `maxPassMs` from 500–886 ms down to 12–34 ms; disabling `TCP_QUICKACK`
+  on the listener saves bare ACKs.
+- **Lower memory footprint** (`src/http.ts`, `src/main.ts`): `Conns`
+  pre-allocates `free` and grows `pend`/`out` on demand (`SLOTS=350000`), and
+  the checkpointer and restarter use `PRAGMA cache_size=16`. Together with the
+  CPU cuts above, 240K 2-minute probes dropped from 55.6% to 48.5% app cgroup
+  CPU (-7.1 points, matching `rust-iouring-kensac`) and WHOLE p99 from
+  1,803 ms to 1,093 ms with zero `TcpExtTCPMemoryPressures`.
+- **Startup lock wait (`src/main.ts`)**: `open()` sets `busy_timeout=5000`
+  before applying startup pragmas (then resets to 0 for serving/checkpointing)
+  so the three processes do not race on `PRAGMA journal_mode=WAL` at boot.
+- **The checkpointer at `nice` 19, every 250 ms** rather than at the serving
+  process's priority every 50 ms: it copies the log in time the server leaves
+  idle. At 250,000 users the 5-minute holds went from failing (p99 1.0–5.8 s)
+  to passing (613 and 857 ms).
+- **Its RESTART in a process of its own at normal priority**, which only
+  reads the WAL index header and starts the log again once the low-priority
+  copy is within 1,024 frames of the end, so the RESTART holds the write lock
+  only for that tail.
+- **Per-position cursors**: the k-th author and the k-th post of a feed each
+  read through their own cursor, so feeds of the same pass that share posts
+  find SQLite's cursor already on the row (its same-key fast path) instead of
+  descending the tree. The cursors are reopened in each read transaction, so
+  nothing is kept from one transaction to the next.
+- **`created_at` bound by the server** (`src/stamp.ts`, the schema default's
+  `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')` format, checked byte for byte
+  against SQLite's) and no `RETURNING`: the id is `last_insert_rowid()`.
+  35% fewer instructions a create.
+- **A like's post found by a seek** of the pass's posts cursor in the read
+  phase rather than a SQL lookup in the write transaction.
+- **A flat-claims fast path for tokens**: a payload that is one flat object of
+  plain strings and integers is read in one scan; any other shape goes to the
+  full tokenizer (3,010 payloads, including every edge case, compared with
+  the tokenizer: no difference).
+- **`pollWaitBatchUs`** (Nish 0.57.0): a wait that has its first event
+  takes up to 250 µs more for 64 events in the same io_uring enter, rather
+  than a small pass being followed by a 1 ms sleep.
+- **`SO_RCVBUF` of 16 KiB** on the listener, which accepted sockets inherit:
+  less kernel memory per connection near the box's 2 GB.
+- **`Cursor.nextRowid` and `previousRowid`** (Nish 0.56.0, passed by value
+  since 0.58.0) step the feed's index walk and its post reads.
+- **Rows decoded by this entry's own `Rec`** (`src/rec.ts`) rather than
+  `nish/sqlite`'s `RowRecord`: 5.9% fewer instructions a request, identical
+  responses.
+- **Passes of up to `PASS_ROUNDS` (16) waits**: a wait that came back full
+  (64 events) is taken again at once, so a loop behind the load serves its
+  backlog with one read transaction and one COMMIT for up to 1,024 events.
+
+Together these took the feed from about 70,000 to 45,000 user-space
+instructions a request and the like from 41,000 to 33,000.
 
 ```sh
 sudo bash install.sh
@@ -67,14 +149,17 @@ SQLITE_PATH=/path/to/feed.db JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 POR
   so a request costs no re-arm. Pipelined requests are served in order; one
   behind a write waits for that write's commit. An idle connection is never
   closed.
-- **Passes that gather.** After a pass of fewer than `BATCH_MIN` (64)
-  events, with no write waiting for the lock, the loop waits `BATCH_MS`
-  (1 ms) on an empty poll set before the next pass. Requests that arrive
-  meanwhile are served together in the next pass: fewer waits and system
-  calls a request, and one COMMIT for more writes.
+- **Passes that gather.** Each wait for events, once its first event is in,
+  waits up to `BATCH_US` (250 µs) more for `BATCH_MIN` (64) events, in one
+  io_uring enter (`pollWaitBatchUs`). Requests that arrive meanwhile are
+  served together: fewer waits and system calls a request, and one COMMIT
+  for more writes. With `BATCH_US=0` the loop instead waits `BATCH_MS` (1 ms)
+  on an empty poll set after a pass of fewer than `BATCH_MIN` events. A wait answers at most
+  64 events; one that came back full is taken again at once, up to
+  `PASS_ROUNDS` (16) waits a pass.
 - **One read transaction per pass.** A pass's first read opens a `BEGIN`
   and the pass ends it, so the pass's reads share one snapshot and one WAL
-  read lock. Its four cursors are opened in it, into four `Cursor` objects
+  read lock. Its cursors are opened in it, into `Cursor` objects
   made once (`Database.reopenCursor`): there is no garbage collector, and a
   new object a pass stayed allocated.
 - **Posts through SQLite's B-tree cursors.** `GET /feed` takes the 20 newest
@@ -85,8 +170,10 @@ SQLITE_PATH=/path/to/feed.db JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 POR
   into the answer: a post whose id is one below the last one's is the
   cursor's previous row, on the leaf the last read left, any other a seek.
   A row is copied out whole with `Cursor.record`, SQLite's record format as
-  stored, and decoded by `nish/sqlite`'s `RowRecord`; its author is a seek in
-  `users`. The feed reads in phases: all twenty posts, then all twenty
+  stored, and decoded by `Rec` (`src/rec.ts`): every record these tables
+  hold has a one-byte header and one- or two-byte serial types, decoded into
+  plain fields; any other shape goes to `nish/sqlite`'s `RowRecord`, which
+  decodes it as SQLite does. Its author is a seek in `users`. The feed reads in phases: all twenty posts, then all twenty
   authors, then the JSON, so each phase's code and B-tree pages stay hot
   rather than alternating per post (1.5% less CPU a request).
   A post or author that is missing, which the reference query's JOIN would
@@ -95,20 +182,23 @@ SQLITE_PATH=/path/to/feed.db JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 POR
   different schema is refused, not misread; then, or with `CURSORS=0`, the
   reads go through SQL. Every response is byte for byte the SQL path's.
 - **Durable group commit.** A pass's writes go as one group after its reads:
-  `BEGIN IMMEDIATE`, each `INSERT … RETURNING` or like, one `COMMIT` (WAL,
+  `BEGIN IMMEDIATE`, each post's or like's `INSERT`, one `COMMIT` (WAL,
   `synchronous=NORMAL`), and each response is sent only after that `COMMIT`
   returns (rule 6). If the group fails it is rolled back and every write in it
   answers 500. `busy_timeout` is 0: a group that finds the write lock taken
   (the checkpointer's RESTART) stays queued, and every pass tries it again.
 - **Likes as a lookup and a one-row insert.** The post is looked up first,
-  inside the group's write transaction, then `INSERT … VALUES … ON CONFLICT DO
-  NOTHING`. An `INSERT … SELECT` may write many rows, so SQLite gives it a
+  by a seek of the posts cursor in the pass's read transaction (or, when that
+  read did not happen, by SQL inside the group's write transaction), then
+  `INSERT … VALUES … ON CONFLICT DO NOTHING`. An `INSERT … SELECT` may write many rows, so SQLite gives it a
   statement journal, which inside a group copied each page the group had
   already changed.
-- **Checkpoints off the request path.** The checkpointer runs a PASSIVE
-  checkpoint every `CHECKPOINT_MS` (50); once the log holds `RESTART_FRAMES`
-  (16,384) frames a RESTART checkpoint holds writers off briefly, copies the
-  rest and syncs. At 2,048 frames the RESTARTs came every second or so under
+- **Checkpoints off the request path.** The checkpointer, at `nice`
+  `CHECKPOINT_NICE` (19), runs a PASSIVE checkpoint every `CHECKPOINT_MS`
+  (250); once the log holds `RESTART_FRAMES` (16,384) frames, a second
+  process at normal priority (`CKPT_SPLIT`, 1) waits until the copy is within
+  1,024 frames of the end, then runs a RESTART checkpoint that holds writers
+  off briefly, copies the rest and syncs. At 2,048 frames the RESTARTs came every second or so under
   load, and on the box's disk (2.6 ms a synced 4 KiB write) they held the
   write lock 2–3 s of every 10, which showed as 1–2 s spikes in the writes'
   latency; at 16,384 they hold it about a millisecond. SQLite syncs the database file only at a checkpoint that
@@ -160,12 +250,23 @@ No caches of responses, rows or tokens; no schema, kernel or CPU tuning. The
 process only raises its own soft descriptor limit to the hard one.
 
 Optional settings, with their defaults: `RING` (1; 0 keeps descriptors),
-`CURSORS` (1; 0 reads posts through SQL), `BATCH_MIN` (64), `BATCH_MS`
-(1; 0 never waits), `WORKERS` (1 on rings, 5 on descriptors), `SLOTS`
-(400000 on rings, 60000 on descriptors) per process, `CACHE_KIB` (65536 on
+`CURSORS` (1; 0 reads posts through SQL), `ONE_TX` (1; 0 commits reads before
+writes), `BATCH_MIN` (64), `BATCH_MS`
+(1; 0 never waits), `PASS_ROUNDS` (1; extra non-blocking waits per pass), `WORKERS` (1 on rings, 5 on descriptors), `SLOTS`
+(350000 on rings, 60000 on descriptors) per process, `CACHE_KIB` (65536 on
 rings, 16384 on descriptors) SQLite page cache per process, `MMAP_MIB` (0),
-`CHECKPOINT_MS` (50), `RESTART_FRAMES` (16384), `AUTOCHECKPOINT` (4 × `RESTART_FRAMES`),
-`CHECKPOINT_NICE` (0; the checkpointer's `nice`), `STATS` (0; 1 prints the
+`BATCH_US` (1000; 0 uses `BATCH_MS`),
+`CHECKPOINT_MS` (250), `RESTART_FRAMES` (16384), `AUTOCHECKPOINT` (4 × `RESTART_FRAMES`),
+`CHECKPOINT_NICE` (19; the checkpointer's `nice`), `CKPT_SPLIT` (1; 0 runs the
+RESTART in the checkpointer), `AUTHOR_CURSORS` and `POST_CURSORS` (1; 0 reads
+through one shared cursor), `STAMP` (1; 0 lets SQLite write `created_at` and
+reads it back with `RETURNING`), `LIKE_SEEK` (1; 0 looks the post up by SQL),
+`AUTHOR_AFTER` (2; the feeds a pass serves through the shared author cursor
+before the per-position ones), `RCVBUF` (16384; 0 keeps the kernel's
+default), `QUICKACK` (0; 1 leaves `TCP_QUICKACK` on), `RING_RESERVE` (0;
+pre-allocates rings for this many connections at startup), `TRIM_MS` (15000;
+`malloc_trim(0)` interval in ms, 0 disables),
+`ACCEPT_MAX` (0; on descriptors, the most connections accepted a readiness event, 0 for no limit), `STATS` (0; 1 prints the
 loop's and the checkpointer's counters every 10 s).
 
 ## Measured
@@ -230,6 +331,58 @@ code:
   [c-iouring-pavlyhalim](../c-iouring-pavlyhalim): retrying a refused
   provided-buffer registration with a nonzero reserved word, for Ubuntu's 6.8
   kernels (in Nish's runtime).
+
+- [fsharp-uring-delneg](../fsharp-uring-delneg),
+  [objc-uring-delneg](../objc-uring-delneg) and
+  [cpp-io_uring-0329-at](../cpp-io_uring-0329-at): a cursor per position in
+  the feed, and binding `created_at` rather than reading it back.
+- [rust-iouring-kensac](../rust-iouring-kensac),
+  [fsharp-uring-delneg](../fsharp-uring-delneg),
+  [mojo-iouring-oh-meh](../mojo-iouring-oh-meh),
+  [swift-iouring-akbashev](../swift-iouring-akbashev),
+  [c-iouring-jowinjestine](../c-iouring-jowinjestine),
+  [c-iouring-pavlyhalim](../c-iouring-pavlyhalim) and
+  [cpp-io_uring-0329-at](../cpp-io_uring-0329-at): a checkpointer at the
+  lowest priority.
+- [rust-iouring-kensac](../rust-iouring-kensac),
+  [c-iouring-jowinjestine](../c-iouring-jowinjestine) and
+  [swift-iouring-akbashev](../swift-iouring-akbashev): a like's post found by
+  a B-tree seek.
+- [c-iouring-jowinjestine](../c-iouring-jowinjestine),
+  [fsharp-uring-delneg](../fsharp-uring-delneg) and
+  [cpp-io_uring-0329-at](../cpp-io_uring-0329-at): a 16 KiB `SO_RCVBUF` and
+  disabling `TCP_QUICKACK` on the listener.
+- [rust-iouring-kensac](../rust-iouring-kensac) and
+  [fsharp-uring-delneg](../fsharp-uring-delneg): one io_uring wait with a
+  minimum count of completions and a sub-millisecond bound.
+- [cpp-io_uring-0329-at](../cpp-io_uring-0329-at),
+  [objc-uring-delneg](../objc-uring-delneg),
+  [rust-iouring-kensac](../rust-iouring-kensac),
+  [c-iouring-jowinjestine](../c-iouring-jowinjestine),
+  [swift-iouring-akbashev](../swift-iouring-akbashev) and
+  [fsharp-uring-delneg](../fsharp-uring-delneg): sharing one transaction per
+  pass across reads and writes (`ONE_TX`).
+- [rust-iouring-kensac](../rust-iouring-kensac),
+  [fsharp-uring-delneg](../fsharp-uring-delneg),
+  [mojo-iouring-oh-meh](../mojo-iouring-oh-meh),
+  [c-iouring-pavlyhalim](../c-iouring-pavlyhalim) and
+  [cpp-io_uring-0329-at](../cpp-io_uring-0329-at): omitting the `Date`
+  response header.
+- [cpp-io_uring-0329-at](../cpp-io_uring-0329-at) and
+  [c-iouring-jowinjestine](../c-iouring-jowinjestine): periodic
+  `malloc_trim(0)` to return freed heap pages after ramp bursts.
+- [rust-iouring-kensac](../rust-iouring-kensac): a minimal SQLite page cache
+  (`cache_size=16`) on the checkpoint helper connections.
+- [mojo-iouring-oh-meh](../mojo-iouring-oh-meh) and
+  [cpp-io_uring-0329-at](../cpp-io_uring-0329-at): scanning the tail of the
+  `posts` table B-tree for `GET /feed` when `created_at` is monotonic with
+  `id` (`FEED_TAIL`).
+- [mojo-iouring-oh-meh](../mojo-iouring-oh-meh),
+  [rust-iouring-kensac](../rust-iouring-kensac) and
+  [cpp-io_uring-0329-at](../cpp-io_uring-0329-at): passive-only WAL restart
+  by briefly holding writes at a soft frame watermark while reads continue,
+  letting the next normal write restart the WAL at frame 1 without a
+  `RESTART` checkpoint lock (`WAL_HOLD_FRAMES`).
 
 [c-iouring-pavlyhalim](../c-iouring-pavlyhalim) and
 [c-epoll-unorig-username](../c-epoll-unorig-username) were also built and run

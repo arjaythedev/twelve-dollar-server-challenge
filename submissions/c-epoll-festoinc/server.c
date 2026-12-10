@@ -1,15 +1,18 @@
 // c-epoll-festoinc: a single-threaded epoll + SQLite feed server for the $12 Server Challenge.
 //
 // Design:
-//   * one process, one thread, one epoll loop (the box has one vCPU)
+//   * one process per worker (3 by default direct), one thread, one epoll loop
 //   * hand-written HTTP/1.1, JSON, JWT (HS256) and base64url code
 //   * SQLite amalgamation compiled into this translation unit; the read paths
 //     drive SQLite's own B-tree cursors directly (pager, WAL and page cache are
 //     still SQLite's; only the bytecode interpreter is skipped), with prepared
 //     SQL as the fallback for anything unusual
-//   * writes: short BEGIN IMMEDIATE ... COMMIT, response sent only after COMMIT
-//   * a forked helper process runs PASSIVE WAL checkpoints off the request path
-//   * OPTIONAL: WORKERS=N forks N processes sharing the port with SO_REUSEPORT
+//   * writes: short BEGIN IMMEDIATE ... COMMIT, response sent only after COMMIT;
+//     transient SQLITE_BUSY/LOCKED is retried, never surfaced as a 500
+//   * mmap_size=0 and an 8 MB page cache per worker
+//   * a forked helper process runs PASSIVE WAL checkpoints at nice 10 and is
+//     restarted by the first worker if it dies
+//   * WORKERS=N processes share the port with SO_REUSEPORT (3 direct, 1 behind Nginx)
 //
 // No caching across requests: every request runs its own SQL and verifies its own token.
 
@@ -35,6 +38,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -43,13 +47,14 @@
 // ---------------------------------------------------------------------------
 // tunables
 // ---------------------------------------------------------------------------
-#define MAX_EVENTS      2048
-#define MAX_RESPS       8192
-#define ARENA_SIZE      (16u * 1024u * 1024u)
-#define ARENA_RESERVE   (128u * 1024u)
-#define HDR_RESERVE     256
-#define MAX_HTTP_BODY   65536
-#define MAX_CONN_IN     65536
+#define MAX_EVENTS       512
+#define MAX_RESPS        8192
+#define ARENA_SIZE       (16u * 1024u * 1024u)
+#define ARENA_RESERVE    (128u * 1024u)
+#define HDR_RESERVE      256
+#define MAX_HTTP_BODY    65536
+#define MAX_CONN_IN      65536
+#define MAX_ACCEPTS      256           /* bounded accepts keep the ramp off p99 */
 
 // ---------------------------------------------------------------------------
 // small helpers
@@ -67,6 +72,12 @@ static char *write_u64(char *p, uint64_t v) {
 static char *write_i64(char *p, int64_t v) {
     if (v < 0) { *p++ = '-'; return write_u64(p, (uint64_t)(-(v + 1)) + 1u); }
     return write_u64(p, (uint64_t)v);
+}
+
+static long long now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
 }
 
 static int is_ws(unsigned char c) {
@@ -780,36 +791,156 @@ static size_t arena_used;
 static resp_t resps[MAX_RESPS];
 static int resp_n;
 static int in_txn;
+static int read_txn_open;
+static long long read_txn_deadline;
+
+typedef struct {
+    volatile int hold;
+    volatile int active_readers;
+    volatile int active_writers;
+    volatile unsigned long write_gen;
+} Shared;
+static Shared *shared_state;
+static unsigned long read_gen;
+static unsigned long local_write_gen;
+
+static unsigned long write_gen_get(void) {
+    if (shared_state) return __atomic_load_n(&shared_state->write_gen, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&local_write_gen, __ATOMIC_RELAXED);
+}
+
+static void write_gen_bump(void) {
+    if (shared_state) __atomic_add_fetch(&shared_state->write_gen, 1, __ATOMIC_RELEASE);
+    else __atomic_add_fetch(&local_write_gen, 1, __ATOMIC_RELAXED);
+}
+
+static int shared_hold(void) {
+    return shared_state && __atomic_load_n(&shared_state->hold, __ATOMIC_ACQUIRE);
+}
+
+static void shared_hold_set(int v) {
+    if (shared_state) __atomic_store_n(&shared_state->hold, v, __ATOMIC_RELEASE);
+}
+
+static void reader_enter(void) {
+    if (shared_state) __atomic_add_fetch(&shared_state->active_readers, 1, __ATOMIC_RELAXED);
+}
+static void reader_leave(void) {
+    if (shared_state) __atomic_sub_fetch(&shared_state->active_readers, 1, __ATOMIC_RELAXED);
+}
+static void writer_enter(void) {
+    if (shared_state) __atomic_add_fetch(&shared_state->active_writers, 1, __ATOMIC_RELAXED);
+}
+static void writer_leave(void) {
+    if (shared_state) __atomic_sub_fetch(&shared_state->active_writers, 1, __ATOMIC_RELAXED);
+}
 static time_t start_time;
 static const char *g_db_path, *g_host;
 static int g_port, g_workers;
+
+static pid_t ckpt_pid = -1;
+static int is_main_worker = 1;
+static int stats_on;
+static unsigned long long st_passes, st_events, st_answers;
+static unsigned long long st_feed_bt, st_feed_sql, st_post_bt, st_post_sql;
+static unsigned long long st_writes, st_busy, st_5xx;
+static long long st_pass_max_us, st_last_log_us;
 
 static volatile sig_atomic_t stop_flag;
 
 static void on_signal(int sig) { (void)sig; stop_flag = 1; }
 
 static void close_conn(Conn *c);
+static int commit_txn(void);
+static void read_end(void);
+static int bt_begin_read(void);
+static void bt_close_cursors(void);
+
+static void stats_log(void) {
+    if (!stats_on) return;
+    long long now = now_us();
+    if (now - st_last_log_us < 1000000) return;
+    st_last_log_us = now;
+    fprintf(stderr,
+            "stats pid=%d pass=%llu ev=%llu ans=%llu feed_bt=%llu feed_sql=%llu "
+            "post_bt=%llu post_sql=%llu wr=%llu busy=%llu 5xx=%llu maxpass=%lldus\n",
+            (int)getpid(), st_passes, st_events, st_answers,
+            st_feed_bt, st_feed_sql, st_post_bt, st_post_sql,
+            st_writes, st_busy, st_5xx, st_pass_max_us);
+    st_passes = st_events = st_answers = 0;
+    st_feed_bt = st_feed_sql = st_post_bt = st_post_sql = 0;
+    st_writes = st_busy = st_5xx = 0;
+    st_pass_max_us = 0;
+}
 
 // ---------------------------------------------------------------------------
 // response arena
 // ---------------------------------------------------------------------------
 static void send_resp(resp_t *r);
 
-static void flush_batch(void) {
+static void drop_pending(void) {
+    for (int i = 0; i < resp_n; i++) {
+        Conn *c = resps[i].c;
+        if (c && !c->dead) close_conn(c);
+    }
+    resp_n = 0;
+    arena_used = 0;
+}
+
+// A read transaction is kept open for the whole pass (or until the first
+// write). That amortises BeginTrans/Commit and cursor setup across many
+// requests without holding the write lock.
+static int read_begin(void) {
+    if (read_txn_open) {
+        // A write committed by another worker since this snapshot started.
+        // Restart the read transaction so read-after-write stays immediate.
+        unsigned long nowg = write_gen_get();
+        if (read_gen == nowg) return 1;
+        read_end();
+    }
     if (in_txn) {
-        if (sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
-            fprintf(stderr, "commit failed: %s\n", sqlite3_errmsg(db));
-            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-            in_txn = 0;
-            for (int i = 0; i < resp_n; i++) {
-                Conn *c = resps[i].c;
-                if (c && !c->dead) close_conn(c);
-            }
-            resp_n = 0;
-            arena_used = 0;
-            return;
-        }
-        in_txn = 0;
+        if (commit_txn() != 0) { drop_pending(); return 0; }
+    }
+    // Record the generation before the snapshot starts. If a write commits
+    // during or after setup, read_gen stays older and the next read restarts.
+    read_gen = write_gen_get();
+    reader_enter();
+    if (sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) {
+        fprintf(stderr, "sqlite BEGIN failed rc=%d: %s\n",
+                sqlite3_extended_errcode(db), sqlite3_errmsg(db));
+        reader_leave();
+        return 0;
+    }
+    if (!bt_begin_read()) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        reader_leave();
+        return 0;
+    }
+    read_txn_open = 1;
+    read_txn_deadline = now_us() + 1000;  /* batch reads across ~1 ms of passes */
+    return 1;
+}
+
+static void read_end(void) {
+    if (!read_txn_open) return;
+    bt_close_cursors();
+    if (sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        fprintf(stderr, "sqlite read COMMIT failed rc=%d: %s\n",
+                sqlite3_extended_errcode(db), sqlite3_errmsg(db));
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    }
+    read_txn_open = 0;
+    reader_leave();
+}
+
+static void read_maybe_end(void) {
+    if (read_txn_open && now_us() >= read_txn_deadline) read_end();
+}
+
+static void flush_batch(void) {
+    if (in_txn && commit_txn() != 0) {
+        drop_pending();
+        return;
     }
     for (int i = 0; i < resp_n; i++) send_resp(&resps[i]);
     resp_n = 0;
@@ -863,10 +994,12 @@ static void append_response(Conn *c, int status, size_t body_len) {
     resps[resp_n].off = (uint32_t)arena_used;
     resps[resp_n].len = (uint32_t)(hlen + body_len);
     resp_n++;
+    st_answers++;
     arena_used += hlen + body_len;
 }
 
 static void send_error(Conn *c, int status, const char *msg) {
+    if (status >= 500) st_5xx++;
     if (resp_reserve(c) < 0) return;
     char *base = resp_body_ptr();
     char *w = base;
@@ -1012,17 +1145,49 @@ static int bt_init(void) {
     return 1;
 }
 
-static int bt_begin(int *started) {
-    *started = 0;
+static int bt_begin_read(void) {
+    if (!BT.ok || !BT.bt) return 1;
     if (sqlite3BtreeTxnState(BT.bt) == SQLITE_TXN_NONE) {
         if (sqlite3BtreeBeginTrans(BT.bt, 0, 0) != SQLITE_OK) return 0;
-        *started = 1;
     }
     return 1;
 }
 
-static void bt_end(int started) {
-    if (started) sqlite3BtreeCommit(BT.bt);
+static int bt_cursors_open;
+
+static int bt_open_cursors(void) {
+    if (bt_cursors_open) return 1;
+    if (!BT.ok) return 0;
+    int top = 0, posts = 0, users = 0, likes = 0;
+    sqlite3BtreeCursorZero(BT.cur_top);
+    if (sqlite3BtreeCursor(BT.bt, BT.root_top, 0, BT.ki_top, BT.cur_top) == SQLITE_OK) top = 1;
+    else goto fail;
+    sqlite3BtreeCursorZero(BT.cur_posts);
+    if (sqlite3BtreeCursor(BT.bt, BT.root_posts, 0, NULL, BT.cur_posts) == SQLITE_OK) posts = 1;
+    else goto fail;
+    sqlite3BtreeCursorZero(BT.cur_users);
+    if (sqlite3BtreeCursor(BT.bt, BT.root_users, 0, NULL, BT.cur_users) == SQLITE_OK) users = 1;
+    else goto fail;
+    sqlite3BtreeCursorZero(BT.cur_likes);
+    if (sqlite3BtreeCursor(BT.bt, BT.root_likes, 0, BT.ki_likes, BT.cur_likes) == SQLITE_OK) likes = 1;
+    else goto fail;
+    bt_cursors_open = 1;
+    return 1;
+fail:
+    if (likes) sqlite3BtreeCloseCursor(BT.cur_likes);
+    if (users) sqlite3BtreeCloseCursor(BT.cur_users);
+    if (posts) sqlite3BtreeCloseCursor(BT.cur_posts);
+    if (top) sqlite3BtreeCloseCursor(BT.cur_top);
+    return 0;
+}
+
+static void bt_close_cursors(void) {
+    if (!BT.ok || !bt_cursors_open) return;
+    sqlite3BtreeCloseCursor(BT.cur_top);
+    sqlite3BtreeCloseCursor(BT.cur_posts);
+    sqlite3BtreeCloseCursor(BT.cur_users);
+    sqlite3BtreeCloseCursor(BT.cur_likes);
+    bt_cursors_open = 0;
 }
 
 static int bt_rec(BtCursor *c, int n, BtRec *r) {
@@ -1065,9 +1230,8 @@ static int bt_rec(BtCursor *c, int n, BtRec *r) {
 }
 
 static int bt_count_likes(int64_t lo, int64_t hi, int64_t *counts) {
+    if (!bt_open_cursors()) return 0;
     BtCursor *c = BT.cur_likes;
-    sqlite3BtreeCursorZero(c);
-    if (sqlite3BtreeCursor(BT.bt, BT.root_likes, 0, BT.ki_likes, c) != SQLITE_OK) return 0;
     Mem m;
     memset(&m, 0, sizeof(m));
     m.flags = MEM_Int;
@@ -1092,23 +1256,19 @@ static int bt_count_likes(int64_t lo, int64_t hi, int64_t *counts) {
         rc = sqlite3BtreeNext(c, 0);
         if (rc == SQLITE_DONE) { rc = SQLITE_OK; break; }
     }
-    sqlite3BtreeCloseCursor(c);
     return rc == SQLITE_OK;
 }
 
 static int bt_feed(Conn *c) {
     if (!BT.ok) return 0;
     if (resp_reserve(c) < 0) return 0;
-    int started = 0;
-    if (!bt_begin(&started)) return 0;
+    if (!read_begin()) return 0;
 
+    if (!bt_open_cursors()) return 0;
     int64_t ids[20], counts[256];
     int n = 0, ok = 0, rc = SQLITE_OK, res = 0;
-    int posts_open = 0, users_open = 0;
     BtCursor *top = BT.cur_top, *posts = BT.cur_posts, *users = BT.cur_users;
 
-    sqlite3BtreeCursorZero(top);
-    if (sqlite3BtreeCursor(BT.bt, BT.root_top, 0, BT.ki_top, top) != SQLITE_OK) goto done;
     rc = sqlite3BtreeFirst(top, &res);
     while (rc == SQLITE_OK && res == 0 && n < 20) {
         BtRec r;
@@ -1117,7 +1277,6 @@ static int bt_feed(Conn *c) {
         rc = sqlite3BtreeNext(top, 0);
         if (rc == SQLITE_OK) res = 0;
     }
-    sqlite3BtreeCloseCursor(top);
     if ((rc != SQLITE_OK && rc != SQLITE_DONE) || n == 0) goto done;
 
     int64_t lo = ids[0], hi = ids[0];
@@ -1128,13 +1287,6 @@ static int bt_feed(Conn *c) {
     if (hi - lo >= 256) goto done;
     memset(counts, 0, sizeof(int64_t) * (size_t)(hi - lo + 1));
     if (!bt_count_likes(lo, hi, counts)) goto done;
-
-    sqlite3BtreeCursorZero(posts);
-    if (sqlite3BtreeCursor(BT.bt, BT.root_posts, 0, NULL, posts) != SQLITE_OK) goto done;
-    posts_open = 1;
-    sqlite3BtreeCursorZero(users);
-    if (sqlite3BtreeCursor(BT.bt, BT.root_users, 0, NULL, users) != SQLITE_OK) goto done;
-    users_open = 1;
 
     char *base = resp_body_ptr();
     char *w = base;
@@ -1161,30 +1313,19 @@ static int bt_feed(Conn *c) {
     }
 
 done:
-    if (users_open) sqlite3BtreeCloseCursor(users);
-    if (posts_open) sqlite3BtreeCloseCursor(posts);
-    bt_end(started);
     return ok;
 }
 
 static int bt_get_post(Conn *c, int64_t id) {
     if (!BT.ok) return 0;
     if (resp_reserve(c) < 0) return 0;
-    int started = 0;
-    if (!bt_begin(&started)) return 0;
+    if (!read_begin()) return 0;
 
-    int ok = 0, posts_open = 0, users_open = 0;
+    int ok = 0;
     int64_t counts[1] = {0};
     BtCursor *posts = BT.cur_posts, *users = BT.cur_users;
 
     if (!bt_count_likes(id, id, counts)) goto done;
-
-    sqlite3BtreeCursorZero(posts);
-    if (sqlite3BtreeCursor(BT.bt, BT.root_posts, 0, NULL, posts) != SQLITE_OK) goto done;
-    posts_open = 1;
-    sqlite3BtreeCursorZero(users);
-    if (sqlite3BtreeCursor(BT.bt, BT.root_users, 0, NULL, users) != SQLITE_OK) goto done;
-    users_open = 1;
 
     int res = 0;
     BtRec r, u;
@@ -1204,9 +1345,6 @@ static int bt_get_post(Conn *c, int64_t id) {
     }
 
 done:
-    if (users_open) sqlite3BtreeCloseCursor(users);
-    if (posts_open) sqlite3BtreeCloseCursor(posts);
-    bt_end(started);
     return ok;
 }
 
@@ -1216,9 +1354,11 @@ done:
 static void set_events(Conn *c, uint32_t ev);
 
 static void handle_feed(Conn *c) {
-    if (bt_feed(c)) return;
+    if (bt_feed(c)) { st_feed_bt++; return; }
     if (c->dead) return;
+    st_feed_sql++;
     if (resp_reserve(c) < 0) return;
+    if (!read_begin()) { send_error(c, 500, "internal server error"); return; }
     char *base = resp_body_ptr();
     char *w = base;
     PUTLIT(w, "{\"posts\":[");
@@ -1242,9 +1382,11 @@ static void handle_feed(Conn *c) {
 }
 
 static void handle_get_post(Conn *c, int64_t id) {
-    if (bt_get_post(c, id)) return;
+    if (bt_get_post(c, id)) { st_post_bt++; return; }
     if (c->dead) return;
+    st_post_sql++;
     if (resp_reserve(c) < 0) return;
+    if (!read_begin()) { send_error(c, 500, "internal server error"); return; }
     sqlite3_reset(get_stmt);
     sqlite3_bind_int64(get_stmt, 1, id);
     int rc = sqlite3_step(get_stmt);
@@ -1270,9 +1412,54 @@ static void handle_get_post(Conn *c, int64_t id) {
     }
 }
 
+static int is_busy_rc(int rc) {
+    int primary = rc & 0xff;
+    return primary == SQLITE_BUSY || primary == SQLITE_LOCKED;
+}
+
+static void rollback_txn(void) {
+    if (!in_txn) return;
+    sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    in_txn = 0;
+    writer_leave();
+}
+
+// A busy WAL lock is transient. Never turn it into a 500 while a retry can
+// still succeed; with several workers and the checkpoint helper this is the
+// difference between a clean hold and a probe full of 500s.
+static int exec_retry(const char *sql, int timeout_ms) {
+    long long deadline = now_us() + (long long)timeout_ms * 1000;
+    for (;;) {
+        int rc = sqlite3_exec(db, sql, NULL, NULL, NULL);
+        if (rc == SQLITE_OK) return 0;
+        if (!is_busy_rc(rc) || now_us() >= deadline) {
+            fprintf(stderr, "sqlite %s failed rc=%d ext=%d: %s\n",
+                    sql, rc, sqlite3_extended_errcode(db), sqlite3_errmsg(db));
+            return -1;
+        }
+        st_busy++;
+        usleep(2000);
+    }
+}
+
+static int step_retry(sqlite3_stmt *s, int timeout_ms) {
+    long long deadline = now_us() + (long long)timeout_ms * 1000;
+    for (;;) {
+        int rc = sqlite3_step(s);
+        if (!is_busy_rc(rc) || now_us() >= deadline) return rc;
+        st_busy++;
+        usleep(2000);
+    }
+}
+
 static int ensure_txn(void) {
     if (in_txn) return 0;
-    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) return -1;
+    read_end();
+    writer_enter();
+    if (exec_retry("BEGIN IMMEDIATE", 1000) != 0) {
+        writer_leave();
+        return -1;
+    }
     in_txn = 1;
     return 0;
 }
@@ -1281,13 +1468,28 @@ static int ensure_txn(void) {
 // is queued. Multiple worker processes then never hold the write lock across reads.
 static int commit_txn(void) {
     if (!in_txn) return 0;
-    int rc = sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
-    in_txn = 0;
-    if (rc != SQLITE_OK) {
-        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-        return -1;
+    long long deadline = now_us() + 1000000;
+    for (;;) {
+        int rc = sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+        if (rc == SQLITE_OK) {
+            in_txn = 0;
+            write_gen_bump();
+            writer_leave();
+            return 0;
+        }
+        // A failed COMMIT leaves the transaction open; retry it instead of
+        // rolling back a write that may still be able to commit.
+        if (!is_busy_rc(rc) || now_us() >= deadline) {
+            fprintf(stderr, "sqlite COMMIT failed rc=%d ext=%d: %s\n",
+                    rc, sqlite3_extended_errcode(db), sqlite3_errmsg(db));
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            in_txn = 0;
+            writer_leave();
+            return -1;
+        }
+        st_busy++;
+        usleep(2000);
     }
-    return 0;
 }
 
 static void handle_create(Conn *c, http_req *r, auth_t *a) {
@@ -1307,11 +1509,12 @@ static void handle_create(Conn *c, http_req *r, auth_t *a) {
     }
 
     if (resp_reserve(c) < 0) return;
-    if (ensure_txn() < 0) { send_error(c, 500, "internal server error"); return; }
+    st_writes++;
+    if (ensure_txn() < 0) { send_error(c, 503, "database busy"); return; }
     sqlite3_reset(ins_post_stmt);
     sqlite3_bind_int64(ins_post_stmt, 1, a->user_id);
     sqlite3_bind_text(ins_post_stmt, 2, JF.body + b0, (int)blen, SQLITE_STATIC);
-    int rc = sqlite3_step(ins_post_stmt);
+    int rc = step_retry(ins_post_stmt, 1000);
     if (rc == SQLITE_ROW) {
         int64_t id = sqlite3_column_int64(ins_post_stmt, 0);
         const char *created = (const char *)sqlite3_column_text(ins_post_stmt, 1);
@@ -1323,24 +1526,33 @@ static void handle_create(Conn *c, http_req *r, auth_t *a) {
                         a->username, (int)a->username_len, 0);
         *w++ = '}';
         sqlite3_reset(ins_post_stmt);
-        if (commit_txn() != 0) { send_error(c, 500, "internal server error"); return; }
+        // The response is queued now but not sent until the write transaction
+        // commits in flush_batch() or before the next read request.
         append_response(c, 201, (size_t)(w - base));
     } else {
         sqlite3_reset(ins_post_stmt);
-        send_error(c, 500, "internal server error");
+        rollback_txn();
+        send_error(c, is_busy_rc(rc) ? 503 : 500,
+                   is_busy_rc(rc) ? "database busy" : "internal server error");
     }
 }
 
 static void handle_like(Conn *c, auth_t *a, int64_t id) {
     if (resp_reserve(c) < 0) return;
-    if (ensure_txn() < 0) { send_error(c, 500, "internal server error"); return; }
+    st_writes++;
+    if (ensure_txn() < 0) { send_error(c, 503, "database busy"); return; }
     sqlite3_reset(like_stmt);
     sqlite3_bind_int64(like_stmt, 1, a->user_id);
     sqlite3_bind_int64(like_stmt, 2, id);
-    int rc = sqlite3_step(like_stmt);
+    int rc = step_retry(like_stmt, 1000);
     int changes = sqlite3_changes(db);
     sqlite3_reset(like_stmt);
-    if (rc != SQLITE_DONE) { send_error(c, 500, "internal server error"); return; }
+    if (rc != SQLITE_DONE) {
+        rollback_txn();
+        send_error(c, is_busy_rc(rc) ? 503 : 500,
+                   is_busy_rc(rc) ? "database busy" : "internal server error");
+        return;
+    }
 
     int status, already;
     if (changes > 0) {
@@ -1349,15 +1561,22 @@ static void handle_like(Conn *c, auth_t *a, int64_t id) {
     } else {
         sqlite3_reset(post_exists_stmt);
         sqlite3_bind_int64(post_exists_stmt, 1, id);
-        int erc = sqlite3_step(post_exists_stmt);
+        int erc = step_retry(post_exists_stmt, 1000);
         sqlite3_reset(post_exists_stmt);
         if (erc == SQLITE_ROW) { status = 200; already = 1; }
-        else if (erc == SQLITE_DONE) { send_error(c, 404, "post not found"); return; }
-        else { send_error(c, 500, "internal server error"); return; }
+        else if (erc == SQLITE_DONE) {
+            rollback_txn();
+            send_error(c, 404, "post not found");
+            return;
+        } else {
+            rollback_txn();
+            send_error(c, is_busy_rc(erc) ? 503 : 500,
+                       is_busy_rc(erc) ? "database busy" : "internal server error");
+            return;
+        }
     }
 
-    if (commit_txn() != 0) { send_error(c, 500, "internal server error"); return; }
-
+    // Like: the transaction stays open until flush_batch() or the next read.
     char *base = resp_body_ptr();
     char *w = base;
     PUTLIT(w, "{\"liked\":true,\"already_liked\":");
@@ -1370,6 +1589,7 @@ static void handle_like(Conn *c, auth_t *a, int64_t id) {
 
 static void handle_health(Conn *c) {
     if (resp_reserve(c) < 0) return;
+    if (!read_begin()) { send_error(c, 500, "internal server error"); return; }
     sqlite3_reset(health_stmt);
     int rc = sqlite3_step(health_stmt);
     sqlite3_reset(health_stmt);
@@ -1635,7 +1855,7 @@ static void read_conn(Conn *c) {
 }
 
 static void accept_all(void) {
-    for (;;) {
+    for (int n = 0; n < MAX_ACCEPTS; n++) {
         int fd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (fd < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
@@ -1687,15 +1907,18 @@ static int open_db(void) {
         fprintf(stderr, "open %s: %s\n", g_db_path, sqlite3_errmsg(db));
         return -1;
     }
-    // busy_timeout first: several workers may open the same database at once
+    // busy_timeout first: several workers may open the same database at once.
+    // mmap=0 keeps parsed B-tree headers in SQLite's page cache and avoids a
+    // WAL-index lookup on every page fetch. The checkpoint helper owns WAL
+    // maintenance, so autocheckpoint is off in the workers.
     if (db_exec("PRAGMA busy_timeout=5000;") ||
         db_exec("PRAGMA journal_mode=WAL;") ||
         db_exec("PRAGMA synchronous=NORMAL;") ||
-        db_exec("PRAGMA mmap_size=1073741824;") ||
-        db_exec("PRAGMA cache_size=-16384;") ||
+        db_exec("PRAGMA mmap_size=0;") ||
+        db_exec("PRAGMA cache_size=-8192;") ||
         db_exec("PRAGMA temp_store=MEMORY;") ||
-        db_exec("PRAGMA wal_autocheckpoint=50000;") ||
-        db_exec("PRAGMA busy_timeout=50;")) return -1;
+        db_exec("PRAGMA wal_autocheckpoint=0;") ||
+        db_exec("PRAGMA busy_timeout=1000;")) return -1;
 
     feed_stmt = db_prep(
         "SELECT p.id, p.body, p.created_at, u.username, "
@@ -1726,6 +1949,11 @@ static int open_db(void) {
 static void ckpt_loop(const char *path) {
     prctl(PR_SET_PDEATHSIG, SIGTERM);
     signal(SIGTERM, SIG_DFL);
+    // Checkpoints are kept off the request path by a separate process, but
+    // they must still make progress: with continuous readers a PASSIVE
+    // checkpoint cannot reset the log, so an idle helper lets the WAL grow
+    // without bound. Keep it at a low but non-zero priority.
+    setpriority(PRIO_PROCESS, 0, 10);
     usleep(200000);
 
     sqlite3_initialize();
@@ -1734,27 +1962,91 @@ static void ckpt_loop(const char *path) {
         sqlite3_close(cdb);
         _exit(0);
     }
-    sqlite3_busy_timeout(cdb, 500);
+    sqlite3_busy_timeout(cdb, 2000);
+    sqlite3_exec(cdb, "PRAGMA wal_autocheckpoint=0;", NULL, NULL, NULL);
     // Open the WAL eagerly; checkpointing needs pBt->pWal to exist.
     sqlite3_exec(cdb, "SELECT count(*) FROM sqlite_master;", NULL, NULL, NULL);
 
     int dbg = getenv("DEBUG_CKPT") != NULL;
-    time_t last = 0;
     pid_t parent = getppid();
     for (;;) {
         if (getppid() != parent || getppid() == 1) break;
         int nlog = 0, nckpt = 0;
-        int rc = sqlite3_wal_checkpoint_v2(cdb, NULL, SQLITE_CHECKPOINT_PASSIVE, &nlog, &nckpt);
+        long long t0 = now_us();
+        int rc = sqlite3_wal_checkpoint_v2(cdb, NULL, SQLITE_CHECKPOINT_PASSIVE,
+                                           &nlog, &nckpt);
+        long long dt = now_us() - t0;
         if (dbg) {
             time_t now = time(NULL);
-            if (now != last) { last = now; fprintf(stderr, "ckpt rc=%d nlog=%d nckpt=%d\n", rc, nlog, nckpt); }
+            static time_t last;
+            if (now != last || nlog >= 4096) {
+                last = now;
+                fprintf(stderr, "ckpt rc=%d nlog=%d nckpt=%d ms=%lld\n",
+                        rc, nlog, nckpt, dt);
+            }
         }
-        if (nlog > 4000) usleep(1000);
+        // Phase 2: briefly stop the workers, then RESTART the log. Phase 1
+        // copied the bulk while requests were running; this hold only has to
+        // copy the delta and reset the WAL, so it is short and bounded. Without
+        // it, continuous readers keep PASSIVE from ever resetting the log and
+        // the helper ends up copying the same frames again and again.
+        if (shared_state && nlog >= 4096) {
+            shared_hold_set(1);
+            long long deadline = now_us() + 300000;
+            int readers = 1, writers = 1;
+            for (;;) {
+                readers = __atomic_load_n(&shared_state->active_readers, __ATOMIC_RELAXED);
+                writers = __atomic_load_n(&shared_state->active_writers, __ATOMIC_RELAXED);
+                if ((readers == 0 && writers == 0) || now_us() >= deadline) break;
+                usleep(200);
+            }
+            if (readers == 0 && writers == 0) {
+                int n2 = 0, c2 = 0;
+                long long t2 = now_us();
+                int rc2 = sqlite3_wal_checkpoint_v2(cdb, NULL, SQLITE_CHECKPOINT_RESTART,
+                                                     &n2, &c2);
+                if (dbg) {
+                    fprintf(stderr, "ckpt hold rc=%d nlog=%d nckpt=%d ms=%lld\n",
+                            rc2, n2, c2, now_us() - t2);
+                }
+                (void)rc2;
+            }
+            shared_hold_set(0);
+            usleep(20000);
+            continue;
+        }
+
+        // Adaptive interval for phase 1.
+        if (rc == SQLITE_BUSY || (nlog > 0 && nckpt < nlog)) usleep(1000);
+        else if (nlog > 4000) usleep(1000);
         else if (nlog > 500) usleep(5000);
         else usleep(50000);
     }
     sqlite3_close(cdb);
     _exit(0);
+}
+
+static void start_ckpt(void) {
+    pid_t p = fork();
+    if (p == 0) ckpt_loop(g_db_path);
+    if (p < 0) {
+        fprintf(stderr, "cannot fork checkpoint helper: %s\n", strerror(errno));
+        return;
+    }
+    ckpt_pid = p;
+}
+
+static void maybe_restart_ckpt(void) {
+    if (!is_main_worker || ckpt_pid <= 0) return;
+    static long long last_check;
+    if (now_us() - last_check < 1000000) return;
+    last_check = now_us();
+    int cst;
+    pid_t r = waitpid(ckpt_pid, &cst, WNOHANG);
+    if (r == ckpt_pid) {
+        fprintf(stderr, "checkpoint helper exited; restarting\n");
+        start_ckpt();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1800,27 +2092,62 @@ static void event_loop(void) {
         return;
     }
 
+    long long last_breathe = now_us();
     while (!stop_flag) {
-        int n = epoll_wait(epfd, evs, MAX_EVENTS, -1);
+        if (shared_hold()) {
+            read_end();
+            usleep(200);
+            continue;
+        }
+        int n = epoll_wait(epfd, evs, MAX_EVENTS, 10);
         if (n < 0) {
             if (errno == EINTR) continue;
             perror("epoll_wait");
             break;
         }
+        if (n == 0) { read_maybe_end(); stats_log(); maybe_restart_ckpt(); continue; }
+        if (shared_hold()) {
+            read_end();
+            usleep(200);
+            continue;
+        }
+        // Time only the work, not the block in epoll_wait.
+        long long pass_start = now_us();
+        int processed = 0;
         for (int i = 0; i < n; i++) {
             int fd = (int)evs[i].data.u64;
-            if (fd == lfd) { accept_all(); continue; }
-            Conn *c = (fd >= 0 && fd < max_fd) ? conns[fd] : NULL;
-            if (!c) continue;
-            uint32_t e = evs[i].events;
-            if (e & (EPOLLERR | EPOLLHUP)) { close_conn(c); continue; }
-            if (e & EPOLLOUT) { flush_out(c); if (c->dead) continue; }
-            if (e & EPOLLIN) read_conn(c);
+            if (fd == lfd) { accept_all(); }
+            else {
+                Conn *c = (fd >= 0 && fd < max_fd) ? conns[fd] : NULL;
+                if (c) {
+                    uint32_t e = evs[i].events;
+                    if (e & (EPOLLERR | EPOLLHUP)) close_conn(c);
+                    else {
+                        if (e & EPOLLOUT) { flush_out(c); if (c->dead) continue; }
+                        if (e & EPOLLIN) read_conn(c);
+                    }
+                }
+            }
+            processed++;
         }
         flush_batch();
+        read_maybe_end();
         free_graveyard();
+        long long dur = now_us() - pass_start;
+        st_passes++;
+        st_events += (unsigned long long)processed;
+        if (dur > st_pass_max_us) st_pass_max_us = dur;
+        stats_log();
+        maybe_restart_ckpt();
+        // Give the nice-19 checkpoint process a window even when the loop is
+        // continuously runnable. 1 ms every 200 ms is 0.5 % of one CPU.
+        if (processed > 0 && now_us() - last_breathe > 200000) {
+            usleep(1000);
+            last_breathe = now_us();
+        }
     }
 
+    read_end();
     flush_batch();
     free_graveyard();
 }
@@ -1829,14 +2156,16 @@ static void worker_main(void) {
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     signal(SIGPIPE, SIG_IGN);
-    // On a 1-vCPU box, several worker processes are runnable at once. Batch
-    // scheduling uses longer time slices and less wakeup preemption, which
-    // measurably improves total throughput (NO_SCHED_BATCH=1 opts out).
-    if (!getenv("NO_SCHED_BATCH")) {
+    // SCHED_BATCH is a throughput knob that costs tail latency: with several
+    // runnable processes on one vCPU a worker can hold the CPU for a whole
+    // time slice. The score is p95/p99, so it is opt-in, not the default.
+    if (getenv("SCHED_BATCH") && !getenv("NO_SCHED_BATCH")) {
         struct sched_param sp;
         memset(&sp, 0, sizeof(sp));
         sched_setscheduler(0, SCHED_BATCH, &sp);
     }
+    stats_on = getenv("STATS") != NULL;
+    st_last_log_us = now_us();
 
     struct rlimit rl;
     if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
@@ -1894,10 +2223,11 @@ int main(int argc, char **argv) {
         g_workers = atoi(ws);
     } else {
         // Direct serving (0.0.0.0 / a public address) needs more than one process
-        // to get past the 65535-descriptor per-process limit. Behind Nginx (which
-        // keeps only 64 connections) one process is best.
+        // to get past the 65535-descriptor per-process limit. Three processes
+        // cover ~195k connections; four only add context switches on one vCPU.
+        // Behind Nginx (which keeps only 64 connections) one process is best.
         int direct = strcmp(g_host, "127.0.0.1") != 0 && strcmp(g_host, "localhost") != 0;
-        g_workers = direct ? 4 : 1;
+        g_workers = direct ? 3 : 1;
     }
     if (g_workers < 1) g_workers = 1;
     if (g_workers > 32) g_workers = 32;
@@ -1907,14 +2237,17 @@ int main(int argc, char **argv) {
 
     signal(SIGPIPE, SIG_IGN);
 
+    shared_state = (Shared *)mmap(NULL, sizeof(Shared), PROT_READ | PROT_WRITE,
+                                  MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared_state == MAP_FAILED) shared_state = NULL;
+
     // checkpoint helper (forked before any SQLite handle exists)
-    pid_t ck = fork();
-    if (ck == 0) ckpt_loop(g_db_path);
+    start_ckpt();
 
     // extra workers share the port with SO_REUSEPORT
     for (int i = 1; i < g_workers; i++) {
         pid_t p = fork();
-        if (p == 0) { worker_main(); _exit(0); }
+        if (p == 0) { is_main_worker = 0; worker_main(); _exit(0); }
     }
     worker_main();
     return 0;

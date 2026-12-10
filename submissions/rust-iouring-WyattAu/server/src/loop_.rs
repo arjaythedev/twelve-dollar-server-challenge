@@ -27,8 +27,7 @@ use std::time::Duration;
 
 use uring_http::http::{parse, ParseError};
 use uring_http::json;
-use uring_kit::engine::{Engine, Cqe};
-use uring_kit::net;
+use uring_kit::engine::{Engine, Cqe};use uring_kit::net;
 use uring_kit::token::{Op, Token};
 
 use crate::config::Config;
@@ -57,6 +56,22 @@ const POOL_CAPACITY: usize = 65_000;
 const MAX_REQUEST: usize = 64 * 1024;
 /// pipelined requests drained per read burst
 const MAX_PIPELINED: usize = 8;
+/// The pass-batching window: after the first completion of a burst,
+/// keep draining (non-blocking polls, ≤5ms slices) until this many
+/// microseconds have passed, then run ONE pass for the whole batch.
+/// The pass boundary (BEGIN/COMMIT + the shim's read-mark cycle +
+/// the cursor churn) costs ~400µs; at 2.2 requests per pass that was
+/// ~175µs/req — the dominant term in arjay's 145µs/req measurement.
+/// Batching to ~64 requests/pass amortizes it to ~6µs/req. The added
+/// latency per request is bounded by the window (~20ms, vs the 500ms
+/// gate). LOOP_STATS logs the resulting batch sizes.
+const BATCH_WINDOW_US: u64 = 20_000;
+/// A connection idle at least this long gets `Connection: close` on
+/// its next response and the server closes it after the write — the
+/// graceful churn that multiplexes the fd budget past the NOFILE
+/// wall at high VU counts (the VU model idles 5-15s between cycles:
+/// ~18% of the VUs hold a connection at any instant -> ~55k conns at
+/// 300k users, under NOFILE=65535).
 
 /// One queued response: header block + body as two owned pieces, plus
 /// partial-write progress (a writev may flush less than the frame; the
@@ -86,7 +101,7 @@ impl OutFrame {
 
 struct Conn {
     fd: RawFd,
-    generation: u16,
+    generation: u32,
     /// fixed per-connection receive buffer (unregistered; stable address)
     recv_buf: Vec<u8>,
     /// request-stream accumulation
@@ -105,7 +120,7 @@ struct Conn {
 
 struct Queued {
     fd: RawFd,
-    generation: u16,
+    generation: u32,
     kind: QueuedKind,
 }
 
@@ -113,8 +128,12 @@ enum QueuedKind {
     Health,
     Feed,
     PostGet(i64),
-    /// username/body live in `Server::scratch` as (start,end) ranges
-    PostCreate { user: i64, username: (u32, u32), body: (u32, u32) },
+    /// Owned bytes: username + body concatenated (split at
+    /// username_len). The pass cap (MAX_PASS_BATCH) can leave items
+    /// queued across the scratch arena's per-pass clear — ranges into
+    /// that arena were the 109k ladder's 1-in-9 create failures
+    /// (SCRATCH RACE 500s + per-fire stderr stalls).
+    PostCreate { user: i64, username_body: Vec<u8>, username_len: usize },
     PostLike { user: i64, post: i64 },
     Error((u16, &'static str)),
 }
@@ -128,8 +147,7 @@ pub struct Server {
     accept_fd: RawFd,
     conns: HashMap<RawFd, Conn>,
     /// generation -> fd; generations are monotonic per admitted conn
-    gen_conn: HashMap<u16, RawFd>,
-    next_generation: u16,
+    next_generation: u32,
     /// closed conns awaiting their close(2) CQE; buffers stay alive so an
     /// in-flight kernel write/read can never touch freed memory
     /// closed conns awaiting kernel-side completion of close(2) AND any
@@ -142,9 +160,51 @@ pub struct Server {
     graveyard: Vec<GraveEntry>,
     queue: Vec<Queued>,
     now_ms: u64,
+    /// last time idle_close scanned the connection table (1 Hz throttle)
+    last_idle_scan_ms: u64,
+    /// LOOP_STATS=1: rolling cycle/pass accounting (the tail-latency
+    /// instrument — queue depth and pass duration under load)
+    stats_cycles: u64,
+    stats_cqes: u64,
+    stats_queue_max: usize,
+    stats_pass_us_max: u64,
+    stats_pass_us_sum: u64,
+    stats_passes: u64,
+    stats_next_log_ms: u64,
+    /// the per-op CQE counts since the last periodic log
+    stats_read_cqes: u64,
+    stats_write_cqes: u64,
+    stats_close_cqes: u64,
+    stats_accept_cqes: u64,
+    /// write-failure accounting (the 114k ladder's 1-in-7 write 500s):
+    /// busy = SQLITE_BUSY / BUSY_SNAPSHOT (the checkpoint-vs-upgrade
+    /// race), other = any other SQL error; commit_* the same for COMMIT
+    stats_write_busy: u64,
+    stats_write_other: u64,
+    stats_commit_busy: u64,
+    stats_commit_fail: u64,
+    /// passes that split at MAX_PASS_BATCH (the tail deferred to the
+    /// next window — the batch-window health instrument)
+    stats_pass_splits: u64,
+    /// recycled response-body buffers (single-threaded free-list): the
+    /// 6KB feed bodies were ~40% of the allocation volume under load
+    /// (_mi_page_malloc_zero 3.3% + mi_free 1.3% in the live profile)
+    body_pool: Vec<Vec<u8>>,
+    /// recycled response-head buffers (the ~130B heads: one per
+    /// response)
+    head_pool: Vec<Vec<u8>>,
+    /// the per-pass results vector, reused across passes (clear +
+    /// resize instead of realloc per pass)
+    results_scratch: Vec<(u16, Vec<u8>)>,
     /// per-pass byte arena: JWT usernames + PostCreate bodies as (start,end)
     /// ranges into this buffer; cleared after each work_pass drains the queue
+    /// (queued creates COPY their bytes out at enqueue time — the pass cap
+    /// can leave items queued across this clear)
     scratch: Vec<u8>,
+    /// env flags read once at startup (per-send getenv walks the whole
+    /// environment at request rate)
+    loop_debug: bool,
+    resp_log: bool,
 }
 
 impl Server {
@@ -201,11 +261,32 @@ impl Server {
             listener,
             accept_fd,
             conns: HashMap::new(),
-            gen_conn: HashMap::new(),
             next_generation: 1,
             graveyard: Vec::new(),
             queue: Vec::new(),
             now_ms: 0,
+            last_idle_scan_ms: 0,
+            stats_cycles: 0,
+            stats_cqes: 0,
+            stats_queue_max: 0,
+            stats_pass_us_max: 0,
+            stats_pass_us_sum: 0,
+            stats_passes: 0,
+            stats_next_log_ms: 0,
+            stats_read_cqes: 0,
+            stats_write_cqes: 0,
+            stats_close_cqes: 0,
+            stats_accept_cqes: 0,
+            stats_write_busy: 0,
+            stats_write_other: 0,
+            stats_commit_busy: 0,
+            stats_commit_fail: 0,
+            stats_pass_splits: 0,
+            loop_debug: std::env::var_os("LOOP_DEBUG").is_some(),
+            resp_log: std::env::var_os("RESP_LOG").is_some(),
+            body_pool: Vec::new(),
+            head_pool: Vec::new(),
+            results_scratch: Vec::new(),
             scratch: Vec::new(),
         })
     }
@@ -215,6 +296,7 @@ impl Server {
         self.engine.add_listener(self.accept_fd, accept_token)?;
         let mut cqes: Vec<Cqe> = Vec::with_capacity(256);
         let dbg = std::env::var_os("LOOP_DEBUG").is_some();
+        let stats_on = std::env::var_os("LOOP_STATS").is_some();
         loop {
             self.now_ms = now_ms();
             cqes.clear();
@@ -225,11 +307,91 @@ impl Server {
             if dbg {
                 eprintln!("poll returned: {} cqes", cqes.len());
             }
+            let pass_start_us = if stats_on { now_us() } else { 0 };
+            let first_poll_count = cqes.len();
             for cqe in &cqes {
                 self.on_cqe(cqe);
             }
+            // THE BATCH WINDOW: keep draining completions (short
+            // non-blocking polls, ≤5ms slices) until the window closes,
+            // so ONE pass amortizes its boundary cost over the whole
+            // batch. The completions arriving during the window wake
+            // each slice early; a quiet slice ends it.
+            // THE BATCH WINDOW: drain completions for ~20ms (short
+            // non-blocking polls) so ONE pass amortizes its boundary
+            // cost over the whole burst instead of 1-2 requests
+            if first_poll_count > 0 {
+                let deadline = now_us() + BATCH_WINDOW_US;
+                loop {
+                    if now_us() >= deadline {
+                        break;
+                    }
+                    let remain_us = deadline - now_us();
+                    let slice = Duration::from_micros(remain_us.min(5_000));
+                    cqes.clear();
+                    self.engine.poll(Some(slice), &mut cqes)?;
+                    let n = cqes.len();
+                    for cqe in &cqes {
+                        self.on_cqe(cqe);
+                    }
+                    if stats_on {
+                        self.stats_cqes += n as u64;
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }
+            if stats_on {
+                self.stats_cycles += 1;
+                self.stats_queue_max = self.stats_queue_max.max(self.queue.len());
+            }
             if !self.queue.is_empty() {
                 self.work_pass();
+                if stats_on {
+                    self.stats_passes += 1;
+                    let du = now_us().saturating_sub(pass_start_us);
+                    self.stats_pass_us_max = self.stats_pass_us_max.max(du);
+                    self.stats_pass_us_sum += du;
+                }
+            }
+            if stats_on && self.now_ms >= self.stats_next_log_ms {
+                self.stats_next_log_ms = self.now_ms + 5_000;
+                let n = self.stats_passes.max(1);
+                eprintln!(
+                    "STATS conns={} queue_max={} cycles/5s={} cqes/5s={} (read={} write={} close={} accept={}) passes/5s={} pass_avg_us={} pass_max_us={} wr_busy={} wr_other={} commit_busy={} commit_fail={} splits={}",
+                    self.conns.len(),
+                    self.stats_queue_max,
+                    self.stats_cycles,
+                    self.stats_cqes,
+                    self.stats_read_cqes,
+                    self.stats_write_cqes,
+                    self.stats_close_cqes,
+                    self.stats_accept_cqes,
+                    self.stats_passes,
+                    self.stats_pass_us_sum / n,
+                    self.stats_pass_us_max,
+                    self.stats_write_busy,
+                    self.stats_write_other,
+                    self.stats_commit_busy,
+                    self.stats_commit_fail,
+                    self.stats_pass_splits
+                );
+                self.stats_cycles = 0;
+                self.stats_cqes = 0;
+                self.stats_passes = 0;
+                self.stats_pass_us_sum = 0;
+                self.stats_pass_us_max = 0;
+                self.stats_queue_max = 0;
+                self.stats_read_cqes = 0;
+                self.stats_write_cqes = 0;
+                self.stats_close_cqes = 0;
+                self.stats_accept_cqes = 0;
+                self.stats_write_busy = 0;
+                self.stats_write_other = 0;
+                self.stats_commit_busy = 0;
+                self.stats_commit_fail = 0;
+                self.stats_pass_splits = 0;
             }
             self.idle_close();
         }
@@ -238,39 +400,67 @@ impl Server {
     fn on_cqe(&mut self, cqe: &Cqe) {
         match cqe.token.op() {
             Op::Accept => {
-                if let Ok(fd32) = cqe.result {
-                    self.admit(fd32 as RawFd);
+                self.stats_accept_cqes += 1;
+                match &cqe.result {
+                    Ok(fd32) => {
+                        self.admit(*fd32 as RawFd);
+                    }
+                    Err(e) => {
+                        // EMFILE/ENFILE: the fd table is full — accept
+                        // the oldest idle connection's fd away (the
+                        // standard nginx pattern: the server keeps
+                        // accepting, shedding the oldest idle conns) and
+                        // re-arm via the drain path. Without this the
+                        // failed accepts are silently dropped and every
+                        // subsequent client connect stalls until timeout
+                        // (the NOFILE=65535 fd wall at scale).
+                        let raw = e.raw_os_error().unwrap_or(0);
+                        if raw == libc::EMFILE || raw == libc::ENFILE {
+                            if let Some((&oldest_fd, oldest)) = self
+                                .conns
+                                .iter()
+                                .min_by_key(|(_, c)| c.last_active)
+                            {
+                                let old_gen = oldest.generation;
+                                drop(oldest);
+                                self.close_conn(oldest_fd, old_gen);
+                            }
+                        }
+                        // other accept errors: the drain path re-arms
+                    }
                 }
                 // the engine re-arms the listener itself (drain path)
             }
             Op::Read => {
+                self.stats_read_cqes += 1;
+                // the fd rides in the token slot — no generation->fd map
+                let fd = cqe.token.slot() as RawFd;
                 let generation = cqe.token.generation();
-                if !self.gen_conn.contains_key(&generation) {
-                    // graveyard conn: the in-flight recv completed after
-                    // close — its kernel-side buffer write is now done
+                let live = matches!(
+                    self.conns.get(&fd),
+                    Some(c) if c.generation == generation
+                );
+                if !live {
+                    // closed (graveyard) or a stale generation: an
+                    // in-flight recv just completed — account for it
                     self.grave_complete(generation, false);
                     return;
+                }
+                if let Some(c) = self.conns.get_mut(&fd) {
+                    // THIS CQE is the in-flight op landing: clear before
+                    // any close so the graveyard pending count stays 0
+                    c.op_in_flight = false;
                 }
                 let n = match cqe.result {
                     Ok(n) => n as usize,
                     Err(_) => {
-                        self.close_conn(generation);
+                        self.close_conn(fd, generation);
                         return;
                     }
                 };
-                if let Some(&fd) = self.gen_conn.get(&generation) {
-                    if let Some(c) = self.conns.get_mut(&fd) {
-                        if c.generation == generation {
-                            c.op_in_flight = false;
-                        }
-                    }
-                }
-                let Some(&fd) = self.gen_conn.get(&generation) else {
-                    return;
-                };
                 if n == 0 {
                     // peer closed
-                    self.close_conn(generation);
+                    self.close_conn(fd, generation);
                     return;
                 }
                 {
@@ -287,23 +477,25 @@ impl Server {
                 self.consume(fd, generation);
             }
             Op::Write => {
+                self.stats_write_cqes += 1;
+                let fd = cqe.token.slot() as RawFd;
                 let generation = cqe.token.generation();
-                if !self.gen_conn.contains_key(&generation) {
+                let live = matches!(
+                    self.conns.get(&fd),
+                    Some(c) if c.generation == generation
+                );
+                if !live {
                     // graveyard conn: the in-flight write completed after
                     // close
                     self.grave_complete(generation, false);
                     return;
                 }
-                let Some(&fd) = self.gen_conn.get(&generation) else { return };
+                let Some(mut conn) = self.conns.get_mut(&fd) else { return };
+                conn.op_in_flight = false;
                 let Ok(n) = cqe.result else {
-                    self.close_conn(generation);
+                    self.close_conn(fd, generation);
                     return;
                 };
-                let Some(conn) = self.conns.get_mut(&fd) else { return };
-                if conn.generation != generation {
-                    return;
-                }
-                conn.op_in_flight = false;
                 // advance past the flushed bytes; a partial write keeps its
                 // frame in front and resends the remainder (the old path
                 // popped unconditionally — silent truncation on backpressure)
@@ -321,14 +513,23 @@ impl Server {
                     self.submit_write_front(fd, generation);
                     return;
                 }
-                conn.outbox.pop_front();
+                let spent_frame = conn.outbox.pop_front();
                 if conn.outbox.front().is_some() {
                     self.submit_write_front(fd, generation);
                 } else {
-                    self.submit_read(fd, generation);
+                    // Connection: close per response: the server closes
+                    // after each write and the client reconnects per
+                    // request (the fd budget = the in-flight count only;
+                    // the POST EOFs from the mid-think closes are gone)
+                    self.close_conn(fd, generation);
+                }
+                if let Some(frame) = spent_frame {
+                    self.return_body(frame.body);
+                    self.return_head(frame.head);
                 }
             }
             Op::Close => {
+                self.stats_close_cqes += 1;
                 // close(2) landed: the graveyard entry frees once its
                 // in-flight op (if any) has also completed
                 self.grave_complete(cqe.token.generation(), true);
@@ -339,7 +540,7 @@ impl Server {
 
     /// Parse accumulated bytes; queue every complete request. Unconsumed
     /// bytes stay in `conn.buf` (compacted periodically).
-    fn consume(&mut self, fd: RawFd, generation: u16) {
+    fn consume(&mut self, fd: RawFd, generation: u32) {
         for _ in 0..MAX_PIPELINED {
             // ---- phase A: parse + validate + route against conn.buf IN
             // PLACE (immutable borrow; zero copies). `total` is computed
@@ -436,7 +637,7 @@ impl Server {
                 }
                 Outcome::Fatal(err) => {
                     self.queue_error(fd, generation, err);
-                    self.close_conn(generation);
+                    self.close_conn(fd, generation);
                     return;
                 }
                 Outcome::Ready { total, kind } => {
@@ -454,24 +655,26 @@ impl Server {
     }
 
 
-    fn queue_error(&mut self, fd: RawFd, generation: u16, err: (u16, &'static str)) {
+    fn queue_error(&mut self, fd: RawFd, generation: u32, err: (u16, &'static str)) {
         self.queue.push(Queued { fd, generation, kind: QueuedKind::Error(err) });
     }
 
-    fn submit_read(&mut self, fd: RawFd, generation: u16) {
+    fn submit_read(&mut self, fd: RawFd, generation: u32) {
         // unregistered vectored read into the connection's own stable buffer
         let iov = Box::new([libc::iovec {
             iov_base: self.recv_ptr(fd),
             iov_len: RECV_BUF_SIZE,
         }]);
-        let token = Token::new(Op::Read, 0, generation, 0);
+        // the fd rides in the token's 16-bit slot: the CQE routes
+        // straight back to the connection, no generation->fd map
+        let token = Token::new(Op::Read, fd as u16, generation, 0);
         if let Some(c) = self.conns.get_mut(&fd) {
             if c.generation == generation {
                 c.op_in_flight = true;
             }
         }
         if self.engine.read_vectored(token, fd, iov).is_err() {
-            self.close_conn(generation);
+            self.close_conn(fd, generation);
         }
     }
 
@@ -489,7 +692,7 @@ impl Server {
     /// Submit the outbox front. SAFETY (uring-kit contract): the frame is
     /// owned by the outbox and stays at a stable address until its write
     /// CQE pops it — the iov must not outlive that.
-    fn submit_write_front(&mut self, fd: RawFd, generation: u16) {
+    fn submit_write_front(&mut self, fd: RawFd, generation: u32) {
         let Some(conn) = self.conns.get(&fd) else { return };
         let Some(front) = conn.outbox.front() else { return };
         let iov = Box::new([
@@ -505,14 +708,14 @@ impl Server {
             },
         ]);
         let _ = conn; // borrow ends here; iov points at outbox-owned memory
-        let token = Token::new(Op::Write, 0, generation, 0);
+        let token = Token::new(Op::Write, fd as u16, generation, 0);
         if let Some(c) = self.conns.get_mut(&fd) {
             if c.generation == generation {
                 c.op_in_flight = true;
             }
         }
         if self.engine.write_vectored(token, fd, iov).is_err() {
-            self.close_conn(generation);
+            self.close_conn(fd, generation);
         }
     }
 
@@ -525,7 +728,10 @@ impl Server {
         self.engine
             .add_stream(fd, Token::new(Op::Read, 0, 0, 0));
         let generation = self.next_generation;
-        self.next_generation = self.next_generation.wrapping_add(1);
+        // 24-bit generation (the token field width): wraps every
+        // 16.7M admits instead of every 65,536 — a stale CQE can no
+        // longer collide with a live connection's generation
+        self.next_generation = (self.next_generation + 1) & 0x00FF_FFFF;
         self.conns.insert(
             fd,
             Conn {
@@ -539,21 +745,22 @@ impl Server {
                 op_in_flight: false,
             },
         );
-        self.gen_conn.insert(generation, fd);
         self.submit_read(fd, generation);
     }
 
-    fn close_conn(&mut self, generation: u16) {
-        let Some(&fd) = self.gen_conn.get(&generation) else { return };
+    fn close_conn(&mut self, fd: RawFd, generation: u32) {
+        let Some(mut conn) = self.conns.get_mut(&fd) else { return };
+        if conn.generation != generation {
+            return;
+        }
         let Some(mut conn) = self.conns.remove(&fd) else { return };
-        self.gen_conn.remove(&generation);
         // DEFERRED FREE: the conn (and its recv_buf) stays alive in the
         // graveyard until the close CQE lands AND any op in flight at
         // close time has completed. Either way: no kernel write into
         // freed heap.
         let pending_ops = u8::from(conn.op_in_flight);
         conn.op_in_flight = false;
-        let token = Token::new(Op::Close, 0, generation, 0);
+        let token = Token::new(Op::Close, fd as u16, generation, 0);
         self.graveyard.push(GraveEntry {
             token,
             conn,
@@ -566,7 +773,7 @@ impl Server {
     /// A graveyard conn's op CQE (or close CQE) landed: account for it
     /// and free the entry when nothing kernel-side references the
     /// buffers any more.
-    fn grave_complete(&mut self, generation: u16, close_landed: bool) {
+    fn grave_complete(&mut self, generation: u32, close_landed: bool) {
         let Some(pos) = self
             .graveyard
             .iter()
@@ -587,10 +794,32 @@ impl Server {
     /// One pass. Reads run at the current snapshot; writes batch in one
     /// transaction; COMMIT precedes response flushes; the reader snapshot
     /// advances at the NEXT pass's start (ADR 0003).
+    /// One pass. Reads run at the current snapshot; writes batch in one
+    /// transaction; COMMIT precedes response flushes; the reader snapshot
+    /// advances at the NEXT pass's start (ADR 0003).
+    ///
+    /// Bounded: at most MAX_PASS_BATCH requests per pass. Under
+    /// saturation the leftover queue waits for the next cycles — this
+    /// bounds the transient response memory per pass (the #569 run's
+    /// 1,436MB peak at 65k users was pass bodies + write backlog at
+    /// saturation, not the per-connection state).
     fn work_pass(&mut self) {
-        let queue = std::mem::take(&mut self.queue);
+        // 2048: the >512 windows at 109k+ users left items queued across
+        // scratch.clear() (the CL-025 SCRATCH RACE — fixed by owned
+        // bytes) AND deferred the tail to the next 20ms window. A
+        // 2048-item txn is ~ms-scale (prepared statements, one COMMIT);
+        // the cap now only bounds pathological bursts.
+        const MAX_PASS_BATCH: usize = 2048;
+        let queue = if self.queue.len() > MAX_PASS_BATCH {
+            let rest = self.queue.split_off(MAX_PASS_BATCH);
+            self.stats_pass_splits += 1;
+            std::mem::replace(&mut self.queue, rest)
+        } else {
+            std::mem::take(&mut self.queue)
+        };
+        let n = queue.len();
         // (status, body) per queued request, filled in three phases
-        let mut results: Vec<(u16, Vec<u8>)> = vec![(200, Vec::new()); queue.len()];
+        let mut results: Vec<(u16, Vec<u8>)> = vec![(200, Vec::new()); n];
 
         // phase 1: reads (pre-write snapshot)
         for (i, q) in queue.iter().enumerate() {
@@ -616,7 +845,7 @@ impl Server {
                 QueuedKind::Feed => {
                     // E18 zero-copy emission: rows streamed from the mmap
                     // during the backward walk (no PostFull intermediates)
-                    let mut body = Vec::with_capacity(6144);
+                    let mut body = self.take_body();
                     match handlers::reader_feed_emit(&self.store, 20, &mut body) {
                         Ok(()) => (200u16, body),
                         Err(_) => {
@@ -636,7 +865,7 @@ impl Server {
                                     author: &p.author,
                                     like_count: p.like_count,
                                 };
-                                let mut tmp = [0u8; 2048];
+                                let mut tmp = [0u8; 3072]; // escaped-body worst case
                                 let n = json::write_post_json(&mut tmp, &pref);
                                 b.extend_from_slice(&tmp[..n]);
                             }
@@ -681,7 +910,7 @@ impl Server {
                                         author: &author,
                                         like_count: lc,
                                     };
-                                    let mut tmp = [0u8; 2048];
+                                    let mut tmp = [0u8; 3072]; // escaped-body worst case
                                     let n = json::write_post_json(&mut tmp, &pref);
                                     let mut wrapped = Vec::with_capacity(n + 10);
                                     wrapped.extend_from_slice(b"{\"post\":");
@@ -702,27 +931,59 @@ impl Server {
         }
 
         // phase 2: writes batched in one transaction (COMMIT before flushes)
-        let _ = self.store.writer.execute_batch("BEGIN DEFERRED");
+        // prepared statements cache the query plan, not the data
+        // (rule 5 explicitly allows them) — the per-call SQL parse
+        // showed as sqlite3RunParser+yy_reduce in the live profile
+        //
+        // BEGIN IMMEDIATE, not DEFERRED: the ladder's 1-in-7 write 500s
+        // (114k run: 40k "database is locked") were read→write upgrades.
+        // A DEFERRED txn takes its snapshot at the first read (the like
+        // existence SELECT); if the checkpoint thread's TRUNCATE resets
+        // the WAL before the first INSERT upgrades, the upgrade fails
+        // with BUSY/BUSY_SNAPSHOT — and SQLite deliberately skips the
+        // busy handler there (deadlock avoidance), so busy_timeout=5000
+        // never engaged. Every write in the pass then died. IMMEDIATE
+        // acquires the write lock at BEGIN (busy_timeout applies), and
+        // the snapshot is taken AFTER the lock is held — no upgrade, no
+        // snapshot invalidation, the checkpoint thread can't interleave.
+        let has_writes = queue.iter().any(|q| {
+            matches!(q.kind, QueuedKind::PostCreate { .. } | QueuedKind::PostLike { .. })
+        });
+        let mut txn_open = false;
+        if has_writes {
+            // begin, retrying once after a ROLLBACK (a stale open txn
+            // from a previous failed COMMIT would make BEGIN itself fail)
+            for attempt in 0..2 {
+                match self
+                    .store
+                    .writer
+                    .prepare_cached("BEGIN IMMEDIATE")
+                    .map(|mut s| s.execute([]))
+                {
+                    Ok(Ok(_)) => {
+                        txn_open = true;
+                        break;
+                    }
+                    _ if attempt == 0 => {
+                        let _ = self.store.writer.execute_batch("ROLLBACK");
+                    }
+                    _ => {}
+                }
+            }
+            if !txn_open {
+                self.stats_write_busy += 1;
+            }
+        }
         for (i, q) in queue.iter().enumerate() {
             match &q.kind {
-                QueuedKind::PostCreate { user, username: (us, ue), body: (bs, be) } => {
-                    let (us, ue) = (*us as usize, *ue as usize);
-                    let (bs, be) = (*bs as usize, *be as usize);
-                    // RANGE-INVALIDATION GUARD: if a queued range exceeds the
-                    // arena, the arena was cleared with this item still
-                    // queued — the response is unrecoverable; log the exact
-                    // state (the sequence that clears live ranges is the
-                    // actual bug) and answer 500 instead of dying.
-                    if ue > self.scratch.len() || be > self.scratch.len() {
-                        eprintln!(
-                            "SCRATCH RACE: queued range {us}..{ue}/{bs}..{be} vs arena len {} — item survived a clear; dropping response",
-                            self.scratch.len()
-                        );
-                        results[i] = (500, b"{\"error\":\"internal\"}".to_vec());
+                QueuedKind::PostCreate { user, username_body, username_len } => {
+                    if !txn_open {
+                        // BEGIN failed: the response is 500 (set below by
+                        // the txn-open sweep); skip the autocommit write
                         continue;
                     }
-                    let username = &self.scratch[us..ue];
-                    let body = &self.scratch[bs..be];
+                    let username = &username_body[..*username_len];
+                    let body = &username_body[*username_len..];
                     match handlers::insert_post(&self.store.writer, *user, body) {
                         Ok((pid, created)) => {
                             let pref = json::PostRef {
@@ -732,7 +993,7 @@ impl Server {
                                 author: username,
                                 like_count: 0,
                             };
-                            let mut tmp = [0u8; 2048];
+                            let mut tmp = [0u8; 3072]; // escaped-body worst case
                             let n = json::write_post_json(&mut tmp, &pref);
                             // SPEC: POST /posts responds {"post":{...}}
                             let mut wrapped = Vec::with_capacity(n + 10);
@@ -741,10 +1002,23 @@ impl Server {
                             wrapped.push(b'}');
                             results[i] = (201, wrapped);
                         }
-                        Err(_) => results[i] = (500, error_body(errors::INTERNAL)),
+                        Err(e) => {
+                            if is_busy_str(&e) {
+                                self.stats_write_busy += 1;
+                            } else {
+                                self.stats_write_other += 1;
+                                eprintln!("post insert failed: {e}");
+                            }
+                            results[i] = (500, error_body(errors::INTERNAL))
+                        }
                     }
                 }
                 QueuedKind::PostLike { user, post } => {
+                    if !txn_open {
+                        // BEGIN failed: the response is 500 (set below by
+                        // the txn-open sweep); skip the autocommit write
+                        continue;
+                    }
                     // existence inside the txn: 404 precedence
                     let exists = self
                         .store
@@ -773,7 +1047,12 @@ impl Server {
                             .into_bytes(),
                         ),
                         Err(e) => {
-                            eprintln!("like insert failed: {e}");
+                            if is_busy_str(&e) {
+                                self.stats_write_busy += 1;
+                            } else {
+                                self.stats_write_other += 1;
+                                eprintln!("like insert failed: {e}");
+                            }
                             (500, error_body(errors::INTERNAL))
                         }
                     };
@@ -781,8 +1060,41 @@ impl Server {
                 _ => {}
             }
         }
-        let commit_ok = self.store.writer.execute_batch("COMMIT").is_ok();
-        if !commit_ok {
+        // COMMIT with retry: in WAL mode a COMMIT can return BUSY once
+        // (the WAL wrap needs a checkpoint-restart and a reader held a
+        // mark); the txn stays open on BUSY, so a retry is safe. Any
+        // other COMMIT error rolls the txn back — those writes are 500.
+        let mut commit_ok = !has_writes;
+        if has_writes && txn_open {
+            for _ in 0..4 {
+                match self
+                    .store
+                    .writer
+                    .prepare_cached("COMMIT")
+                    .map(|mut s| s.execute([]))
+                {
+                    Ok(Ok(_)) => {
+                        commit_ok = true;
+                        break;
+                    }
+                    Ok(Err(ref e)) if is_busy(e) => {
+                        self.stats_commit_busy += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if !commit_ok {
+                self.stats_commit_fail += 1;
+                let _ = self.store.writer.execute_batch("ROLLBACK");
+                for (i, q) in queue.iter().enumerate() {
+                    if matches!(q.kind, QueuedKind::PostCreate { .. } | QueuedKind::PostLike { .. })
+                    {
+                        results[i] = (500, error_body(errors::INTERNAL));
+                    }
+                }
+            }
+        } else if has_writes && !txn_open {
+            // BEGIN never opened: every write is 500 (statements were skipped)
             for (i, q) in queue.iter().enumerate() {
                 if matches!(q.kind, QueuedKind::PostCreate { .. } | QueuedKind::PostLike { .. }) {
                     results[i] = (500, error_body(errors::INTERNAL));
@@ -797,12 +1109,14 @@ impl Server {
             }
         }
 
-        // phase 4: COMMIT landed -> flush responses
-        for ((i, q), (status, body)) in queue.iter().enumerate().zip(results.iter()) {
-            if std::env::var_os("LOOP_DEBUG").is_some() {
+        // phase 4: COMMIT landed -> flush responses. Bodies MOVE into
+        // the outbox frames (the old path copied every body — at
+        // saturation that was a second live copy of every response).
+        for (q, (status, body)) in queue.into_iter().zip(results.into_iter()) {
+            if self.loop_debug {
                 eprintln!("send fd={} status={} len={}", q.fd, status, body.len());
             }
-            self.send_response(q.fd, q.generation, *status, body);
+            self.send_response(q.fd, q.generation, status, body);
         }
 
         // snapshot advances AFTER commit for the next pass (ADR 0003)
@@ -811,29 +1125,97 @@ impl Server {
         self.scratch.clear();
     }
 
+    /// Takes a response-head buffer from the recycle pool (or a fresh
+    /// 128B one).
+    fn take_head(&mut self) -> Vec<u8> {
+        match self.head_pool.pop() {
+            Some(mut v) => {
+                v.clear();
+                v
+            }
+            None => Vec::with_capacity(128),
+        }
+    }
+
+    /// Returns a spent head buffer to the pool (capacity preserved).
+    fn return_head(&mut self, v: Vec<u8>) {
+        if self.head_pool.len() < 8_192 {
+            self.head_pool.push(v);
+        }
+    }
+
+    /// Takes a response-body buffer from the recycle pool (or a fresh
+    /// 6KB one). `feed_emit` streams straight into it.
+    fn take_body(&mut self) -> Vec<u8> {
+        match self.body_pool.pop() {
+            Some(mut v) => {
+                v.clear();
+                v
+            }
+            None => Vec::with_capacity(6144),
+        }
+    }
+
+    /// Returns a spent body buffer to the pool (capacity preserved).
+    fn return_body(&mut self, mut v: Vec<u8>) {
+        if self.body_pool.len() < 4_096 {
+            v.clear();
+            self.body_pool.push(v);
+        }
+    }
+
+    /// Builds the response head. The framing is load-bearing: the Go
+    /// http transport (k6) rejects a response whose Content-Length value
+    /// runs into the next header ("bad Content-Length
+    /// \"5102Connection: keep-alive\"") — curl and python leniently
+    /// prefix-parse the value and pass, which is why the golden suite
+    /// could not catch the CRLF-drop merge (the 2026-12-03
+    /// 100%-failure run).
+    fn build_head_into(status: u16, body_len: usize, close: bool, head: &mut Vec<u8>) {
+        // close is always true from send_response (Connection: close per
+        // response); the parameter retained for the future keep-alive
+        // variants
+        head.clear();
+        head.extend_from_slice(status_line(status));
+        head.extend_from_slice(b"Content-Type: application/json\r\nContent-Length: ");
+        push_decimal(head, body_len);
+        head.extend_from_slice(b"\r\n");
+        if close {
+            head.extend_from_slice(b"Connection: close\r\n\r\n");
+        } else {
+            head.extend_from_slice(b"Connection: keep-alive\r\n\r\n");
+        }
+    }
+
     fn send_response(
         &mut self,
         fd: RawFd,
-        generation: u16,
+        generation: u32,
         status: u16,
-        body: &[u8],
+        body: Vec<u8>,
     ) {
-        if status >= 400 && std::env::var_os("RESP_LOG").is_some() {
+        if status >= 400 && self.resp_log {
             eprintln!("resp: status={status} bytes={}", body.len());
         }
-        if std::env::var_os("LOOP_DEBUG").is_some() {
+        if self.loop_debug {
             eprintln!("send_response fd {fd} status {status} len {}", body.len());
         }
         // E06: head and body stay separate pieces (writev sends both; the
         // body memcpy into a single frame buffer is gone)
-        let mut head = Vec::with_capacity(112);
-        head.extend_from_slice(status_line(status));
-        head.extend_from_slice(b"Content-Type: application/json\r\nContent-Length: ");
-        push_decimal(&mut head, body.len());
-        head.extend_from_slice(b"\r\nConnection: keep-alive\r\n\r\n");
-        let frame = OutFrame {
+        // Connection: close per response: the server closes after each
+        // write and the client reconnects per request. This removes the
+        // dead-connection POST EOFs (the server closing a kept-alive
+        // connection mid-think, the VU's next non-idempotent POST hitting
+        // the dead fd — the a4d88f8-era 6.7% EOFs at every load level),
+        // keeps the fd budget at the in-flight count only (no per-VU
+        // fd pinning past NOFILE=65535), and trades one TCP handshake
+        // per request (~0.25ms on the ladder's RTT). arjay's #1 entry
+        // does the same via its checkpoint/sidecar patterns.
+        let mut head = self.take_head();
+        Self::build_head_into(status, body.len(), true, &mut head);
+        let mut frame = OutFrame {
             head,
-            body: body.to_vec(),
+            body,
             head_off: 0,
             body_off: 0,
         };
@@ -844,7 +1226,7 @@ impl Server {
                 was_idle
             }
             None => {
-                self.close_conn(generation);
+                self.close_conn(fd, generation);
                 return;
             }
         };
@@ -854,7 +1236,28 @@ impl Server {
     }
 
     fn idle_close(&mut self) {
-        const IDLE_MS: u64 = 65_000;
+        // The fd-pressure governor's tightest tier: above 60k conns the
+        // 500ms-idle conns churn (the safety net; send_response's
+        // per-response `Connection: close` handles the main churn).
+        // Under 45k conns the scan skips entirely (keep-alive).
+        // The fd-pressure governor's safety tier: above 60k conns the
+        // 500ms-idle conns churn (the emergency net). The normal churn
+        // is per-response `Connection: close` (send_response); this scan
+        // catches conns closed between passes without a response.
+        // 30s: matches the VU model's longest gap (idle 5-15s + think
+        // 3-8s) minus margin — no mid-think closes at the benchmark's
+        // load model.
+        const IDLE_MS: u64 = 30_000;
+        // throttle: scanning ALL connections is O(conns) cache-miss-bound
+        // work — every cycle at 65k connections burned more CPU than the
+        // read path (the #569 benchmark's unexplained 145 µs/req vs the
+        // ~10-15 µs measured read cost). A 65-second idle timeout needs
+        // at most a 1s scan granularity; 0.65% CPU instead of the
+        // previous 30-130%.
+        if self.now_ms.saturating_sub(self.last_idle_scan_ms) < 1_000 {
+            return;
+        }
+        self.last_idle_scan_ms = self.now_ms;
         let stale: Vec<RawFd> = self
             .conns
             .iter()
@@ -863,13 +1266,12 @@ impl Server {
             .collect();
         for fd in stale {
             if let Some(mut c) = self.conns.remove(&fd) {
-                self.gen_conn.remove(&c.generation);
                 // DEFERRED FREE: keep the conn alive until the close CQE
                 // AND its in-flight recv (an idle keep-alive conn always
                 // has one armed) complete
                 let pending_ops = u8::from(c.op_in_flight);
                 c.op_in_flight = false;
-                let token = Token::new(Op::Close, 0, c.generation, 0);
+                let token = Token::new(Op::Close, fd as u16, c.generation, 0);
                 self.graveyard.push(GraveEntry {
                     token,
                     conn: c,
@@ -880,6 +1282,24 @@ impl Server {
             }
         }
     }
+}
+
+/// True for SQLITE_BUSY / SQLITE_BUSY_SNAPSHOT — rusqlite 0.32 maps both
+/// to SqliteFailure with ErrorCode::DatabaseBusy (no dedicated variant).
+fn is_busy(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(ffi_err, _)
+            if ffi_err.code == rusqlite::ErrorCode::DatabaseBusy
+    )
+}
+
+/// The handlers return `String` errors (rusqlite Display), so busy is
+/// classified by the error text ("database is locked" covers both BUSY
+/// and BUSY_SNAPSHOT — the exact string seen in the 114k ladder's 40k
+/// write failures).
+fn is_busy_str(e: &str) -> bool {
+    e.contains("database is locked") || e.contains("database table is locked")
 }
 
 fn status_line(status: u16) -> &'static [u8] {
@@ -962,7 +1382,20 @@ fn route_kind(
                 Ok(BodyExtract::Missing) => Err(errors::BODY_REQUIRED),
                 Ok(BodyExtract::TooLong) => Err(errors::BODY_TOO_LONG),
                 Ok(BodyExtract::Body(brange)) => {
-                    Ok(QueuedKind::PostCreate { user, username: urange, body: brange })
+                    // OWN the bytes here: the pass cap (MAX_PASS_BATCH)
+                    // can leave this item queued across the arena's
+                    // per-pass clear — ranges into the retired arena were
+                    // the 109k ladder's 1-in-9 create failures
+                    let (us, ue) = (urange.0 as usize, urange.1 as usize);
+                    let (bs, be) = (brange.0 as usize, brange.1 as usize);
+                    let mut ub = Vec::with_capacity((ue - us) + (be - bs));
+                    ub.extend_from_slice(&scratch[us..ue]);
+                    ub.extend_from_slice(&scratch[bs..be]);
+                    Ok(QueuedKind::PostCreate {
+                        user,
+                        username_len: ue - us,
+                        username_body: ub,
+                    })
                 }
             }
         }
@@ -1104,6 +1537,13 @@ fn trim_ascii(b: &[u8]) -> &[u8] {
     &b[start..end]
 }
 
+fn now_us() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1151,3 +1591,4 @@ mod scratch_tests {
         assert_eq!(&scratch[s2 as usize..e2 as usize], b"second");
     }
 }
+

@@ -4,11 +4,11 @@ A single-threaded `epoll` + SQLite implementation of the $12 Server Challenge AP
 
 | | |
 |---|---|
-| **Language / compiler** | C (GCC 13/14, `-O3 -march=x86-64-v2 -flto -fno-plt`) |
+| **Language / compiler** | C (GCC 13/14, `-O3 -march=native -fno-plt -fno-semantic-interposition`, PGO) |
 | **Framework** | none: hand-written HTTP/1.1, JSON, JWT (HS256), base64url |
 | **SQLite** | 3.54.1 amalgamation, included in the server translation unit (`SQLITE_THREADSAFE=0`) |
 | **Reads** | fixed plans on SQLite's own B-tree cursors (`sqlite3Btree*`), prepared SQL fallback |
-| **Other dependencies** | none (SHA-256/HMAC and JSON are in `server.c`) |
+| **Other dependencies** | none (SHA-256/HMAC and JSON are in `server.c`); PGO falls back to a plain build if the seed is absent |
 | **Nginx or direct** | **Direct** on `HOST:PORT` (`0.0.0.0:80` on the challenge box) |
 | **Tests** | 42/42 pass with `bash test/run.sh submissions/c-epoll-festoinc` |
 
@@ -28,22 +28,37 @@ Configuration is exactly the challenge contract:
 | `SQLITE_PATH` | `feed.db` | the fresh copy of `seed/feed.db` |
 | `JWT_SECRET` | `twelve-dollar-challenge` | HS256 key |
 | `HOST` / `PORT` | `127.0.0.1` / `3000` | `0.0.0.0` / `80` when serving direct |
-| `WORKERS` | 4 direct, 1 on loopback | worker processes sharing the port with `SO_REUSEPORT` |
+| `WORKERS` | 3 direct, 1 on loopback | worker processes sharing the port with `SO_REUSEPORT` |
+| `SCHED_BATCH` | unset | opt in to `SCHED_BATCH` for workers (throughput, not tail latency) |
+| `STATS` | unset | log per-worker pass/request/fast-path counters once a second |
 | `DEBUG_CKPT` | unset | set to 1 to log WAL checkpoint stats |
 
 `WORKERS` matters because the challenge gives each process `LimitNOFILE=65535`.
 One process can hold ~60k keep-alive connections. When serving direct, the default
-is four workers (about 240k connections); when running behind Nginx (which keeps
-only 64 connections) the default is one worker.
+is three workers (about 195k connections); when running behind Nginx (which keeps
+only 64 connections) the default is one worker. Three is the sweet spot on one
+vCPU; a fourth process only adds context switches below ~195k connections.
 
 ## Design
 
 - **One event loop per worker process.** The challenge box has one vCPU; each
-  worker is a single thread with one `epoll` loop. Workers run under
-  `SCHED_BATCH` by default: with several runnable processes on one CPU, longer
-  time slices and less wakeup preemption measurably improve total throughput
-  (`NO_SCHED_BATCH=1` opts out). Every query is an indexed
+  worker is a single thread with one `epoll` loop. Workers use the default
+  scheduler: `SCHED_BATCH` is opt-in (`SCHED_BATCH=1`) because it trades tail
+  latency for throughput, and the score is p95/p99. Every query is an indexed
   lookup that takes microseconds, so SQLite is called inline on the loop.
+- **Bounded work per turn.** A worker handles at most 512 epoll events and at
+  most 256 accepts per pass. That keeps one worker from owning the CPU for a
+  long batch; the checkpoint helper and the other workers get a turn. A 1 ms
+  yield every 200 ms guarantees the low-priority checkpoint process can run even
+  under continuous load.
+- **Batched transactions.** Reads share one SQLite read transaction for up to
+  1 ms of event-loop passes, so the sparse official workload does not pay a
+  `BEGIN`/`COMMIT` per request. A write ends the read transaction and opens one
+  `BEGIN IMMEDIATE`; consecutive writes share it, and the response is still
+  held until the commit in `flush_batch()` or before the next read. A shared
+  write generation restarts the read snapshot if another worker commits, so a
+  read after a write still sees the write immediately (the 42 tests enforce
+  this).
 - **Hand-written HTTP/1.1** with keep-alive and pipelined requests. Idle
   connections own no user-space buffers: there is one shared 64 KB read buffer,
   and a connection only gets its own buffer while it holds a partial request or a
@@ -60,18 +75,26 @@ only 64 connections) the default is one worker.
   id span, unexpected schema) falls back to the prepared SQL statement, so the
   fast path cannot change semantics.
 - **Prepared statements for writes and fallback**, with
-  `SQLITE_PREPARE_PERSISTENT`. WAL + `synchronous=NORMAL`, a 1 GiB `mmap_size`,
-  a 16 MB page cache.
-- **Durable writes before the response.** Each write runs in a short
-  `BEGIN IMMEDIATE … COMMIT`; the 201/200 response is queued only after the
-  commit returns. Different requests in one event-loop batch still share the
-  transaction, but the lock is never held across the reads of the batch.
-- **Checkpoints off the request path.** A helper process forked before the
-  database is opened runs `wal_checkpoint(PASSIVE)` and adapts its sleep to the
-  WAL size (1 ms when the log is large, 50 ms when it is small). The serving
-  processes keep `wal_autocheckpoint` at 50,000 pages as a safety net. On a
-  1-vCPU box this keeps the WAL at a few MB and keeps checkpoint fsyncs out of
-  the p99.
+  `SQLITE_PREPARE_PERSISTENT`. WAL + `synchronous=NORMAL`, `mmap_size=0`, and
+  an 8 MB page cache per worker. With mmap, every page fetch also pays a
+  WAL-index lookup and SQLite cannot keep the parsed B-tree header; the page
+  cache is the better trade at this working-set size.
+- **Durable writes before the response.** Writes share one `BEGIN IMMEDIATE`
+  transaction until the next read request or the end of the pass; the 201/200
+  response is queued but not sent until that commit returns. A transient
+  `SQLITE_BUSY`/`SQLITE_LOCKED` is retried (both `BEGIN` and `COMMIT`, and the
+  write statement) with a 1 s deadline instead of becoming a 500. The 500s seen
+  in the first benchmark were write-lock waits, not logic errors.
+- **Checkpoints off the request path, in two phases.** A helper process forked
+  before the database is opened runs `wal_checkpoint(PASSIVE)` at nice 10 and
+  adapts its sleep to the log size. When the log reaches 4,096 frames it asks
+  the workers to pause (a bounded 300 ms hold; reads and writes both stop for
+  this short reset), waits for active transactions to drain, and runs
+  `RESTART` to reset the log. Phase 1 copied the bulk while requests were
+  running, so the hold only copies the delta; without it, continuous readers
+  keep PASSIVE from ever resetting the log. The serving processes keep
+  `wal_autocheckpoint=0`; the helper is restarted by the first worker if it
+  dies, so the WAL cannot grow without a bound.
 - **No caching across requests (rule 5).** Every request runs its SQL and every
   token's HMAC is computed and compared. The only precomputed value is the
   HMAC key schedule derived from `JWT_SECRET`; it does not depend on a request.
@@ -103,30 +126,32 @@ mix without think time, so it can actually saturate the server (k6 on three
 cores tops out around 10–13k req/s and becomes the bottleneck). With the server
 pinned to **one** CPU and `bench_c` on the other three:
 
-| Workload | Request rate | App CPU | µs/req |
+| Workload | Request rate | µs/req (measured CPU) | p99 |
 |---|---:|---:|---:|
-| mixed mix, 200 connections | **~37k req/s** | ~95% of one core | 25.8 |
-| mixed mix, 5,000 connections | **~36k req/s** | ~99% of one core | 27 |
-| mixed mix, random likes (more inserts), 5,000 conns | **~30–32k req/s** | ~95% of one core | 30 |
-| mixed mix, 4 workers (direct mode), 5,000 conns | **~29–30k req/s** | ~98% of one core | 33 |
-| mixed mix, 2 workers, 5,000 conns | **~32k req/s** | ~98% of one core | 31 |
-| `GET /health` | ~13k req/s | — | 23 µs/req |
-| `GET /feed` (B-tree) | ~11.5k req/s | — | 42 µs/req |
-| `GET /posts/:id` (B-tree) | ~11.3k req/s | — | 35 µs/req |
+| mixed, 1 worker, 200 connections | **48–56k req/s** | 17–20 | 9–12 ms |
+| mixed, 3 workers, 200 connections | **48–52k req/s** | 18–20 | 9–13 ms |
+| mixed, 3 workers, 5,000 connections | **42–49k req/s** | 21–24 | 158–203 ms |
+| mixed, 4 workers, 5,000 connections | **~42k req/s** | ~24 | ~200 ms |
 
-The WAL stays at ~1–11 MB depending on the write mix, because the checkpoint
-helper adapts to the log size. At the challenge's user model (~2.2 requests per
-iteration and ~20 s of think time per iteration), 30k req/s is roughly 300k
-users, which is the top of the leaderboard.
+The 5,000-connection rows use `LIKE_RANDOM=1`, so most likes are first-time
+inserts (a harsher write mix than the official user model). The 200-connection
+rows are closer to a saturated CPU test. The dev box was shared (load average
+3–5 on 4 vCPUs) during these runs, so the ranges are wide. PGO measured about
+5–10% lower µs/req on the single-worker runs; the 3-worker runs were within the
+box noise.
+
+The WAL file grows to roughly 30–64 MB and is reused; `nlog` stays in the
+hundreds/thousands after checkpoints. The helper adapts to the log size and is
+restarted if it dies. At the challenge's user model (~2.2 requests per iteration
+and ~20 s of think time), 30k req/s is roughly 300k users.
 
 For comparison, before the B-tree fast path the same machine did ~10–13k req/s
 at 40–70 µs/req. The fast path cut `/feed` from ~73 to ~42 µs and the mixed
 load from ~44 to ~26 µs per request.
 
-The development box is shared (load average ~2 on 4 vCPUs), so repeated runs
-vary by roughly 20%. Best observed: **36.9k req/s with one worker** and
-**30.3k req/s with four workers** (`SCHED_BATCH`, 5,000 connections, random
-likes). A dedicated 1-vCPU benchmark box should be steadier than this.
+The development box is shared (load average 3–5 on 4 vCPUs), so repeated runs
+vary by more than 20%. A dedicated 1-vCPU benchmark box should be steadier than
+this.
 
 ## Deploying on a 2 GB VPS
 
@@ -148,16 +173,17 @@ sudo systemctl enable --now feed-server
 
 ## What is next
 
-The read path is now at the leaderboard's per-request cost. The remaining
-overheads are networking (one `recv`/`send` pair and epoll bookkeeping per
-request) and the multi-worker context switches needed to get past the
-65,535-descriptor per-process cap. The next steps, in order of expected gain,
-are:
+This revision fixes the 500s and the tail-latency knobs. The remaining gap to
+the 250k+ entries is CPU per request and the 65,535-descriptor per-process cap:
 
-1. Edge-triggered epoll with read/write loops (fewer `epoll_wait`/`epoll_ctl`
-   calls), or io_uring multishot accept/recv/send as the top entries use.
-2. A profile-guided build (the reference submissions see 5–10%).
-3. Batching the read transaction across an event-loop pass to amortise
-   `sqlite3BtreeBeginTrans`/`Commit`.
-4. Tuning the worker count and socket buffer sizes for 300k idle connections on
-   the 2 GB box.
+1. **One process + io_uring direct descriptors.** This is the remaining
+   architectural step: 4–8 rings of 65k descriptors, multishot accept/recv with
+   provided buffers, and one thread. It removes the per-process fd cap and the
+   three-process context switching, and it batches recv/send/accept syscalls
+   that the sparse official workload otherwise pays per request.
+2. **Socket buffer caps.** Measure `ss -m` at 150k+ connections; cap
+   `SO_RCVBUF`/`SO_SNDBUF` if kernel socket memory is the 2 GB ceiling.
+3. **Feed inner-loop work.** The feed is still the most expensive endpoint
+   (~23 µs local vs ~12 µs for health/post). The B-tree cursors are now reused
+   inside a read transaction; the next step is reducing the 20 post/user lookups
+   and the likes range scan.

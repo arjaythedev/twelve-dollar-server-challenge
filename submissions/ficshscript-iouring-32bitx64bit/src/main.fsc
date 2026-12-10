@@ -1,0 +1,37 @@
+// main.fsc - Entry point for the FicshScript Twelve Dollar Server Challenge submission
+import sys
+import server
+import std.io
+
+fn parse_port(s: *const u8) -> u16 {
+    if s == null || s[0] == 0u8 { return 3000u16 }
+    var acc: i64 = 0
+    var i: i64 = 0
+    while s[i] >= '0' as u8 && s[i] <= '9' as u8 {
+        acc = acc * 10 + ((s[i] - ('0' as u8)) as i64)
+        if acc > 65535 { return 3000u16 }
+        i += 1
+    }
+    if s[i] != 0u8 || acc <= 0 { return 3000u16 }
+    return acc as u16
+}
+
+fn main() -> i64 {
+    let db_path = getenv("SQLITE_PATH")
+    if db_path == null || db_path[0] == 0u8 {
+        io_eprintln("SQLITE_PATH is required")
+        return 1
+    }
+    var secret = getenv("JWT_SECRET") as *const u8
+    if secret == null || secret[0] == 0u8 {
+        secret = "twelve-dollar-challenge"
+    }
+    var host = getenv("HOST") as *const u8
+    if host == null || host[0] == 0u8 {
+        host = "127.0.0.1"
+    }
+    let port_env = getenv("PORT") as *const u8
+    let port = parse_port(port_env)
+
+    return srv_start(host, port, db_path as *const u8, secret)
+}

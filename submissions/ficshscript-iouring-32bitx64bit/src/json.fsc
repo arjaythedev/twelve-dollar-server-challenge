@@ -1,0 +1,976 @@
+// json.fsc - SIMD u8x16 JSON writer (body-first zero-copy) + strict RFC 8259 JSON validator/parser
+// Includes JS String.prototype.trim() whitespace handling and UTF-8 code-point length counting.
+import std.mem
+
+// 2-digit lookup table for fast integer formatting (200 bytes)
+const DIGITS2: [200]u8 = [
+    48u8,48u8, 48u8,49u8, 48u8,50u8, 48u8,51u8, 48u8,52u8, 48u8,53u8, 48u8,54u8, 48u8,55u8, 48u8,56u8, 48u8,57u8,
+    49u8,48u8, 49u8,49u8, 49u8,50u8, 49u8,51u8, 49u8,52u8, 49u8,53u8, 49u8,54u8, 49u8,55u8, 49u8,56u8, 49u8,57u8,
+    50u8,48u8, 50u8,49u8, 50u8,50u8, 50u8,51u8, 50u8,52u8, 50u8,53u8, 50u8,54u8, 50u8,55u8, 50u8,56u8, 50u8,57u8,
+    51u8,48u8, 51u8,49u8, 51u8,50u8, 51u8,51u8, 51u8,52u8, 51u8,53u8, 51u8,54u8, 51u8,55u8, 51u8,56u8, 51u8,57u8,
+    52u8,48u8, 52u8,49u8, 52u8,50u8, 52u8,51u8, 52u8,52u8, 52u8,53u8, 52u8,54u8, 52u8,55u8, 52u8,56u8, 52u8,57u8,
+    53u8,48u8, 53u8,49u8, 53u8,50u8, 53u8,51u8, 53u8,52u8, 53u8,53u8, 53u8,54u8, 53u8,55u8, 53u8,56u8, 53u8,57u8,
+    54u8,48u8, 54u8,49u8, 54u8,50u8, 54u8,51u8, 54u8,52u8, 54u8,53u8, 54u8,54u8, 54u8,55u8, 54u8,56u8, 54u8,57u8,
+    55u8,48u8, 55u8,49u8, 55u8,50u8, 55u8,51u8, 55u8,52u8, 55u8,53u8, 55u8,54u8, 55u8,55u8, 55u8,56u8, 55u8,57u8,
+    56u8,48u8, 56u8,49u8, 56u8,50u8, 56u8,51u8, 56u8,52u8, 56u8,53u8, 56u8,54u8, 56u8,55u8, 56u8,56u8, 56u8,57u8,
+    57u8,48u8, 57u8,49u8, 57u8,50u8, 57u8,51u8, 57u8,52u8, 57u8,53u8, 57u8,54u8, 57u8,55u8, 57u8,56u8, 57u8,57u8,
+]
+
+const HEX_LO: [16]u8 = [
+    48u8,49u8,50u8,51u8,52u8,53u8,54u8,55u8,56u8,57u8,
+    97u8,98u8,99u8,100u8,101u8,102u8,
+]
+
+// 16-byte SIMD vector constants (1-instruction movups load vs 6-instruction imul+pshufd splat!)
+const VEC_E0:    [16]u8 = [0xE0u8,0xE0u8,0xE0u8,0xE0u8,0xE0u8,0xE0u8,0xE0u8,0xE0u8,0xE0u8,0xE0u8,0xE0u8,0xE0u8,0xE0u8,0xE0u8,0xE0u8,0xE0u8]
+const VEC_ZERO:  [16]u8 = [0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8]
+const VEC_QUOTE: [16]u8 = [34u8,34u8,34u8,34u8,34u8,34u8,34u8,34u8,34u8,34u8,34u8,34u8,34u8,34u8,34u8,34u8]
+const VEC_SLASH: [16]u8 = [92u8,92u8,92u8,92u8,92u8,92u8,92u8,92u8,92u8,92u8,92u8,92u8,92u8,92u8,92u8,92u8]
+
+// Output cursor into a response buffer (o.cap < 0 marks overflow; NEVER writes out of bounds)
+struct JsonOut {
+    buf: *u8,
+    pos: i64,
+    cap: i64,
+}
+
+@inline(always)
+fn jout_overflowed(o: *const JsonOut) -> bool {
+    return o.cap < 0 || o.pos > o.cap
+}
+
+@inline(always)
+@no_bounds_check
+fn jout_byte(o: *JsonOut, b: u8) {
+    let buf = o.buf
+    if buf == null || o.pos >= o.cap { o.cap = -1; return }
+    buf[o.pos] = b
+    o.pos += 1
+}
+
+@inline(always)
+@no_bounds_check
+fn jout_bytes(o: *JsonOut, src: *const u8, len: i64) {
+    if len <= 0 { return }
+    let buf = o.buf
+    if buf == null || o.pos + len > o.cap { o.cap = -1; return }
+    mem_copy_bytes(buf + o.pos, src, len)
+    o.pos += len
+}
+
+@inline(always)
+@no_bounds_check
+fn jout_u64(o: *JsonOut, v_in: u64) {
+    let buf = o.buf
+    if buf == null || o.cap < 0 { o.cap = -1; return }
+    let opos = o.pos
+    if v_in < 10u64 {
+        if opos + 1 > o.cap { o.cap = -1; return }
+        buf[opos] = (48u64 + v_in) as u8
+        o.pos = opos + 1
+        return
+    }
+    if v_in < 100u64 {
+        if opos + 2 > o.cap { o.cap = -1; return }
+        let idx = (v_in * 2u64) as i64
+        buf[opos]     = DIGITS2[idx]
+        buf[opos + 1] = DIGITS2[idx + 1]
+        o.pos = opos + 2
+        return
+    }
+    // Fast 6-digit direct path (covers 100% of post IDs 100000..999999 without stack tmp)
+    if v_in >= 100000u64 && v_in < 1000000u64 {
+        if opos + 6 > o.cap { o.cap = -1; return }
+        let hi = v_in / 10000u64
+        let rem = v_in - hi * 10000u64
+        let mid = rem / 100u64
+        let lo = rem - mid * 100u64
+        let i0 = (hi * 2u64) as i64
+        let i1 = (mid * 2u64) as i64
+        let i2 = (lo * 2u64) as i64
+        buf[opos]     = DIGITS2[i0]; buf[opos + 1] = DIGITS2[i0 + 1]
+        buf[opos + 2] = DIGITS2[i1]; buf[opos + 3] = DIGITS2[i1 + 1]
+        buf[opos + 4] = DIGITS2[i2]; buf[opos + 5] = DIGITS2[i2 + 1]
+        o.pos = opos + 6
+        return
+    }
+    var v = v_in
+    var tmp: [24]u8
+    var p: i64 = 24
+    while v >= 100u64 {
+        let q = v / 100u64
+        let idx = ((v - q * 100u64) * 2u64) as i64
+        v = q
+        p -= 2
+        tmp[p]     = DIGITS2[idx]
+        tmp[p + 1] = DIGITS2[idx + 1]
+    }
+    if v >= 10u64 {
+        let idx = (v * 2u64) as i64
+        p -= 2
+        tmp[p]     = DIGITS2[idx]
+        tmp[p + 1] = DIGITS2[idx + 1]
+    } else {
+        p -= 1
+        tmp[p] = (48u64 + v) as u8
+    }
+    let n = 24 - p
+    if opos + n > o.cap { o.cap = -1; return }
+    var i: i64 = 0
+    while i < n {
+        buf[opos + i] = tmp[p + i]
+        i += 1
+    }
+    o.pos = opos + n
+}
+
+@inline(always)
+@no_bounds_check
+fn jout_i64(o: *JsonOut, v: i64) {
+    if v < 0 {
+        jout_byte(o, '-' as u8)
+        jout_u64(o, (0u64 - (v as u64)))
+    } else {
+        jout_u64(o, v as u64)
+    }
+}
+
+@inline(always)
+@no_bounds_check
+fn jout_escape_char(o: *JsonOut, c: u8) {
+    let buf = o.buf
+    let p = o.pos
+    if buf == null || p + 6 > o.cap { o.cap = -1; return }
+    if c == '"' as u8 {
+        buf[p] = '\\' as u8; buf[p + 1] = '"' as u8; o.pos = p + 2
+    } else if c == '\\' as u8 {
+        buf[p] = '\\' as u8; buf[p + 1] = '\\' as u8; o.pos = p + 2
+    } else if c == '\n' as u8 {
+        buf[p] = '\\' as u8; buf[p + 1] = 'n' as u8; o.pos = p + 2
+    } else if c == '\r' as u8 {
+        buf[p] = '\\' as u8; buf[p + 1] = 'r' as u8; o.pos = p + 2
+    } else if c == '\t' as u8 {
+        buf[p] = '\\' as u8; buf[p + 1] = 't' as u8; o.pos = p + 2
+    } else if c == 8u8 {
+        buf[p] = '\\' as u8; buf[p + 1] = 'b' as u8; o.pos = p + 2
+    } else if c == 12u8 {
+        buf[p] = '\\' as u8; buf[p + 1] = 'f' as u8; o.pos = p + 2
+    } else {
+        buf[p] = '\\' as u8; buf[p + 1] = 'u' as u8; buf[p + 2] = '0' as u8; buf[p + 3] = '0' as u8
+        buf[p + 4] = HEX_LO[(c >> 4) as i64]
+        buf[p + 5] = HEX_LO[(c & 15u8) as i64]
+        o.pos = p + 6
+    }
+}
+
+// SWAR check: returns true if all 8 bytes in w are clean JSON (>= 0x20, != '"', != '\\')
+// Zero cross-byte borrow (exact for all ASCII and UTF-8 bytes!)
+@inline(always)
+fn jout_swar8_clean(w: u64) -> bool {
+    let hi = 0x8080808080808080u64
+    let lt20 = (~((w | hi) - 0x2020202020202020u64)) & (~w) & hi
+    let xq = w ^ 0x2222222222222222u64
+    let has_q = (xq - 0x0101010101010101u64) & (~xq) & hi
+    let xs = w ^ 0x5C5C5C5C5C5C5C5Cu64
+    let has_s = (xs - 0x0101010101010101u64) & (~xs) & hi
+    return (lt20 | has_q | has_s) == 0u64
+}
+
+// Cold escape tail helper (index-based on proven non-null buf/src -> zero per-byte NullTraps!)
+@no_bounds_check
+fn jout_escape_pos_slow(buf: *u8, pos_in: i64, src: *const u8, i_in: i64, len: i64) -> i64 {
+    if buf == null || src == null { return pos_in }
+    var pos = pos_in
+    var i = i_in
+    while i < len {
+        let c = src[i]
+        if c == '"' as u8 {
+            buf[pos] = '\\' as u8; buf[pos + 1] = '"' as u8; pos += 2
+        } else if c == '\\' as u8 {
+            buf[pos] = '\\' as u8; buf[pos + 1] = '\\' as u8; pos += 2
+        } else if c < 0x20u8 {
+            if c == '\n' as u8 {
+                buf[pos] = '\\' as u8; buf[pos + 1] = 'n' as u8; pos += 2
+            } else if c == '\r' as u8 {
+                buf[pos] = '\\' as u8; buf[pos + 1] = 'r' as u8; pos += 2
+            } else if c == '\t' as u8 {
+                buf[pos] = '\\' as u8; buf[pos + 1] = 't' as u8; pos += 2
+            } else if c == 8u8 {
+                buf[pos] = '\\' as u8; buf[pos + 1] = 'b' as u8; pos += 2
+            } else if c == 12u8 {
+                buf[pos] = '\\' as u8; buf[pos + 1] = 'f' as u8; pos += 2
+            } else {
+                buf[pos] = '\\' as u8; buf[pos + 1] = 'u' as u8; buf[pos + 2] = '0' as u8; buf[pos + 3] = '0' as u8
+                buf[pos + 4] = HEX_LO[(c >> 4) as i64]
+                buf[pos + 5] = HEX_LO[(c & 15u8) as i64]
+                pos += 6
+            }
+        } else {
+            buf[pos] = c
+            pos += 1
+        }
+        i += 1
+    }
+    return pos
+}
+
+// Register-driven zero-alias SIMD escaped-string writer (caller verified >= len*6 bytes available!).
+// Takes immutable non-null base `buf` + integer offset `pos` so ficshc elides 100% of NullTraps under --memory=fast!
+@no_bounds_check
+fn jout_escaped_pos(buf: *u8, pos_in: i64, src: *const u8, len: i64) -> i64 {
+    if len <= 0 || buf == null || src == null { return pos_in }
+    var pos = pos_in
+    var i: i64 = 0
+    if len >= 16 {
+        let mask_e0 = u8x16.load((&VEC_E0[0]) as *u8)
+        let v_zero  = u8x16.load((&VEC_ZERO[0]) as *u8)
+        let v_quote = u8x16.load((&VEC_QUOTE[0]) as *u8)
+        let v_slash = u8x16.load((&VEC_SLASH[0]) as *u8)
+
+        while i + 16 <= len {
+            let v = u8x16.load((src + i) as *u8)
+            let m = u8x16.eq_mask(v & mask_e0, v_zero) |
+                    u8x16.eq_mask(v, v_quote) |
+                    u8x16.eq_mask(v, v_slash)
+            if m != 0u32 {
+                return jout_escape_pos_slow(buf, pos, src, i, len)
+            }
+            u8x16.store(buf + pos, v)
+            pos += 16
+            i += 16
+        }
+        let rem = len - i
+        if rem > 0 {
+            let v = u8x16.load((src + len - 16) as *u8)
+            let m = u8x16.eq_mask(v & mask_e0, v_zero) |
+                    u8x16.eq_mask(v, v_quote) |
+                    u8x16.eq_mask(v, v_slash)
+            if m != 0u32 {
+                return jout_escape_pos_slow(buf, pos, src, i, len)
+            }
+            u8x16.store(buf + (pos - (16 - rem)), v)
+            return pos + rem
+        }
+        return pos
+    }
+    if len >= 8 {
+        let w = (src as *const u64)[0]
+        if jout_swar8_clean(w) {
+            ((buf + pos) as *u64)[0] = w
+            pos += 8
+            i = 8
+        }
+    }
+    while i < len {
+        let c = src[i]
+        if c < 0x20u8 || c == '"' as u8 || c == '\\' as u8 {
+            return jout_escape_pos_slow(buf, pos, src, i, len)
+        }
+        buf[pos] = c
+        pos += 1
+        i += 1
+    }
+    return pos
+}
+
+// Bounds-checked escaped-string writer (single upfront worst-case check!)
+@no_bounds_check
+fn jout_escaped_str(o: *JsonOut, src: *const u8, len: i64) {
+    if len <= 0 { return }
+    let buf = o.buf
+    if buf == null || src == null || o.cap < 0 || o.pos + (len * 6) > o.cap { o.cap = -1; return }
+    o.pos = jout_escaped_pos(buf, o.pos, src, len)
+}
+
+// Cold integer-to-pos fallback for values outside hot fast paths
+@no_bounds_check
+fn jout_i64_pos_slow(buf: *u8, pos: i64, v: i64) -> i64 {
+    var o = JsonOut { buf: buf, pos: pos, cap: pos + 32 }
+    jout_i64(&o, v)
+    return o.pos
+}
+
+// Write one post object: {"id":<int>,"body":"<str>","created_at":"<str>","author":"<str>","like_count":<int>}
+// Single upfront worst-case bounds & non-null check + immutable base pointer `b` -> 0 residual NullTraps!
+@no_bounds_check
+fn jout_post(o: *JsonOut, id: i64, body: *const u8, body_len: i64,
+             ca: *const u8, ca_len: i64, author: *const u8, author_len: i64, likes: i64) {
+    if o == null { return }
+    let b = o.buf
+    let worst = 112 + (body_len + ca_len + author_len) * 6
+    if b == null || body == null || ca == null || author == null || o.cap < 0 || o.pos + worst > o.cap {
+        o.cap = -1
+        return
+    }
+
+    var pos = o.pos
+
+    // {"id": (6 bytes)
+    ((b + pos) as *u32)[0] = 0x6469227bu32
+    ((b + pos + 4) as *u16)[0] = 0x3a22u16
+    pos += 6
+
+    // Inline 6-digit post ID fast path (100000..999999 -> 3 x u16 stores, zero function call!)
+    if id >= 100000 && id < 1000000 {
+        let u = id as u64
+        let hi = u / 10000u64
+        let rem = u - hi * 10000u64
+        let mid = rem / 100u64
+        let lo = rem - mid * 100u64
+        let d2 = (&DIGITS2[0]) as *const u16
+        ((b + pos) as *u16)[0] = d2[hi as i64]
+        ((b + pos + 2) as *u16)[0] = d2[mid as i64]
+        ((b + pos + 4) as *u16)[0] = d2[lo as i64]
+        pos += 6
+    } else {
+        pos = jout_i64_pos_slow(b, pos, id)
+    }
+
+    // ,"body":" (9 bytes)
+    ((b + pos) as *u64)[0] = 0x3a2279646f62222cu64
+    b[pos + 8] = 34u8
+    pos = jout_escaped_pos(b, pos + 9, body, body_len)
+
+    // ","created_at":" (16 bytes)
+    ((b + pos) as *u64)[0] = 0x7461657263222c22u64
+    ((b + pos + 8) as *u64)[0] = 0x223a2274615f6465u64
+    pos += 16
+    // Fast 24-byte clean ISO-8601 timestamp path (2 overlapping u8x16 SIMD checks + stores)
+    if ca_len == 24 {
+        let v0 = u8x16.load(ca as *u8)
+        let v1 = u8x16.load((ca + 8) as *u8)
+        let mask_e0 = u8x16.load((&VEC_E0[0]) as *u8)
+        let v_zero  = u8x16.load((&VEC_ZERO[0]) as *u8)
+        let v_quote = u8x16.load((&VEC_QUOTE[0]) as *u8)
+        let v_slash = u8x16.load((&VEC_SLASH[0]) as *u8)
+        let m = u8x16.eq_mask(v0 & mask_e0, v_zero) | u8x16.eq_mask(v0, v_quote) | u8x16.eq_mask(v0, v_slash) |
+                u8x16.eq_mask(v1 & mask_e0, v_zero) | u8x16.eq_mask(v1, v_quote) | u8x16.eq_mask(v1, v_slash)
+        if m == 0u32 {
+            u8x16.store(b + pos, v0)
+            u8x16.store(b + pos + 8, v1)
+            pos += 24
+        } else {
+            pos = jout_escaped_pos(b, pos, ca, ca_len)
+        }
+    } else {
+        pos = jout_escaped_pos(b, pos, ca, ca_len)
+    }
+
+    // ","author":" (12 bytes)
+    ((b + pos) as *u64)[0] = 0x6f68747561222c22u64
+    ((b + pos + 8) as *u32)[0] = 0x223a2272u32
+    pos = jout_escaped_pos(b, pos + 12, author, author_len)
+
+    // ","like_count": (15 bytes)
+    ((b + pos) as *u64)[0] = 0x5f656b696c222c22u64
+    ((b + pos + 8) as *u32)[0] = 0x6e756f63u32
+    ((b + pos + 12) as *u16)[0] = 0x2274u16
+    b[pos + 14] = 58u8
+    pos += 15
+
+    // Inline 1-2 digit like_count fast path (0..99 -> zero function call!)
+    if likes >= 0 && likes < 10 {
+        b[pos] = (48 + likes) as u8
+        b[pos + 1] = '}' as u8
+        pos += 2
+    } else if likes >= 10 && likes < 100 {
+        let d2 = (&DIGITS2[0]) as *const u16
+        ((b + pos) as *u16)[0] = d2[likes]
+        b[pos + 2] = '}' as u8
+        pos += 3
+    } else {
+        pos = jout_i64_pos_slow(b, pos, likes)
+        b[pos] = '}' as u8
+        pos += 1
+    }
+    o.pos = pos
+}
+
+// =========================================================================
+// Strict RFC 8259 JSON validator & extractor
+// =========================================================================
+
+struct JsonParser {
+    src: *const u8,
+    len: i64,
+    pos: i64,
+    depth: i64,
+}
+
+@inline(always)
+@no_bounds_check
+fn jp_skip_ws(p: *JsonParser) {
+    while p.pos < p.len {
+        let c = p.src[p.pos]
+        if c == ' ' as u8 || c == '\t' as u8 || c == '\n' as u8 || c == '\r' as u8 {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+@inline(always)
+fn jp_hex_val(c: u8) -> i32 {
+    if c >= '0' as u8 && c <= '9' as u8 { return (c - ('0' as u8)) as i32 }
+    if c >= 'a' as u8 && c <= 'f' as u8 { return ((c - ('a' as u8)) + 10u8) as i32 }
+    if c >= 'A' as u8 && c <= 'F' as u8 { return ((c - ('A' as u8)) + 10u8) as i32 }
+    return -1i32
+}
+
+fn jp_parse_hex4(p: *JsonParser, out: *u32) -> bool {
+    if p.pos + 4 > p.len { return false }
+    let d0 = jp_hex_val(p.src[p.pos])
+    let d1 = jp_hex_val(p.src[p.pos + 1])
+    let d2 = jp_hex_val(p.src[p.pos + 2])
+    let d3 = jp_hex_val(p.src[p.pos + 3])
+    if d0 < 0i32 || d1 < 0i32 || d2 < 0i32 || d3 < 0i32 { return false }
+    p.pos += 4
+    out[0] = ((d0 as u32) << 12) | ((d1 as u32) << 8) | ((d2 as u32) << 4) | (d3 as u32)
+    return true
+}
+
+fn jp_encode_utf8(cp: u32, dst: *u8, dpos: *i64, dcap: i64) -> bool {
+    let i = dpos[0]
+    if cp <= 0x7Fu32 {
+        if dst != null {
+            if i + 1 > dcap { return false }
+            dst[i] = cp as u8
+        }
+        dpos[0] = i + 1
+    } else if cp <= 0x7FFu32 {
+        if dst != null {
+            if i + 2 > dcap { return false }
+            dst[i]     = (0xC0u32 | (cp >> 6)) as u8
+            dst[i + 1] = (0x80u32 | (cp & 0x3Fu32)) as u8
+        }
+        dpos[0] = i + 2
+    } else if cp <= 0xFFFFu32 {
+        if dst != null {
+            if i + 3 > dcap { return false }
+            dst[i]     = (0xE0u32 | (cp >> 12)) as u8
+            dst[i + 1] = (0x80u32 | ((cp >> 6) & 0x3Fu32)) as u8
+            dst[i + 2] = (0x80u32 | (cp & 0x3Fu32)) as u8
+        }
+        dpos[0] = i + 3
+    } else if cp <= 0x10FFFFu32 {
+        if dst != null {
+            if i + 4 > dcap { return false }
+            dst[i]     = (0xF0u32 | (cp >> 18)) as u8
+            dst[i + 1] = (0x80u32 | ((cp >> 12) & 0x3Fu32)) as u8
+            dst[i + 2] = (0x80u32 | ((cp >> 6) & 0x3Fu32)) as u8
+            dst[i + 3] = (0x80u32 | (cp & 0x3Fu32)) as u8
+        }
+        dpos[0] = i + 4
+    } else {
+        return false
+    }
+    return true
+}
+
+// Parse a JSON string starting at '"'. If dst != null, writes decoded UTF-8 bytes to dst[0..dcap]
+// and stores length in out_len. If dst == null, validates string only.
+@no_bounds_check
+fn jp_parse_string(p: *JsonParser, dst: *u8, dcap: i64, out_len: *i64) -> bool {
+    if p.pos >= p.len || p.src[p.pos] != '"' as u8 { return false }
+    p.pos += 1
+    var dpos: i64 = 0
+    while p.pos < p.len {
+        let c = p.src[p.pos]
+        if c == '"' as u8 {
+            p.pos += 1
+            if out_len != null { out_len[0] = dpos }
+            return true
+        }
+        if c < 0x20u8 { return false } // unescaped control char illegal in RFC 8259
+        if c == '\\' as u8 {
+            p.pos += 1
+            if p.pos >= p.len { return false }
+            let esc = p.src[p.pos]
+            p.pos += 1
+            var out_b: u8 = 0u8
+            if esc == '"' as u8 { out_b = '"' as u8 }
+            else if esc == '\\' as u8 { out_b = '\\' as u8 }
+            else if esc == '/' as u8 { out_b = '/' as u8 }
+            else if esc == 'b' as u8 { out_b = 8u8 }
+            else if esc == 'f' as u8 { out_b = 12u8 }
+            else if esc == 'n' as u8 { out_b = '\n' as u8 }
+            else if esc == 'r' as u8 { out_b = '\r' as u8 }
+            else if esc == 't' as u8 { out_b = '\t' as u8 }
+            else if esc == 'u' as u8 {
+                var u1: u32 = 0u32
+                if !jp_parse_hex4(p, &u1) { return false }
+                var cp: u32 = u1
+                if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 {
+                    // High surrogate: check for paired low surrogate
+                    if p.pos + 6 <= p.len && p.src[p.pos] == '\\' as u8 && p.src[p.pos + 1] == 'u' as u8 {
+                        let save = p.pos
+                        p.pos += 2
+                        var u2: u32 = 0u32
+                        if jp_parse_hex4(p, &u2) && u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                            cp = 0x10000u32 + (((u1 - 0xD800u32) << 10) | (u2 - 0xDC00u32))
+                        } else {
+                            p.pos = save
+                            cp = 0xFFFDu32
+                        }
+                    } else {
+                        cp = 0xFFFDu32
+                    }
+                } else if u1 >= 0xDC00u32 && u1 <= 0xDFFFu32 {
+                    cp = 0xFFFDu32
+                }
+                if !jp_encode_utf8(cp, dst, &dpos, dcap) { return false }
+                continue
+            } else {
+                return false
+            }
+            if dst != null {
+                if dpos >= dcap { return false }
+                dst[dpos] = out_b
+            }
+            dpos += 1
+        } else if c < 0x80u8 {
+            if dst != null {
+                if dpos >= dcap { return false }
+                dst[dpos] = c
+            }
+            dpos += 1
+            p.pos += 1
+        } else {
+            // Strict RFC 3629 UTF-8 validation (blocks bare continuations, overlongs, surrogates, >U+10FFFF)
+            var nseq: i64 = 0
+            if c >= 0xC2u8 && c <= 0xDFu8 {
+                if p.pos + 2 > p.len { return false }
+                let b1 = p.src[p.pos + 1]
+                if (b1 & 0xC0u8) != 0x80u8 { return false }
+                nseq = 2
+            } else if c >= 0xE0u8 && c <= 0xEFu8 {
+                if p.pos + 3 > p.len { return false }
+                let b1 = p.src[p.pos + 1]
+                let b2 = p.src[p.pos + 2]
+                if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return false }
+                if c == 0xE0u8 && b1 < 0xA0u8 { return false } // overlong
+                if c == 0xEDu8 && b1 >= 0xA0u8 { return false } // UTF-16 surrogate
+                nseq = 3
+            } else if c >= 0xF0u8 && c <= 0xF4u8 {
+                if p.pos + 4 > p.len { return false }
+                let b1 = p.src[p.pos + 1]
+                let b2 = p.src[p.pos + 2]
+                let b3 = p.src[p.pos + 3]
+                if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 { return false }
+                if c == 0xF0u8 && b1 < 0x90u8 { return false } // overlong
+                if c == 0xF4u8 && b1 > 0x8Fu8 { return false } // > U+10FFFF
+                nseq = 4
+            } else {
+                return false
+            }
+            if dst != null {
+                if dpos + nseq > dcap { return false }
+                var j: i64 = 0
+                while j < nseq {
+                    dst[dpos + j] = p.src[p.pos + j]
+                    j += 1
+                }
+            }
+            dpos += nseq
+            p.pos += nseq
+        }
+    }
+    return false
+}
+
+// Parse JSON number strictly per RFC 8259; safely saturates i64 without wrap and handles exp/float comparison.
+@no_bounds_check
+fn jp_parse_number(p: *JsonParser, out_int: *i64, out_is_int: *bool) -> bool {
+    let start = p.pos
+    var neg = false
+    if p.pos < p.len && p.src[p.pos] == '-' as u8 {
+        neg = true
+        p.pos += 1
+    }
+    if p.pos >= p.len { return false }
+    var acc: u64 = 0u64
+    var overflow = false
+    let max_last: u64 = if_neg_max_last(neg)
+    if p.src[p.pos] == '0' as u8 {
+        p.pos += 1
+    } else if p.src[p.pos] >= '1' as u8 && p.src[p.pos] <= '9' as u8 {
+        while p.pos < p.len && p.src[p.pos] >= '0' as u8 && p.src[p.pos] <= '9' as u8 {
+            let d = (p.src[p.pos] - ('0' as u8)) as u64
+            if acc > 922337203685477580u64 || (acc == 922337203685477580u64 && d > max_last) {
+                overflow = true
+            } else {
+                acc = acc * 10u64 + d
+            }
+            p.pos += 1
+        }
+    } else {
+        return false
+    }
+    var is_int = !overflow
+    if p.pos < p.len && p.src[p.pos] == '.' as u8 {
+        is_int = false
+        p.pos += 1
+        if p.pos >= p.len || p.src[p.pos] < '0' as u8 || p.src[p.pos] > '9' as u8 { return false }
+        while p.pos < p.len && p.src[p.pos] >= '0' as u8 && p.src[p.pos] <= '9' as u8 { p.pos += 1 }
+    }
+    if p.pos < p.len && (p.src[p.pos] == 'e' as u8 || p.src[p.pos] == 'E' as u8) {
+        is_int = false
+        p.pos += 1
+        if p.pos < p.len && (p.src[p.pos] == '+' as u8 || p.src[p.pos] == '-' as u8) { p.pos += 1 }
+        if p.pos >= p.len || p.src[p.pos] < '0' as u8 || p.src[p.pos] > '9' as u8 { return false }
+        while p.pos < p.len && p.src[p.pos] >= '0' as u8 && p.src[p.pos] <= '9' as u8 { p.pos += 1 }
+    }
+    if p.pos == start { return false }
+    if out_int != null {
+        if overflow {
+            if neg { out_int[0] = -9223372036854775807 - 1 } else { out_int[0] = 9223372036854775807 }
+        } else if neg {
+            if acc == 9223372036854775808u64 { out_int[0] = -9223372036854775807 - 1 }
+            else { out_int[0] = -(acc as i64) }
+        } else {
+            out_int[0] = acc as i64
+        }
+    }
+    if out_is_int != null { out_is_int[0] = is_int }
+    return true
+}
+
+@inline(always)
+fn if_neg_max_last(neg: bool) -> u64 {
+    if neg { return 8u64 }
+    return 7u64
+}
+
+// Parse JSON numeric `exp` claim strictly (handling integers, floats, scientific notation, and huge overflows)
+// and evaluate `exp > now_sec` mathematically accurately.
+@no_bounds_check
+fn jp_parse_exp_gt(p: *JsonParser, now_sec: i64, out_gt: *bool) -> bool {
+    let start = p.pos
+    var iv: i64 = 0
+    var is_int = false
+    if !jp_parse_number(p, &iv, &is_int) { return false }
+    if is_int {
+        out_gt[0] = iv > now_sec
+        return true
+    }
+    // Non-integer (fractional, scientific notation, or > i64): evaluate exactly in f64!
+    let end = p.pos
+    var i = start
+    var neg = false
+    if i < end && p.src[i] == '-' as u8 { neg = true; i += 1 }
+    var mant: f64 = 0.0
+    while i < end && p.src[i] >= '0' as u8 && p.src[i] <= '9' as u8 {
+        mant = mant * 10.0 + ((p.src[i] - ('0' as u8)) as f64)
+        i += 1
+    }
+    var frac_exp: i64 = 0
+    if i < end && p.src[i] == '.' as u8 {
+        i += 1
+        var frac_digits: i64 = 0
+        while i < end && p.src[i] >= '0' as u8 && p.src[i] <= '9' as u8 {
+            if frac_digits < 18 {
+                mant = mant * 10.0 + ((p.src[i] - ('0' as u8)) as f64)
+                frac_exp -= 1
+                frac_digits += 1
+            }
+            i += 1
+        }
+    }
+    var exp10: i64 = 0
+    if i < end && (p.src[i] == 'e' as u8 || p.src[i] == 'E' as u8) {
+        i += 1
+        var eneg = false
+        if i < end && p.src[i] == '-' as u8 { eneg = true; i += 1 }
+        else if i < end && p.src[i] == '+' as u8 { i += 1 }
+        while i < end && p.src[i] >= '0' as u8 && p.src[i] <= '9' as u8 {
+            if exp10 < 10000 { exp10 = exp10 * 10 + ((p.src[i] - ('0' as u8)) as i64) }
+            i += 1
+        }
+        if eneg { exp10 = -exp10 }
+    }
+    var total_exp = exp10 + frac_exp
+    if mant == 0.0 {
+        out_gt[0] = 0 > now_sec
+        return true
+    }
+    if neg {
+        // Any negative exp is always <= positive Unix timestamp now_sec
+        out_gt[0] = false
+        return true
+    }
+    if total_exp > 308 {
+        out_gt[0] = true
+        return true
+    }
+    if total_exp < -324 {
+        out_gt[0] = 0 > now_sec
+        return true
+    }
+    var scale: f64 = 1.0
+    var base: f64 = 10.0
+    var e = total_exp
+    if e < 0 { e = -e; base = 0.1 }
+    while e > 0 {
+        if (e & 1) != 0 { scale = scale * base }
+        base = base * base
+        e = e >> 1
+    }
+    let val = mant * scale
+    out_gt[0] = val > (now_sec as f64)
+    return true
+}
+
+fn jp_skip_value(p: *JsonParser) -> bool {
+    jp_skip_ws(p)
+    if p.pos >= p.len { return false }
+    let c = p.src[p.pos]
+    if c == '"' as u8 {
+        return jp_parse_string(p, null as *u8, 0, null as *i64)
+    }
+    if c == '{' as u8 {
+        if p.depth >= 64 { return false }
+        p.depth += 1
+        p.pos += 1
+        jp_skip_ws(p)
+        if p.pos < p.len && p.src[p.pos] == '}' as u8 {
+            p.pos += 1; p.depth -= 1; return true
+        }
+        loop {
+            jp_skip_ws(p)
+            if !jp_parse_string(p, null as *u8, 0, null as *i64) { p.depth -= 1; return false }
+            jp_skip_ws(p)
+            if p.pos >= p.len || p.src[p.pos] != ':' as u8 { p.depth -= 1; return false }
+            p.pos += 1
+            if !jp_skip_value(p) { p.depth -= 1; return false }
+            jp_skip_ws(p)
+            if p.pos >= p.len { p.depth -= 1; return false }
+            if p.src[p.pos] == '}' as u8 { p.pos += 1; p.depth -= 1; return true }
+            if p.src[p.pos] != ',' as u8 { p.depth -= 1; return false }
+            p.pos += 1
+        }
+    }
+    if c == '[' as u8 {
+        if p.depth >= 64 { return false }
+        p.depth += 1
+        p.pos += 1
+        jp_skip_ws(p)
+        if p.pos < p.len && p.src[p.pos] == ']' as u8 {
+            p.pos += 1; p.depth -= 1; return true
+        }
+        loop {
+            if !jp_skip_value(p) { p.depth -= 1; return false }
+            jp_skip_ws(p)
+            if p.pos >= p.len { p.depth -= 1; return false }
+            if p.src[p.pos] == ']' as u8 { p.pos += 1; p.depth -= 1; return true }
+            if p.src[p.pos] != ',' as u8 { p.depth -= 1; return false }
+            p.pos += 1
+        }
+    }
+    if c == 't' as u8 {
+        if p.pos + 4 <= p.len && p.src[p.pos+1] == 'r' as u8 && p.src[p.pos+2] == 'u' as u8 && p.src[p.pos+3] == 'e' as u8 {
+            p.pos += 4; return true
+        }
+        return false
+    }
+    if c == 'f' as u8 {
+        if p.pos + 5 <= p.len && p.src[p.pos+1] == 'a' as u8 && p.src[p.pos+2] == 'l' as u8 &&
+           p.src[p.pos+3] == 's' as u8 && p.src[p.pos+4] == 'e' as u8 {
+            p.pos += 5; return true
+        }
+        return false
+    }
+    if c == 'n' as u8 {
+        if p.pos + 4 <= p.len && p.src[p.pos+1] == 'u' as u8 && p.src[p.pos+2] == 'l' as u8 && p.src[p.pos+3] == 'l' as u8 {
+            p.pos += 4; return true
+        }
+        return false
+    }
+    if c == '-' as u8 || (c >= '0' as u8 && c <= '9' as u8) {
+        return jp_parse_number(p, null as *i64, null as *bool)
+    }
+    return false
+}
+
+// =========================================================================
+// JavaScript String.prototype.trim() + UTF-8 code-point count
+// =========================================================================
+
+// Returns byte length of a JS whitespace code point at s[pos..end], or 0 if not whitespace.
+@no_bounds_check
+fn js_ws_len_fwd(s: *const u8, pos: i64, end: i64) -> i64 {
+    let b0 = s[pos]
+    if b0 < 0x80u8 {
+        // ASCII: space, \t(9), \n(10), \v(11), \f(12), \r(13)
+        if b0 == 32u8 || (b0 >= 9u8 && b0 <= 13u8) { return 1 }
+        return 0
+    }
+    // 2-byte UTF-8: U+00A0 = C2 A0
+    if b0 == 0xC2u8 && pos + 2 <= end && s[pos + 1] == 0xA0u8 { return 2 }
+    // 3-byte UTF-8
+    if pos + 3 <= end {
+        let b1 = s[pos + 1]
+        let b2 = s[pos + 2]
+        if b0 == 0xE1u8 && b1 == 0x9Au8 && b2 == 0x80u8 { return 3 } // U+1680
+        if b0 == 0xE2u8 && b1 == 0x80u8 {
+            // U+2000..U+200A (80..8A), U+2028 (A8), U+2029 (A9), U+202F (AF)
+            if (b2 >= 0x80u8 && b2 <= 0x8Au8) || b2 == 0xA8u8 || b2 == 0xA9u8 || b2 == 0xAFu8 { return 3 }
+        }
+        if b0 == 0xE2u8 && b1 == 0x81u8 && b2 == 0x9Fu8 { return 3 } // U+205F
+        if b0 == 0xE3u8 && b1 == 0x80u8 && b2 == 0x80u8 { return 3 } // U+3000
+        if b0 == 0xEFu8 && b1 == 0xBBu8 && b2 == 0xBFu8 { return 3 } // U+FEFF BOM
+    }
+    return 0
+}
+
+@no_bounds_check
+fn js_trim_range(s: *const u8, len: i64, out_lo: *i64, out_hi: *i64) {
+    var lo: i64 = 0
+    while lo < len {
+        let w = js_ws_len_fwd(s, lo, len)
+        if w == 0 { break }
+        lo += w
+    }
+    var hi = len
+    while hi > lo {
+        let last = s[hi - 1]
+        if last < 0x80u8 {
+            if last == 32u8 || (last >= 9u8 && last <= 13u8) {
+                hi -= 1
+                continue
+            }
+            break
+        }
+        // Check 2-byte or 3-byte trailing whitespace
+        if hi - lo >= 2 && js_ws_len_fwd(s, hi - 2, hi) == 2 {
+            hi -= 2
+            continue
+        }
+        if hi - lo >= 3 && js_ws_len_fwd(s, hi - 3, hi) == 3 {
+            hi -= 3
+            continue
+        }
+        break
+    }
+    out_lo[0] = lo
+    out_hi[0] = hi
+}
+
+@no_bounds_check
+fn utf8_codepoint_count(s: *const u8, len: i64) -> i64 {
+    var count: i64 = 0
+    var i: i64 = 0
+    while i < len {
+        if (s[i] & 0xC0u8) != 0x80u8 { count += 1 }
+        i += 1
+    }
+    return count
+}
+
+// Parse POST /posts JSON body: expects valid JSON object with string member "body" (last duplicate wins).
+// Returns:
+//   0 = valid JSON, valid trimmed body written to out_buf[0..out_len] (1..500 code points)
+//   1 = malformed JSON
+//   2 = body missing, not a string, or empty after trim
+//   3 = body longer than 500 code points after trim
+fn json_parse_post_body(src: *const u8, len: i64, out_buf: *u8, out_cap: i64, out_len: *i64) -> i64 {
+    var p = JsonParser { src: src, len: len, pos: 0, depth: 0 }
+    jp_skip_ws(&p)
+    if p.pos >= p.len { return 1 }
+    if p.src[p.pos] != '{' as u8 {
+        // Could be valid non-object JSON (e.g. "[]", "null", "123") -> body is required, NOT malformed JSON!
+        if !jp_skip_value(&p) { return 1 }
+        jp_skip_ws(&p)
+        if p.pos != p.len { return 1 }
+        return 2
+    }
+    p.pos += 1
+    jp_skip_ws(&p)
+    var has_body = false
+    var body_is_str = false
+    var body_over_cap = false
+    var raw_len: i64 = 0
+
+    if p.pos < p.len && p.src[p.pos] == '}' as u8 {
+        p.pos += 1
+    } else {
+        var key_buf: [64]u8
+        loop {
+            jp_skip_ws(&p)
+            // Decode key (only care if decoded key == "body")
+            var klen: i64 = 0
+            let kstart = p.pos
+            var is_body_key = false
+            // Fast path: unescaped "body"
+            if p.pos + 6 <= p.len && p.src[p.pos] == '"' as u8 &&
+               p.src[p.pos+1] == 'b' as u8 && p.src[p.pos+2] == 'o' as u8 &&
+               p.src[p.pos+3] == 'd' as u8 && p.src[p.pos+4] == 'y' as u8 &&
+               p.src[p.pos+5] == '"' as u8 {
+                p.pos += 6
+                is_body_key = true
+            } else {
+                if jp_parse_string(&p, &key_buf[0], 64, &klen) {
+                    if klen == 4 && key_buf[0] == 'b' as u8 && key_buf[1] == 'o' as u8 &&
+                       key_buf[2] == 'd' as u8 && key_buf[3] == 'y' as u8 {
+                        is_body_key = true
+                    }
+                } else {
+                    // Key might just be longer than 64 bytes -> validate without storing
+                    p.pos = kstart
+                    if !jp_parse_string(&p, null as *u8, 0, null as *i64) { return 1 }
+                }
+            }
+            jp_skip_ws(&p)
+            if p.pos >= p.len || p.src[p.pos] != ':' as u8 { return 1 }
+            p.pos += 1
+            jp_skip_ws(&p)
+            if p.pos >= p.len { return 1 }
+
+            if is_body_key {
+                has_body = true
+                body_over_cap = false
+                if p.src[p.pos] == '"' as u8 {
+                    body_is_str = true
+                    let vstart = p.pos
+                    if !jp_parse_string(&p, out_buf, out_cap, &raw_len) {
+                        // Distinguish malformed string from valid string exceeding out_cap (> 16 KB)
+                        p.pos = vstart
+                        if !jp_parse_string(&p, null as *u8, 0, null as *i64) { return 1 }
+                        body_over_cap = true
+                        raw_len = 0
+                    }
+                } else {
+                    body_is_str = false
+                    if !jp_skip_value(&p) { return 1 }
+                }
+            } else {
+                if !jp_skip_value(&p) { return 1 }
+            }
+
+            jp_skip_ws(&p)
+            if p.pos >= p.len { return 1 }
+            if p.src[p.pos] == '}' as u8 {
+                p.pos += 1
+                break
+            }
+            if p.src[p.pos] != ',' as u8 { return 1 }
+            p.pos += 1
+        }
+    }
+    jp_skip_ws(&p)
+    if p.pos != p.len { return 1 }
+    if !has_body || !body_is_str { return 2 }
+    if body_over_cap { return 3 }
+
+    var lo: i64 = 0
+    var hi: i64 = 0
+    js_trim_range(out_buf as *const u8, raw_len, &lo, &hi)
+    let trimmed_len = hi - lo
+    if trimmed_len <= 0 { return 2 }
+    if utf8_codepoint_count((out_buf + lo) as *const u8, trimmed_len) > 500 { return 3 }
+    if lo > 0 {
+        mem_move_bytes(out_buf, (out_buf + lo) as *const u8, trimmed_len)
+    }
+    out_len[0] = trimmed_len
+    return 0
+}

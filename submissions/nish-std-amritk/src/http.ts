@@ -52,7 +52,11 @@ const lineEnd = (b: u8[], i: i32, to: i32): i32 => {
     if (j >= to) {
       return -1
     }
-    if (toI32(b[j]) === LF) {
+    const ch: i32 = toI32(b[j])
+    if (ch === CR && j + 1 < to && toI32(b[j + 1]) === LF) {
+      return j + 1
+    }
+    if (ch === LF) {
       return j
     }
     k = j + 1
@@ -90,16 +94,19 @@ export const parseHead = (b: u8[], from: i32, to: i32, h: Head): i32 => {
     e--
   }
   let sp: i32 = from
-  while (sp < e && toI32(b[sp]) !== SPACE) {
-    sp++
+  if (from + 4 < e && toI32(b[from]) === 71 && toI32(b[from + 1]) === 69 && toI32(b[from + 2]) === 84 && toI32(b[from + 3]) === SPACE) {
+    h.method = M_GET
+    sp = from + 3
+  } else if (from + 5 < e && toI32(b[from]) === 80 && toI32(b[from + 1]) === 79 && toI32(b[from + 2]) === 83 && toI32(b[from + 3]) === 84 && toI32(b[from + 4]) === SPACE) {
+    h.method = M_POST
+    sp = from + 4
+  } else {
+    while (sp < e && toI32(b[sp]) !== SPACE) {
+      sp++
+    }
+    h.method = M_OTHER
   }
   const m: i32 = sp - from
-  h.method =
-    m === 3 && toI32(b[from]) === 71 && toI32(b[from + 1]) === 69 && toI32(b[from + 2]) === 84
-      ? M_GET
-      : m === 4 && toI32(b[from]) === 80 && toI32(b[from + 1]) === 79 && toI32(b[from + 2]) === 83 && toI32(b[from + 3]) === 84
-        ? M_POST
-        : M_OTHER
   const ts: i32 = sp + 1
   let te: i32 = ts
   while (te < e && toI32(b[te]) !== SPACE) {
@@ -128,50 +135,64 @@ export const parseHead = (b: u8[], from: i32, to: i32, h: Head): i32 => {
     if (le === i) {
       return lf - from + 1 > MAX_HEAD ? HEAD_BAD : lf + 1
     }
-    let colon: i32 = i
-    while (colon < le && toI32(b[colon]) !== COLON) {
-      colon++
-    }
-    if (colon === le || colon === i) {
-      return HEAD_BAD
-    }
-    let vs: i32 = colon + 1
-    while (vs < le && (toI32(b[vs]) === SPACE || toI32(b[vs]) === TAB)) {
-      vs++
-    }
-    let ve: i32 = le
-    while (ve > vs && (toI32(b[ve - 1]) === SPACE || toI32(b[ve - 1]) === TAB)) {
-      ve--
-    }
-    const n: i32 = colon - i
     const c0: i32 = toI32(b[i]) | 32
-    if (n === 13 && c0 === 97 && lowerIs(b, i, "authorization")) {
-      h.authStart = vs
-      h.authEnd = ve
-    } else if (n === 14 && c0 === 99 && lowerIs(b, i, "content-length")) {
-      if (ve === vs || ve - vs > 9) {
-        return HEAD_BAD
+    if (c0 === 97) {
+      if (i + 13 < le && toI32(b[i + 13]) === COLON && lowerIs(b, i, "authorization")) {
+        let vs: i32 = i + 14
+        while (vs < le && (toI32(b[vs]) === SPACE || toI32(b[vs]) === TAB)) {
+          vs++
+        }
+        let ve: i32 = le
+        while (ve > vs && (toI32(b[ve - 1]) === SPACE || toI32(b[ve - 1]) === TAB)) {
+          ve--
+        }
+        h.authStart = vs
+        h.authEnd = ve
       }
-      let v: i32 = 0
-      for (let k: i32 = vs; k < ve; k++) {
-        const d: i32 = toI32(b[k]) - 48
-        if (d < 0 || d > 9) {
+    } else if (c0 === 99) {
+      if (i + 14 < le && toI32(b[i + 14]) === COLON && lowerIs(b, i, "content-length")) {
+        let vs: i32 = i + 15
+        while (vs < le && (toI32(b[vs]) === SPACE || toI32(b[vs]) === TAB)) {
+          vs++
+        }
+        let ve: i32 = le
+        while (ve > vs && (toI32(b[ve - 1]) === SPACE || toI32(b[ve - 1]) === TAB)) {
+          ve--
+        }
+        if (ve === vs || ve - vs > 9) {
           return HEAD_BAD
         }
-        v = v * 10 + d
+        let v: i32 = 0
+        for (let k: i32 = vs; k < ve; k++) {
+          const d: i32 = toI32(b[k]) - 48
+          if (d < 0 || d > 9) {
+            return HEAD_BAD
+          }
+          v = v * 10 + d
+        }
+        if (v > MAX_BODY) {
+          return HEAD_BAD
+        }
+        h.contentLength = v
+      } else if (i + 10 < le && toI32(b[i + 10]) === COLON && lowerIs(b, i, "connection")) {
+        let vs: i32 = i + 11
+        while (vs < le && (toI32(b[vs]) === SPACE || toI32(b[vs]) === TAB)) {
+          vs++
+        }
+        let ve: i32 = le
+        while (ve > vs && (toI32(b[ve - 1]) === SPACE || toI32(b[ve - 1]) === TAB)) {
+          ve--
+        }
+        if (ve - vs === 5 && lowerIs(b, vs, "close")) {
+          h.keepAlive = false
+        } else if (ve - vs === 10 && lowerIs(b, vs, "keep-alive")) {
+          h.keepAlive = true
+        }
       }
-      if (v > MAX_BODY) {
+    } else if (c0 === 116) {
+      if (i + 17 < le && toI32(b[i + 17]) === COLON && lowerIs(b, i, "transfer-encoding")) {
         return HEAD_BAD
       }
-      h.contentLength = v
-    } else if (n === 10 && c0 === 99 && lowerIs(b, i, "connection")) {
-      if (ve - vs === 5 && lowerIs(b, vs, "close")) {
-        h.keepAlive = false
-      } else if (ve - vs === 10 && lowerIs(b, vs, "keep-alive")) {
-        h.keepAlive = true
-      }
-    } else if (n === 17 && c0 === 116 && lowerIs(b, i, "transfer-encoding")) {
-      return HEAD_BAD
     }
     i = lf + 1
   }
@@ -186,7 +207,6 @@ export class Heads {
   statusCodes: i32[]
   /** `\r\nContent-Type: application/json\r\nContent-Length: ` */
   typeAndLength: u8[]
-  dateKey: u8[]
   /** What ends a head: its blank line, after `Connection: close` for a closing one. */
   plainTail: u8[]
   closeTail: u8[]
@@ -207,7 +227,6 @@ export class Heads {
       this.statusLines.push(ascii(lines[k]))
     }
     this.typeAndLength = ascii("\r\nContent-Type: application/json\r\nContent-Length: ")
-    this.dateKey = ascii("\r\nDate: ")
     this.plainTail = ascii("\r\n\r\n")
     this.closeTail = ascii("\r\nConnection: close\r\n\r\n")
   }
@@ -218,12 +237,18 @@ export class Heads {
    * head starts. `date` is the 29-byte IMF-fixdate. Its length is known
    * before a byte is written, so each part is copied once, into place.
    */
-  write(buf: u8[], start: i32, status: i32, len: i32, date: u8[], close: boolean): i32 {
+  write(buf: u8[], start: i32, status: i32, len: i32, close: boolean): i32 {
     let line: i32 = 5
-    for (let k: i32 = 0; k < toI32(this.statusCodes.length); k++) {
-      if (this.statusCodes[k] === status) {
-        line = k
-        break
+    if (status === 200) {
+      line = 0
+    } else if (status === 201) {
+      line = 1
+    } else {
+      for (let k: i32 = 2; k < toI32(this.statusCodes.length); k++) {
+        if (this.statusCodes[k] === status) {
+          line = k
+          break
+        }
       }
     }
     const sl: u8[] = this.statusLines[line]
@@ -234,7 +259,7 @@ export class Heads {
       digits++
     }
     const tail: u8[] = close ? this.closeTail : this.plainTail
-    const n: i32 = toI32(sl.length) + toI32(this.typeAndLength.length) + digits + toI32(this.dateKey.length) + toI32(date.length) + toI32(tail.length)
+    const n: i32 = toI32(sl.length) + toI32(this.typeAndLength.length) + digits + toI32(tail.length)
     const at: i32 = start - n
     let o: i32 = at
     copyBytes(buf, o, sl, 0, toI32(sl.length))
@@ -247,10 +272,6 @@ export class Heads {
       v = v / 10
     }
     o += digits
-    copyBytes(buf, o, this.dateKey, 0, toI32(this.dateKey.length))
-    o += toI32(this.dateKey.length)
-    copyBytes(buf, o, date, 0, toI32(date.length))
-    o += toI32(date.length)
     copyBytes(buf, o, tail, 0, toI32(tail.length))
     return at
   }
@@ -301,15 +322,11 @@ export class Conns {
     this.empty = []
     this.pend = []
     this.out = []
-    this.free = []
+    this.free = new Array<i32>(size)
     for (let c: i32 = 0; c < size; c++) {
       this.state[c * C_STRIDE + C_FD] = -1
       this.state[c * C_STRIDE + C_REQ] = -1
-      this.pend.push(this.empty)
-      this.out.push(this.empty)
-    }
-    for (let c: i32 = size - 1; c >= 0; c--) {
-      this.free.push(c)
+      this.free[c] = size - 1 - c
     }
   }
 

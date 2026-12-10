@@ -5,6 +5,23 @@ GET /feed, GET /posts/:id and the post check before a like read through SQLite's
 instead of prepared statements. Everything else (transport, HTTP, JWT, group commit, checkpoints) is
 unchanged; the sections below that say "public C API only" describe the original entry.
 
+Box result of the first version (#543, `570c189`): 200,000 users, against 210,000 for the original at the
+same base (#518, `a19d62f`). This version also carries the original's later changes (#518 `e4b4d12` to
+`6378581`):
+- `PRAGMA mmap_size=0`: pages through SQLite's own cache, not a memory map (the original: 210k → 219k on the box).
+- SQLite compiled with `-fno-semantic-interposition`, and profile-guided. Here SQLite is compiled inside
+  `csrc/btree.c`, so the training run (`csrc/sqlite-train.c`, built with `-DJR_TRAIN_BTREE`) links that
+  object and does its feed, post and like-check reads through the B-tree functions, as this server does.
+- The loop waits for 64 completions (or 1 ms) before a pass, and JSON strings are escaped 8 bytes at a time.
+
+Since #572 (210,000 on the box): a **write window**. A POST waits, like during a checkpoint hold, until the last
+commit that wrote is 20 ms old; the waiting POSTs then run in one pass and share one commit, so a page several of
+them change goes to the WAL once. Reads don't wait. The box failed on p99 at only 72% CPU, and locally with the
+server's disk writes capped at 20 MB/s (`IO_WBPS=20mb`, 220k users) the long waits came from write holds when the
+WAL reached 15,000 pages. With the window: WAL bytes per request ~690 → ~578 (-16%), time held 30-34 → 21-22 s per
+2.5 min, p99 677-681 → 334-412 ms (2 runs each); at 300k without the cap p99 48 ms. Also tried, no gain: holding
+only the last 1,000 frames after a checkpoint (`TAIL_PAGES`), and checkpointing nonstop (`CKLOOP=on`).
+
 Julia 1.13.3, compiled ahead of time (`juliac --trim`) · no framework · SQLite 3.54.1 (amalgamation compiled from source, called with `ccall`) ·
 JWT HMAC from Ubuntu's OpenSSL 3 (`libssl3t64`) · **direct** (no Nginx: serves `0.0.0.0:80`)
 
@@ -93,6 +110,10 @@ Same local harness, both backends alternating (2026-11-19): blast (1,024 connect
 300,000 run failed once on a memory stall at the end of ramp-up (the 2 GB cgroup limit), as the
 original also does at 300k about half the time. A 5-minute hold at 300,000 (2026-11-22, host freshly
 rebooted) passed: 31.1k req/s, p95 54 / p99 174 ms, 0 errors, 92% CPU, cgroup memory peak 1.4 GB.
+Further 5-minute holds: 300,000 passed twice more (p95 43 and 36 ms) and failed once at p95 561 ms
+(94% CPU); 330,000 failed on CPU (p95 1.03 s at 93%). So on this harness the ceiling is about 300,000 and
+CPU-bound, no longer memory. A smaller page cache (`cache_size` 8 MB instead of 64 MB) lowered the container's
+memory peak by 150-350 MB at the same req/s; with no throughput gain it stays at 64 MB.
 btreediff also passes on a database grown by a stress run (with its 62 MB WAL not yet checkpointed).
 
 ## Credits
@@ -106,7 +127,12 @@ The code is our own, in Julia, but most of the design follows what other entries
 - **[fsharp-kestrel-delneg](../fsharp-kestrel-delneg/)**: checkpoints on their own thread and connection,
   holding writes (reads go on) once the WAL reaches 15,000 frames, letting that thread restart the WAL so
   the header `fsync` stays off the loop, and the Ubuntu 6.8.0-147 workaround for
-  `IORING_REGISTER_PBUF_RING` (retry with `resv[0]=1`).
+  `IORING_REGISTER_PBUF_RING` (retry with `resv[0]=1`). Via the original entry's later commits:
+  `mmap_size=0`, SQLite built with `-fno-semantic-interposition` and profile-guided (their
+  `sqlite-train.c` structure), and waiting for a batch of completions before a pass.
+- **[fsharp-uring-delneg](../fsharp-uring-delneg/)** (#437): the write window (writes commit at most once per
+  20 ms). With **[rust-iouring-kensac](../rust-iouring-kensac/)** (#264): the checkpoint thread at nice 19, and every connection opened with SQLite's `unix-excl` VFS
+  (the WAL index in process memory, no `-shm` file, no file locks per transaction).
 - **[rust-epoll-scooter1337](../rust-epoll-scooter1337/)**: the feed range scan: find the 20 newest ids,
   fetch rows and like counts with range scans when they are close together, and fall back to the plain
   query otherwise. Ours is a narrower variant (only consecutive ids; the counts come from one scan).
@@ -325,4 +351,27 @@ wrk users (`GEN=users`, think time per connection) are cheap, so they reach the 
 | btree probe | – | 330,000 (282 MB) | – |
 | btree hold 5m | – | 300,000 (273 MB) | – |
 | grow db for btreediff | – | 100,000 (146 MB) | – |
+| cache A/B: 64MB | – | 300,000 (272 MB) | – |
+| cache A/B: 8MB | – | 300,000 (240 MB) | – |
+| io calib: none | – | 220,000 (195 MB) | – |
+| io calib: wbps20 | – | 220,000 (195 MB) | – |
+| io calib: wbps10 | – | – | – |
+| io calib: wiops300 | – | – | – |
+| io calib: cpus0.65 | – | 220,000 (176 MB) | – |
+| io calib: wbps15 | – | 220,000 (232 MB) | – |
+| calib c65w20: new | – | 220,000 (201 MB) | – |
+| excl A/B w20: old | – | 220,000 (192 MB) | – |
+| excl A/B w20: new | – | 220,000 (243 MB) | – |
+| excl A/B: old | – | 300,000 (218 MB) | – |
+| excl A/B: new | – | 300,000 (214 MB) | – |
+| tail A/B w20: off | – | 220,000 (227 MB) | – |
+| tail A/B w20: 1000 | – | 220,000 (238 MB) | – |
+| tail A/B: off | – | 300,000 (216 MB) | – |
+| tail A/B: 1000 | – | 300,000 (222 MB) | – |
+| wwin A/B w20: 0 | – | 220,000 (228 MB) | – |
+| wwin A/B w20: 20 | – | 220,000 (223 MB) | – |
+| wwin A/B w20: 20+ckloop | – | 220,000 (193 MB) | – |
+| wwin A/B: 0 | – | – | – |
+| wwin A/B: 20 | – | 300,000 (210 MB) | – |
+| wwin A/B: 20+ckloop | – | 300,000 (225 MB) | – |
 <!-- results:end -->

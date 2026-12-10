@@ -55,12 +55,20 @@ const OWN_ARENA = 0xff          # a send from the slot's own buffer, not from an
 
 const SQ_ENTRIES = 4096
 const CQ_ENTRIES = 65536
-const NBUF = 16384              # provided receive buffers per ring (16 MB): every completion not yet handled
+# Provided receive buffers per ring (16 MB): every completion not yet handled
+# JR_NBUF: dev A/B only (dev/ct.sh NBUF=), a power of two; empty means the default.
+const NBUF = let v = get(ENV, "JR_NBUF", ""); isempty(v) ? 16384 : parse(Int, v) end
 const BUFSZ = 1024              # holds one; a request is a few hundred bytes, longer ones arrive in parts
 const ACCEPTS = 4096            # single-shot accepts in flight: refilled once per pass, so this is the most a
                                 # pass can accept. 256 overflowed the 4096-entry listen backlog during ramp-up
                                 # (dropped SYNs, clients retrying after 1 s / 3 s)
 const PASS_CAP = 1024           # completions handled per pass, so accepts and sends go out at least that often
+# Completions ring 0 waits for before a pass starts, or the 1 ms timeout (idea: fsharp-kestrel-delneg, which
+# waits for 32): bigger passes keep caches and branch predictors warm. User cycles per request at 200k users:
+# 1: 66-68k, 32: 60k, 64: 56-57k (PLAN 9.3). JR_WAITN: dev A/B only (dev/ct.sh WAITN=); empty: 64.
+const WAITN = let v = get(ENV, "JR_WAITN", ""); isempty(v) ? 64 : parse(Int, v) end
+# The timeout of that wait, ns. JR_WAIT_NS: dev A/B only (dev/ct.sh WAIT_NS=); empty: 1 ms.
+const WAIT_NS = let v = get(ENV, "JR_WAIT_NS", ""); isempty(v) ? 1_000_000 : parse(Int, v) end
 const ARENA_SIZE = 1 << 20
 const MAX_RINGS = 8
 const ACCEPT_ERR_SHOWN = Ref(false)
@@ -671,7 +679,7 @@ function uring_init(lfd::Cint)
     r, flags = Ring(0, nslots, want)
     U = Uring(lfd, [r], 1, flags, [Arena(Vector{UInt8}(undef, ARENA_SIZE), 0, 0)], 1, Buf(1 << 16),
         Vector{UInt8}[], Dict{UInt64,Vector{UInt8}}(), Tuple{Int,Int,UInt32}[], 1, 0, Tuple{Int,Int,UInt32}[], Tuple{Int,Int,UInt32}[],
-        Int64[0, 1_000_000], zeros(UInt64, 3), nslots, 0, 0, 0, 0, UInt64(0), zeros(Int, MAX_RINGS), 0, 0, UInt64(0), zeros(UInt64, 1))
+        Int64[0, WAIT_NS], zeros(UInt64, 3), nslots, 0, 0, 0, 0, UInt64(0), zeros(Int, MAX_RINGS), 0, 0, UInt64(0), zeros(UInt64, 1))
     U.evarg[3] = UInt(pointer(U.timeout))                    # getevents_arg.ts
     logln("io_uring: flags=0x$(string(flags, base = 16)) slots/ring=$nslots buffers=$NBUF x $BUFSZ B")
     U
@@ -698,13 +706,13 @@ function serve_uring(U::Uring)
             for r in rings
                 enter(r, 0, ENTER_GETEVENTS)                 # submit and run deferred work, no waiting
             end
-        elseif length(rings) == 1 && isempty(U.held)
+        elseif length(rings) == 1 && isempty(U.held) && WAITN == 1
             @dbg tw = time_ns()
             ret = enter(r0, 1, ENTER_GETEVENTS)
             @dbg U.wait_ns += time_ns() - tw
         else
             @dbg tw = time_ns()
-            ret = GC.@preserve U enter(r0, 1, ENTER_GETEVENTS | ENTER_EXT_ARG, Ptr{Cvoid}(pointer(U.evarg)), 24)
+            ret = GC.@preserve U enter(r0, WAITN, ENTER_GETEVENTS | ENTER_EXT_ARG, Ptr{Cvoid}(pointer(U.evarg)), 24)
             @dbg U.wait_ns += time_ns() - tw
             for k in 2:length(rings)
                 enter(rings[k], 0, ENTER_GETEVENTS)
@@ -776,7 +784,7 @@ function serve_uring(U::Uring)
                     " max_pass_ms=$(U.max_pass_ns ÷ 1_000_000) backlog_passes=$(U.backlogs) nobufs=$(U.nobufs)" *
                     " ring_cqes=$(join(U.ring_cqes[1:length(U.rings)], '/')) arenas=$(length(U.arenas))" *
                     " loop_wait_pct=$(round(Int, U.wait_ns / 1e7 / (now - st.at)))" *
-                    " ckpts=$(ccall((:jr_ckpt_count, LIBJR), Clong, ())) holds=$(ccall((:jr_ckpt_holds, LIBJR), Clong, ()))" *
+                    " ckpts=$(ccall((:jr_ckpt_count, LIBJR), Clong, ())) holds=$(ccall((:jr_ckpt_holds, LIBJR), Clong, ())) tail_holds=$(ccall((:jr_ckpt_tail_holds, LIBJR), Clong, ()))" *
                     " hold_timeouts=$(ccall((:jr_ckpt_hold_timeouts, LIBJR), Clong, ()))" *
                     " hold_ms=$(ccall((:jr_ckpt_hold_ms, LIBJR), Clong, ()))" *
                     " wal_max_pages=$(ccall((:jr_ckpt_max_pages, LIBJR), Clong, ()))" *

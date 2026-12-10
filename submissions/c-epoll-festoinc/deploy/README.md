@@ -11,9 +11,12 @@ sudo bash install.sh          # build-essential, curl, unzip, ca-certificates
 bash build.sh                 # downloads pinned SQLite 3.54.1, builds bin/server
 ```
 
-`build.sh` uses `-march=x86-64-v2`, so the binary runs on any x86-64 server.
-If you want to squeeze out a little more, rebuild with `MARCH=-march=native`
-(or edit the script) on the exact machine that will serve traffic.
+`build.sh` uses `-march=native` by default and also does a short PGO training
+run on a temporary copy of `seed/feed.db` when the seed and tokens are present.
+If either is missing, or training fails, it falls back to a plain build. Use
+`PGO=0 bash build.sh` to skip the training run, or
+`MARCH=-march=x86-64-v2` for a portable CI binary. The PGO build takes roughly
+2–3 minutes; the plain build is about half that.
 
 ## 2. Build the seed database
 
@@ -51,10 +54,11 @@ curl -s http://127.0.0.1/feed | head -c 200; echo
 journalctl -u feed-server -n 20 --no-pager
 ```
 
-The service runs 4 workers on `0.0.0.0:80` by default (see the unit file).
-Each worker can hold about 60k connections under `LimitNOFILE=65535`, so four
-workers give roughly 240k connection slots. If you put Nginx in front instead,
-set `HOST=127.0.0.1 PORT=3000 WORKERS=1`.
+The service runs 3 workers on `0.0.0.0:80` by default (see the unit file).
+Each worker can hold about 60k connections under `LimitNOFILE=65535`, so three
+workers give roughly 195k connection slots. A fourth process only adds context
+switches on one vCPU. If you put Nginx in front instead, set
+`HOST=127.0.0.1 PORT=3000 WORKERS=1`.
 
 ## 4. Run the official test suite
 
@@ -88,9 +92,10 @@ failed requests. Every probe should start from a fresh database copy.
 Useful knobs while tuning:
 
 ```bash
-WORKERS=1|2|4     # process count; direct mode defaults to 4
-NO_SCHED_BATCH=1  # disable the default SCHED_BATCH policy
-DEBUG_CKPT=1      # log the checkpoint helper's nlog/nckpt once a second
+WORKERS=1|2|3     # process count; direct mode defaults to 3
+SCHED_BATCH=1     # opt in to SCHED_BATCH (throughput over tail latency)
+STATS=1           # per-worker pass/request/fast-path counters once a second
+DEBUG_CKPT=1      # log the checkpoint helper's nlog/nckpt
 ```
 
 Watch memory and the WAL:
@@ -99,10 +104,11 @@ Watch memory and the WAL:
 watch -n1 'free -m; ls -lh /opt/feed/feed.db*; systemctl show feed-server -p MemoryCurrent'
 ```
 
-The checkpoint helper should keep `feed.db-wal` at a few MB. If it grows to
-tens of MB under load, check `DEBUG_CKPT` output: `nlog`/`nckpt` should be
-close to each other and the helper should be running. The server's own
-`wal_autocheckpoint` (50,000 pages) is only a safety net.
+The checkpoint helper should keep `feed.db-wal` at roughly 10–30 MB under the
+benchmark's write mix. If it grows without bound, check `DEBUG_CKPT` output:
+`nlog`/`nckpt` should be close to each other and the helper should be running
+(the first worker restarts it if it dies). The serving processes set
+`wal_autocheckpoint=0`; the helper owns WAL maintenance.
 
 ## 6. Resetting between benchmark runs
 

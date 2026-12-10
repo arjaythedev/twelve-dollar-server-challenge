@@ -8,7 +8,7 @@ with `--enable-preview`. There are no libraries and no JDBC.
   `io_uring_setup/enter/register` and `mmap` calls, no liburing, no JNI) instead of `java.nio` or epoll. Each connection is a
   slot in a ring's registered ("fixed") file table, not a file descriptor, so the process's open-file limit (65,535 on the
   benchmark box) does not cap the number of connections: 250k connections use about 20 real fds. One ring's table cannot
-  exceed that limit, so rings are created lazily, about 65k connections each, and ring 0 watches the others.
+  exceed that limit, so there are several rings (made at start), about 65k connections each, and ring 0 watches the others.
   Per connection there is one multishot `recv` into a shared provided-buffer ring (an idle connection owns no buffer) and at
   most one `send` in flight, from a staging slab. Accepts are multishot too. The HTTP parser, JWT check and SQLite code are
   unchanged by this.
@@ -31,10 +31,27 @@ with `--enable-preview`. There are no libraries and no JDBC.
   (25 vs 59 microseconds per like in a SQLite-only test).
 - **Large SQLite page cache** (96 MB reader, 64 MB writer). It lives in our process, so the kernel cannot evict the
   hot pages when memory is tight. Measured miss rate in the load pattern: about 0%.
-- **Background WAL checkpoint** (PASSIVE, every 500 ms, own connection), with `wal_autocheckpoint=0`: no commit waits for
-  a checkpoint, and the WAL cannot grow without limit under heavy write load.
+- **A 10 ms write window** (`WRITE_WINDOW_MS`): after the first queued write the writer waits that long before it starts
+  the transaction, so more writes share one commit and one wake-up of the event loop. Writer CPU went from 6.2 to 4.3
+  microseconds per request in the load pattern; a write's reply waits at most 10 ms longer.
+- **WAL checkpoint on the writer thread** (PASSIVE, at most every second, `CKPT_MS`, right after the replies of a commit
+  are handed to the event loop), with `wal_autocheckpoint=0`: no reply waits for a checkpoint. It has to be the writer: SQLite only
+  restarts the WAL (reuses it from the start) when a write begins just after a checkpoint copied every frame. A checkpoint
+  on its own timer and connection never got that, and the WAL grew to 2 GB in 3 minutes under load and filled the page
+  cache of a 2 GB box. Now it stays under about 100 MB.
+- **Rings are created at start** (6, about 65k connections each) and only one ring accepts at a time: creating a ring late,
+  after ~130k sockets, failed with ENOMEM, and two armed accepts on one listen socket can lose a wake-up.
 - Keep-alive, pipelining and Content-Length bodies. Idle connections are never closed by the server.
 - `start.sh` raises the soft open-file limit to the hard limit and fixes the heap (no heap-growth full GCs).
 
-Measured on one pinned core, 2 GB cgroup, 200k concurrent users: about 21k req/s, p95 between 10 and 140 ms, no errors
-(250k users also passes locally: 26k req/s, p95 14 ms). About 40 microseconds of CPU per request, so one core tops out near 25k req/s.
+- **Completion-queue overflow is flushed.** If a ring's completion queue fills (a slow disk made ~16k completions pile up),
+  the kernel parks new completions in an overflow list that only `io_uring_enter(GETEVENTS)` on that ring returns. Every
+  pass checks each ring's overflow flag and flushes it, so the queues can stay at 16k entries (32k queues failed to
+  allocate on a machine with fragmented memory). Ring creation is retried, and a ring that still could not be made is
+  tried again when it is needed.
+- `STATS=1` in the environment prints, every 5 s, the longest loop pass, checkpoint and commit times, and each ring's state.
+
+Measured on one pinned core, 2 GB cgroup, 200k concurrent users held 5 minutes: 21k req/s, p95 4 ms, no errors, 1.3 GB
+including kernel socket memory (about 4 KB per connection). 250k users also passes locally when the clients ramp up;
+past that the 2 GB cgroup, not the code, is the limit. About 44 microseconds of CPU per request on the benchmark box, so
+one core tops out near 22k req/s (about 230k users).

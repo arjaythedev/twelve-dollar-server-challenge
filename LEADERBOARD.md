@@ -1919,6 +1919,9 @@ row and isn't merged.
 ᶲ **nish-std-amritk** stays on its merged #606 row (`093ee80`). Follow-up PR **#607** (`248d1f8`, Nish 0.62.2 → 0.63.0,
 2026-12-10): **280,000** held 5 min (26,667 req/s, p95 258.5 / p99 780.2 ms, 75 % CPU, 0 errors, 949 MB; 290,000 and
 300,000 failed the 2-minute probe on p99 (2.47 / 11.5 s)), 42/42 tests, so it's below the merged row and isn't merged.
+Re-run at #607's new head `a922121` (compact connection rows, pooled partial buffers, pollWait retry, 2026-12-10):
+**270,000** held 5 min (25,861 req/s, p95 45.8 / p99 451.4 ms, 74 % CPU, 0 errors, 954 MB; 280,000 failed the 2-minute
+probe on p95/p99 (862 ms / 1.31 s)), 42/42 tests, still below the merged row, not merged.
 
 ## Patches (ᵖ) and failures
 

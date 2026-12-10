@@ -13,10 +13,23 @@ written through prepared statements), `nish/json` and `nish/json-tokenizer`,
 SQLite is unmodified.
 
 **Builds with Nish 0.62.2.** Changes since the version of this entry that
-scored 250,000 (#566), and earlier changes since 240,000, each measured on a
+scored 257,000 (#600), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
 
+- **Passive-only WAL restart (`WAL_HOLD_FRAMES=16384`, `WAL_HOLD_MAX_MS=400`)**
+  (`src/server.ts`, `src/main.ts`): removes the separate `RESTART` checkpointer
+  process and never runs `PRAGMA wal_checkpoint(RESTART)`. Instead, the single
+  `nice 19` checkpointer runs `PASSIVE` checkpoints only; once the WAL reaches
+  `16,384` frames and the checkpointer has backfilled within `1,024` frames of
+  the tail (or past `32,768` frames), the serving loop briefly holds incoming
+  writes while reads keep serving at full speed until `nBackfill >= mxFrame`
+  (capped at `400 ms`), after which the next normal write batch restarts the
+  WAL at frame 1 inside SQLite's own `walRestartLog`. Eliminates `RESTART`
+  write-lock stalls (`maxHeldMs=0` across every 10 s window); on strictly
+  alternating 250K probes this cut `HOLD p99` from `1,136–1,843 ms` to
+  `732–745 ms` and `sys` CPU by `1.0–6.9` points (`19.20–22.62` →
+  `18.70–19.29 µs/req`).
 - **Nish 0.62.2 io_uring send-chunk sizing** (amritk/nish#2957, #2961): halves
   per-send chunk size (`UR_CHUNK` 16 KiB → 8 KiB, `UR_SENDPOOL_MAX` 1,024 → 512
   per ring) while keeping the double-pump batching of 0.61.0 (~5,000 passes/10 s,
@@ -364,6 +377,12 @@ code:
   [cpp-io_uring-0329-at](../cpp-io_uring-0329-at): scanning the tail of the
   `posts` table B-tree for `GET /feed` when `created_at` is monotonic with
   `id` (`FEED_TAIL`).
+- [mojo-iouring-oh-meh](../mojo-iouring-oh-meh),
+  [rust-iouring-kensac](../rust-iouring-kensac) and
+  [cpp-io_uring-0329-at](../cpp-io_uring-0329-at): passive-only WAL restart
+  by briefly holding writes at a soft frame watermark while reads continue,
+  letting the next normal write restart the WAL at frame 1 without a
+  `RESTART` checkpoint lock (`WAL_HOLD_FRAMES`).
 
 [c-iouring-pavlyhalim](../c-iouring-pavlyhalim) and
 [c-epoll-unorig-username](../c-epoll-unorig-username) were also built and run

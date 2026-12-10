@@ -110,7 +110,7 @@ const open = (path: string, pragmas: string[]): Database | null => {
  * file is synced just before each RESTART, so the RESTART holds the lock only
  * to copy and sync its last frames.
  */
-const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32, stats: boolean, restarts: boolean): i32 => {
+const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32, stats: boolean, restarts: boolean, holdFrames: i64): i32 => {
   // On one CPU the checkpointer would take the server's core for its whole
   // copy; at a low priority it copies in the time the server leaves idle.
   if (nice > 0) {
@@ -139,6 +139,8 @@ const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32,
   const passive = db.prepare("PRAGMA wal_checkpoint(PASSIVE)").expect("checkpoint")
   const restart = db.prepare("PRAGMA wal_checkpoint(RESTART)").expect("checkpoint")
   db.exec("PRAGMA busy_timeout=0").expect("busy_timeout")
+  const shmHead: u8[] = new Array<u8>(104)
+  let shmFd: i32 = -1
   let nP: i64 = 0
   let pNs: i64 = 0
   let pMax: i64 = 0
@@ -149,16 +151,43 @@ const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32,
   let maxFrames: i64 = 0
   let sMax: i64 = 0
   let at: i64 = monotonicNanos()
+  let urgent: boolean = false
   while (true) {
-    pollWait(tick, ready, everyMs)
+    if (holdFrames > toI64(0)) {
+      if (urgent) {
+        pollWait(tick, ready, 2)
+      } else {
+        let slept: i32 = 0
+        while (slept < everyMs) {
+          const slice: i32 = everyMs - slept > 10 ? 10 : everyMs - slept
+          pollWait(tick, ready, slice)
+          slept += slice
+          if (shmFd < 0) {
+            shmFd = fileOpen(`${path}-shm`)
+          }
+          if (shmFd >= 0 && fileReadAt(shmFd, shmHead, 0, 104, toI64(0)) === 104) {
+            const mx: i64 = le32(shmHead, 16)
+            const fl: i64 = le32(shmHead, 96)
+            if (mx >= holdFrames && fl < mx) {
+              break
+            }
+          }
+        }
+      }
+    } else {
+      pollWait(tick, ready, everyMs)
+    }
     const t0: i64 = monotonicNanos()
     // One row: (busy, frames in the log, frames checkpointed).
     let frames: i64 = 0
+    let filled: i64 = 0
     const r = passive.step()
     if (r.isOk() && r.value) {
       frames = passive.columnI64(1)
+      filled = passive.columnI64(2)
     }
     const p = passive.reset()
+    urgent = holdFrames > toI64(0) && frames >= holdFrames && filled < frames
     const t1: i64 = monotonicNanos()
     nP++
     pNs += t1 - t0
@@ -330,14 +359,20 @@ export const main = (): i32 => {
   const rings: boolean = (getenv("RING") ?? "1") !== "0" && ringsWork()
   const workers: i32 = envInt("WORKERS", rings ? 1 : 5)
   cfg.feedTail = workers === 1 && (getenv("FEED_TAIL") ?? "1") !== "0"
+  cfg.walHoldFrames = workers === 1 && (getenv("WAL_HOLD_FRAMES") ?? "16384") !== "0" ? toI64(envInt("WAL_HOLD_FRAMES", 16384)) : toI64(0)
+  cfg.walHoldMaxMs = envInt("WAL_HOLD_MAX_MS", 400)
   cfg.slots = envInt("SLOTS", rings ? 350000 : 60000)
   // One process on rings keeps a 64 MiB page cache, which measured 2.4% less
   // CPU a request than 16 MiB; five on descriptors keep 16 MiB each.
   cfg.cacheKib = envInt("CACHE_KIB", rings ? 65536 : 16384)
   const prefork = new PreforkConfig()
-  // A split checkpointer is two processes: copies at a low priority, the
-  // RESTART at the serving process's (`restarter`).
-  const split: boolean = (getenv("CKPT_SPLIT") ?? "1") !== "0"
+  // When passive-only WAL restart (`walHoldFrames > 0`) is enabled, one low-
+  // priority PASSIVE checkpointer is enough: past the soft watermark the
+  // serving loop briefly holds writes (reads go on) until the checkpointer
+  // backfills the last frames, and the next normal write restarts the WAL at
+  // frame 1 without ever taking a RESTART checkpoint lock.
+  const passiveRestart: boolean = cfg.walHoldFrames > toI64(0)
+  const split: boolean = !passiveRestart && (getenv("CKPT_SPLIT") ?? "1") !== "0"
   prefork.workers = workers + (split ? 2 : 1)
   prefork.restart = false
   // The checkpointer starts the log again once it holds `restartFrames`. A
@@ -352,9 +387,9 @@ export const main = (): i32 => {
     return index === PREFORK_STOPPED ? 0 : 1
   }
   if (index === workers) {
-    return checkpointer(cfg.sqlitePath, envInt("CHECKPOINT_MS", 250), toI64(restartFrames), envInt("CHECKPOINT_NICE", 19), (getenv("STATS") ?? "0") === "1", !split)
+    return checkpointer(cfg.sqlitePath, envInt("CHECKPOINT_MS", 250), toI64(restartFrames), envInt("CHECKPOINT_NICE", 19), (getenv("STATS") ?? "0") === "1", !split && !passiveRestart, cfg.walHoldFrames)
   }
-  if (index === workers + 1) {
+  if (split && index === workers + 1) {
     return restarter(cfg.sqlitePath, envInt("RESTART_POLL_MS", 50), toI64(restartFrames), toI64(envInt("TAIL_FRAMES", 1024)), (getenv("STATS") ?? "0") === "1")
   }
   // WAL with synchronous=NORMAL: a commit is in the log before it is

@@ -11,6 +11,7 @@
 // `COMMIT` returns (rule 6); if it fails, every write in the group answers
 // 500 and none is retried, since none committed.
 import { netClose, netRead, netWrite, pollAdd, pollCreate, pollModify, pollWait, pollWaitBatchUs, tcpAccept } from "nish:net"
+import { fileOpen, fileReadAt } from "nish:fs"
 import { monotonicNanos } from "nish:process"
 import { copyBytes } from "nish/bytes"
 import { Cursor, Database, SQLITE_BUSY, SQLITE_DONE, SQLITE_INTEGER, SQLITE_TEXT, Statement } from "nish/sqlite"
@@ -124,6 +125,10 @@ export class ServerConfig {
   feedTail: boolean = true
   /** How often to call malloc_trim(0) in ms; 0 disables (`TRIM_MS`). */
   trimMs: i32 = 15000
+  /** Soft WAL frame watermark for passive-only write-hold restart (`WAL_HOLD_FRAMES`, 0 disables). */
+  walHoldFrames: i64 = 0
+  /** Safety cap on a single WAL restart write-hold in ms (`WAL_HOLD_MAX_MS`). */
+  walHoldMaxMs: i32 = 400
   /**
    * Return from the loop this many ms after it starts, so the process exits
    * normally (`EXIT_AFTER_MS`; 0, the default, never). Only build.sh's
@@ -325,6 +330,19 @@ export class FeedServer {
   held: boolean = false
   heldSince: i64 = 0
   maxHeldMs: i64 = 0
+  /** Passive-only WAL restart state (reads `-shm` header; never writes it). */
+  shmPath: string = ""
+  shmFd: i32 = -1
+  shmHead: u8[]
+  walHoldFrames: i64 = 0
+  walHoldMaxMs: i32 = 400
+  walHolding: boolean = false
+  walHoldStartMs: i64 = 0
+  walCheckMs: i64 = 0
+  walHoldCooldownUntil: i64 = 0
+  walHolds: i64 = 0
+  walHoldExpired: i64 = 0
+  walMaxHoldMs: i64 = 0
   /** The answer being written for a read. */
   out: Out
   /** A text column's bytes, between SQLite and `out`. */
@@ -406,6 +424,10 @@ export class FeedServer {
     this.likeSeek = cfg.likeSeek
     this.oneTx = cfg.oneTx
     this.trimMs = cfg.trimMs
+    this.shmPath = `${cfg.sqlitePath}-shm`
+    this.shmHead = new Array<u8>(104)
+    this.walHoldFrames = cfg.walHoldFrames
+    this.walHoldMaxMs = cfg.walHoldMaxMs
     this.tailMaxAt = new Array<u8>(64)
     this.stampNow = new Stamp()
     this.ping = db.prepare("SELECT 1").expect("ping")
@@ -505,9 +527,10 @@ export class FeedServer {
     let sBusyNs: i64 = 0
     while (true) {
       // A held write group retries within 1 ms.
+      const waitMs: i32 = this.held || (this.walHolding && this.writes.length > 0) ? 1 : 1000
       const n: i32 = this.batchUs > 0
-        ? pollWaitBatchUs(this.loop, ready, this.held ? 1 : 1000, this.batchMin, this.batchUs)
-        : pollWait(this.loop, ready, this.held ? 1 : 1000)
+        ? pollWaitBatchUs(this.loop, ready, waitMs, this.batchMin, this.batchUs)
+        : pollWait(this.loop, ready, waitMs)
       if (n < 0 && n !== -4) {
         return 1
       }
@@ -539,17 +562,41 @@ export class FeedServer {
         }
         rounds++
       }
-      if (this.reading && (!this.oneTx || this.writes.length === 0)) {
+      if (this.reading && (!this.oneTx || this.writes.length === 0 || this.walHolding)) {
         this.endRead()
+      }
+      if (this.walHolding && this.passMs - this.walCheckMs >= toI64(2)) {
+        this.walCheckMs = this.passMs
+        const dur: i64 = this.passMs - this.walHoldStartMs
+        let done: boolean = false
+        if (this.shmFd >= 0 && fileReadAt(this.shmFd, this.shmHead, 0, 104, toI64(0)) === 104) {
+          const b: u8[] = this.shmHead
+          const mx: i64 = toI64(b[16]) | (toI64(b[17]) << toI64(8)) | (toI64(b[18]) << toI64(16)) | (toI64(b[19]) << toI64(24))
+          const fl: i64 = toI64(b[96]) | (toI64(b[97]) << toI64(8)) | (toI64(b[98]) << toI64(16)) | (toI64(b[99]) << toI64(24))
+          done = mx === toI64(0) || fl >= mx
+        }
+        const expired: boolean = dur >= toI64(this.walHoldMaxMs)
+        if (done || expired) {
+          this.walHolding = false
+          if (dur > this.walMaxHoldMs) {
+            this.walMaxHoldMs = dur
+          }
+          if (done) {
+            this.walHoldCooldownUntil = this.passMs + toI64(200)
+          } else {
+            this.walHoldExpired = this.walHoldExpired + toI64(1)
+            this.walHoldCooldownUntil = this.passMs + toI64(1000)
+          }
+        }
       }
       // Every pass tries the waiting writes, a group held by the write lock
       // included (`commitWrites` clears `held` once BEGIN IMMEDIATE takes
       // it). A group's answers can serve writes pipelined behind them, which
       // join the next group: it commits now rather than after the next
-      // wait, unless the lock is taken.
+      // wait, unless the lock is taken or a WAL restart hold is active.
       let groups: i32 = 0
       const tc: i64 = this.stats ? monotonicNanos() : toI64(0)
-      while (this.writes.length > 0 && groups < 8 && (groups === 0 || !this.held)) {
+      while (!this.walHolding && this.writes.length > 0 && groups < 8 && (groups === 0 || !this.held)) {
         this.commitWrites()
         if (this.reading && (!this.oneTx || this.writes.length === 0)) {
           this.endRead()
@@ -558,6 +605,22 @@ export class FeedServer {
       }
       if (this.reading) {
         this.endRead()
+      }
+      if (!this.walHolding && this.walHoldFrames > toI64(0) && this.passMs >= this.walHoldCooldownUntil && this.passMs - this.walCheckMs >= toI64(50)) {
+        this.walCheckMs = this.passMs
+        if (this.shmFd < 0) {
+          this.shmFd = fileOpen(this.shmPath)
+        }
+        if (this.shmFd >= 0 && fileReadAt(this.shmFd, this.shmHead, 0, 104, toI64(0)) === 104) {
+          const b: u8[] = this.shmHead
+          const mx: i64 = toI64(b[16]) | (toI64(b[17]) << toI64(8)) | (toI64(b[18]) << toI64(16)) | (toI64(b[19]) << toI64(24))
+          const fl: i64 = toI64(b[96]) | (toI64(b[97]) << toI64(8)) | (toI64(b[98]) << toI64(16)) | (toI64(b[99]) << toI64(24))
+          if (mx >= this.walHoldFrames && (mx - fl <= toI64(1024) || mx >= this.walHoldFrames * toI64(2))) {
+            this.walHolding = true
+            this.walHoldStartMs = this.passMs
+            this.walHolds = this.walHolds + toI64(1)
+          }
+        }
       }
       // After a small pass, with no write left waiting for the lock, let
       // requests gather for `batchMs` (the pass's responses are sent first),
@@ -588,8 +651,11 @@ export class FeedServer {
         if (this.writes.length > 0) sWrites++
         if (n <= 0) sEmpty++
         if (this.passMs - sAt >= toI64(10000)) {
-          console.log(`stats passes=${sPasses} events=${sEvents} naps=${sNaps} big=${sBig} writesLeft=${sWrites} empty=${sEmpty} busyMs=${sBusyNs / toI64(1000000)} commitMs=${sCommitNs / toI64(1000000)} maxCommitMs=${sMaxCommitNs / toI64(1000000)} maxPassMs=${sMaxPassNs / toI64(1000000)} maxHeldMs=${this.maxHeldMs}`)
+          console.log(`stats passes=${sPasses} events=${sEvents} naps=${sNaps} big=${sBig} writesLeft=${sWrites} empty=${sEmpty} busyMs=${sBusyNs / toI64(1000000)} commitMs=${sCommitNs / toI64(1000000)} maxCommitMs=${sMaxCommitNs / toI64(1000000)} maxPassMs=${sMaxPassNs / toI64(1000000)} maxHeldMs=${this.maxHeldMs} walHolds=${this.walHolds} walExp=${this.walHoldExpired} walMaxMs=${this.walMaxHoldMs}`)
           this.maxHeldMs = 0
+          this.walHolds = 0
+          this.walHoldExpired = 0
+          this.walMaxHoldMs = 0
           sCommitNs = 0
           sMaxCommitNs = 0
           sMaxPassNs = 0

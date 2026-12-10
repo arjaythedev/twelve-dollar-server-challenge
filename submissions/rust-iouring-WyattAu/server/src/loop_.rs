@@ -239,39 +239,61 @@ impl Server {
         // (falls back to normal fds + the churn governor; the conformance
         // suite and any kernel < 5.19 run through this path).
         let direct_on = !off("URING_DIRECT");
-        let slots: u32 = std::env::var("URING_SLOTS")
+        // The sparse-table size: some kernels bound register_files_sparse
+        // by RLIMIT_NOFILE (EMFILE otherwise), others don't. Probe
+        // top-down: the requested size, then 4x rlimit, then rlimit —
+        // the first that registers wins (a table at or above the
+        // connection count is the whole point of the bypass).
+        let rlim = unsafe {
+            let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl);
+            rl.rlim_cur
+        };
+        let requested = std::env::var("URING_SLOTS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(400_000);
+            .unwrap_or(400_000u32);
+        let file_ladder: Vec<Option<u32>> = if direct_on {
+            vec![
+                Some(requested),
+                Some(((rlim as u32).saturating_mul(4)).max(4_096)),
+                Some(((rlim as u32).saturating_sub(1_024)).max(4_096)),
+            ]
+        } else {
+            vec![None]
+        };
         let flags = uring_kit::uring::UringFlags {
             sqpoll: on("URING_SQPOLL"),
             coop_taskrun: !off("URING_COOP"),
             single_issuer: !off("URING_ISSUER"),
             defer_taskrun: !off("URING_DEFER"),
-            registered_files: direct_on.then_some(slots),
+            registered_files: file_ladder[0],
         };
         let engine = {
             // SQPOLL historically caps usable entries lower; keep the
             // clamp when it is on (the plain ring takes the full 32k).
             let cap = if flags.sqpoll { 16_384u32.min(RING_ENTRIES) } else { RING_ENTRIES };
-            // Ladder on ENOMEM/EPERM: big rings exceed the box's memlock
-            // accounting on stock units (observed: 32k-entry ENOMEM with
-            // an 8MB RLIMIT_MEMLOCK). Any of these sizes clears the
-            // 16k-connection band; the largest that fits wins. The
-            // second ladder drops the setup flags (DEFER_TASKRUN needs
-            // SINGLE_ISSUER and a 5.19+ kernel; EINVAL on older ones),
-            // the third drops the direct-descriptor table too (5.19-
-            // kernels) — the plain ring is the compatibility floor.
+            // Ladder on ENOMEM/EMFILE/EPERM/EINVAL: big rings exceed the
+            // box's memlock accounting on stock units (observed: 32k-entry
+            // ENOMEM with an 8MB RLIMIT_MEMLOCK); the sparse-table probe
+            // walks file-table sizes (some kernels bound it by
+            // RLIMIT_NOFILE — the CI runner's EMFILE); DEFER_TASKRUN
+            // needs a 5.19+ kernel (EINVAL older); the plain ring is the
+            // compatibility floor.
             let mut no_files = flags;
             no_files.registered_files = None;
+            let mut attempts: Vec<uring_kit::uring::UringFlags> = Vec::new();
+            for files in &file_ladder {
+                let mut f = flags;
+                f.registered_files = *files;
+                attempts.push(f);
+            }
+            attempts.push(no_files);
+            attempts.push(uring_kit::uring::UringFlags::default());
             let ladder = [cap, 16_384u32.min(cap), 8_192, 4_096];
             let mut built = None;
             let mut last_err = String::new();
-            for attempt_flags in [
-                flags,
-                no_files,
-                uring_kit::uring::UringFlags::default(),
-            ] {
+            'attempts: for attempt_flags in attempts {
                 for entries in ladder {
                     match uring_kit::uring::UringEngine::new_with_flags(entries, None, attempt_flags) {
                         Ok(e) => {
@@ -282,20 +304,18 @@ impl Server {
                                 attempt_flags.registered_files.is_some()
                             );
                             built = Some(e);
-                            break;
+                            break 'attempts;
                         }
                         Err(e)
                             if e.raw_os_error() == Some(libc::ENOMEM)
                                 || e.raw_os_error() == Some(libc::EPERM)
-                                || e.raw_os_error() == Some(libc::EINVAL) =>
+                                || e.raw_os_error() == Some(libc::EINVAL)
+                                || e.raw_os_error() == Some(libc::EMFILE) =>
                         {
                             last_err = e.to_string();
                         }
                         Err(e) => return Err(format!("ring setup: {e}")),
                     }
-                }
-                if built.is_some() {
-                    break;
                 }
             }
             built.ok_or_else(|| format!("ring setup: {last_err}"))?
@@ -802,10 +822,11 @@ impl Server {
     fn admit(&mut self, fd: RawFd) {
         let direct = self.engine.direct_files();
         // Capacity: in direct mode the NOFILE wall is gone — the bound
-        // is the registered-slot table (400k slots); in the fallback
-        // (normal-fd) mode the POOL_CAPACITY fd budget still applies.
+        // is the registered-slot table (its size comes from the setup
+        // ladder: URING_SLOTS, then 4x rlimit, then rlimit); in the
+        // fallback (normal-fd) mode the POOL_CAPACITY fd budget applies.
         let cap: usize = if direct {
-            (SLOT_COUNT - 16) as usize
+            (self.engine.file_table_size().saturating_sub(16)) as usize
         } else {
             POOL_CAPACITY
         };
@@ -842,8 +863,7 @@ impl Server {
                 }
             }
         } else {
-            self.engine
-                .add_stream(fd, Token::new(Op::Read, 0, 0, 0));
+            let _ = self.engine.add_stream(fd, Token::new(Op::Read, 0, 0, 0));
             fd
         };
         let generation = self.next_generation;

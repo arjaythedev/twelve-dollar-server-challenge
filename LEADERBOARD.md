@@ -82,7 +82,10 @@ limit (0.93 % connect timeouts, see ᶠ). Its later follow-up #579 (`5f64852`, f
 held, not merged: it tied the merged row) also held 200,000 (19,633 req/s, p95 92.8 / p99 699.3 ms, 0 err, 72 % CPU,
 34 µs/req, 936 MB, 2026-12-07). julia-iouring_btree-amanica is scored at its follow-up PR #573 (`f208587`, merged:
 20 ms write window, `unix-excl` VFS, nice-19 checkpoint thread); its earlier #573 commit (`064cade`) held 270,000 and
-its merged #572 code (`416ac19`) 210,000. c-epoll-festoinc is scored at
+its merged #572 code (`416ac19`) 210,000. Its later follow-up #608 (`92eb652`, opt-in WAL write-back kick and
+pre-opened rings, both off by default; held, not merged: it scored below the merged row) held 253,000 (24,377 req/s,
+p95 46.2 / p99 325.0 ms, 0 err, 73 % CPU, 27 µs/req, 1,137 MB, 2026-12-10; 266,000 failed the 5-minute hold on 55 %
+connection-refused errors). c-epoll-festoinc is scored at
 its follow-up PR #578 (`3d28dbd`, merged: batched writes, two-phase checkpoint, PGO trained on the box); its merged #577
 code (`e2f113a`) held 147,000 and its merged #542 code 135,000. Its later follow-up #581 (`61b0254`, 4 workers with
 4 SO_REUSEPORT listeners each; held, not merged: it scored below the merged row) held 200,000 (19,621 req/s, p95 151.1 /

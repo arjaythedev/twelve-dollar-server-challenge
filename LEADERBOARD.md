@@ -141,12 +141,12 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 | 37 | swift-iouring-c2p-cmd | #314 | Swift (io_uring, SQLite B-tree reads) | **257,000** ⁱ | 24,737 | 55.9 | 163.6 | 0.00 | 76 | 28 | 675 | 2026-11-05 |
 | 37 | cider-iouring-pomilon-v6 | #557 | Cider (native x86-64, io_uring, SQLite B-tree reads) | **257,000** | 24,667 | 146.6 | 306.2 | 0.04 | 91 | 34 | 789 | 2026-11-28 |
 | 37 | julia-iouring-amanica | #518 | Julia (juliac AOT, io_uring, SQLite, PGO) | **257,000** ᶰ | 24,728 | 83.2 | 341.6 | 0.00 | 81 | 30 | 1,064 | 2026-12-04 |
-| 42 | asm-iouring-unorig-username | #206 | x86-64 asm (io_uring) | **250,000** ᶽ | 24,053 | 141 | 397 | 0.00 | 91 | 34 | 1,486 | 2026-10-30 |
-| 42 | ada-native-visseranalytics | #237 | Ada (GNAT, io_uring) | **250,000** | 24,119 | 84 | 286 | 0.00 | 77 | 29 | 1,169 | 2026-11-01 |
-| 42 | c-rawuring-thehimalayanleo | #269 | C (io_uring, SQLite B-tree reads) | **250,000** | 24,014 | 220 | 359 | 0.00 | 79 | 30 | 970 | 2026-11-02 |
-| 42 | rust-iouring-not-my-segfault | #401 | Rust (io_uring, SQLite B-tree reads) | **250,000** | 24,071 | 138.1 | 678.7 | 0.00 | 79 | 30 | 1,297 | 2026-11-12 |
-| 42 | luajit-iouring-asxpi | #436 | LuaJIT (io_uring, SQLite B-tree reads) | **250,000** ᴵ | 24,064 | 149.6 | 460.4 | 0.00 | 78 | 30 | 1,187 | 2026-11-14 |
-| 42 | nish-std-amritk | #566 | Nish (TypeScript subset → LLVM native, io_uring, SQLite B-tree reads, PGO) | **250,000** ᵑ | 24,125 | 42.3 | 355.5 | 0.00 | 72 | 27 | 1,642 | 2026-12-09 |
+| 37 | nish-std-amritk | #600 | Nish (TypeScript subset → LLVM native, io_uring, SQLite B-tree reads, PGO) | **257,000** | 24,755 | 23.5 | 166.9 | 0.00 | 72 | 26 | 963 | 2026-12-10 |
+| 43 | asm-iouring-unorig-username | #206 | x86-64 asm (io_uring) | **250,000** ᶽ | 24,053 | 141 | 397 | 0.00 | 91 | 34 | 1,486 | 2026-10-30 |
+| 43 | ada-native-visseranalytics | #237 | Ada (GNAT, io_uring) | **250,000** | 24,119 | 84 | 286 | 0.00 | 77 | 29 | 1,169 | 2026-11-01 |
+| 43 | c-rawuring-thehimalayanleo | #269 | C (io_uring, SQLite B-tree reads) | **250,000** | 24,014 | 220 | 359 | 0.00 | 79 | 30 | 970 | 2026-11-02 |
+| 43 | rust-iouring-not-my-segfault | #401 | Rust (io_uring, SQLite B-tree reads) | **250,000** | 24,071 | 138.1 | 678.7 | 0.00 | 79 | 30 | 1,297 | 2026-11-12 |
+| 43 | luajit-iouring-asxpi | #436 | LuaJIT (io_uring, SQLite B-tree reads) | **250,000** ᴵ | 24,064 | 149.6 | 460.4 | 0.00 | 78 | 30 | 1,187 | 2026-11-14 |
 | 48 | fsharp-kestrel-delneg | #201 | F# (Kestrel, io_uring) | **247,000** | 23,884 | 14 | 72 | 0.00 | 71 | 27 | 750 | 2026-10-30 |
 | 48 | lisp-sbcl-heyitstony97-max | #283 | Common Lisp (SBCL, io_uring, SQLite B-tree reads) | **247,000** | 23,772 | 251 | 596 | 0.00 | 79 | 30 | 1,187 | 2026-11-03 |
 | 50 | asm-epoll-umitaltintas | #152 | x86-64 asm (io_uring) | **240,000** | 22,985 | 366 | 633 | 0.00 | 83 | 33 | 545 | 2026-10-28 |
@@ -1898,11 +1898,6 @@ the 2-minute probe on p99 (2.87 s)), so it's below the merged row and isn't merg
 so not merged. Re-run at #593's next head (`3e54fb9`, 3-tier SRPT/EDF scheduler, 2026-12-09): **304,000** held 5 min
 (28,683 req/s, p95 29.3 / p99 652.2 ms, 68 % CPU, 0 errors, 757 MB; 320,000 passed the 2-minute probe but failed the
 5-minute hold on p99 (4.77 s)), still below the merged row, so not merged.
-
-ᵑ **nish-std-amritk** is scored at PR **#566** (`56c280d`). Follow-up PR **#600** (`a44df21`, Nish 0.62.1, a
-periodic `malloc_trim` and `BATCH_US` 1000, 2026-12-09): **210,000** held 5 min (20,583 req/s, p95 10.5 / p99 117.8 ms,
-59 % CPU, 0 errors, 866 MB; 220,000 failed the 2-minute probe on p99 (1.45 s)), so it's below the merged row and isn't
-merged. (Its earlier commits scored 235,000 (`d51eb9f`, Nish 0.62.0) and 230,000 (`1c498cc`).)
 
 ᵔ **php-symfony-gnugat** is scored at PR **#338** (`9c22b83`). Follow-up PR **#602** (`d42bc11`, Symfony 8.2.0 stable,
 FrankenPHP 1.13.6, dependency updates, 2026-12-09): **18,000** held 5 min (1,770 req/s, p95 125.0 / p99 341.6 ms, 88 %

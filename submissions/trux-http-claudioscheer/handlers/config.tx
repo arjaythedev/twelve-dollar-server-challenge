@@ -1,0 +1,16 @@
+package handlers
+
+import "io"
+
+pub func prepare() (string, int, bool) {
+  let env map[string]string = io.env()
+  let path string = env["SQLITE_PATH"]
+  let secret string = env["JWT_SECRET"]
+  let host string = env["HOST"]
+  let port int = parseInt(env["PORT"])
+  if len(path) == 0 || len(secret) == 0 || len(host) == 0 || port < 1 {
+    print("SQLITE_PATH, JWT_SECRET, HOST and PORT are required")
+    return "", 0, false
+  }
+  return host, port, true
+}

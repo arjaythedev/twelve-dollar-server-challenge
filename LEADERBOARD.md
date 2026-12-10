@@ -80,8 +80,9 @@ writer-thread passive checkpoints, rings set up at start) held 175,000, its merg
 code (`b796c05`, stops accepting just below the fd limit) held 100,000 and its #560 code (`dba62f1`) 71,000 at the fd
 limit (0.93 % connect timeouts, see ᶠ). Its later follow-up #579 (`5f64852`, feed reads step to the previous row;
 held, not merged: it tied the merged row) also held 200,000 (19,633 req/s, p95 92.8 / p99 699.3 ms, 0 err, 72 % CPU,
-34 µs/req, 936 MB, 2026-12-07). julia-iouring_btree-amanica is scored at its follow-up PR #573 (`064cade`, not
-merged yet: it needs a rebase onto `main`); its merged #572 code (`416ac19`) held 210,000. c-epoll-festoinc is scored at
+34 µs/req, 936 MB, 2026-12-07). julia-iouring_btree-amanica is scored at its follow-up PR #573 (`f208587`, merged:
+20 ms write window, `unix-excl` VFS, nice-19 checkpoint thread); its earlier #573 commit (`064cade`) held 270,000 and
+its merged #572 code (`416ac19`) 210,000. c-epoll-festoinc is scored at
 its follow-up PR #578 (`3d28dbd`, merged: batched writes, two-phase checkpoint, PGO trained on the box); its merged #577
 code (`e2f113a`) held 147,000 and its merged #542 code 135,000. Its later follow-up #581 (`61b0254`, 4 workers with
 4 SO_REUSEPORT listeners each; held, not merged: it scored below the merged row) held 200,000 (19,621 req/s, p95 151.1 /
@@ -101,57 +102,57 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 |---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | 1 | rust-iouring-kensac | #264 | Rust (io_uring, SQLite B-tree reads) | **310,000** | 29,284 | 62 | 190 | 0.00 | 82 | 25 | 1,114 | 2026-11-02 |
 | 1 | fsharp-uring-delneg | #437 | F# (.NET 11, io_uring, SQLite B-tree reads) | **310,000** ᴱ | 29,243 | 35.7 | 483.9 | 0.00 | 83 | 25 | 823 | 2026-11-18 |
-| 3 | mojo-iouring-oh-meh | #257 | Mojo (io_uring, SQLite B-tree reads) | **304,000** | 28,705 | 159 | 545 | 0.00 | 82 | 26 | 726 | 2026-11-01 |
-| 4 | rust-iouring-rkkautsar | #355 | Rust (io_uring, SQLite B-tree reads) | **300,000** ᴿ | 28,417 | 107.7 | 345.0 | 0.00 | 96 | 30 | 1,159 | 2026-11-09 |
-| 4 | swift-iouring-akbashev | #376 | Swift (io_uring, SQLite B-tree reads) | **300,000** ᴬ | 28,183 | 112.1 | 942.5 | 0.00 | 92 | 29 | 1,240 | 2026-11-09 |
-| 4 | c-iouring-jowinjestine | #486 | C (io_uring, SQLite B-tree reads) | **300,000** ᴸ | 28,394 | 199.6 | 425.2 | 0.00 | 83 | 26 | 1,503 | 2026-11-17 |
-| 4 | ficshscript-iouring-32bitx64bit | #583 | FicshScript (io_uring, SQLite B-tree reads) | **300,000** | 28,453 | 21.1 | 79.9 | 0.00 | 70 | 22 | 1,207 | 2026-12-07 |
+| 1 | ficshscript-iouring-32bitx64bit | #592 | FicshScript (io_uring, SQLite B-tree reads) | **310,000** ᵜ | 29,240 | 26.0 | 836.5 | 0.00 | 72 | 22 | 654 | 2026-12-08 |
+| 4 | mojo-iouring-oh-meh | #257 | Mojo (io_uring, SQLite B-tree reads) | **304,000** | 28,705 | 159 | 545 | 0.00 | 82 | 26 | 726 | 2026-11-01 |
+| 5 | rust-iouring-rkkautsar | #355 | Rust (io_uring, SQLite B-tree reads) | **300,000** ᴿ | 28,417 | 107.7 | 345.0 | 0.00 | 96 | 30 | 1,159 | 2026-11-09 |
+| 5 | swift-iouring-akbashev | #376 | Swift (io_uring, SQLite B-tree reads) | **300,000** ᴬ | 28,183 | 112.1 | 942.5 | 0.00 | 92 | 29 | 1,240 | 2026-11-09 |
+| 5 | c-iouring-jowinjestine | #486 | C (io_uring, SQLite B-tree reads) | **300,000** ᴸ | 28,394 | 199.6 | 425.2 | 0.00 | 83 | 26 | 1,503 | 2026-11-17 |
 | 8 | c-iouring-pavlyhalim | #245 | C (io_uring, SQLite B-tree reads) | **295,000** | 28,013 | 28 | 117 | 0.00 | 81 | 26 | 1,536 | 2026-11-01 |
 | 8 | cpp-io_uring-0329-at | #526 | C++ (io_uring, SQLite B-tree reads) | **295,000** ᴹ | 28,011 | 21.1 | 178.9 | 0.00 | 74 | 24 | 1,135 | 2026-11-30 |
-| 10 | rust-native-scooter1337 | #267 | Rust (io_uring, SQLite B-tree reads) | **290,000** | 27,580 | 26.5 | 514 | 0.00 | 80 | 26 | 1,035 | 2026-11-02 |
-| 10 | objc-uring-delneg | #326 | Objective-C (GNUstep, io_uring, SQLite B-tree reads) | **290,000** ᵋ | 27,547 | 43 | 614 | 0.00 | 81 | 26 | 658 | 2026-11-06 |
-| 12 | lean-derive-hargup | #153 | Lean 4 (generated C, io_uring) | **280,000** | 26,683 | 141 | 316 | 0.00 | 92 | 31 | 836 | 2026-10-28 |
-| 12 | c-iouring-unorig-username | #290 | C (io_uring, SQLite B-tree reads) | **280,000** ᴺ | 26,688 | 56.4 | 713 | 0.00 | 78 | 26 | 1,357 | 2026-11-03 |
-| 12 | csharp-kestrel-btree-mbobka | #317 | C# (.NET 10 ReadyToRun, Kestrel host, io_uring, SQLite B-tree reads) | **280,000** | 26,686 | 190 | 385 | 0.00 | 83 | 28 | 854 | 2026-11-05 |
-| 12 | asm-btree-ninhnv | #388 | x86-64 asm (NASM, io_uring, SQLite B-tree reads) | **280,000** ᴮ | 26,699 | 195.7 | 396.6 | 0.00 | 82 | 28 | 794 | 2026-11-10 |
-| 12 | c-uring-willwang | #403 | C (io_uring, SQLite B-tree reads) | **280,000** ᵁ | 26,747 | 33.0 | 146.6 | 0.00 | 82 | 28 | 1,485 | 2026-11-12 |
-| 12 | c-iouring-PROGABBOMALA | #430 | C (io_uring, SQLite B-tree reads) | **280,000** | 26,712 | 151.1 | 479.1 | 0.00 | 78 | 26 | 1,550 | 2026-11-14 |
-| 12 | zig-iouring-harshitkhandelwal208 | #460 | Zig (io_uring, SQLite B-tree reads) | **280,000** | 26,674 | 114.3 | 369.9 | 0.00 | 90 | 30 | 910 | 2026-11-16 |
-| 12 | go-iouring-DblD | #498 | Go (io_uring, SQLite B-tree reads) | **280,000** ᵉ | 26,707 | 32.0 | 803.8 | 0.00 | 80 | 27 | 738 | 2026-11-17 |
-| 20 | c-iouring-shivanshthapliyal | #250 | C (io_uring, SQLite B-tree reads) | **276,000** | 26,403 | 23 | 147 | 0.00 | 77 | 26 | 638 | 2026-11-01 |
-| 20 | go-iouring-huykn | #369 | Go (io_uring, SQLite B-tree reads) | **276,000** ⁿ | 26,338 | 95.6 | 578.8 | 0.00 | 93 | 32 | 933 | 2026-11-09 |
-| 22 | c-iouring-public | #158 | C (io_uring, SQLite B-tree reads) | **275,000** ᵇ | 26,227 | 128 | 672 | 0.00 | 80 | 28 | 625 | 2026-10-31 |
-| 23 | crystal-epoll-faustinoaq | #193 | Crystal (io_uring) | **270,000** | 25,693 | 348 | 879 | 0.00 | 92 | 32 | 1,160 | 2026-10-29 |
-| 23 | lexlean-iouring-humuhumu33 | #287 | C (LexLean/Lean 4-generated core, io_uring, SQLite B-tree reads) | **270,000** | 25,873 | 40.2 | 206 | 0.00 | 78 | 27 | 1,067 | 2026-11-03 |
-| 23 | goose-iouring-ahmadsh2007 | #291 | Goose (compiles to C, io_uring, SQLite B-tree reads) | **270,000** ᴳ | 25,770 | 261 | 906 | 0.00 | 79 | 28 | 1,106 | 2026-11-04 |
-| 23 | lean-verified-soonhokong | #286 | Lean 4 (verified handlers, io_uring, SQLite B-tree reads) | **270,000** | 25,856 | 40.2 | 282.8 | 0.00 | 74 | 26 | 954 | 2026-11-05 |
-| 23 | rust-iouring-tbsvttr | #323 | Rust (io_uring, SQLite B-tree reads) | **270,000** ᵟ | 25,818 | 97.5 | 294.2 | 0.00 | 81 | 28 | 1,307 | 2026-11-05 |
-| 23 | fortran-iouring-oh-meh | #332 | Fortran (io_uring, SQLite B-tree reads) | **270,000** | 25,823 | 189.9 | 720.5 | 0.00 | 85 | 30 | 1,041 | 2026-11-06 |
-| 23 | go-iouring-trungdlp | #343 | Go (io_uring, cgo SQLite B-tree reads) | **270,000** ᶿ | 25,841 | 99.5 | 246.0 | 0.00 | 81 | 28 | 736 | 2026-11-07 |
-| 23 | go-iouring-davidefrageri | #354 | Go (io_uring, cgo SQLite B-tree reads) | **270,000** ᴰ | 25,841 | 62.9 | 328.3 | 0.00 | 78 | 27 | 1,214 | 2026-11-08 |
-| 23 | c-iouring-Londopy | #438 | C (io_uring, SQLite B-tree reads and writes) | **270,000** ᶫ | 25,837 | 173.6 | 392.7 | 0.00 | 82 | 29 | 863 | 2026-11-15 |
-| 23 | goose-iouring-anthknee | #473 | Goose (compiles to C, io_uring, SQLite B-tree reads) | **270,000** ᶹ | 25,802 | 142.3 | 749.7 | 0.00 | 81 | 28 | 1,354 | 2026-11-17 |
-| 23 | holyphp-io-uring-elifoxcoder | #490 | HolyPHP (io_uring, SQLite B-tree reads) | **270,000** ᵘ | 25,816 | 234.0 | 584.6 | 0.00 | 84 | 29 | 1,325 | 2026-11-17 |
-| 23 | julia-iouring_btree-amanica | #573 | Julia (juliac AOT, io_uring, SQLite B-tree reads, PGO) | **270,000** | 25,856 | 68.8 | 269.0 | 0.00 | 81 | 28 | 1,261 | 2026-12-04 |
-| 35 | rust-epoll-scooter1337 | #82 | Rust (io_uring) | **264,000** ˣ | 25,147 | 259 | 499 | 0.00 | 84 | 30 | 630 | 2026-10-21 |
-| 36 | csharp-kestrel-mbobka | #316 | C# (.NET 10 ReadyToRun, Kestrel host, io_uring) | **260,000** | 24,980 | 134 | 286 | 0.00 | 82 | 30 | 692 | 2026-11-05 |
-| 37 | v-epoll-i098 | #191 | V (io_uring, SQLite B-tree reads) | **257,000** ᵂ | 24,766 | 13.5 | 29 | 0.00 | 74 | 27 | 732 | 2026-10-30 |
-| 37 | c-iouring-oix7 | #296 | C (io_uring, SQLite B-tree reads) | **257,000** | 24,654 | 239 | 796 | 0.00 | 76 | 28 | 905 | 2026-11-04 |
-| 37 | swift-iouring-c2p-cmd | #314 | Swift (io_uring, SQLite B-tree reads) | **257,000** ⁱ | 24,737 | 55.9 | 163.6 | 0.00 | 76 | 28 | 675 | 2026-11-05 |
-| 37 | cider-iouring-pomilon-v6 | #557 | Cider (native x86-64, io_uring, SQLite B-tree reads) | **257,000** | 24,667 | 146.6 | 306.2 | 0.04 | 91 | 34 | 789 | 2026-11-28 |
-| 37 | julia-iouring-amanica | #518 | Julia (juliac AOT, io_uring, SQLite, PGO) | **257,000** ᶰ | 24,728 | 83.2 | 341.6 | 0.00 | 81 | 30 | 1,064 | 2026-12-04 |
-| 42 | asm-iouring-unorig-username | #206 | x86-64 asm (io_uring) | **250,000** ᶽ | 24,053 | 141 | 397 | 0.00 | 91 | 34 | 1,486 | 2026-10-30 |
-| 42 | ada-native-visseranalytics | #237 | Ada (GNAT, io_uring) | **250,000** | 24,119 | 84 | 286 | 0.00 | 77 | 29 | 1,169 | 2026-11-01 |
-| 42 | c-rawuring-thehimalayanleo | #269 | C (io_uring, SQLite B-tree reads) | **250,000** | 24,014 | 220 | 359 | 0.00 | 79 | 30 | 970 | 2026-11-02 |
-| 42 | rust-iouring-not-my-segfault | #401 | Rust (io_uring, SQLite B-tree reads) | **250,000** | 24,071 | 138.1 | 678.7 | 0.00 | 79 | 30 | 1,297 | 2026-11-12 |
-| 42 | luajit-iouring-asxpi | #436 | LuaJIT (io_uring, SQLite B-tree reads) | **250,000** ᴵ | 24,064 | 149.6 | 460.4 | 0.00 | 78 | 30 | 1,187 | 2026-11-14 |
-| 47 | fsharp-kestrel-delneg | #201 | F# (Kestrel, io_uring) | **247,000** | 23,884 | 14 | 72 | 0.00 | 71 | 27 | 750 | 2026-10-30 |
-| 47 | lisp-sbcl-heyitstony97-max | #283 | Common Lisp (SBCL, io_uring, SQLite B-tree reads) | **247,000** | 23,772 | 251 | 596 | 0.00 | 79 | 30 | 1,187 | 2026-11-03 |
-| 49 | asm-epoll-umitaltintas | #152 | x86-64 asm (io_uring) | **240,000** | 22,985 | 366 | 633 | 0.00 | 83 | 33 | 545 | 2026-10-28 |
-| 49 | cider-iouring-pomilon-v5 | #273 | Cider (native x86-64, io_uring, SQLite B-tree reads) | **240,000** | 23,198 | 145 | 236 | 0.02 | 92 | 36 | 706 | 2026-11-02 |
-| 49 | c-rawsqlite-larvance | #210 | C (io_uring, SQLite B-tree reads) | **240,000** | 23,237 | 118 | 280 | 0.00 | 84 | 33 | 1,153 | 2026-11-05 |
-| 49 | java-iouring-davidhsv | #393 | Java (FFM, io_uring, SQLite B-tree reads) | **240,000** | 23,198 | 80.7 | 961.5 | 0.00 | 74 | 29 | 1,458 | 2026-11-11 |
-| 49 | nish-std-amritk | #549 | Nish (TypeScript subset → LLVM native, io_uring, SQLite B-tree reads, PGO) | **240,000** ᶺ | 23,248 | 47.2 | 318.6 | 0.00 | 73 | 29 | 712 | 2026-12-01 |
+| 8 | nish-std-amritk | #606 | Nish (TypeScript subset → LLVM native, io_uring, SQLite B-tree reads, PGO) | **295,000** ᶲ | 28,026 | 17.8 | 103.5 | 0.00 | 73 | 23 | 918 | 2026-12-10 |
+| 11 | rust-native-scooter1337 | #267 | Rust (io_uring, SQLite B-tree reads) | **290,000** | 27,580 | 26.5 | 514 | 0.00 | 80 | 26 | 1,035 | 2026-11-02 |
+| 11 | objc-uring-delneg | #326 | Objective-C (GNUstep, io_uring, SQLite B-tree reads) | **290,000** ᵋ | 27,547 | 43 | 614 | 0.00 | 81 | 26 | 658 | 2026-11-06 |
+| 13 | lean-derive-hargup | #153 | Lean 4 (generated C, io_uring) | **280,000** | 26,683 | 141 | 316 | 0.00 | 92 | 31 | 836 | 2026-10-28 |
+| 13 | c-iouring-unorig-username | #290 | C (io_uring, SQLite B-tree reads) | **280,000** ᴺ | 26,688 | 56.4 | 713 | 0.00 | 78 | 26 | 1,357 | 2026-11-03 |
+| 13 | csharp-kestrel-btree-mbobka | #317 | C# (.NET 10 ReadyToRun, Kestrel host, io_uring, SQLite B-tree reads) | **280,000** | 26,686 | 190 | 385 | 0.00 | 83 | 28 | 854 | 2026-11-05 |
+| 13 | asm-btree-ninhnv | #388 | x86-64 asm (NASM, io_uring, SQLite B-tree reads) | **280,000** ᴮ | 26,699 | 195.7 | 396.6 | 0.00 | 82 | 28 | 794 | 2026-11-10 |
+| 13 | c-uring-willwang | #403 | C (io_uring, SQLite B-tree reads) | **280,000** ᵁ | 26,747 | 33.0 | 146.6 | 0.00 | 82 | 28 | 1,485 | 2026-11-12 |
+| 13 | c-iouring-PROGABBOMALA | #430 | C (io_uring, SQLite B-tree reads) | **280,000** | 26,712 | 151.1 | 479.1 | 0.00 | 78 | 26 | 1,550 | 2026-11-14 |
+| 13 | zig-iouring-harshitkhandelwal208 | #460 | Zig (io_uring, SQLite B-tree reads) | **280,000** | 26,674 | 114.3 | 369.9 | 0.00 | 90 | 30 | 910 | 2026-11-16 |
+| 13 | go-iouring-DblD | #498 | Go (io_uring, SQLite B-tree reads) | **280,000** ᵉ | 26,707 | 32.0 | 803.8 | 0.00 | 80 | 27 | 738 | 2026-11-17 |
+| 21 | c-iouring-shivanshthapliyal | #250 | C (io_uring, SQLite B-tree reads) | **276,000** | 26,403 | 23 | 147 | 0.00 | 77 | 26 | 638 | 2026-11-01 |
+| 21 | go-iouring-huykn | #369 | Go (io_uring, SQLite B-tree reads) | **276,000** ⁿ | 26,338 | 95.6 | 578.8 | 0.00 | 93 | 32 | 933 | 2026-11-09 |
+| 23 | c-iouring-public | #158 | C (io_uring, SQLite B-tree reads) | **275,000** ᵇ | 26,227 | 128 | 672 | 0.00 | 80 | 28 | 625 | 2026-10-31 |
+| 24 | crystal-epoll-faustinoaq | #193 | Crystal (io_uring) | **270,000** | 25,693 | 348 | 879 | 0.00 | 92 | 32 | 1,160 | 2026-10-29 |
+| 24 | lexlean-iouring-humuhumu33 | #287 | C (LexLean/Lean 4-generated core, io_uring, SQLite B-tree reads) | **270,000** | 25,873 | 40.2 | 206 | 0.00 | 78 | 27 | 1,067 | 2026-11-03 |
+| 24 | goose-iouring-ahmadsh2007 | #291 | Goose (compiles to C, io_uring, SQLite B-tree reads) | **270,000** ᴳ | 25,770 | 261 | 906 | 0.00 | 79 | 28 | 1,106 | 2026-11-04 |
+| 24 | lean-verified-soonhokong | #286 | Lean 4 (verified handlers, io_uring, SQLite B-tree reads) | **270,000** | 25,856 | 40.2 | 282.8 | 0.00 | 74 | 26 | 954 | 2026-11-05 |
+| 24 | rust-iouring-tbsvttr | #323 | Rust (io_uring, SQLite B-tree reads) | **270,000** ᵟ | 25,818 | 97.5 | 294.2 | 0.00 | 81 | 28 | 1,307 | 2026-11-05 |
+| 24 | fortran-iouring-oh-meh | #332 | Fortran (io_uring, SQLite B-tree reads) | **270,000** | 25,823 | 189.9 | 720.5 | 0.00 | 85 | 30 | 1,041 | 2026-11-06 |
+| 24 | go-iouring-trungdlp | #343 | Go (io_uring, cgo SQLite B-tree reads) | **270,000** ᶿ | 25,841 | 99.5 | 246.0 | 0.00 | 81 | 28 | 736 | 2026-11-07 |
+| 24 | go-iouring-davidefrageri | #354 | Go (io_uring, cgo SQLite B-tree reads) | **270,000** ᴰ | 25,841 | 62.9 | 328.3 | 0.00 | 78 | 27 | 1,214 | 2026-11-08 |
+| 24 | c-iouring-Londopy | #438 | C (io_uring, SQLite B-tree reads and writes) | **270,000** ᶫ | 25,837 | 173.6 | 392.7 | 0.00 | 82 | 29 | 863 | 2026-11-15 |
+| 24 | goose-iouring-anthknee | #473 | Goose (compiles to C, io_uring, SQLite B-tree reads) | **270,000** ᶹ | 25,802 | 142.3 | 749.7 | 0.00 | 81 | 28 | 1,354 | 2026-11-17 |
+| 24 | holyphp-io-uring-elifoxcoder | #490 | HolyPHP (io_uring, SQLite B-tree reads) | **270,000** ᵘ | 25,816 | 234.0 | 584.6 | 0.00 | 84 | 29 | 1,325 | 2026-11-17 |
+| 35 | julia-iouring_btree-amanica | #573 | Julia (juliac AOT, io_uring, SQLite B-tree reads, PGO) | **266,000** | 25,486 | 126.3 | 416.8 | 0.00 | 79 | 28 | 980 | 2026-12-07 |
+| 36 | rust-epoll-scooter1337 | #82 | Rust (io_uring) | **264,000** ˣ | 25,147 | 259 | 499 | 0.00 | 84 | 30 | 630 | 2026-10-21 |
+| 37 | csharp-kestrel-mbobka | #316 | C# (.NET 10 ReadyToRun, Kestrel host, io_uring) | **260,000** | 24,980 | 134 | 286 | 0.00 | 82 | 30 | 692 | 2026-11-05 |
+| 38 | v-epoll-i098 | #191 | V (io_uring, SQLite B-tree reads) | **257,000** ᵂ | 24,766 | 13.5 | 29 | 0.00 | 74 | 27 | 732 | 2026-10-30 |
+| 38 | c-iouring-oix7 | #296 | C (io_uring, SQLite B-tree reads) | **257,000** | 24,654 | 239 | 796 | 0.00 | 76 | 28 | 905 | 2026-11-04 |
+| 38 | swift-iouring-c2p-cmd | #314 | Swift (io_uring, SQLite B-tree reads) | **257,000** ⁱ | 24,737 | 55.9 | 163.6 | 0.00 | 76 | 28 | 675 | 2026-11-05 |
+| 38 | cider-iouring-pomilon-v6 | #557 | Cider (native x86-64, io_uring, SQLite B-tree reads) | **257,000** | 24,667 | 146.6 | 306.2 | 0.04 | 91 | 34 | 789 | 2026-11-28 |
+| 38 | julia-iouring-amanica | #518 | Julia (juliac AOT, io_uring, SQLite, PGO) | **257,000** ᶰ | 24,728 | 83.2 | 341.6 | 0.00 | 81 | 30 | 1,064 | 2026-12-04 |
+| 43 | asm-iouring-unorig-username | #206 | x86-64 asm (io_uring) | **250,000** ᶽ | 24,053 | 141 | 397 | 0.00 | 91 | 34 | 1,486 | 2026-10-30 |
+| 43 | ada-native-visseranalytics | #237 | Ada (GNAT, io_uring) | **250,000** | 24,119 | 84 | 286 | 0.00 | 77 | 29 | 1,169 | 2026-11-01 |
+| 43 | c-rawuring-thehimalayanleo | #269 | C (io_uring, SQLite B-tree reads) | **250,000** | 24,014 | 220 | 359 | 0.00 | 79 | 30 | 970 | 2026-11-02 |
+| 43 | rust-iouring-not-my-segfault | #401 | Rust (io_uring, SQLite B-tree reads) | **250,000** | 24,071 | 138.1 | 678.7 | 0.00 | 79 | 30 | 1,297 | 2026-11-12 |
+| 43 | luajit-iouring-asxpi | #436 | LuaJIT (io_uring, SQLite B-tree reads) | **250,000** ᴵ | 24,064 | 149.6 | 460.4 | 0.00 | 78 | 30 | 1,187 | 2026-11-14 |
+| 48 | fsharp-kestrel-delneg | #201 | F# (Kestrel, io_uring) | **247,000** | 23,884 | 14 | 72 | 0.00 | 71 | 27 | 750 | 2026-10-30 |
+| 48 | lisp-sbcl-heyitstony97-max | #283 | Common Lisp (SBCL, io_uring, SQLite B-tree reads) | **247,000** | 23,772 | 251 | 596 | 0.00 | 79 | 30 | 1,187 | 2026-11-03 |
+| 50 | asm-epoll-umitaltintas | #152 | x86-64 asm (io_uring) | **240,000** | 22,985 | 366 | 633 | 0.00 | 83 | 33 | 545 | 2026-10-28 |
+| 50 | cider-iouring-pomilon-v5 | #273 | Cider (native x86-64, io_uring, SQLite B-tree reads) | **240,000** | 23,198 | 145 | 236 | 0.02 | 92 | 36 | 706 | 2026-11-02 |
+| 50 | c-rawsqlite-larvance | #210 | C (io_uring, SQLite B-tree reads) | **240,000** | 23,237 | 118 | 280 | 0.00 | 84 | 33 | 1,153 | 2026-11-05 |
+| 50 | java-iouring-davidhsv | #393 | Java (FFM, io_uring, SQLite B-tree reads) | **240,000** | 23,198 | 80.7 | 961.5 | 0.00 | 74 | 29 | 1,458 | 2026-11-11 |
 | 54 | c-iouring-meros | #199 | C (io_uring) | **238,000** | 22,796 | 417 | 750 | 0.00 | 78 | 31 | 1,567 | 2026-10-30 |
 | 54 | c-epoll-patrickryankenneth | #289 | C (io_uring, epoll fallback, SQLite B-tree reads) | **238,000** | 23,026 | 163.6 | 508.6 | 0.00 | 81 | 32 | 711 | 2026-11-08 |
 | 56 | zig-iouring-unorig-username | #190 | Zig (io_uring) | **235,000** ᶾ | 22,785 | 34 | 160 | 0.00 | 80 | 32 | 1,019 | 2026-10-29 |
@@ -207,20 +208,20 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 | 103 | wat-sqlite-ext-delneg | #466 | WebAssembly (hand-written WAT, WasmEdge AOT, loaded as an extension by the stock sqlite3 shell, io_uring) | **155,000** | 15,116 | 384.9 | 652.2 | 0.00 | 76 | 47 | 521 | 2026-11-15 |
 | 103 | brainfuck-iouring-harshitkhandelwal208 | #493 | Brainfuck (self-hosted BF compiler, C io_uring runtime) | **155,000** ᶴ | 15,165 | 250.9 | 567.4 | 0.00 | 77 | 47 | 487 | 2026-11-17 |
 | 108 | c-iouring-ssmurfgg04-gif | #112 | C (io_uring) | **150,000** | 14,611 | 385 | 524 | 0.00 | 78 | 50 | 413 | 2026-10-21 |
-| 109 | c-ammarserver-AmmarkoV | #54 | C (AmmarServer, io_uring) | **135,000** | 13,239 | 95 | 470 | 0.00 | 76 | 53 | 320 | 2026-10-27 |
-| 109 | go-epoll-brady1408 | #111 | Go (raw epoll, cgo SQLite) | **135,000** | 13,169 | 366 | 962 | 0.00 | 100 | 70 | 296 | 2026-10-27 |
-| 109 | cider-iouring-pomilon | #208 | Cider (native x86-64, io_uring) | **135,000** | 13,168 | 256 | 489 | 0.00 | 88 | 62 | 425 | 2026-10-30 |
-| 112 | odin-odinhttp-wanderingaura | #139 | Odin (odin-http) | **130,000** | 12,644 | 429 | 924 | 0.00 | 82 | 60 | 624 | 2026-10-28 |
-| 112 | ruby-uring-cicloid | #197 | Ruby (io_uring) | **130,000** ᵛ | 12,625 | 366 | 573 | 0.00 | 90 | 66 | 679 | 2026-10-29 |
-| 114 | c-iouring-fajarreza-gif | #302 | C (io_uring) | **128,000** | 12,592 | 60 | 80 | 0.04 | 55 | 41 | 316 | 2026-11-05 |
-| 114 | go-epoll-champ3oy | #76 | Go (io_uring) | **128,000** | 12,604 | 3 | 23 | 0.00 | 77 | 57 | 385 | 2026-10-21 |
-| 116 | cobol-gnucobol-unorig-username | #185 | COBOL (GnuCOBOL, epoll) | **126,000** | 12,398 | 34 | 125 | 0.00 | 93 | 70 | 607 | 2026-10-29 |
-| 117 | cpp-uwebsockets-v2-tbsvttr | #15 | C++ (uWebSockets) | **125,000** | 12,188 | 204 | 306 | 0.00 | 89 | 68 | 182 | 2026-10-26 |
-| 117 | go-epoll-Antheurus | #65 | Go (raw epoll, 3 processes) | **125,000** | 12,274 | 116 | 665 | 0.00 | 98 | 74 | 292 | 2026-10-27 |
-| 117 | go-lowlevel-janso123 | #91 | Go (io_uring, PGO + ThinLTO) | **125,000** | 12,284 | 68 | 261 | 0.00 | 95 | 72 | 500 | 2026-10-27 |
-| 117 | java-nio-unorig-username | #187 | Java (NIO, FFM SQLite) | **125,000** | 12,303 | 9.2 | 49 | 0.00 | 88 | 66 | 1,038 | 2026-10-29 |
-| 117 | asm-raw-StefanoC90 | #431 | x86-64 asm (NASM, epoll, 4 SO_REUSEPORT processes) | **125,000** | 12,200 | 388.8 | 596.4 | 0.00 | 91 | 69 | 1,336 | 2026-11-14 |
-| 117 | rust-iouring-WyattAu | #576 | Rust (io_uring, SQLite B-tree reads) | **125,000** ᶧ | 12,160 | 421.0 | 692.4 | 0.00 | 77 | 59 | 153 | 2026-12-07 |
+| 109 | rust-iouring-WyattAu | #576 | Rust (io_uring, SQLite B-tree reads) | **143,000** ᶧ | 13,827 | 325.0 | 639.4 | 0.00 | 85 | 57 | 151 | 2026-12-09 |
+| 110 | c-ammarserver-AmmarkoV | #54 | C (AmmarServer, io_uring) | **135,000** | 13,239 | 95 | 470 | 0.00 | 76 | 53 | 320 | 2026-10-27 |
+| 110 | go-epoll-brady1408 | #111 | Go (raw epoll, cgo SQLite) | **135,000** | 13,169 | 366 | 962 | 0.00 | 100 | 70 | 296 | 2026-10-27 |
+| 110 | cider-iouring-pomilon | #208 | Cider (native x86-64, io_uring) | **135,000** | 13,168 | 256 | 489 | 0.00 | 88 | 62 | 425 | 2026-10-30 |
+| 113 | odin-odinhttp-wanderingaura | #139 | Odin (odin-http) | **130,000** | 12,644 | 429 | 924 | 0.00 | 82 | 60 | 624 | 2026-10-28 |
+| 113 | ruby-uring-cicloid | #197 | Ruby (io_uring) | **130,000** ᵛ | 12,625 | 366 | 573 | 0.00 | 90 | 66 | 679 | 2026-10-29 |
+| 115 | c-iouring-fajarreza-gif | #302 | C (io_uring) | **128,000** | 12,592 | 60 | 80 | 0.04 | 55 | 41 | 316 | 2026-11-05 |
+| 115 | go-epoll-champ3oy | #76 | Go (io_uring) | **128,000** | 12,604 | 3 | 23 | 0.00 | 77 | 57 | 385 | 2026-10-21 |
+| 117 | cobol-gnucobol-unorig-username | #185 | COBOL (GnuCOBOL, epoll) | **126,000** | 12,398 | 34 | 125 | 0.00 | 93 | 70 | 607 | 2026-10-29 |
+| 118 | cpp-uwebsockets-v2-tbsvttr | #15 | C++ (uWebSockets) | **125,000** | 12,188 | 204 | 306 | 0.00 | 89 | 68 | 182 | 2026-10-26 |
+| 118 | go-epoll-Antheurus | #65 | Go (raw epoll, 3 processes) | **125,000** | 12,274 | 116 | 665 | 0.00 | 98 | 74 | 292 | 2026-10-27 |
+| 118 | go-lowlevel-janso123 | #91 | Go (io_uring, PGO + ThinLTO) | **125,000** | 12,284 | 68 | 261 | 0.00 | 95 | 72 | 500 | 2026-10-27 |
+| 118 | java-nio-unorig-username | #187 | Java (NIO, FFM SQLite) | **125,000** | 12,303 | 9.2 | 49 | 0.00 | 88 | 66 | 1,038 | 2026-10-29 |
+| 118 | asm-raw-StefanoC90 | #431 | x86-64 asm (NASM, epoll, 4 SO_REUSEPORT processes) | **125,000** | 12,200 | 388.8 | 596.4 | 0.00 | 91 | 69 | 1,336 | 2026-11-14 |
 | 123 | kotlin-nio-3x3xX3N0N | #83 | Kotlin (NIO, 2 JVMs) | **120,000** ᴷ | 11,759 | 246 | 524 | 0.00 | 100 | 79 | 1,380 | 2026-10-21 |
 | 123 | rust-iouring-unorig-username | #188 | Rust (io_uring) | **120,000** | 11,799 | 12 | 144 | 0.00 | 46 | 36 | 543 | 2026-10-29 |
 | 125 | cpp-uwebsockets-tbsvttr | #6 | C++ (uWebSockets) | **115,000** | 10,940 | 261 | 652 | 0.00 | 87 | 74 | 215 | 2026-10-26 |
@@ -272,12 +273,12 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 | 146 | prolog-swipl-unorig-username | #471 | Prolog (SWI-Prolog, SQLite C binding, epoll C module) | **71,000** ᶠ ᴴ | 6,548 | 79.9 | 117.8 | 0.93 | 84 | 120 | 684 | 2026-11-16 |
 | 146 | rust-axum-sham-404 | #524 | Rust (Axum) | **71,000** ᶠ ᶭ | 6,165 | 112.1 | 238.8 | 0.99 | 69 | 104 | 1,587 | 2026-11-19 |
 | 146 | rust-epoll-fexaop | #550 | Rust (epoll, one SQLite worker thread) | **71,000** ᶠ | 6,551 | 105.6 | 203.6 | 0.93 | 100 | 143 | 162 | 2026-11-28 |
+| 146 | trux-http-claudioscheer | #145 | Trux (io_uring) | **71,000** ᶠ | 6,552 | 2.5 | 231.7 | 0.93 | 54 | 77 | 1,041 | 2026-12-10 |
 | 146 | c-fio-tbsvttr | #5 | C (facil.io) | **71,000** | 6,959 | 130 | 621 | 0.00 | 81 | 108 | 646 | 2026-10-26 |
 | 146 | ruby-async-cicloid | #71 | Ruby (async, YJIT) | **71,000** | 6,967 | 121 | 349 | 0.00 | 83 | 111 | 362 | 2026-10-27 |
 | 146 | forth-gforth-FantasticForth | #171 | Forth (gforth, epoll) | **71,000** | 6,916 | 291 | 765 | 0.00 | 92 | 124 | 318 | 2026-10-29 |
-| 177 | python-fastapi-granian-shawal-mbalire | #41 | Python (FastAPI, Granian) | **70,000** | 6,801 | 465 | 862 | 0.00 | 94 | 129 | 1,192 | 2026-10-26 |
-| 177 | fortran-microhttpd-tbsvttr | #16 | Fortran (libmicrohttpd) | **70,000** | 6,866 | 141 | 401 | 0.00 | 89 | 120 | 1,134 | 2026-10-26 |
-| 179 | trux-http-claudioscheer | #145 | Trux (io_uring) | **69,000** ᵗ | 6,514 | 1.6 | 234 | 0.59 | 49 | 70 | 1,043 | 2026-10-28 |
+| 178 | python-fastapi-granian-shawal-mbalire | #41 | Python (FastAPI, Granian) | **70,000** | 6,801 | 465 | 862 | 0.00 | 94 | 129 | 1,192 | 2026-10-26 |
+| 178 | fortran-microhttpd-tbsvttr | #16 | Fortran (libmicrohttpd) | **70,000** | 6,866 | 141 | 401 | 0.00 | 89 | 120 | 1,134 | 2026-10-26 |
 | 180 | fsharp-oxpecker-delneg | #108 | F# (Oxpecker) | **65,000** ᵍ | 6,392 | 84 | 229 | 0.00 | 55 | 80 | 1,255 | 2026-10-21 |
 | 180 | go-gnet-Haris0059 | #38 | Go (gnet) | **65,000** ⁿ | 6,396 | 39 | 54 | 0.00 | 42 | 61 | 350 | 2026-10-26 |
 | 180 | kotlin-ktor-C-Hatton | #45 | Kotlin (Ktor, Netty, FFM SQLite) | **65,000** | 6,374 | 198 | 713 | 0.00 | 65 | 95 | 1,273 | 2026-10-26 |
@@ -336,28 +337,31 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 | 230 | rust-axum-DblD | #476 | Rust (axum, rusqlite), behind Nginx | **24,000** ᶞ | 2,362 | 1.6 | 2.7 | 0.89 | 55 | 217 | 51 | 2026-11-16 |
 | 236 | typescript-effect-SeeThruHead | #49 | TypeScript (Effect, Node) | **23,000** | 2,229 | 413 | 765 | 0.00 | 96 | 399 | 623 | 2026-10-26 |
 | 237 | d-arsd-hybridcgi-cyrusmsk | #160 | D (arsd hybrid cgi) | **22,000** ʰ | 2,167 | 10 | 97 | 0.00 | 37 | 159 | 1,688 | 2026-10-29 |
-| 238 | php-symfony-pklebba | #40 | PHP (Symfony, FrankenPHP) | **21,000** | 2,061 | 186 | 274 | 0.00 | 95 | 428 | 915 | 2026-10-26 |
-| 239 | pascal-horse-viniabreu | #134 | Pascal (Horse) | **20,000** | 1,966 | 81 | 111 | 0.00 | 90 | 426 | 270 | 2026-10-28 |
-| 240 | c-iouring-Elephantpanda6 | #478 | C (io_uring, SQLite B-tree reads) | **19,500** | 1,921 | 0.4 | 0.6 | 0.00 | 13 | 63 | 109 | 2026-11-16 |
-| 241 | csharp-aspnetcore-larsholm | #47 | C# (ASP.NET Core) | **19,000** | 1,854 | 381 | 943 | 0.00 | 57 | 286 | 439 | 2026-10-26 |
-| 241 | crystal-kemal-krthr | #146 | Crystal (Kemal) | **19,000** ᵐ | 1,869 | 27 | 153 | 0.00 | 24 | 119 | 1,631 | 2026-10-28 |
-| 241 | php-symfony-gnugat | #338 | PHP (Symfony, FrankenPHP) | **19,000** | 1,863 | 253 | 608 | 0.00 | 92 | 459 | 1,090 | 2026-11-06 |
-| 244 | octave-sockets-unorig-username | #458 | GNU Octave (interpreted server.m, C++ oct-file for epoll sockets + SQLite) | **18,500** | 1,806 | 352.0 | 639.4 | 0.00 | 95 | 488 | 117 | 2026-11-15 |
-| 245 | kotlin-springboot-Mindstorm1750 | #66 | Kotlin (Spring Boot, Tomcat, virtual threads) | **18,000** | 1,760 | 397 | 870 | 0.00 | 61 | 323 | 792 | 2026-10-27 |
-| 246 | python-litestar-przwr | #23 | Python (Litestar) | **16,000** | 1,569 | 259 | 788 | 0.00 | 66 | 391 | 256 | 2026-10-26 |
-| 247 | python-fastapi-still-rollin | #461 | Python (FastAPI, uvicorn), behind Nginx | **15,000** | 1,473 | 49.1 | 692.4 | 0.00 | 93 | 587 | 112 | 2026-11-15 |
-| 248 | kotlin-ktor-jvm-syorito-hatsuki | #36 | Kotlin (Ktor, JVM) | **14,000** | 1,370 | 370 | 728 | 0.00 | 79 | 536 | 603 | 2026-10-26 |
-| 249 | kotlin-ktor-graalvm-noamm9 | #53 | Kotlin (Ktor, GraalVM native) | **10,500** | 1,027 | 356 | 906 | 0.00 | 79 | 715 | 314 | 2026-10-26 |
-| 250 | php-codeigniter-melroy89 | #50 | PHP (CodeIgniter, FrankenPHP) | **9,500** | 926 | 332 | 456 | 0.00 | 99 | 995 | 626 | 2026-10-30 |
-| 250 | scala-http4s-sideeffffect | #172 | Scala (http4s Ember, Cats Effect), behind Nginx | **9,500** | 934 | 7.0 | 179 | 0.00 | 50 | 498 | 1,392 | 2026-11-01 |
-| 252 | ruby-rails-gambitboy | #2 | Ruby (Rails), behind Nginx | **9,000** | 876 | 322 | 443 | 0.00 | 97 | 1,031 | 257 | 2026-10-25 |
-| 252 | ruby-rails-tbsvttr | #12 | Ruby (Rails) | **9,000** | 875 | 409 | 562 | 0.00 | 98 | 1,043 | 305 | 2026-10-26 |
-| 254 | zsh-ztcp-unorig-username | #459 | Zsh (zsh 5.9 ztcp/zselect loop, small SQLite module), behind Nginx | **8,500** | 833 | 94.6 | 942.5 | 0.00 | 92 | 1,026 | 35 | 2026-11-15 |
-| 255 | sql-sqlite3cli-public | #232 | SQL (sqlite3 CLI, Bash accept), behind Nginx | **7,000** | 688 | 167 | 309 | 0.80 | 96 | 1,298 | 258 | 2026-10-31 |
-| 256 | c-dreamcast-public | #221 | C (KallistiOS on an emulated Dreamcast in Flycast, SQLite on the SH-4), behind Nginx | **6,000** | 590 | 26.5 | 97.5 | 0.04 | 64 | 1,008 | 319 | 2026-11-02 |
-| 257 | bash-socat-framegrace | #89 | Bash (socat, behind Nginx) | **3,500** | 344 | 18 | 43 | 0.00 | 64 | — | 107 | 2026-10-21 |
-| 258 | r-plumber2-josiahparry | #242 | R (plumber2), behind Nginx | **2,000** | 195 | 300 | 924 | 0.00 | 86 | 4,103 | 279 | 2026-11-01 |
-| 258 | spice-ngspice-public | #220 | SPICE (ngspice + Verilog chip, SQLite in the network card), behind Nginx | **500** | 49 | 246 | 519 | 0.00 | 82 | 15,675 | 29 | 2026-11-01 |
+| 237 | rust-laravel-gnugat | #604 | Rust (Laravel Rust ORM) | **22,000** | 2,165 | 4.0 | 11.7 | 0.00 | 74 | 318 | 420 | 2026-12-09 |
+| 239 | php-symfony-pklebba | #40 | PHP (Symfony, FrankenPHP) | **21,000** | 2,061 | 186 | 274 | 0.00 | 95 | 428 | 915 | 2026-10-26 |
+| 240 | pascal-horse-viniabreu | #134 | Pascal (Horse) | **20,000** | 1,966 | 81 | 111 | 0.00 | 90 | 426 | 270 | 2026-10-28 |
+| 241 | c-iouring-Elephantpanda6 | #478 | C (io_uring, SQLite B-tree reads) | **19,500** | 1,921 | 0.4 | 0.6 | 0.00 | 13 | 63 | 109 | 2026-11-16 |
+| 242 | csharp-aspnetcore-larsholm | #47 | C# (ASP.NET Core) | **19,000** | 1,854 | 381 | 943 | 0.00 | 57 | 286 | 439 | 2026-10-26 |
+| 242 | crystal-kemal-krthr | #146 | Crystal (Kemal) | **19,000** ᵐ | 1,869 | 27 | 153 | 0.00 | 24 | 119 | 1,631 | 2026-10-28 |
+| 242 | php-symfony-gnugat | #338 | PHP (Symfony, FrankenPHP) | **19,000** ᵔ | 1,863 | 253 | 608 | 0.00 | 92 | 459 | 1,090 | 2026-11-06 |
+| 245 | octave-sockets-unorig-username | #458 | GNU Octave (interpreted server.m, C++ oct-file for epoll sockets + SQLite) | **18,500** | 1,806 | 352.0 | 639.4 | 0.00 | 95 | 488 | 117 | 2026-11-15 |
+| 246 | kotlin-springboot-Mindstorm1750 | #66 | Kotlin (Spring Boot, Tomcat, virtual threads) | **18,000** | 1,760 | 397 | 870 | 0.00 | 61 | 323 | 792 | 2026-10-27 |
+| 247 | go-laravel-gnugat | #605 | Go (Laravel Go ORM) | **16,000** | 1,567 | 236.4 | 602.3 | 0.00 | 88 | 522 | 721 | 2026-12-09 |
+| 247 | python-litestar-przwr | #23 | Python (Litestar) | **16,000** | 1,569 | 259 | 788 | 0.00 | 66 | 391 | 256 | 2026-10-26 |
+| 249 | python-fastapi-still-rollin | #461 | Python (FastAPI, uvicorn), behind Nginx | **15,000** | 1,473 | 49.1 | 692.4 | 0.00 | 93 | 587 | 112 | 2026-11-15 |
+| 250 | kotlin-ktor-jvm-syorito-hatsuki | #36 | Kotlin (Ktor, JVM) | **14,000** | 1,370 | 370 | 728 | 0.00 | 79 | 536 | 603 | 2026-10-26 |
+| 251 | kotlin-ktor-graalvm-noamm9 | #53 | Kotlin (Ktor, GraalVM native) | **10,500** | 1,027 | 356 | 906 | 0.00 | 79 | 715 | 314 | 2026-10-26 |
+| 252 | php-codeigniter-melroy89 | #50 | PHP (CodeIgniter, FrankenPHP) | **9,500** | 926 | 332 | 456 | 0.00 | 99 | 995 | 626 | 2026-10-30 |
+| 252 | scala-http4s-sideeffffect | #172 | Scala (http4s Ember, Cats Effect), behind Nginx | **9,500** | 934 | 7.0 | 179 | 0.00 | 50 | 498 | 1,392 | 2026-11-01 |
+| 254 | ruby-rails-gambitboy | #2 | Ruby (Rails), behind Nginx | **9,000** | 876 | 322 | 443 | 0.00 | 97 | 1,031 | 257 | 2026-10-25 |
+| 254 | ruby-rails-tbsvttr | #12 | Ruby (Rails) | **9,000** | 875 | 409 | 562 | 0.00 | 98 | 1,043 | 305 | 2026-10-26 |
+| 256 | zsh-ztcp-unorig-username | #459 | Zsh (zsh 5.9 ztcp/zselect loop, small SQLite module), behind Nginx | **8,500** | 833 | 94.6 | 942.5 | 0.00 | 92 | 1,026 | 35 | 2026-11-15 |
+| 257 | sql-sqlite3cli-public | #232 | SQL (sqlite3 CLI, Bash accept), behind Nginx | **7,000** | 688 | 167 | 309 | 0.80 | 96 | 1,298 | 258 | 2026-10-31 |
+| 258 | c-dreamcast-public | #221 | C (KallistiOS on an emulated Dreamcast in Flycast, SQLite on the SH-4), behind Nginx | **6,000** | 590 | 26.5 | 97.5 | 0.04 | 64 | 1,008 | 319 | 2026-11-02 |
+| 259 | bash-socat-framegrace | #89 | Bash (socat, behind Nginx) | **3,500** | 344 | 18 | 43 | 0.00 | 64 | — | 107 | 2026-10-21 |
+| 260 | php-laravel-gnugat | #603 | PHP (Laravel 13, Octane on FrankenPHP) | **2,500** | 246 | 54.8 | 97.5 | 0.00 | 86 | 3,250 | 348 | 2026-12-09 |
+| 261 | r-plumber2-josiahparry | #242 | R (plumber2), behind Nginx | **2,000** | 195 | 300 | 924 | 0.00 | 86 | 4,103 | 279 | 2026-11-01 |
+| 262 | spice-ngspice-public | #220 | SPICE (ngspice + Verilog chip, SQLite in the network card), behind Nginx | **500** | 49 | 246 | 519 | 0.00 | 82 | 15,675 | 29 | 2026-11-01 |
 | — | nim-io_uring-NioHast | #132 | Nim (io_uring) | **failed** (hangs) | | | | | | | | 2026-10-21 |
 | — | v-fasthttp-ulises-jeremias | #69 | V (fasthttp) | **failed** (install OOM) | | | | | | | | 2026-10-27 |
 | — | v-epoll-quaesitor-scientiam | #166 | V (io_uring) | **failed** (install timeout) | | | | | | | | 2026-10-30 |
@@ -1004,7 +1008,63 @@ batch's `users` leaf-page references until its cursors close) held **266,000** (
 0 err, 67 % CPU, 24 µs/req, 1,359 MB, 2026-11-28), below #486's 300,000, so not merged: 280,000 passed the 2-minute
 probe but failed the 5-minute hold on p99 (7.77 s at 72 % CPU); 290,000 failed the 2-minute probe on p99 (3.83 s at
 76 % CPU), 300,000 on p95/p99 (1.00 / 6.83 s at 81 % CPU) and 320,000 on p99 (3.58 s at 79 % CPU), all with 0 errors.
-#540 stays open.
+#540 stays open. **#585** (`bc6e93c`: #486 with `STALL_DIAG` event-loop stage timing logged to stderr, on by default)
+held **290,000** (27,509 req/s, p95 220.5 / p99 795.9 ms, 0 err, 73 % CPU, 24 µs/req, 879 MB, 2026-12-07), below
+#486's 300,000, so not merged: 300,000 failed the 2-minute probe on p95/p99 (335 ms / 1.75 s at 72 % CPU) and 320,000
+on p95/p99 (1.05 / 1.27 s at 82 % CPU), all with 0 errors. #585 stays open. **#586** (`6e74248`: #486 with
+`BT_LOOKUP` rowid leaf probes, verified against the cell's rowid with an interpolation-search fallback, on by default)
+held **285,000** (27,121 req/s, p95 38.3 / p99 529.2 ms, 0 err, 68 % CPU, 23 µs/req, 1,191 MB, 2026-12-07), below
+#486's 300,000, so not merged: 300,000 passed the 2-minute probe but failed the 5-minute hold on p99 (3.11 s at 73 %
+CPU); 310,000 failed the 2-minute probe on p95/p99 (1.68 / 3.17 s at 78 % CPU) and 320,000 on p95/p99 (812 ms / 1.21 s
+at 87 % CPU), all with 0 errors. #586 stays open. **#587** (`bcb1b37`: #486 with `BT_HOLD` keeping up to 1,024 extra
+`users` pager references until the transaction ends, on by default) held **290,000** (27,584 req/s, p95 34.0 / p99
+303.2 ms, 0 err, 71 % CPU, 23 µs/req, 851 MB, 2026-12-08), below #486's 300,000, so not merged: 300,000 failed the
+2-minute probe on p99 (2.31 s at 74 % CPU) and 320,000 on p95/p99 (706 ms / 1.53 s at 81 % CPU), all with 0 errors.
+#587 stays open. **#588** (`56c180a`: #486 with `READ_TX_REUSE` keeping a read-only transaction open for up to 20 ms
+across passes while checkpoints are idle, on by default) held **295,000** (27,995 req/s, p95 35.3 / p99 366.2 ms, 0
+err, 73 % CPU, 23 µs/req, 1,522 MB, 2026-12-08), below #486's 300,000, so not merged: 310,000 passed the 2-minute
+probe but failed the 5-minute hold on p95/p99 (639 ms / 2.57 s at 82 % CPU); 320,000 failed the 2-minute probe on
+p95/p99 (1.08 / 1.91 s at 82 % CPU), all with 0 errors. #588 stays open. **#589** (`cf8ea91`: #486 with
+`HELD_ANSWERS` releasing at most 1,024 held write connections at the start of a pass, on by default) held **295,000**
+(27,972 req/s, p95 56.4 / p99 438.1 ms, 0 err, 73 % CPU, 23 µs/req, 1,477 MB, 2026-12-08), below #486's 300,000, so
+not merged: 310,000 passed the 2-minute probe but failed the 5-minute hold on p95/p99 (504 ms / 1.38 s at 80 % CPU);
+320,000 failed the 2-minute probe on p95/p99 (1.65 / 2.29 s at 84 % CPU), all with 0 errors. #589 stays open.
+**#590** (`ed7b844`: #486 with `CKPT_PACE_MIB` pacing bulk checkpoint database writes to 64 MiB/s, on by default)
+held **270,000** (25,886 req/s, p95 17.6 / p99 102.5 ms, 0 err, 67 % CPU, 23 µs/req, 912 MB, 2026-12-08), below
+#486's 300,000, so not merged: 280,000 failed the 2-minute probe on p99 (1.20 s at 71 % CPU) and 320,000 on p95/p99
+(765 ms / 1.07 s at 84 % CPU), all with 0 errors. #590 stays open. **#591** (`65ad7d6`: #486 with `FRESH_FIRST`
+reserving a quarter of each 2,048-answer pass for older ready-queue work before fresh completions, on by default) held
+**285,000** (27,136 req/s, p95 63.6 / p99 309.2 ms, 0 err, 72 % CPU, 24 µs/req, 1,198 MB, 2026-12-08), below #486's
+300,000, so not merged: 300,000 passed the 2-minute probe but failed the 5-minute hold on p95/p99 (1.43 / 2.73 s at
+81 % CPU); 310,000 failed the 2-minute probe on p95/p99 (796 ms / 1.06 s at 83 % CPU), all with 0 errors. #591 stays
+open. **#594** (`daf9a0b`: #486 with `TASKRUN_HARVEST` zero-SQE harvest enters before each completion reap and
+COOP_TASKRUN on deferred rings, on by default) held **300,000** (28,410 req/s, p95 90.9 / p99 596.4 ms, 0 err, 74 % CPU,
+23 µs/req, 1,291 MB, 2026-12-08), level with #486's 300,000, so not merged: 310,000 failed the 2-minute probe on
+p95/p99 (962 ms / 1.73 s at 77 % CPU) and 320,000 on p95/p99 (585 ms / 1.49 s at 85 % CPU), all with 0 errors. #594
+stays open. **#595** (`f7d5b04`: #486 with `WAL_RECLAIM` advising away the page cache of the checkpointed WAL prefix
+after each checkpoint, on by default) held **276,000** (26,380 req/s, p95 31.7 / p99 122.6 ms, 0 err, 70 % CPU,
+24 µs/req, 1,039 MB, 2026-12-08), below #486's 300,000, so not merged: 290,000 passed the 2-minute probe but failed the
+5-minute hold on p95/p99 (335 ms / 1.00 s at 78 % CPU); 300,000 failed the 2-minute probe on p95/p99 (633 ms / 1.32 s
+at 82 % CPU) and 320,000 on p95/p99 (2.05 / 2.29 s at 93 % CPU), all with 0 errors. #595 stays open. **#596**
+(`863b8dc`: #486 with `CHECKPOINT_STREAM` buffering the checkpoint's main-database writes into larger runs and
+flushing and evicting each clean 1 MiB slice, on by default) held **295,000** (27,992 req/s, p95 35.7 / p99 341.6 ms,
+0 err, 74 % CPU, 24 µs/req, 1,518 MB, 2026-12-08), below #486's 300,000, so not merged: 310,000 passed the 2-minute
+probe but failed the 5-minute hold on p99 (3.40 s at 79 % CPU, 1 connection reset); 320,000 failed the 2-minute probe
+on p95/p99 (1.28 / 1.52 s at 88 % CPU) with 0 errors. #596 stays open. **#597** (`7ad5859`: #486 with `ring_enter`
+recomputing the outstanding count from the kernel's SQ head after a short submission and publishing the tail only for
+new entries) held **290,000** (27,588 req/s, p95 31.1 / p99 274.4 ms, 0 err, 70 % CPU, 23 µs/req, 716 MB,
+2026-12-08), below #486's 300,000, so not merged: 300,000 failed the 2-minute probe on p95/p99 (971 ms / 1.58 s at
+76 % CPU) and 320,000 on p95/p99 (1.00 / 2.20 s at 87 % CPU), all with 0 errors. #597 stays open. **#598**
+(`f0ae4f8`: #486 with `FAIR_CQ_REAP`, on by default, serving busy completion rings in 64-entry turns from a rotating
+start ring when a burst exceeds the answer budget) held **300,000** (28,383 req/s, p95 199.6 / p99 692.4 ms, 0 err,
+76 % CPU, 24 µs/req, 1,659 MB, 2026-12-08), level with #486's 300,000, so not merged: 310,000 failed the 2-minute
+probe on p95/p99 (735 ms / 2.71 s at 81 % CPU) and 320,000 on p95/p99 (1.16 / 2.07 s at 83 % CPU), all with 0
+errors. #598 stays open. **#599** (`5f6e460`: #486 with `AUTHOR_CURSORS`, on by default, reusing 32 SQLite users-table
+cursors chosen by post id within each transaction) held **266,000** (25,479 req/s, p95 19.8 / p99 905.8 ms, 0 err,
+63 % CPU, 22 µs/req, 674 MB, 2026-12-08), below #486's 300,000, so not merged: 280,000 passed the 2-minute probe but
+failed the 5-minute hold on p99 (1.95 s at 68 % CPU); 290,000 failed the 2-minute probe on p99 (1.71 s at 68 % CPU),
+300,000 on p95/p99 (639 ms / 1.46 s at 72 % CPU) and 320,000 on p95/p99 (1.00 / 2.17 s at 83 % CPU), all with 0
+errors. #599 stays open.
 
 **Connection collapses in scored entries' failing probes.** v-epoll-i098 #191: 270,000 passed the 2-minute probe but
 failed the 5-minute hold with 60 % errors, nearly all `connection refused` from mid-hold on (an earlier attempt at
@@ -1033,7 +1093,8 @@ while timeouts grow; Rust Axum #140: 52–54 % CPU, 11 ms p99, CPU and req/s fla
 65 % CPU at 60k, 91 % from 70k, req/s flat from 70k to 78k users while timeouts grow; Rust mq-bridge #253: 73–76 % CPU, 106 ms p99, CPU and
 req/s flat from 70k to 80k users while timeouts grow; C io_uring #270: 36–39 % CPU, 3.4 ms p99, CPU and req/s flat from
 70k to 78k users while connect timeouts grow; Rust Axum #524: 69–71 % CPU, 239 ms p99, CPU and req/s flat from 70k to
-78k users while timeouts grow).
+78k users while timeouts grow; Trux #145: 52–54 % CPU, 232 ms p99, CPU and req/s flat from 70k to 80k users while
+timeouts grow).
 Zig (1.5 ms p99) and Deno (13 ms p99, 47 % CPU) would go much further without the rule-mandated limit. Worth considering a
 rules note: the < 1 % error budget lets an fd-capped server "hold" ~8 % more users than it can actually connect.
 
@@ -1182,10 +1243,6 @@ CPU from 70k up, and the 0.93 % in the scored hold are connect timeouts past 65,
 ᵏ **Go net/http #129 is memory-bound.** At 45,000 it was clean at 67 % CPU (303 ms p99), but its cgroup peaked at 1.5 GB.
 At 47k/48k/50k/60k/80k it was OOM-killed during the ramp (kernel log) and most later connections were refused (54–93 %
 errors, 6–36 % CPU).
-
-ᵗ **Trux #145 is connection-capped, not CPU-bound.** At 69,000 it ran at 49 % CPU with a 1.6 ms p95; its 0.59 % errors
-are 60 s timeouts on `GET /feed` (new connections not served), and they grow with users while CPU stays at 48–52 %:
-0.41 % at 70k, 0.68 % at 73k (2-min), 2.0 % at 75k. 73,000 failed the 5-minute hold at 1.26 %.
 
 ʰ **D arsd hybrid #160 is connection-capped, not CPU-bound.** At 22,000 it ran at 37 % CPU (97 ms p99). From 23,000
 up most new connections were refused (28 % errors at 23k, 32 % at 25k, 76–84 % at 30k/40k) while CPU stayed at
@@ -1735,20 +1792,26 @@ hibernated between requests, 2 KiB receive buffers, `wal_autocheckpoint=10000`; 
 row) held **39,000** (3,803 req/s, p95 469.7 / p99 678.7 ms, 0 err, 94 % CPU, 230 µs/req, 470 MB, 2026-11-30), 42/42
 tests: 40,000 failed the 2-minute probe on p95/p99 (1.21 / 4.15 s at 94 % CPU, 0.018 % connection resets).
 
-ᶺ **nish-std-amritk** stays on its merged #549 row. Its follow-up **#566** (`64b01bf`, Nish 0.54.0, eight
-`SO_REUSEPORT` listeners, its own record decoder over `Cursor.record`, up to 16 event polls a pass; not merged: it
-scored below the merged row) held **210,000** (20,542 req/s, p95 44.4 / p99 942.5 ms, 0 err, 67 % CPU, 30 µs/req,
-767 MB, 2026-12-01), 42/42 tests: 220,000 failed the 2-minute probe on p95/p99 (1.60 / 3.17 s at 73 % CPU, 0 errors)
-and 240,000 on p95/p99 (405 ms / 2.24 s at 73 % CPU). Re-run at `2a86bcc` (Nish 0.59.0, low-priority checkpointer,
-per-position cursors, bound `created_at`; still below the merged row, not merged): **230,000** (22,380 req/s, p95
-10.0 / p99 71.6 ms, 0 err, 68 % CPU, 28 µs/req, 1,040 MB, 2026-12-07), 42/42 tests: 240,000 failed the 2-minute probe
-on p95/p99 (474 ms / 1.03 s at 71 % CPU, 0 errors).
-
-ᶧ **rust-iouring-WyattAu: the row is now #576 at `35ac7b4`** (queued `POST /posts` own their bytes instead of
-pointing into the per-pass scratch arena, env flags read once at startup, 2026-12-07): it held **125,000** (12,160
-req/s, p95 421.0 / p99 692.4 ms, 0 err, 77 % CPU, 59 µs/req, 153 MB), 42/42 tests; 130,000, 140,000 and 160,000
-failed the 2-minute probe on p95 (524 ms at 130,000). It beats the merged #570 (`6e658da`, 115,000); the merge waits
-until the author resolves #576's merge conflicts with `main`. Re-run at #576's new head `37a843b` (a merge of `main`;
+ᶧ **rust-iouring-WyattAu: the row is now #576 at `c304744`** (per-call row arena on the read path, 2026-12-09): it
+held **143,000** (13,827 req/s, p95 325.0 / p99 639.4 ms, 0 err, 85 % CPU, 57 µs/req, 151 MB), 42/42 tests; 160,000
+and 155,000 failed the 2-minute probe on p95/p99, and 150,000 passed it but failed the 5-minute hold on p99 (1.04 s).
+It beats the merged #570 (`6e658da`, 115,000), so #576 is merged at `c304744`. Its follow-up **#601** (`84fdd63`,
+`TCP_NODELAY` on accepted sockets; not merged: it scored below the merged row) held **130,000** (12,698 req/s, p95
+231.7 / p99 366.2 ms, 0 err, 81 % CPU, 59 µs/req, 159 MB, 2026-12-09), 42/42 tests; 135,000 failed the 2-minute probe
+on p95/p99 (584.6 ms / 2.0 s, 0.015 % timeouts), 140,000 on p95/p99 and 160,000 on p95/p99 and errors. #601 at
+`f361928` (4 `SO_REUSEPORT` listeners, 2026-12-10; not merged: below the merged row) held **120,000** (11,722 req/s,
+p95 218.3 / p99 545.3 ms, 0 err, 81 % CPU, 64 µs/req, 150 MB), 42/42 tests; 125,000 and 130,000 failed the 2-minute
+probe on p99 (~1.0 s), 140,000 on p95/p99 and 160,000 on p95/p99 and errors. #601 at `5dee23b` (whole DB resident,
+adaptive `cache_size`, 2026-12-10; not merged: below the merged row) held **125,000** (12,160 req/s, p95 384.9 / p99
+735.0 ms, 0 err, 82 % CPU, 63 µs/req, 164 MB), 42/42 tests; 130,000 failed the 2-minute probe on p99 (1.23 s), 140,000
+on p95/p99 and 160,000 on p95/p99 and errors. #601 at `207dc7a` (direct descriptors, ring-setup ladder, uring-kit
+0.1.7, 2026-12-10; not merged: below the merged row) held **63,000** (6,180 req/s, p95 44.4 / p99 139.5 ms, 0 err,
+29 % CPU, 44 µs/req, 433 MB), 42/42 tests; 65,000, 70,000 and 80,000 failed the 2-minute probe on errors (1.1 %,
+11.1 % and 26.2 % EOF / connection resets, all on `GET /feed`, at 32–56 % CPU). Before that, #576 at `35ac7b4` (queued
+`POST /posts` own their bytes instead of pointing into the per-pass scratch arena, env flags read once at startup,
+2026-12-07) held **125,000** (12,160 req/s, p95 421.0 / p99 692.4 ms, 0 err, 77 % CPU, 59 µs/req, 153 MB), 42/42
+tests; 130,000, 140,000 and 160,000 failed the 2-minute probe on p95 (524 ms at 130,000). It beat the merged #570, but
+the merge was blocked by merge conflicts with `main`. Re-run at #576's new head `37a843b` (a merge of `main`;
 the folder is byte-identical to `35ac7b4`, 2026-12-07): **115,000** (11,229 req/s, p95 312.3 / p99 645.8 ms, 0 err,
 72 % CPU, 60 µs/req, 150 MB), 42/42 tests; 120,000 and 160,000 failed the 2-minute probe on p95. That ties the merged
 #570 rather than beating it, so per the follow-up rule #576 is not merged at `37a843b`. Before that, #570 at `6e658da` (idle-connection timeout cut from 3 s to 500 ms,
@@ -1826,6 +1889,27 @@ so it's below the merged row and isn't merged. Re-run at `f9170f8` (`\r\n` after
 pools, 2026-12-05): **0**, 42/42 tests; every 2-minute probe from 20,000 down to 500 users still failed with ~5.6 %
 errors (`EOF` on `POST /posts/:id/like` and `POST /posts`, a few HTTP 500s; 500 users: 45 req/s, p95 10.1 / p99 13.6 ms,
 3 % CPU, 48 MB), so it's below the merged row and isn't merged.
+
+ᵜ **ficshscript-iouring-32bitx64bit** is scored at its follow-up PR **#592** (`7df841c`, merged 2026-12-08: streaming
+checkpoint VFS, 50 MiB THP page cache, split-phase `DEFER_TASKRUN`, LTO + PGO built on the box): 310,000 held at 72 %
+CPU, 0 errors, 654 MB; 320,000 failed the 2-minute probe on p99 (3.99 s). Before that it was scored at PR **#583**
+(`6c92a20`, 2026-12-07): 300,000 held at 70 % CPU, 1,207 MB. Follow-up PR **#593** (`456ba17`, P99 tail fixes,
+2026-12-08): **300,000** held 5 min (28,437 req/s, p95 22.4 / p99 236.4 ms, 69 % CPU, 0 errors, 709 MB; 310,000 failed
+the 2-minute probe on p99 (2.87 s)), so it's below the merged row and isn't merged. Re-run at #593's next head
+(`762c255`, pure-LIFO shield, bounded taskrun flush, 2026-12-08): **300,000** held 5 min (28,420 req/s, p95 21.1 / p99
+89.2 ms, 69 % CPU, 0 errors, 1,122 MB; 310,000 failed the 2-minute probe on p99 (3.40 s)), still below the merged row,
+so not merged. Re-run at #593's next head (`3e54fb9`, 3-tier SRPT/EDF scheduler, 2026-12-09): **304,000** held 5 min
+(28,683 req/s, p95 29.3 / p99 652.2 ms, 68 % CPU, 0 errors, 757 MB; 320,000 passed the 2-minute probe but failed the
+5-minute hold on p99 (4.77 s)), still below the merged row, so not merged.
+
+ᵔ **php-symfony-gnugat** is scored at PR **#338** (`9c22b83`). Follow-up PR **#602** (`d42bc11`, Symfony 8.2.0 stable,
+FrankenPHP 1.13.6, dependency updates, 2026-12-09): **18,000** held 5 min (1,770 req/s, p95 125.0 / p99 341.6 ms, 88 %
+CPU, 0 errors, 1,044 MB; 18,500 and 19,000 failed the 2-minute probe on p95/p99), 42/42 tests, so it's below the merged
+row and isn't merged.
+
+ᶲ **nish-std-amritk** stays on its merged #606 row (`093ee80`). Follow-up PR **#607** (`248d1f8`, Nish 0.62.2 → 0.63.0,
+2026-12-10): **280,000** held 5 min (26,667 req/s, p95 258.5 / p99 780.2 ms, 75 % CPU, 0 errors, 949 MB; 290,000 and
+300,000 failed the 2-minute probe on p99 (2.47 / 11.5 s)), 42/42 tests, so it's below the merged row and isn't merged.
 
 ## Patches (ᵖ) and failures
 
@@ -1921,7 +2005,7 @@ committed in this repo.
 - **Tokens without `exp` accepted** (SPEC requires rejecting them): java-nio #88, quarkus #67 (SmallRye
   grace), kotlin #83, scala #107, node-uws #102, dart #46, go-champ3oy #76, pypy #84 (deliberately), bash #89,
   go-gnet #38, kotlin-ktor #36, python-fastapi-granian #41, go-stdlib #44, kotlin-ktor-C-Hatton #45, go-epoll-damianoneill #52,
-  kotlin-ktor-graalvm #53, go-fasthttp #56, java-netty #57, bun-elysia #59, node-fastify #61, java-netty-lfeagan #63, c-iouring-27bhd #68, pypy-twisted #79, go-nethttp-mattn #100, java-raw #101, python-stdlib #118, java-springboot-reactor #138, trux-http #145, r-plumber2 #242, c-iouring-marwanabdelhameed #270 (all held open until fixed). cpp-eastl #32 fixed it in `4d5e225`, spice-ngspice #220 in `23d5dd7`, c-iouring-meros #137 in `b2a5207`, python-pyrustapi #147 in `82abaab`, node-net #78 in `5e7080d`, typescript-fastify #51 in `7820a24`, java-jdkhttpserver #209 in `89e75e0`, c-epoll-patrickryankenneth #246 in `f9cf266`, kotlin-trikeshed #128 in `2fb010a`, rust-iouring-tbsvttr #313 in `bfc4be0`, cpp-io_uring-0329-at #412 in `7315af0`, asm-epoll #117 in its follow-up #152 (`ad7a72c`) and csharp-epoll #74 in its follow-up #174 (`51de5a6`) (re-scored and merged).
+  kotlin-ktor-graalvm #53, go-fasthttp #56, java-netty #57, bun-elysia #59, node-fastify #61, java-netty-lfeagan #63, c-iouring-27bhd #68, pypy-twisted #79, go-nethttp-mattn #100, java-raw #101, python-stdlib #118, java-springboot-reactor #138, r-plumber2 #242, c-iouring-marwanabdelhameed #270 (all held open until fixed). cpp-eastl #32 fixed it in `4d5e225`, spice-ngspice #220 in `23d5dd7`, c-iouring-meros #137 in `b2a5207`, python-pyrustapi #147 in `82abaab`, node-net #78 in `5e7080d`, typescript-fastify #51 in `7820a24`, java-jdkhttpserver #209 in `89e75e0`, c-epoll-patrickryankenneth #246 in `f9cf266`, kotlin-trikeshed #128 in `2fb010a`, rust-iouring-tbsvttr #313 in `bfc4be0`, cpp-io_uring-0329-at #412 in `7315af0`, trux-http #145 in `cc74e59`, asm-epoll #117 in its follow-up #152 (`ad7a72c`) and csharp-epoll #74 in its follow-up #174 (`51de5a6`) (re-scored and merged).
 - **Kotlin Ktor #36 (and #53, based on it) commit `gradle/wrapper/gradle-wrapper.jar`**. Arjay ruled (2026-10-26) that
   the standard Gradle wrapper jar is fine and not a prebuilt binary under rule 10. Kotlin Ktor #36 also returned a few HTTP 500s on writes under load (1–5 per probe,
   0 in the scored hold); its StatusPages handler doesn't log the exception. kotlin-springboot #66 commits the same

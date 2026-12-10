@@ -1,4 +1,4 @@
-// sys.fsc - Linux x86-64 raw syscalls, libc externs, socket helpers, UTC clock, mlock, fadvise, PSI
+// sys.fsc - Linux x86-64 raw syscalls, libc externs, socket helpers, UTC clock, THP 2M mmap, mlock, fadvise
 import std.os
 import std.mem
 
@@ -53,6 +53,10 @@ const MAP_POPULATE_SYS    = 0x8000
 const MADV_HUGEPAGE_SYS   = 14
 const MADV_WILLNEED_SYS   = 3
 const MADV_DONTNEED_SYS   = 4
+const MADV_COLLAPSE_SYS   = 25
+
+const SYNC_FILE_RANGE_WAIT_BEFORE = 1
+const SYNC_FILE_RANGE_WRITE       = 2
 
 const POSIX_FADV_WILLNEED = 3
 const POSIX_FADV_DONTNEED = 4
@@ -162,12 +166,39 @@ fn sys_madvise(ptr: *u8, len: i64, advice: i64) -> i64 {
 }
 
 @inline(always)
+@no_bounds_check
 fn sys_prefault(ptr: *u8, len: i64) {
+    if ptr == null { return }
     var i: i64 = 0
     while i < len {
         ptr[i] = 0u8
         i += 4096
     }
+}
+
+// Allocate an exact 2 MiB-aligned anonymous mapping of `len` bytes (len must be a positive multiple of 2 MiB),
+// prefault it, and collapse to 2 MiB THP synchronously via MADV_COLLAPSE (non-fatal on older kernels).
+fn sys_mmap_anon_aligned_2m(len: i64) -> *u8 {
+    if len <= 0 { return null as *u8 }
+    let align: i64 = 2097152
+    let raw = sys_mmap_anon(len + align)
+    if raw == null { return null as *u8 }
+    let raw_u = raw as u64
+    let mask: u64 = (align - 1) as u64
+    let aligned_u = (raw_u + mask) & (~mask)
+    let head_trim = (aligned_u - raw_u) as i64
+    let tail_trim = align - head_trim
+    if head_trim > 0 {
+        sys_munmap(raw, head_trim)
+    }
+    let ptr = aligned_u as *u8
+    if tail_trim > 0 {
+        sys_munmap(ptr + len, tail_trim)
+    }
+    sys_madvise(ptr, len, MADV_HUGEPAGE_SYS)
+    sys_prefault(ptr, len)
+    sys_madvise(ptr, len, MADV_COLLAPSE_SYS)
+    return ptr
 }
 
 @inline(always)
@@ -181,8 +212,8 @@ fn sys_now_ns() -> i64 {
 fn sys_realtime(out_sec: *i64, out_nsec: *i64) {
     var ts: SysTimespec
     c_clock_gettime(CLOCK_REALTIME_SYS as i32, &ts)
-    out_sec[0] = ts.tv_sec
-    out_nsec[0] = ts.tv_nsec
+    if out_sec != null { out_sec[0] = ts.tv_sec }
+    if out_nsec != null { out_nsec[0] = ts.tv_nsec }
 }
 
 @inline(always)
@@ -237,9 +268,13 @@ fn sys_close_fd(fd: i64) {
 }
 
 @inline(always)
+fn sys_sync_file_range(fd: i64, off: i64, len: i64, flags: i64) -> i64 {
+    return @syscall(SYS_SYNC_FILE_RANGE, fd, off, len, flags)
+}
+
+@inline(always)
 fn sys_sync_file_range_async(fd: i64, off: i64, len: i64) -> i64 {
-    // SYNC_FILE_RANGE_WRITE = 2 (starts async writeback without blocking)
-    return @syscall(SYS_SYNC_FILE_RANGE, fd, off, len, 2)
+    return @syscall(SYS_SYNC_FILE_RANGE, fd, off, len, SYNC_FILE_RANGE_WRITE)
 }
 
 fn sys_disk_free_bytes(path: *const u8) -> i64 {
@@ -381,11 +416,6 @@ fn sys_htons(v: u16) -> u16 {
     return (((x & 0xFFu64) << 8) | ((x >> 8) & 0xFFu64)) as u16
 }
 
-fn sys_set_listener_rcvbuf(fd: i64, rcvbuf: i32) {
-    var v: i32 = rcvbuf
-    @syscall(SYS_SETSOCKOPT, fd, SOL_SOCKET_SYS, SO_RCVBUF_SYS, &v, 4)
-}
-
 fn sys_listen_socket(ip: u32, port: u16, backlog: i64, rcvbuf: i32, sndbuf: i32, quickack: i32, defer_acc: i32) -> i64 {
     let fd = @syscall(SYS_SOCKET, AF_INET_SYS, SOCK_STREAM_CLOEXEC | SOCK_NONBLOCK_SYS, 0)
     if fd < 0 { return fd }
@@ -477,8 +507,8 @@ fn sys_ends_with(hay: *const u8, hay_len: i64, suffix: *const u8, slen: i64) -> 
 }
 
 // Lock ONLY pages actually mapped in THIS process's page tables (bit 63 of /proc/self/pagemap).
-// Unlike mincore(2) (which returns 1 for any file page in host cache), pagemap locks strictly the
-// ~300-500 KB of executed code/rodata (e.g. libcrypto SHA-256 AVX2/SHA-NI + K256), never bloating RSS!
+// Locks strictly the ~200-350 KiB of executed libc/libcrypto code/rodata without bloating RSS!
+@no_bounds_check
 fn sys_mlock_present(pm_fd: i64, addr_lo: u64, sz: i64) -> i64 {
     if pm_fd < 0 || sz <= 0 || sz > 16777216 { return 0 }
     let npages = (sz + 4095) >> 12
@@ -512,9 +542,10 @@ fn sys_mlock_present(pm_fd: i64, addr_lo: u64, sz: i64) -> i64 {
     return locked
 }
 
-// 2-pass mlock safely under 8 MB RLIMIT_MEMLOCK (~4.0-4.8 MB total):
-//   Pass 1: full r-xp + r--p of /server & /libsqlite3td.so, full r-xp of /libc.so.6 & /ld-linux.
-//   Pass 2: strictly PTE-present pages of /libcrypto.so.3 (SHA-256 + K256) & /libc.so.6 r--p via /proc/self/pagemap.
+// 2-pass mlock well under 8 MiB RLIMIT_MEMLOCK (~1.4 MiB total):
+//   Pass 0: full 100% r-xp + r--p of /server (~168 KiB) & /libsqlite3td.so (~1.05 MiB) -> 0.0% SQLite major-fault risk!
+//   Pass 1: strictly PTE-present pages of /libc.so.6 (r-xp + r--p) [& /libcrypto if OSSL_SHA=1] via /proc/self/pagemap.
+//   (ld-linux skipped: -Wl,-z,now binds all PLT entries eagerly at startup!)
 fn sys_mlock_self() -> i64 {
     let fd = @syscall(SYS_OPEN, "/proc/self/maps", O_CLOEXEC_SYS, 0)
     if fd < 0 { return 0 }
@@ -544,10 +575,9 @@ fn sys_mlock_self() -> i64 {
             let is_srv = sys_ends_with(line_ptr, line_len, "/server", 7)
             let is_sq  = sys_ends_with(line_ptr, line_len, "/libsqlite3td.so", 16)
             let is_lc  = sys_ends_with(line_ptr, line_len, "/libc.so.6", 10)
-            let is_ld  = sys_ends_with(line_ptr, line_len, "/ld-linux-x86-64.so.2", 21)
             let is_cr  = sys_ends_with(line_ptr, line_len, "/libcrypto.so.3", 15) ||
                          sys_ends_with(line_ptr, line_len, "/libcrypto.so", 13)
-            if is_srv || is_sq || is_lc || is_ld || is_cr {
+            if is_srv || is_sq || is_lc || is_cr {
                 var p = line_start
                 let addr_lo = sys_parse_hex(buf as *const u8, &p, line_end)
                 if p < line_end && buf[p] == '-' as u8 {
@@ -560,11 +590,9 @@ fn sys_mlock_self() -> i64 {
                         if pass == 0 {
                             if (is_srv || is_sq) && (is_exec || is_ro) && sz <= 6291456 {
                                 if @syscall(SYS_MLOCK, addr_lo, sz) == 0 { locked_bytes += sz }
-                            } else if (is_lc || is_ld) && is_exec && sz <= 4194304 {
-                                if @syscall(SYS_MLOCK, addr_lo, sz) == 0 { locked_bytes += sz }
                             }
                         } else {
-                            if ((is_lc && is_ro && !is_exec) || (is_cr && (is_exec || is_ro))) && sz <= 16777216 {
+                            if (is_lc || is_cr) && (is_exec || is_ro) && sz <= 16777216 {
                                 locked_bytes += sys_mlock_present(pm_fd, addr_lo, sz)
                             }
                         }
@@ -579,159 +607,50 @@ fn sys_mlock_self() -> i64 {
     return locked_bytes
 }
 
-// Parse unsigned integer with saturation to avoid signed i64 overflow
-fn sys_parse_u64_sat(buf: *const u8, start: i64, end: i64, out_ok: *bool) -> u64 {
-    var i = start
-    while i < end && (buf[i] == ' ' as u8 || buf[i] == '\t' as u8) { i += 1 }
-    if i >= end || buf[i] < '0' as u8 || buf[i] > '9' as u8 {
-        out_ok[0] = false
-        return 0u64
+// One-shot re-pin of any newly faulted PTE-present libc.so.6 pages (called at t=15s & t=45s)
+fn sys_mlock_libc_present() -> i64 {
+    let fd = @syscall(SYS_OPEN, "/proc/self/maps", O_CLOEXEC_SYS, 0)
+    if fd < 0 { return 0 }
+    let buf = sys_mmap_anon(65536)
+    if buf == null { @syscall(SYS_CLOSE, fd); return 0 }
+    var total: i64 = 0
+    while total < 65535 {
+        let n = @syscall(SYS_READ, fd, buf + total, 65535 - total)
+        if n <= 0 { break }
+        total += n
     }
-    var acc: u64 = 0u64
-    while i < end && buf[i] >= '0' as u8 && buf[i] <= '9' as u8 {
-        let d = (buf[i] - ('0' as u8)) as u64
-        if acc > 1844674407370955160u64 {
-            acc = 0xFFFFFFFFFFFFFFFFu64
-        } else {
-            acc = acc * 10u64 + d
-        }
-        i += 1
-    }
-    out_ok[0] = true
-    return acc
-}
+    @syscall(SYS_CLOSE, fd)
 
-// Parse "avg10=X.YY" from a PSI line, returning hundredths of a percent (e.g. 250 = 2.50%)
-fn sys_parse_psi_avg10(buf: *const u8, start: i64, end: i64) -> i64 {
-    var i = start
-    while i + 6 < end {
-        if buf[i] == 'a' as u8 && buf[i+1] == 'v' as u8 && buf[i+2] == 'g' as u8 &&
-           buf[i+3] == '1' as u8 && buf[i+4] == '0' as u8 && buf[i+5] == '=' as u8 {
-            i += 6
-            var whole: i64 = 0
-            while i < end && buf[i] >= '0' as u8 && buf[i] <= '9' as u8 {
-                if whole < 1000000 {
-                    whole = whole * 10 + ((buf[i] - ('0' as u8)) as i64)
-                }
-                i += 1
-            }
-            var frac: i64 = 0
-            if i < end && buf[i] == '.' as u8 {
-                i += 1
-                if i < end && buf[i] >= '0' as u8 && buf[i] <= '9' as u8 {
-                    frac = ((buf[i] - ('0' as u8)) as i64) * 10
-                    i += 1
-                    if i < end && buf[i] >= '0' as u8 && buf[i] <= '9' as u8 {
-                        frac += (buf[i] - ('0' as u8)) as i64
+    let pm_fd = @syscall(SYS_OPEN, "/proc/self/pagemap", O_CLOEXEC_SYS, 0)
+    var locked_bytes: i64 = 0
+    if pm_fd >= 0 {
+        var pos: i64 = 0
+        while pos < total {
+            let line_start = pos
+            while pos < total && buf[pos] != '\n' as u8 { pos += 1 }
+            let line_end = pos
+            if pos < total { pos += 1 }
+            let line_len = line_end - line_start
+            let line_ptr = (buf + line_start) as *const u8
+            if sys_ends_with(line_ptr, line_len, "/libc.so.6", 10) {
+                var p = line_start
+                let addr_lo = sys_parse_hex(buf as *const u8, &p, line_end)
+                if p < line_end && buf[p] == '-' as u8 {
+                    p += 1
+                    let addr_hi = sys_parse_hex(buf as *const u8, &p, line_end)
+                    if p + 5 <= line_end && buf[p] == ' ' as u8 && addr_hi > addr_lo {
+                        let is_exec = buf[p + 3] == 'x' as u8
+                        let is_ro   = buf[p + 1] == 'r' as u8 && buf[p + 2] == '-' as u8
+                        let sz = (addr_hi - addr_lo) as i64
+                        if (is_exec || is_ro) && sz <= 16777216 {
+                            locked_bytes += sys_mlock_present(pm_fd, addr_lo, sz)
+                        }
                     }
                 }
             }
-            return whole * 100 + frac
         }
-        i += 1
+        @syscall(SYS_CLOSE, pm_fd)
     }
-    return 0
-}
-
-fn sys_check_psi_file(path: *const u8) -> bool {
-    var buf: [512]u8
-    let fd = @syscall(SYS_OPEN, path, O_CLOEXEC_SYS, 0)
-    if fd < 0 { return false }
-    let n = @syscall(SYS_READ, fd, &buf[0], 511)
-    @syscall(SYS_CLOSE, fd)
-    if n <= 0 { return false }
-    var pos: i64 = 0
-    while pos < n {
-        let ls = pos
-        while pos < n && buf[pos] != '\n' as u8 { pos += 1 }
-        let le = pos
-        if pos < n { pos += 1 }
-        if le - ls > 10 {
-            if buf[ls] == 's' as u8 && buf[ls+1] == 'o' as u8 && buf[ls+2] == 'm' as u8 && buf[ls+3] == 'e' as u8 {
-                if sys_parse_psi_avg10(&buf[0] as *const u8, ls, le) >= 1000 { return true }
-            } else if buf[ls] == 'f' as u8 && buf[ls+1] == 'u' as u8 && buf[ls+2] == 'l' as u8 && buf[ls+3] == 'l' as u8 {
-                if sys_parse_psi_avg10(&buf[0] as *const u8, ls, le) >= 200 { return true }
-            }
-        }
-    }
-    return false
-}
-
-// Resolve our own cgroup v2 directory path once from /proc/self/cgroup (e.g. "/sys/fs/cgroup/system.slice/...")
-var g_cg_inited: bool = false
-var g_cg_dir: [320]u8
-var g_cg_dir_len: i64 = 0
-
-fn sys_init_cgroup_dir() {
-    if g_cg_inited { return }
-    g_cg_inited = true
-    let prefix = "/sys/fs/cgroup"
-    mem_copy_bytes(&g_cg_dir[0], prefix, 14)
-    g_cg_dir_len = 14
-    g_cg_dir[14] = 0u8
-
-    var buf: [512]u8
-    let fd = @syscall(SYS_OPEN, "/proc/self/cgroup", O_CLOEXEC_SYS, 0)
-    if fd < 0 { return }
-    let n = @syscall(SYS_READ, fd, &buf[0], 511)
-    @syscall(SYS_CLOSE, fd)
-    if n <= 0 { return }
-
-    var pos: i64 = 0
-    while pos < n {
-        let ls = pos
-        while pos < n && buf[pos] != '\n' as u8 { pos += 1 }
-        let le = pos
-        if pos < n { pos += 1 }
-        // Unified cgroup v2 line starts with "0::/"
-        if le - ls >= 4 && buf[ls] == '0' as u8 && buf[ls+1] == ':' as u8 && buf[ls+2] == ':' as u8 && buf[ls+3] == '/' as u8 {
-            let rel_len = le - (ls + 3)
-            if rel_len > 1 && 14 + rel_len < 280 {
-                mem_copy_bytes(&g_cg_dir[14], (&buf[ls + 3]) as *const u8, rel_len)
-                g_cg_dir_len = 14 + rel_len
-                if g_cg_dir[g_cg_dir_len - 1] == '/' as u8 { g_cg_dir_len -= 1 }
-                g_cg_dir[g_cg_dir_len] = 0u8
-            }
-            return
-        }
-    }
-}
-
-fn sys_build_cg_path(out: *u8, suffix: *const u8, slen: i64) {
-    mem_copy_bytes(out, (&g_cg_dir[0]) as *const u8, g_cg_dir_len)
-    mem_copy_bytes(out + g_cg_dir_len, suffix, slen)
-    out[g_cg_dir_len + slen] = 0u8
-}
-
-fn sys_read_u64_file(path: *const u8, out_ok: *bool) -> u64 {
-    var buf: [64]u8
-    let fd = @syscall(SYS_OPEN, path, O_CLOEXEC_SYS, 0)
-    if fd < 0 { out_ok[0] = false; return 0u64 }
-    let n = @syscall(SYS_READ, fd, &buf[0], 63)
-    @syscall(SYS_CLOSE, fd)
-    if n <= 0 { out_ok[0] = false; return 0u64 }
-    return sys_parse_u64_sat(&buf[0] as *const u8, 0, n, out_ok)
-}
-
-// Returns true if own cgroup memory pressure is elevated (PSI full >= 2%, some >= 10%,
-// or own cgroup memory.current > 85% of memory.max). Strictly scoped to own cgroup (Rule 11).
-fn sys_cgroup_mem_pressure() -> bool {
-    sys_init_cgroup_dir()
-
-    // 1. Check own cgroup PSI (/sys/fs/cgroup/<own>/memory.pressure)
-    var pbuf: [360]u8
-    sys_build_cg_path(&pbuf[0], "/memory.pressure", 16)
-    if sys_check_psi_file((&pbuf[0]) as *const u8) { return true }
-
-    // 2. Check own cgroup memory.current / memory.max (overflow-safe)
-    var ok_max = false
-    sys_build_cg_path(&pbuf[0], "/memory.max", 11)
-    let mmax = sys_read_u64_file((&pbuf[0]) as *const u8, &ok_max)
-    if ok_max && mmax > 0u64 && mmax < 0x1000000000000000u64 {
-        var ok_cur = false
-        sys_build_cg_path(&pbuf[0], "/memory.current", 15)
-        let mcur = sys_read_u64_file((&pbuf[0]) as *const u8, &ok_cur)
-        if ok_cur && mcur > (mmax / 100u64) * 85u64 { return true }
-    }
-    return false
+    sys_munmap(buf, 65536)
+    return locked_bytes
 }

@@ -42,8 +42,9 @@ fn jout_overflowed(o: *const JsonOut) -> bool {
 @inline(always)
 @no_bounds_check
 fn jout_byte(o: *JsonOut, b: u8) {
-    if o.pos >= o.cap { o.cap = -1; return }
-    o.buf[o.pos] = b
+    let buf = o.buf
+    if buf == null || o.pos >= o.cap { o.cap = -1; return }
+    buf[o.pos] = b
     o.pos += 1
 }
 
@@ -51,45 +52,46 @@ fn jout_byte(o: *JsonOut, b: u8) {
 @no_bounds_check
 fn jout_bytes(o: *JsonOut, src: *const u8, len: i64) {
     if len <= 0 { return }
-    if o.pos + len > o.cap { o.cap = -1; return }
-    mem_copy_bytes(o.buf + o.pos, src, len)
+    let buf = o.buf
+    if buf == null || o.pos + len > o.cap { o.cap = -1; return }
+    mem_copy_bytes(buf + o.pos, src, len)
     o.pos += len
 }
 
 @inline(always)
 @no_bounds_check
 fn jout_u64(o: *JsonOut, v_in: u64) {
-    if o.cap < 0 { return }
+    let buf = o.buf
+    if buf == null || o.cap < 0 { o.cap = -1; return }
+    let opos = o.pos
     if v_in < 10u64 {
-        if o.pos + 1 > o.cap { o.cap = -1; return }
-        o.buf[o.pos] = (48u64 + v_in) as u8
-        o.pos += 1
+        if opos + 1 > o.cap { o.cap = -1; return }
+        buf[opos] = (48u64 + v_in) as u8
+        o.pos = opos + 1
         return
     }
     if v_in < 100u64 {
-        if o.pos + 2 > o.cap { o.cap = -1; return }
+        if opos + 2 > o.cap { o.cap = -1; return }
         let idx = (v_in * 2u64) as i64
-        let dst = o.buf + o.pos
-        dst[0] = DIGITS2[idx]
-        dst[1] = DIGITS2[idx + 1]
-        o.pos += 2
+        buf[opos]     = DIGITS2[idx]
+        buf[opos + 1] = DIGITS2[idx + 1]
+        o.pos = opos + 2
         return
     }
     // Fast 6-digit direct path (covers 100% of post IDs 100000..999999 without stack tmp)
     if v_in >= 100000u64 && v_in < 1000000u64 {
-        if o.pos + 6 > o.cap { o.cap = -1; return }
+        if opos + 6 > o.cap { o.cap = -1; return }
         let hi = v_in / 10000u64
         let rem = v_in - hi * 10000u64
         let mid = rem / 100u64
         let lo = rem - mid * 100u64
-        let dst = o.buf + o.pos
         let i0 = (hi * 2u64) as i64
         let i1 = (mid * 2u64) as i64
         let i2 = (lo * 2u64) as i64
-        dst[0] = DIGITS2[i0]; dst[1] = DIGITS2[i0 + 1]
-        dst[2] = DIGITS2[i1]; dst[3] = DIGITS2[i1 + 1]
-        dst[4] = DIGITS2[i2]; dst[5] = DIGITS2[i2 + 1]
-        o.pos += 6
+        buf[opos]     = DIGITS2[i0]; buf[opos + 1] = DIGITS2[i0 + 1]
+        buf[opos + 2] = DIGITS2[i1]; buf[opos + 3] = DIGITS2[i1 + 1]
+        buf[opos + 4] = DIGITS2[i2]; buf[opos + 5] = DIGITS2[i2 + 1]
+        o.pos = opos + 6
         return
     }
     var v = v_in
@@ -113,14 +115,13 @@ fn jout_u64(o: *JsonOut, v_in: u64) {
         tmp[p] = (48u64 + v) as u8
     }
     let n = 24 - p
-    if o.pos + n > o.cap { o.cap = -1; return }
-    let dst = o.buf + o.pos
+    if opos + n > o.cap { o.cap = -1; return }
     var i: i64 = 0
     while i < n {
-        dst[i] = tmp[p + i]
+        buf[opos + i] = tmp[p + i]
         i += 1
     }
-    o.pos += n
+    o.pos = opos + n
 }
 
 @inline(always)
@@ -137,27 +138,28 @@ fn jout_i64(o: *JsonOut, v: i64) {
 @inline(always)
 @no_bounds_check
 fn jout_escape_char(o: *JsonOut, c: u8) {
-    if o.pos + 6 > o.cap { o.cap = -1; return }
-    let dst = o.buf + o.pos
+    let buf = o.buf
+    let p = o.pos
+    if buf == null || p + 6 > o.cap { o.cap = -1; return }
     if c == '"' as u8 {
-        dst[0] = '\\' as u8; dst[1] = '"' as u8; o.pos += 2
+        buf[p] = '\\' as u8; buf[p + 1] = '"' as u8; o.pos = p + 2
     } else if c == '\\' as u8 {
-        dst[0] = '\\' as u8; dst[1] = '\\' as u8; o.pos += 2
+        buf[p] = '\\' as u8; buf[p + 1] = '\\' as u8; o.pos = p + 2
     } else if c == '\n' as u8 {
-        dst[0] = '\\' as u8; dst[1] = 'n' as u8; o.pos += 2
+        buf[p] = '\\' as u8; buf[p + 1] = 'n' as u8; o.pos = p + 2
     } else if c == '\r' as u8 {
-        dst[0] = '\\' as u8; dst[1] = 'r' as u8; o.pos += 2
+        buf[p] = '\\' as u8; buf[p + 1] = 'r' as u8; o.pos = p + 2
     } else if c == '\t' as u8 {
-        dst[0] = '\\' as u8; dst[1] = 't' as u8; o.pos += 2
+        buf[p] = '\\' as u8; buf[p + 1] = 't' as u8; o.pos = p + 2
     } else if c == 8u8 {
-        dst[0] = '\\' as u8; dst[1] = 'b' as u8; o.pos += 2
+        buf[p] = '\\' as u8; buf[p + 1] = 'b' as u8; o.pos = p + 2
     } else if c == 12u8 {
-        dst[0] = '\\' as u8; dst[1] = 'f' as u8; o.pos += 2
+        buf[p] = '\\' as u8; buf[p + 1] = 'f' as u8; o.pos = p + 2
     } else {
-        dst[0] = '\\' as u8; dst[1] = 'u' as u8; dst[2] = '0' as u8; dst[3] = '0' as u8
-        dst[4] = HEX_LO[(c >> 4) as i64]
-        dst[5] = HEX_LO[(c & 15u8) as i64]
-        o.pos += 6
+        buf[p] = '\\' as u8; buf[p + 1] = 'u' as u8; buf[p + 2] = '0' as u8; buf[p + 3] = '0' as u8
+        buf[p + 4] = HEX_LO[(c >> 4) as i64]
+        buf[p + 5] = HEX_LO[(c & 15u8) as i64]
+        o.pos = p + 6
     }
 }
 
@@ -174,49 +176,50 @@ fn jout_swar8_clean(w: u64) -> bool {
     return (lt20 | has_q | has_s) == 0u64
 }
 
-// Cold escape tail helper: keeps hot jout_escaped_ptr call-free with zero XMM stack spills!
+// Cold escape tail helper (index-based on proven non-null buf/src -> zero per-byte NullTraps!)
 @no_bounds_check
-fn jout_escape_ptr_slow(dst_in: *u8, src: *const u8, i_in: i64, len: i64) -> *u8 {
-    var dst = dst_in
+fn jout_escape_pos_slow(buf: *u8, pos_in: i64, src: *const u8, i_in: i64, len: i64) -> i64 {
+    if buf == null || src == null { return pos_in }
+    var pos = pos_in
     var i = i_in
     while i < len {
         let c = src[i]
         if c == '"' as u8 {
-            dst[0] = '\\' as u8; dst[1] = '"' as u8; dst = dst + 2
+            buf[pos] = '\\' as u8; buf[pos + 1] = '"' as u8; pos += 2
         } else if c == '\\' as u8 {
-            dst[0] = '\\' as u8; dst[1] = '\\' as u8; dst = dst + 2
+            buf[pos] = '\\' as u8; buf[pos + 1] = '\\' as u8; pos += 2
         } else if c < 0x20u8 {
             if c == '\n' as u8 {
-                dst[0] = '\\' as u8; dst[1] = 'n' as u8; dst = dst + 2
+                buf[pos] = '\\' as u8; buf[pos + 1] = 'n' as u8; pos += 2
             } else if c == '\r' as u8 {
-                dst[0] = '\\' as u8; dst[1] = 'r' as u8; dst = dst + 2
+                buf[pos] = '\\' as u8; buf[pos + 1] = 'r' as u8; pos += 2
             } else if c == '\t' as u8 {
-                dst[0] = '\\' as u8; dst[1] = 't' as u8; dst = dst + 2
+                buf[pos] = '\\' as u8; buf[pos + 1] = 't' as u8; pos += 2
             } else if c == 8u8 {
-                dst[0] = '\\' as u8; dst[1] = 'b' as u8; dst = dst + 2
+                buf[pos] = '\\' as u8; buf[pos + 1] = 'b' as u8; pos += 2
             } else if c == 12u8 {
-                dst[0] = '\\' as u8; dst[1] = 'f' as u8; dst = dst + 2
+                buf[pos] = '\\' as u8; buf[pos + 1] = 'f' as u8; pos += 2
             } else {
-                dst[0] = '\\' as u8; dst[1] = 'u' as u8; dst[2] = '0' as u8; dst[3] = '0' as u8
-                dst[4] = HEX_LO[(c >> 4) as i64]
-                dst[5] = HEX_LO[(c & 15u8) as i64]
-                dst = dst + 6
+                buf[pos] = '\\' as u8; buf[pos + 1] = 'u' as u8; buf[pos + 2] = '0' as u8; buf[pos + 3] = '0' as u8
+                buf[pos + 4] = HEX_LO[(c >> 4) as i64]
+                buf[pos + 5] = HEX_LO[(c & 15u8) as i64]
+                pos += 6
             }
         } else {
-            dst[0] = c
-            dst = dst + 1
+            buf[pos] = c
+            pos += 1
         }
         i += 1
     }
-    return dst
+    return pos
 }
 
 // Register-driven zero-alias SIMD escaped-string writer (caller verified >= len*6 bytes available!).
-// Zero *JsonOut reloads inside the loop, zero XMM stack spills, 1-instruction vector constant loads!
+// Takes immutable non-null base `buf` + integer offset `pos` so ficshc elides 100% of NullTraps under --memory=fast!
 @no_bounds_check
-fn jout_escaped_ptr(dst_in: *u8, src: *const u8, len: i64) -> *u8 {
-    if len <= 0 { return dst_in }
-    var dst = dst_in
+fn jout_escaped_pos(buf: *u8, pos_in: i64, src: *const u8, len: i64) -> i64 {
+    if len <= 0 || buf == null || src == null { return pos_in }
+    var pos = pos_in
     var i: i64 = 0
     if len >= 16 {
         let mask_e0 = u8x16.load((&VEC_E0[0]) as *u8)
@@ -230,10 +233,10 @@ fn jout_escaped_ptr(dst_in: *u8, src: *const u8, len: i64) -> *u8 {
                     u8x16.eq_mask(v, v_quote) |
                     u8x16.eq_mask(v, v_slash)
             if m != 0u32 {
-                return jout_escape_ptr_slow(dst, src, i, len)
+                return jout_escape_pos_slow(buf, pos, src, i, len)
             }
-            u8x16.store(dst, v)
-            dst = dst + 16
+            u8x16.store(buf + pos, v)
+            pos += 16
             i += 16
         }
         let rem = len - i
@@ -243,64 +246,69 @@ fn jout_escaped_ptr(dst_in: *u8, src: *const u8, len: i64) -> *u8 {
                     u8x16.eq_mask(v, v_quote) |
                     u8x16.eq_mask(v, v_slash)
             if m != 0u32 {
-                return jout_escape_ptr_slow(dst, src, i, len)
+                return jout_escape_pos_slow(buf, pos, src, i, len)
             }
-            u8x16.store(dst - (16 - rem), v)
-            return dst + rem
+            u8x16.store(buf + (pos - (16 - rem)), v)
+            return pos + rem
         }
-        return dst
+        return pos
     }
     if len >= 8 {
         let w = (src as *const u64)[0]
         if jout_swar8_clean(w) {
-            (dst as *u64)[0] = w
-            dst = dst + 8
+            ((buf + pos) as *u64)[0] = w
+            pos += 8
             i = 8
         }
     }
     while i < len {
         let c = src[i]
         if c < 0x20u8 || c == '"' as u8 || c == '\\' as u8 {
-            return jout_escape_ptr_slow(dst, src, i, len)
+            return jout_escape_pos_slow(buf, pos, src, i, len)
         }
-        dst[0] = c
-        dst = dst + 1
+        buf[pos] = c
+        pos += 1
         i += 1
     }
-    return dst
+    return pos
 }
 
 // Bounds-checked escaped-string writer (single upfront worst-case check!)
 @no_bounds_check
 fn jout_escaped_str(o: *JsonOut, src: *const u8, len: i64) {
     if len <= 0 { return }
-    if o.cap < 0 || o.pos + (len * 6) > o.cap { o.cap = -1; return }
-    let ndst = jout_escaped_ptr(o.buf + o.pos, src, len)
-    o.pos = (ndst - o.buf) as i64
+    let buf = o.buf
+    if buf == null || src == null || o.cap < 0 || o.pos + (len * 6) > o.cap { o.cap = -1; return }
+    o.pos = jout_escaped_pos(buf, o.pos, src, len)
 }
 
-// Cold integer-to-ptr fallback for values outside hot fast paths
+// Cold integer-to-pos fallback for values outside hot fast paths
 @no_bounds_check
-fn jout_i64_ptr_slow(dst: *u8, v: i64) -> *u8 {
-    var o = JsonOut { buf: dst, pos: 0, cap: 32 }
+fn jout_i64_pos_slow(buf: *u8, pos: i64, v: i64) -> i64 {
+    var o = JsonOut { buf: buf, pos: pos, cap: pos + 32 }
     jout_i64(&o, v)
-    return dst + o.pos
+    return o.pos
 }
 
 // Write one post object: {"id":<int>,"body":"<str>","created_at":"<str>","author":"<str>","like_count":<int>}
-// Single upfront worst-case bounds check + single register dst pointer across entire object!
+// Single upfront worst-case bounds & non-null check + immutable base pointer `b` -> 0 residual NullTraps!
 @no_bounds_check
 fn jout_post(o: *JsonOut, id: i64, body: *const u8, body_len: i64,
              ca: *const u8, ca_len: i64, author: *const u8, author_len: i64, likes: i64) {
+    if o == null { return }
+    let b = o.buf
     let worst = 112 + (body_len + ca_len + author_len) * 6
-    if o.cap < 0 || o.pos + worst > o.cap { o.cap = -1; return }
+    if b == null || body == null || ca == null || author == null || o.cap < 0 || o.pos + worst > o.cap {
+        o.cap = -1
+        return
+    }
 
-    var dst = o.buf + o.pos
+    var pos = o.pos
 
     // {"id": (6 bytes)
-    (dst as *u32)[0] = 0x6469227bu32
-    ((dst + 4) as *u16)[0] = 0x3a22u16
-    dst = dst + 6
+    ((b + pos) as *u32)[0] = 0x6469227bu32
+    ((b + pos + 4) as *u16)[0] = 0x3a22u16
+    pos += 6
 
     // Inline 6-digit post ID fast path (100000..999999 -> 3 x u16 stores, zero function call!)
     if id >= 100000 && id < 1000000 {
@@ -310,24 +318,24 @@ fn jout_post(o: *JsonOut, id: i64, body: *const u8, body_len: i64,
         let mid = rem / 100u64
         let lo = rem - mid * 100u64
         let d2 = (&DIGITS2[0]) as *const u16
-        (dst as *u16)[0] = d2[hi as i64]
-        ((dst + 2) as *u16)[0] = d2[mid as i64]
-        ((dst + 4) as *u16)[0] = d2[lo as i64]
-        dst = dst + 6
+        ((b + pos) as *u16)[0] = d2[hi as i64]
+        ((b + pos + 2) as *u16)[0] = d2[mid as i64]
+        ((b + pos + 4) as *u16)[0] = d2[lo as i64]
+        pos += 6
     } else {
-        dst = jout_i64_ptr_slow(dst, id)
+        pos = jout_i64_pos_slow(b, pos, id)
     }
 
     // ,"body":" (9 bytes)
-    (dst as *u64)[0] = 0x3a2279646f62222cu64
-    dst[8] = 34u8
-    dst = jout_escaped_ptr(dst + 9, body, body_len)
+    ((b + pos) as *u64)[0] = 0x3a2279646f62222cu64
+    b[pos + 8] = 34u8
+    pos = jout_escaped_pos(b, pos + 9, body, body_len)
 
     // ","created_at":" (16 bytes)
-    (dst as *u64)[0] = 0x7461657263222c22u64
-    ((dst + 8) as *u64)[0] = 0x223a2274615f6465u64
-    dst = dst + 16
-    // Fast 24-byte clean ISO-8601 timestamp path (2 overlapping u8x16 SIMD checks + stores -> ~12 insts vs ~90 SWAR8!)
+    ((b + pos) as *u64)[0] = 0x7461657263222c22u64
+    ((b + pos + 8) as *u64)[0] = 0x223a2274615f6465u64
+    pos += 16
+    // Fast 24-byte clean ISO-8601 timestamp path (2 overlapping u8x16 SIMD checks + stores)
     if ca_len == 24 {
         let v0 = u8x16.load(ca as *u8)
         let v1 = u8x16.load((ca + 8) as *u8)
@@ -338,44 +346,44 @@ fn jout_post(o: *JsonOut, id: i64, body: *const u8, body_len: i64,
         let m = u8x16.eq_mask(v0 & mask_e0, v_zero) | u8x16.eq_mask(v0, v_quote) | u8x16.eq_mask(v0, v_slash) |
                 u8x16.eq_mask(v1 & mask_e0, v_zero) | u8x16.eq_mask(v1, v_quote) | u8x16.eq_mask(v1, v_slash)
         if m == 0u32 {
-            u8x16.store(dst, v0)
-            u8x16.store(dst + 8, v1)
-            dst = dst + 24
+            u8x16.store(b + pos, v0)
+            u8x16.store(b + pos + 8, v1)
+            pos += 24
         } else {
-            dst = jout_escaped_ptr(dst, ca, ca_len)
+            pos = jout_escaped_pos(b, pos, ca, ca_len)
         }
     } else {
-        dst = jout_escaped_ptr(dst, ca, ca_len)
+        pos = jout_escaped_pos(b, pos, ca, ca_len)
     }
 
     // ","author":" (12 bytes)
-    (dst as *u64)[0] = 0x6f68747561222c22u64
-    ((dst + 8) as *u32)[0] = 0x223a2272u32
-    dst = jout_escaped_ptr(dst + 12, author, author_len)
+    ((b + pos) as *u64)[0] = 0x6f68747561222c22u64
+    ((b + pos + 8) as *u32)[0] = 0x223a2272u32
+    pos = jout_escaped_pos(b, pos + 12, author, author_len)
 
     // ","like_count": (15 bytes)
-    (dst as *u64)[0] = 0x5f656b696c222c22u64
-    ((dst + 8) as *u32)[0] = 0x6e756f63u32
-    ((dst + 12) as *u16)[0] = 0x2274u16
-    dst[14] = 58u8
-    dst = dst + 15
+    ((b + pos) as *u64)[0] = 0x5f656b696c222c22u64
+    ((b + pos + 8) as *u32)[0] = 0x6e756f63u32
+    ((b + pos + 12) as *u16)[0] = 0x2274u16
+    b[pos + 14] = 58u8
+    pos += 15
 
     // Inline 1-2 digit like_count fast path (0..99 -> zero function call!)
     if likes >= 0 && likes < 10 {
-        dst[0] = (48 + likes) as u8
-        dst[1] = '}' as u8
-        dst = dst + 2
+        b[pos] = (48 + likes) as u8
+        b[pos + 1] = '}' as u8
+        pos += 2
     } else if likes >= 10 && likes < 100 {
         let d2 = (&DIGITS2[0]) as *const u16
-        (dst as *u16)[0] = d2[likes]
-        dst[2] = '}' as u8
-        dst = dst + 3
+        ((b + pos) as *u16)[0] = d2[likes]
+        b[pos + 2] = '}' as u8
+        pos += 3
     } else {
-        dst = jout_i64_ptr_slow(dst, likes)
-        dst[0] = '}' as u8
-        dst = dst + 1
+        pos = jout_i64_pos_slow(b, pos, likes)
+        b[pos] = '}' as u8
+        pos += 1
     }
-    o.pos = (dst - o.buf) as i64
+    o.pos = pos
 }
 
 // =========================================================================

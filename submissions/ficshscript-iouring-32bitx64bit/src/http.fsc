@@ -57,7 +57,7 @@ const HTTP_VEC_LF: [16]u8 = [10u8,10u8,10u8,10u8,10u8,10u8,10u8,10u8,10u8,10u8,1
 // Returns offset of the first byte AFTER "\r\n\r\n", or -1 if not found yet.
 @no_bounds_check
 fn http_find_head_end(buf: *const u8, len: i64, out_line_end: *i64) -> i64 {
-    if len < 4 { return -1 }
+    if buf == null || out_line_end == null || len < 4 { return -1 }
     let v_lf = u8x16.load((&HTTP_VEC_LF[0]) as *u8)
     var first_lf: i64 = -1
     var i: i64 = 0
@@ -97,6 +97,7 @@ fn http_lower(c: u8) -> u8 {
 
 @no_bounds_check
 fn http_ieq(a: *const u8, b: *const u8, n: i64) -> bool {
+    if a == null || b == null { return false }
     var i: i64 = 0
     while i < n {
         if http_lower(a[i]) != b[i] { return false }
@@ -107,7 +108,7 @@ fn http_ieq(a: *const u8, b: *const u8, n: i64) -> bool {
 
 @no_bounds_check
 fn http_parse_pos_id(s: *const u8, len: i64, out: *i64) -> bool {
-    if len <= 0 || len > 16 { return false }
+    if s == null || out == null || len <= 0 || len > 16 { return false }
     if s[0] < '1' as u8 || s[0] > '9' as u8 { return false }
     var acc: i64 = 0
     var i: i64 = 0
@@ -125,6 +126,7 @@ fn http_parse_pos_id(s: *const u8, len: i64, out: *i64) -> bool {
 
 @no_bounds_check
 fn http_parse(buf: *const u8, len: i64, req: *HttpReq) -> i64 {
+    if buf == null || req == null { return HTTP_BAD }
     var line_end: i64 = 0
     let head_end = http_find_head_end(buf, len, &line_end)
     if head_end < 0 {
@@ -168,26 +170,26 @@ fn http_parse(buf: *const u8, len: i64, req: *HttpReq) -> i64 {
     let path_len = ver_off - path_off
     if path_len <= 0 || buf[path_off] != '/' as u8 { return HTTP_BAD }
 
-    // Route matching
+    // Route matching (index via proven non-null buf + path_off -> 0 NullTraps!)
     var route: i32 = ROUTE_NOT_FOUND as i32
     var post_id: i64 = 0
     var id_valid = false
-    let path = buf + path_off
+    let p1 = path_off + 1
 
     if is_get {
-        if path_len == 5 && ((path + 1) as *const u32)[0] == 0x64656566u32 { // "feed"
+        if path_len == 5 && ((buf + p1) as *const u32)[0] == 0x64656566u32 { // "feed"
             route = ROUTE_FEED as i32
-        } else if path_len > 7 && ((path + 1) as *const u32)[0] == 0x74736f70u32 &&
-                  path[5] == 's' as u8 && path[6] == '/' as u8 { // "posts/"
+        } else if path_len > 7 && ((buf + p1) as *const u32)[0] == 0x74736f70u32 &&
+                  buf[path_off + 5] == 's' as u8 && buf[path_off + 6] == '/' as u8 { // "posts/"
             // Fast single-pass: valid digits cannot contain '/', so only scan for '/' when parse fails!
-            if http_parse_pos_id(path + 7, path_len - 7, &post_id) {
+            if http_parse_pos_id(buf + path_off + 7, path_len - 7, &post_id) {
                 route = ROUTE_GET_POST as i32
                 id_valid = true
             } else {
                 var has_slash = false
                 var j: i64 = 7
                 while j < path_len {
-                    if path[j] == '/' as u8 { has_slash = true; break }
+                    if buf[path_off + j] == '/' as u8 { has_slash = true; break }
                     j += 1
                 }
                 if !has_slash {
@@ -195,25 +197,25 @@ fn http_parse(buf: *const u8, len: i64, req: *HttpReq) -> i64 {
                     id_valid = false
                 }
             }
-        } else if path_len == 7 && ((path + 1) as *const u32)[0] == 0x6c616568u32 &&
-                  path[5] == 't' as u8 && path[6] == 'h' as u8 { // "health"
+        } else if path_len == 7 && ((buf + p1) as *const u32)[0] == 0x6c616568u32 &&
+                  buf[path_off + 5] == 't' as u8 && buf[path_off + 6] == 'h' as u8 { // "health"
             route = ROUTE_HEALTH as i32
         }
     } else if is_post {
-        if path_len == 6 && ((path + 1) as *const u32)[0] == 0x74736f70u32 && path[5] == 's' as u8 {
+        if path_len == 6 && ((buf + p1) as *const u32)[0] == 0x74736f70u32 && buf[path_off + 5] == 's' as u8 {
             route = ROUTE_NEW_POST as i32
-        } else if path_len > 12 && ((path + 1) as *const u32)[0] == 0x74736f70u32 &&
-                  path[5] == 's' as u8 && path[6] == '/' as u8 &&
-                  path[path_len - 5] == '/' as u8 && ((path + path_len - 4) as *const u32)[0] == 0x656b696cu32 {
+        } else if path_len > 12 && ((buf + p1) as *const u32)[0] == 0x74736f70u32 &&
+                  buf[path_off + 5] == 's' as u8 && buf[path_off + 6] == '/' as u8 &&
+                  buf[path_off + path_len - 5] == '/' as u8 && ((buf + path_off + path_len - 4) as *const u32)[0] == 0x656b696cu32 {
             let seg_len = path_len - 12
-            if http_parse_pos_id(path + 7, seg_len, &post_id) {
+            if http_parse_pos_id(buf + path_off + 7, seg_len, &post_id) {
                 route = ROUTE_LIKE_POST as i32
                 id_valid = true
             } else {
                 var has_slash = false
                 var j: i64 = 7
                 while j < 7 + seg_len {
-                    if path[j] == '/' as u8 { has_slash = true; break }
+                    if buf[path_off + j] == '/' as u8 { has_slash = true; break }
                     j += 1
                 }
                 if !has_slash {
@@ -369,6 +371,7 @@ fn dec_len_pos(n: i64) -> i64 {
 
 @no_bounds_check
 fn http_prepend_headers(buf: *u8, body_start: i64, body_len: i64, status: i32, keep_alive: bool, out_start: *i64, out_len: *i64) {
+    if buf == null || out_start == null || out_len == null { return }
     // Zero-copy fast path for 200 OK keep-alive (92%+ of traffic): writes straight into buf before body_start!
     if status == 200i32 && keep_alive {
         let dlen = dec_len_pos(body_len)
@@ -377,8 +380,7 @@ fn http_prepend_headers(buf: *u8, body_start: i64, body_len: i64, status: i32, k
         var ho = JsonOut { buf: buf, pos: start, cap: body_start }
         jout_bytes(&ho, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ", 65)
         jout_u64(&ho, body_len as u64)
-        let p = buf + ho.pos
-        (p as *u32)[0] = 0x0a0d0a0du32 // "\r\n\r\n"
+        ((buf + ho.pos) as *u32)[0] = 0x0a0d0a0du32 // "\r\n\r\n"
         out_start[0] = start
         out_len[0] = hlen + body_len
         return

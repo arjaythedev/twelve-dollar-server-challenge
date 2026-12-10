@@ -10,11 +10,13 @@
 // synchronous=NORMAL). Each write's response is sent only after that
 // `COMMIT` returns (rule 6); if it fails, every write in the group answers
 // 500 and none is retried, since none committed.
-import { netClose, netRead, netWrite, pollAdd, pollCreate, pollModify, pollWait, tcpAccept } from "nish:net"
+import { netClose, netRead, netWrite, pollAdd, pollCreate, pollModify, pollWait, pollWaitBatchUs, tcpAccept } from "nish:net"
+import { fileOpen, fileReadAt } from "nish:fs"
 import { monotonicNanos } from "nish:process"
 import { copyBytes } from "nish/bytes"
-import { HttpDate } from "nish/net/http1-server"
-import { Cursor, Database, RowRecord, SQLITE_BUSY, SQLITE_INTEGER, SQLITE_TEXT, Statement } from "nish/sqlite"
+import { Cursor, Database, SQLITE_BUSY, SQLITE_DONE, SQLITE_INTEGER, SQLITE_TEXT, Statement } from "nish/sqlite"
+import { Rec } from "./rec"
+import { Stamp } from "./stamp"
 import { BODY_MALFORMED, BODY_OK, BODY_REQUIRED, BodyReader } from "./body"
 import { JWT_BAD_PAYLOAD, JWT_OK, Jwt } from "./jwt"
 import { Out, bytesOf } from "./out"
@@ -39,12 +41,18 @@ import {
   parseHead,
 } from "./http"
 
+/** glibc's malloc_trim(3): returns free heap pages to the OS so ramp bursts do not hold RSS. */
+declare function malloc_trim(pad: u64): i32
+
 const R_NONE: i32 = 0
 const R_HEALTH: i32 = 1
 const R_FEED: i32 = 2
 const R_POST: i32 = 3
 const R_CREATE: i32 = 4
 const R_LIKE: i32 = 5
+
+/** The most events one `pollWait` answers (the runtime's chunk). */
+const WAIT_CHUNK: i32 = 64
 
 /** `pollWait`'s token for the listener; a connection's is its index in `conns`. */
 const TOKEN_LISTENER: i32 = -1
@@ -85,12 +93,42 @@ export class ServerConfig {
   mmapBytes: i64 = 0
   /** A pass with fewer events than this is followed by a wait of `batchMs` (`BATCH_MIN`). */
   batchMin: i32 = 64
+  /** Waits a pass takes while each comes back full (`PASS_ROUNDS`). */
+  passRounds: i32 = 16
+  /** The most connections taken each time the listener is ready; 0 takes all waiting (`ACCEPT_MAX`). */
+  acceptMax: i32 = 0
   /** How long requests gather after a small pass, in ms; 0 never waits (`BATCH_MS`). */
   batchMs: i32 = 1
+  /**
+   * Instead of `batchMs`'s nap, the pass's first wait takes up to this many
+   * microseconds after its first event to gather `batchMin` (`BATCH_US`); 0
+   * keeps the nap.
+   */
+  batchUs: i32 = 0
   /** Read posts through B-tree cursors (`CURSORS`, on by default) rather than SQL. */
   cursors: boolean = true
+  /** One users cursor per feed position (`AUTHOR_CURSORS`). */
+  authorCursors: boolean = false
+  /** A read transaction's feeds that use the shared users cursor before the per-position ones (`AUTHOR_AFTER`). */
+  authorAfter: i32 = 2
+  /** One posts cursor per feed position (`POST_CURSORS`). */
+  postCursors: boolean = false
   /** Print the loop's pass counters every 10 s (`STATS`, off by default). */
   stats: boolean = false
+  /** Writes bind `created_at` themselves, in the default's format (`STAMP`; 0 leaves it to the column default). */
+  stamp: boolean = true
+  /** A like's post is looked up in the pass's read transaction (`LIKE_SEEK`). */
+  likeSeek: boolean = false
+  /** Share the pass's read transaction with its writes (`ONE_TX`). */
+  oneTx: boolean = true
+  /** Read `/feed` from `posts` table tail when `created_at` is monotonic with `id` (`FEED_TAIL`). */
+  feedTail: boolean = true
+  /** How often to call malloc_trim(0) in ms; 0 disables (`TRIM_MS`). */
+  trimMs: i32 = 15000
+  /** Soft WAL frame watermark for passive-only write-hold restart (`WAL_HOLD_FRAMES`, 0 disables). */
+  walHoldFrames: i64 = 0
+  /** Safety cap on a single WAL restart write-hold in ms (`WAL_HOLD_MAX_MS`). */
+  walHoldMaxMs: i32 = 400
   /**
    * Return from the loop this many ms after it starts, so the process exits
    * normally (`EXIT_AFTER_MS`; 0, the default, never). Only build.sh's
@@ -109,6 +147,8 @@ class Req {
   /** An error decided before the request's end, as an index in `errors`; -1 for none. */
   error: i32 = -1
   postId: i64 = 0
+  /** A like's post, found by the pass's read transaction (posts are never deleted). */
+  seen: boolean = false
   userId: i64 = 0
   name: u8[]
   nameLength: i32 = 0
@@ -191,7 +231,6 @@ export class FeedServer {
   pool: BufPool
   head: Head
   heads: Heads
-  date: HttpDate
   /** Where a read lands, and the request heads in it are parsed. */
   scratch: u8[]
   peer: u8[]
@@ -204,6 +243,20 @@ export class FeedServer {
   post: Statement
   insertPost: Statement
   insertLike: Statement
+  /** The inserts with `created_at` bound, when `useStamp`. */
+  insertPostAt: Statement
+  insertLikeAt: Statement
+  useStamp: boolean
+  likeSeek: boolean
+  oneTx: boolean
+  trimMs: i32
+  useTail: boolean = false
+  tailMaxAt: u8[]
+  tailMaxLen: i32 = 0
+  writeBusy: boolean = false
+  writeBusyCode: i32 = 0
+  /** The group's `created_at`, read once a group from the wall clock. */
+  stampNow: Stamp
   postExists: Statement
   ping: Statement
   begin: Statement
@@ -224,7 +277,10 @@ export class FeedServer {
   /** Whether the pass's read transaction is open. */
   reading: boolean = false
   batchMin: i32
+  passRounds: i32
+  acceptMax: i32
   batchMs: i32
+  batchUs: i32
   exitAfterMs: i32
   stats: boolean
   /** Read through cursors at all (`ServerConfig.cursors`). */
@@ -240,6 +296,27 @@ export class FeedServer {
   likeCur: Cursor | null = null
   /** Whether the four cursors are open in the pass's read transaction. */
   cursorsOpen: boolean = false
+  /**
+   * One users cursor per feed position (`AUTHOR_CURSORS`), opened the first
+   * time a pass's read transaction reaches that position. The feeds of one
+   * pass mostly list the same twenty posts, so the k-th author is mostly the
+   * row cursor k already sits on, and SQLite's `TableMoveto` answers that
+   * without a descent. The positions end with the read transaction.
+   */
+  authorCurs: Cursor[] = []
+  authorOpen: boolean[]
+  /** One posts cursor per feed position, as `authorCurs` (`POST_CURSORS`). */
+  postCurs: Cursor[] = []
+  postCurOpen: boolean[]
+  postPerPos: boolean
+  authorPerPos: boolean
+  /**
+   * Feeds the read transaction has served. Opening twenty cursors costs
+   * about what they save on two feeds, so a transaction's first
+   * `AUTHOR_AFTER` feeds use the shared cursor; a busy pass serves many more.
+   */
+  passFeeds: i32 = 0
+  authorAfter: i32
   rollback: Statement
   jwt: Jwt
   bodies: BodyReader
@@ -253,6 +330,19 @@ export class FeedServer {
   held: boolean = false
   heldSince: i64 = 0
   maxHeldMs: i64 = 0
+  /** Passive-only WAL restart state (reads `-shm` header; never writes it). */
+  shmPath: string = ""
+  shmFd: i32 = -1
+  shmHead: u8[]
+  walHoldFrames: i64 = 0
+  walHoldMaxMs: i32 = 400
+  walHolding: boolean = false
+  walHoldStartMs: i64 = 0
+  walCheckMs: i64 = 0
+  walHoldCooldownUntil: i64 = 0
+  walHolds: i64 = 0
+  walHoldExpired: i64 = 0
+  walMaxHoldMs: i64 = 0
   /** The answer being written for a read. */
   out: Out
   /** A text column's bytes, between SQLite and `out`. */
@@ -275,11 +365,11 @@ export class FeedServer {
   /** The pass's wall clock, in ms: the Date header and every token's `exp` check read it. */
   passMs: i64 = 0
   /** A post's record (id, user_id, body, created_at), then an author's (id, username). */
-  postRec: RowRecord
-  userRec: RowRecord
+  postRec: Rec
+  userRec: Rec
   /** A feed's twenty post records and their authors', read before its answer is written. */
-  feedPostRecs: RowRecord[]
-  feedUserRecs: RowRecord[]
+  feedPostRecs: Rec[]
+  feedUserRecs: Rec[]
 
   constructor(cfg: ServerConfig, listener: i32, db: Database) {
     this.listener = listener
@@ -287,7 +377,6 @@ export class FeedServer {
     this.pool = new BufPool()
     this.head = new Head()
     this.heads = new Heads()
-    this.date = new HttpDate()
     this.scratch = new Array<u8>(65536)
     this.peer = new Array<u8>(32)
     this.errOut = new Out(1024)
@@ -296,8 +385,16 @@ export class FeedServer {
     pollAdd(this.loop, listener, WANT_READ, TOKEN_LISTENER)
     this.db = db
     this.useCursors = cfg.cursors
+    this.authorPerPos = cfg.authorCursors
+    this.authorAfter = cfg.authorAfter
+    this.authorOpen = new Array<boolean>(20)
+    this.postCurOpen = new Array<boolean>(20)
+    this.postPerPos = cfg.postCursors
     this.batchMin = cfg.batchMin
-    this.batchMs = cfg.batchMs
+    this.passRounds = cfg.passRounds
+    this.acceptMax = cfg.acceptMax
+    this.batchMs = cfg.batchUs > 0 ? 0 : cfg.batchMs
+    this.batchUs = cfg.batchUs
     this.exitAfterMs = cfg.exitAfterMs
     this.stats = cfg.stats
     this.feed = db.prepare(`${POST_SQL} ORDER BY p.created_at DESC, p.id DESC LIMIT 20`).expect("feed")
@@ -311,6 +408,28 @@ export class FeedServer {
       )
       .expect("insert like")
     this.postExists = db.prepare("SELECT 1 FROM posts WHERE id = ?1").expect("post exists")
+    // created_at bound in the default's own format (`Stamp`): the statement
+    // no longer evaluates strftime for each row, and a post's id comes from
+    // `lastInsertRowid` rather than RETURNING, which SQLite runs through an
+    // ephemeral table.
+    this.insertPostAt = db
+      .prepare("INSERT INTO posts (user_id, body, created_at) VALUES (?1, ?2, ?3)")
+      .expect("insert post at")
+    this.insertLikeAt = db
+      .prepare(
+        "INSERT INTO likes (user_id, post_id, created_at) VALUES (?1, ?2, ?3) ON CONFLICT (user_id, post_id) DO NOTHING",
+      )
+      .expect("insert like at")
+    this.useStamp = cfg.stamp
+    this.likeSeek = cfg.likeSeek
+    this.oneTx = cfg.oneTx
+    this.trimMs = cfg.trimMs
+    this.shmPath = `${cfg.sqlitePath}-shm`
+    this.shmHead = new Array<u8>(104)
+    this.walHoldFrames = cfg.walHoldFrames
+    this.walHoldMaxMs = cfg.walHoldMaxMs
+    this.tailMaxAt = new Array<u8>(64)
+    this.stampNow = new Stamp()
     this.ping = db.prepare("SELECT 1").expect("ping")
     this.begin = db.prepare("BEGIN IMMEDIATE").expect("begin")
     this.commit = db.prepare("COMMIT").expect("commit")
@@ -372,13 +491,16 @@ export class FeedServer {
     this.postIdKey = bytesOf(',"post_id":')
     this.frag = [bytesOf('{"id":'), bytesOf(',"body":'), bytesOf(',"created_at":'), bytesOf(',"author":'), bytesOf(',"like_count":')]
     this.startedNs = monotonicNanos()
-    this.postRec = new RowRecord(4096, 4)
-    this.userRec = new RowRecord(256, 2)
+    this.postRec = new Rec(4096, 4)
+    this.userRec = new Rec(256, 2)
     this.feedPostRecs = []
     this.feedUserRecs = []
     for (let k: i32 = 0; k < 20; k++) {
-      this.feedPostRecs.push(new RowRecord(4096, 4))
-      this.feedUserRecs.push(new RowRecord(256, 2))
+      this.feedPostRecs.push(new Rec(4096, 4))
+      this.feedUserRecs.push(new Rec(256, 2))
+    }
+    if (cfg.feedTail && cfg.cursors) {
+      this.useTail = this.verifyFeedTail()
     }
   }
 
@@ -398,13 +520,17 @@ export class FeedServer {
     let sEmpty: i64 = 0
     let sAt: i64 = toI64(Date.now())
     const sAt0: i64 = sAt
+    let trimAt: i64 = sAt
     let sCommitNs: i64 = 0
     let sMaxCommitNs: i64 = 0
     let sMaxPassNs: i64 = 0
     let sBusyNs: i64 = 0
     while (true) {
       // A held write group retries within 1 ms.
-      const n: i32 = pollWait(this.loop, ready, this.held ? 1 : 1000)
+      const waitMs: i32 = this.held || (this.walHolding && this.writes.length > 0) ? 1 : 1000
+      const n: i32 = this.batchUs > 0
+        ? pollWaitBatchUs(this.loop, ready, waitMs, this.batchMin, this.batchUs)
+        : pollWait(this.loop, ready, waitMs)
       if (n < 0 && n !== -4) {
         return 1
       }
@@ -415,26 +541,86 @@ export class FeedServer {
         return 0
       }
       const t0: i64 = this.stats ? monotonicNanos() : toI64(0)
-      this.date.pin(this.passMs)
       for (let k: i32 = 0; k < n; k++) {
         this.ready(ready[2 * k], ready[2 * k + 1])
       }
-      if (this.reading) {
+      // A wait answers at most 64 events. One that came back full is taken
+      // again at once, up to `passRounds` waits, so a loop that has fallen
+      // behind serves its backlog in passes of up to 1,024 events: one read
+      // transaction, one COMMIT and one set of cursors for all of them, as
+      // its responses go out as each wait hands the sends to the kernel.
+      let total: i32 = n
+      let more: i32 = n
+      let rounds: i32 = 1
+      while (more >= WAIT_CHUNK && rounds < this.passRounds) {
+        more = pollWait(this.loop, ready, 0)
+        for (let k: i32 = 0; k < more; k++) {
+          this.ready(ready[2 * k], ready[2 * k + 1])
+        }
+        if (more > 0) {
+          total += more
+        }
+        rounds++
+      }
+      if (this.reading && (!this.oneTx || this.writes.length === 0 || this.walHolding)) {
         this.endRead()
+      }
+      if (this.walHolding && this.passMs - this.walCheckMs >= toI64(2)) {
+        this.walCheckMs = this.passMs
+        const dur: i64 = this.passMs - this.walHoldStartMs
+        let done: boolean = false
+        if (this.shmFd >= 0 && fileReadAt(this.shmFd, this.shmHead, 0, 104, toI64(0)) === 104) {
+          const b: u8[] = this.shmHead
+          const mx: i64 = toI64(b[16]) | (toI64(b[17]) << toI64(8)) | (toI64(b[18]) << toI64(16)) | (toI64(b[19]) << toI64(24))
+          const fl: i64 = toI64(b[96]) | (toI64(b[97]) << toI64(8)) | (toI64(b[98]) << toI64(16)) | (toI64(b[99]) << toI64(24))
+          done = mx === toI64(0) || fl >= mx
+        }
+        const expired: boolean = dur >= toI64(this.walHoldMaxMs)
+        if (done || expired) {
+          this.walHolding = false
+          if (dur > this.walMaxHoldMs) {
+            this.walMaxHoldMs = dur
+          }
+          if (done) {
+            this.walHoldCooldownUntil = this.passMs + toI64(200)
+          } else {
+            this.walHoldExpired = this.walHoldExpired + toI64(1)
+            this.walHoldCooldownUntil = this.passMs + toI64(1000)
+          }
+        }
       }
       // Every pass tries the waiting writes, a group held by the write lock
       // included (`commitWrites` clears `held` once BEGIN IMMEDIATE takes
       // it). A group's answers can serve writes pipelined behind them, which
       // join the next group: it commits now rather than after the next
-      // wait, unless the lock is taken.
+      // wait, unless the lock is taken or a WAL restart hold is active.
       let groups: i32 = 0
       const tc: i64 = this.stats ? monotonicNanos() : toI64(0)
-      while (this.writes.length > 0 && groups < 8 && (groups === 0 || !this.held)) {
+      while (!this.walHolding && this.writes.length > 0 && groups < 8 && (groups === 0 || !this.held)) {
         this.commitWrites()
-        if (this.reading) {
+        if (this.reading && (!this.oneTx || this.writes.length === 0)) {
           this.endRead()
         }
         groups++
+      }
+      if (this.reading) {
+        this.endRead()
+      }
+      if (!this.walHolding && this.walHoldFrames > toI64(0) && this.passMs >= this.walHoldCooldownUntil && this.passMs - this.walCheckMs >= toI64(50)) {
+        this.walCheckMs = this.passMs
+        if (this.shmFd < 0) {
+          this.shmFd = fileOpen(this.shmPath)
+        }
+        if (this.shmFd >= 0 && fileReadAt(this.shmFd, this.shmHead, 0, 104, toI64(0)) === 104) {
+          const b: u8[] = this.shmHead
+          const mx: i64 = toI64(b[16]) | (toI64(b[17]) << toI64(8)) | (toI64(b[18]) << toI64(16)) | (toI64(b[19]) << toI64(24))
+          const fl: i64 = toI64(b[96]) | (toI64(b[97]) << toI64(8)) | (toI64(b[98]) << toI64(16)) | (toI64(b[99]) << toI64(24))
+          if (mx >= this.walHoldFrames && (mx - fl <= toI64(1024) || mx >= this.walHoldFrames * toI64(2))) {
+            this.walHolding = true
+            this.walHoldStartMs = this.passMs
+            this.walHolds = this.walHolds + toI64(1)
+          }
+        }
       }
       // After a small pass, with no write left waiting for the lock, let
       // requests gather for `batchMs` (the pass's responses are sent first),
@@ -449,20 +635,27 @@ export class FeedServer {
         if (t1 - t0 > sMaxPassNs) sMaxPassNs = t1 - t0
         sBusyNs += t1 - t0
       }
-      const napping: boolean = this.batchMs > 0 && n < this.batchMin && this.writes.length === 0
+      const napping: boolean = this.batchMs > 0 && total < this.batchMin && this.writes.length === 0
       if (napping) {
         pollWait(nap, napReady, this.batchMs)
       }
+      if (this.trimMs > 0 && this.passMs - trimAt >= toI64(this.trimMs)) {
+        malloc_trim(toU64(0))
+        trimAt = this.passMs
+      }
       if (this.stats) {
         sPasses++
-        sEvents += toI64(n > 0 ? n : 0)
+        sEvents += toI64(total > 0 ? total : 0)
         if (napping) sNaps++
-        if (n >= this.batchMin) sBig++
+        if (total >= this.batchMin) sBig++
         if (this.writes.length > 0) sWrites++
         if (n <= 0) sEmpty++
         if (this.passMs - sAt >= toI64(10000)) {
-          console.log(`stats passes=${sPasses} events=${sEvents} naps=${sNaps} big=${sBig} writesLeft=${sWrites} empty=${sEmpty} busyMs=${sBusyNs / toI64(1000000)} commitMs=${sCommitNs / toI64(1000000)} maxCommitMs=${sMaxCommitNs / toI64(1000000)} maxPassMs=${sMaxPassNs / toI64(1000000)} maxHeldMs=${this.maxHeldMs}`)
+          console.log(`stats passes=${sPasses} events=${sEvents} naps=${sNaps} big=${sBig} writesLeft=${sWrites} empty=${sEmpty} busyMs=${sBusyNs / toI64(1000000)} commitMs=${sCommitNs / toI64(1000000)} maxCommitMs=${sMaxCommitNs / toI64(1000000)} maxPassMs=${sMaxPassNs / toI64(1000000)} maxHeldMs=${this.maxHeldMs} walHolds=${this.walHolds} walExp=${this.walHoldExpired} walMaxMs=${this.walMaxHoldMs}`)
           this.maxHeldMs = 0
+          this.walHolds = 0
+          this.walHoldExpired = 0
+          this.walMaxHoldMs = 0
           sCommitNs = 0
           sMaxCommitNs = 0
           sMaxPassNs = 0
@@ -496,7 +689,8 @@ export class FeedServer {
 
   acceptAll(): void {
     const conns: Conns = this.conns
-    while (true) {
+    let taken: i32 = 0
+    while (this.acceptMax === 0 || taken < this.acceptMax) {
       const fd: i32 = tcpAccept(this.listener, this.peer)
       if (fd < 0) {
         // -4 and -103/-71 (a connection gone before it was taken) try again.
@@ -511,6 +705,11 @@ export class FeedServer {
       }
       const c: i32 = conns.free[conns.free.length - 1]
       conns.free.pop()
+      while (toI32(conns.pend.length) <= c) {
+        conns.pend.push(conns.empty)
+        conns.out.push(conns.empty)
+      }
+      taken++
       conns.set(c, C_FD, fd)
       conns.set(c, C_REQ, -1)
       conns.set(c, C_FLAGS, 0)
@@ -706,7 +905,7 @@ export class FeedServer {
     const out: Out = this.errOut
     out.open()
     out.bytes(this.badRequest, 0, toI32(this.badRequest.length))
-    const at: i32 = this.heads.write(out.buf, out.start, 400, out.end - out.start, this.date.current(), true)
+    const at: i32 = this.heads.write(out.buf, out.start, 400, out.end - out.start, true)
     if (this.send(c, out.buf, at, out.end - at)) {
       this.closeIfDone(c)
     }
@@ -758,6 +957,7 @@ export class FeedServer {
     r.route = R_NONE
     r.error = -1
     r.postId = 0
+    r.seen = false
     r.userId = 0
     r.nameLength = 0
     r.bodyLength = 0
@@ -792,7 +992,7 @@ export class FeedServer {
       return
     }
     const close: boolean = (conns.get(c, C_FLAGS) & F_CLOSE) !== 0
-    const at: i32 = this.heads.write(buf, start, status, len, this.date.current(), close)
+    const at: i32 = this.heads.write(buf, start, status, len, close)
     if (this.send(c, buf, at, start + len - at)) {
       this.closeIfDone(c)
     }
@@ -914,6 +1114,17 @@ export class FeedServer {
       r.status = 1
       this.writes.push(r.index)
     } else {
+      // A like's post, looked up now through the pass's posts cursor: found,
+      // the write needs no lookup of its own. Not found, it may be a post
+      // its own group creates first, so the write looks it up as before.
+      if (this.likeSeek) {
+        this.startRead()
+        const posts = this.postCur
+        if (this.openCursors() && posts !== null) {
+          const f = posts.seekRowid(r.postId)
+          r.seen = f.isOk() && f.value
+        }
+      }
       r.status = 1
       this.writes.push(r.index)
     }
@@ -937,6 +1148,13 @@ export class FeedServer {
     const r = this.db.endRead()
     this.reading = false
     this.cursorsOpen = false
+    this.passFeeds = 0
+    for (let k: i32 = 0; k < toI32(this.authorCurs.length); k++) {
+      this.authorOpen[k] = false
+    }
+    for (let k: i32 = 0; k < toI32(this.postCurs.length); k++) {
+      this.postCurOpen[k] = false
+    }
     if (r.isErr()) {
       return
     }
@@ -996,18 +1214,27 @@ export class FeedServer {
    * reference query, which compares it as SQL does, answers then), -1 when
    * SQLite failed.
    */
-  readPostRecord(id: i64, step: boolean, pr: RowRecord): i32 {
-    const posts = this.postCur
+  readPostRecord(id: i64, step: boolean, pr: Rec, k: i32): i32 {
+    let posts = this.postCur
+    let own: boolean = false
+    if (k >= 0 && k < 20 && this.postPerPos && this.cursorsOpen && this.passFeeds > this.authorAfter) {
+      const c = this.positionCursor(this.postCurs, this.postCurOpen, k, "posts", "id,user_id,body,created_at")
+      if (c !== null) {
+        posts = c
+        own = true
+      }
+    }
     if (posts === null) {
       return -1
     }
     let found: boolean = false
-    if (step) {
-      const q = posts.previous()
-      if (q.isErr()) {
+    if (step && !own) {
+      const q = posts.previousRowid()
+      if (q.isOk()) {
+        found = q.value === id
+      } else if (q.error !== SQLITE_DONE) {
         return -1
       }
-      found = q.value && posts.rowid() === id
     }
     if (!found) {
       const p = posts.seekRowid(id)
@@ -1019,7 +1246,7 @@ export class FeedServer {
       }
     }
     // The post's record: its id (NULL, the rowid), user_id, body, created_at.
-    if (pr.read(posts).isErr()) {
+    if (!pr.read(posts)) {
       return -1
     }
     return pr.type(1) === SQLITE_INTEGER ? 1 : 0
@@ -1028,10 +1255,11 @@ export class FeedServer {
   /**
    * The author of the post read into `pr`, into `ur`. 1 when read, 0 when
    * the user is not there (the reference JOIN drops the post), -1 when SQLite
-   * failed or a column is not the text the schema says.
+   * failed or a column is not the text the schema says. `k` is the post's
+   * feed position, whose own cursor `authorCursor` picks; -1 for none.
    */
-  readAuthorRecord(pr: RowRecord, ur: RowRecord): i32 {
-    const users = this.userCur
+  readAuthorRecord(pr: Rec, ur: Rec, k: i32): i32 {
+    const users = k >= 0 ? this.authorCursor(k) : this.userCur
     if (users === null) {
       return -1
     }
@@ -1042,14 +1270,54 @@ export class FeedServer {
     if (!u.value) {
       return 0
     }
-    if (ur.read(users).isErr() || pr.type(2) !== SQLITE_TEXT || pr.type(3) !== SQLITE_TEXT || ur.type(1) !== SQLITE_TEXT) {
+    if (!ur.read(users) || pr.type(2) !== SQLITE_TEXT || pr.type(3) !== SQLITE_TEXT || ur.type(1) !== SQLITE_TEXT) {
       return -1
     }
     return 1
   }
 
+  /**
+   * The users cursor for feed position `k`: its own when `AUTHOR_CURSORS` is
+   * on and it can be opened in this read transaction, else the shared one.
+   */
+  authorCursor(k: i32): Cursor | null {
+    if (!this.authorPerPos || !this.cursorsOpen || k >= 20 || this.passFeeds <= this.authorAfter) {
+      return this.userCur
+    }
+    const c = this.positionCursor(this.authorCurs, this.authorOpen, k, "users", "id,username,created_at")
+    return c !== null ? c : this.userCur
+  }
+
+  /**
+   * Position `k`'s cursor of `curs` on `table`, opened in this read
+   * transaction if it is not yet (`open` says which are); null when it
+   * cannot be. Positions are first opened in order, so `k` is at most one
+   * past the last made.
+   */
+  positionCursor(curs: Cursor[], open: boolean[], k: i32, table: string, columns: string): Cursor | null {
+    const have: i32 = toI32(curs.length)
+    if (k < have && open[k]) {
+      return curs[k]
+    }
+    if (k < have) {
+      if (this.db.reopenCursor(curs[k], table, columns).isErr()) {
+        return null
+      }
+    } else if (k === have) {
+      const c = this.db.openCursor(table, columns)
+      if (c.isErr()) {
+        return null
+      }
+      curs.push(c.value)
+    } else {
+      return null
+    }
+    open[k] = true
+    return curs[k]
+  }
+
   /** Post `id`'s object from its record and its author's, into `out`, up to and including `"like_count":`. */
-  writePostHead(id: i64, pr: RowRecord, ur: RowRecord, out: Out): void {
+  writePostHead(id: i64, pr: Rec, ur: Rec, out: Out): void {
     out.bytes(this.frag[0], 0, 6)
     out.int(id)
     out.bytes(this.frag[1], 0, 8)
@@ -1068,13 +1336,13 @@ export class FeedServer {
    * post without its user), -1 when SQLite failed.
    */
   postHeadCursor(id: i64, step: boolean, out: Out): i32 {
-    const pr: RowRecord = this.postRec
-    const ur: RowRecord = this.userRec
-    const a: i32 = this.readPostRecord(id, step, pr)
+    const pr: Rec = this.postRec
+    const ur: Rec = this.userRec
+    const a: i32 = this.readPostRecord(id, step, pr, -1)
     if (a <= 0) {
       return a
     }
-    const b: i32 = this.readAuthorRecord(pr, ur)
+    const b: i32 = this.readAuthorRecord(pr, ur, -1)
     if (b <= 0) {
       return b
     }
@@ -1124,31 +1392,198 @@ export class FeedServer {
    * to the reference SQL. False, having written nothing, when the cursors
    * cannot be opened.
    */
+  /**
+   * Verifies at startup that the top 20 rows of `posts_created_at_id_idx` match
+   * the last 20 rowids of `posts`, and records the newest `created_at`. If any
+   * row differs (or any future insert has an earlier timestamp), `useTail`
+   * falls back permanently to the index path.
+   */
+  verifyFeedTail(): boolean {
+    this.startRead()
+    if (!this.openCursors()) {
+      if (this.reading) {
+        this.endRead()
+      }
+      return false
+    }
+    const ix = this.newestCur
+    const posts = this.postCur
+    if (ix === null || posts === null) {
+      this.endRead()
+      return false
+    }
+    const idxIds: i64[] = this.feedIds
+    let nIdx: i32 = 0
+    const f = ix.first()
+    let ok: boolean = f.isOk()
+    let on: boolean = false
+    if (f.isOk()) {
+      on = f.value
+    }
+    if (ok && on) {
+      idxIds[nIdx] = ix.rowid()
+      nIdx++
+    }
+    while (ok && on && nIdx < 20) {
+      const s = ix.nextRowid()
+      if (s.isOk()) {
+        idxIds[nIdx] = s.value
+        nIdx++
+      } else if (s.error === SQLITE_DONE) {
+        on = false
+      } else {
+        ok = false
+      }
+    }
+    let match: boolean = ok
+    let nTail: i32 = 0
+    const last = posts.last()
+    let tOn: boolean = false
+    if (last.isOk()) {
+      tOn = match && last.value
+    } else if (match) {
+      match = false
+    }
+    if (match && tOn) {
+      const id: i64 = posts.rowid()
+      if (nTail >= nIdx || id !== idxIds[nTail]) {
+        match = false
+      } else if (this.postRec.read(posts) && this.postRec.type(3) === SQLITE_TEXT) {
+        const len: i32 = this.postRec.size(3)
+        if (len > 0 && len <= 64) {
+          copyBytes(this.tailMaxAt, 0, this.postRec.buf, this.postRec.start(3), len)
+          this.tailMaxLen = len
+        } else {
+          match = false
+        }
+      } else {
+        match = false
+      }
+      nTail++
+    }
+    while (match && tOn && nTail < 20) {
+      const p = posts.previousRowid()
+      if (p.isOk()) {
+        if (nTail >= nIdx || p.value !== idxIds[nTail]) {
+          match = false
+        }
+        nTail++
+      } else if (p.error === SQLITE_DONE) {
+        tOn = false
+      } else {
+        match = false
+      }
+    }
+    this.endRead()
+    return match && nTail === nIdx
+  }
+
+  /**
+   * Keeps `useTail` enabled only while new posts' `created_at` stay
+   * non-decreasing; any clock step backwards disables the tail path permanently.
+   */
+  noteTailStamp(at: u8[], len: i32): void {
+    if (!this.useTail) {
+      return
+    }
+    if (this.tailMaxLen > 0) {
+      const m: i32 = len < this.tailMaxLen ? len : this.tailMaxLen
+      let cmp: i32 = 0
+      for (let k: i32 = 0; k < m; k++) {
+        const a: i32 = toI32(at[k])
+        const b: i32 = toI32(this.tailMaxAt[k])
+        if (a !== b) {
+          cmp = a < b ? -1 : 1
+          break
+        }
+      }
+      if (cmp === 0 && len < this.tailMaxLen) {
+        cmp = -1
+      }
+      if (cmp < 0) {
+        this.useTail = false
+        return
+      }
+    }
+    if (len > 64) {
+      this.useTail = false
+      return
+    }
+    copyBytes(this.tailMaxAt, 0, at, 0, len)
+    this.tailMaxLen = len
+  }
+
   readFeedCursors(r: Req): boolean {
     if (!this.openCursors()) {
       return false
     }
-    const ix = this.newestCur
-    if (ix === null) {
-      return false
-    }
     const ids: i64[] = this.feedIds
+    const prs: Rec[] = this.feedPostRecs
+    const urs: Rec[] = this.feedUserRecs
     let n: i32 = 0
-    const first = ix.first()
     let ok: boolean = true
-    let on: boolean = false
-    if (first.isOk()) {
-      on = first.value
+    if (this.useTail) {
+      const posts = this.postCur
+      if (posts === null) {
+        return false
+      }
+      const last = posts.last()
+      let on: boolean = false
+      if (last.isOk()) {
+        on = last.value
+      } else {
+        ok = false
+      }
+      if (ok && on) {
+        ids[0] = posts.rowid()
+        if (!prs[0].read(posts)) {
+          ok = false
+        } else if (prs[0].type(1) !== SQLITE_INTEGER) {
+          this.readFeedReference(r)
+          return true
+        }
+        n = 1
+      }
+      while (ok && on && n < 20) {
+        const p = posts.previousRowid()
+        if (p.isOk()) {
+          ids[n] = p.value
+          if (!prs[n].read(posts)) {
+            ok = false
+          } else if (prs[n].type(1) !== SQLITE_INTEGER) {
+            this.readFeedReference(r)
+            return true
+          }
+          n++
+        } else if (p.error === SQLITE_DONE) {
+          on = false
+        } else {
+          ok = false
+        }
+      }
     } else {
-      ok = false
-    }
-    while (ok && on && n < 20) {
-      ids[n] = ix.rowid()
-      n++
-      if (n < 20) {
-        const s = ix.next()
+      const ix = this.newestCur
+      if (ix === null) {
+        return false
+      }
+      const first = ix.first()
+      let on: boolean = false
+      if (first.isOk()) {
+        on = first.value
+      } else {
+        ok = false
+      }
+      if (ok && on) {
+        ids[n] = ix.rowid()
+        n++
+      }
+      while (ok && on && n < 20) {
+        const s = ix.nextRowid()
         if (s.isOk()) {
-          on = s.value
+          ids[n] = s.value
+          n++
+        } else if (s.error === SQLITE_DONE) {
+          on = false
         } else {
           ok = false
         }
@@ -1157,12 +1592,17 @@ export class FeedServer {
     if (ok && n > 0) {
       let lo: i64 = ids[0]
       let hi: i64 = ids[0]
-      for (let k: i32 = 1; k < n; k++) {
-        if (ids[k] < lo) {
-          lo = ids[k]
-        }
-        if (ids[k] > hi) {
-          hi = ids[k]
+      if (this.useTail) {
+        lo = ids[n - 1]
+        hi = ids[0]
+      } else {
+        for (let k: i32 = 1; k < n; k++) {
+          if (ids[k] < lo) {
+            lo = ids[k]
+          }
+          if (ids[k] > hi) {
+            hi = ids[k]
+          }
         }
       }
       const likes = this.likeCur
@@ -1188,24 +1628,22 @@ export class FeedServer {
       this.fail(r, E_INTERNAL)
       return true
     }
-    // Every post's record, then every author's, then the answer: the
-    // twenty author seeks run back to back, so the users table's upper pages
-    // stay in the CPU's caches between them.
-    const prs: RowRecord[] = this.feedPostRecs
-    const urs: RowRecord[] = this.feedUserRecs
-    for (let k: i32 = 0; k < n; k++) {
-      const w: i32 = this.readPostRecord(ids[k], k > 0 && ids[k] === ids[k - 1] - 1, prs[k])
-      if (w < 0) {
-        this.fail(r, E_INTERNAL)
-        return true
-      }
-      if (w === 0) {
-        this.readFeedReference(r)
-        return true
+    this.passFeeds = this.passFeeds + 1
+    if (!this.useTail) {
+      for (let k: i32 = 0; k < n; k++) {
+        const w: i32 = this.readPostRecord(ids[k], k > 0 && ids[k] === ids[k - 1] - 1, prs[k], k)
+        if (w < 0) {
+          this.fail(r, E_INTERNAL)
+          return true
+        }
+        if (w === 0) {
+          this.readFeedReference(r)
+          return true
+        }
       }
     }
     for (let k: i32 = 0; k < n; k++) {
-      const w: i32 = this.readAuthorRecord(prs[k], urs[k])
+      const w: i32 = this.readAuthorRecord(prs[k], urs[k], k)
       if (w < 0) {
         this.fail(r, E_INTERNAL)
         return true
@@ -1523,29 +1961,81 @@ export class FeedServer {
    * millisecond later, tries again, while reads go on being answered.
    */
   commitWrites(): void {
-    const b = this.begin.step()
-    settle(this.begin)
+    let upgraded: boolean = false
     let ok: boolean = true
-    if (b.isErr()) {
-      if ((b.error & 255) === SQLITE_BUSY) {
-        if (!this.held) {
-          this.heldSince = this.passMs
-        }
-        this.held = true
-        return
+    if (this.oneTx && this.reading) {
+      // Upgrade the pass's open read transaction instead of ending and
+      // reopening with BEGIN IMMEDIATE, halving WAL shm lock calls.
+      this.cursorsOpen = false
+      this.passFeeds = 0
+      for (let k: i32 = 0; k < toI32(this.authorCurs.length); k++) {
+        this.authorOpen[k] = false
       }
-      ok = false
+      for (let k: i32 = 0; k < toI32(this.postCurs.length); k++) {
+        this.postCurOpen[k] = false
+      }
+      this.writeBusy = false
+      this.writeBusyCode = 0
+      if (this.useStamp) {
+        this.stampNow.at(toI64(Date.now()))
+      }
+      const batch: i32[] = this.writes
+      for (let k: i32 = 0; k < toI32(batch.length) && ok; k++) {
+        const r: Req = this.reqs[batch[k]]
+        ok = r.route === R_CREATE ? this.createPost(r) : this.like(r)
+      }
+      if (!ok && this.writeBusy) {
+        settle(this.rollback, this.rollback.step().isOk())
+        this.reading = false
+        if (this.writeBusyCode !== 517) {
+          if (!this.held) {
+            this.heldSince = this.passMs
+          }
+          this.held = true
+          return
+        }
+        // SQLITE_BUSY_SNAPSHOT (517): another worker committed since our
+        // read snapshot; retry immediately with BEGIN IMMEDIATE below.
+        ok = true
+      } else {
+        upgraded = true
+        if (ok) {
+          ok = this.commit.step().isOk()
+          settle(this.commit)
+        }
+        if (!ok) {
+          settle(this.rollback, this.rollback.step().isOk())
+        }
+        this.reading = false
+      }
+    }
+    if (!upgraded) {
+      const b = this.begin.step()
+      settle(this.begin)
+      if (b.isErr()) {
+        if ((b.error & 255) === SQLITE_BUSY) {
+          if (!this.held) {
+            this.heldSince = this.passMs
+          }
+          this.held = true
+          return
+        }
+        ok = false
+      }
     }
     if (this.held && this.passMs - this.heldSince > this.maxHeldMs) {
       this.maxHeldMs = this.passMs - this.heldSince
     }
     this.held = false
+    if (!upgraded && this.useStamp) {
+      this.stampNow.at(toI64(Date.now()))
+    }
     // The batch is swapped out first: answering a slot drives it, and a
     // pipelined write behind the answer joins the next group.
     const batch: i32[] = this.writes
     this.writes = this.spare
     this.spare = batch
-    if (ok) {
+    if (!upgraded && ok) {
       for (let k: i32 = 0; k < toI32(batch.length) && ok; k++) {
         const r: Req = this.reqs[batch[k]]
         ok = r.route === R_CREATE ? this.createPost(r) : this.like(r)
@@ -1579,6 +2069,10 @@ export class FeedServer {
 
   /** Inserts `r`'s post and writes its answer into `r.out`; false when SQLite failed. */
   createPost(r: Req): boolean {
+    if (this.useStamp) {
+      return this.createPostAt(r)
+    }
+    this.useTail = false
     const st: Statement = this.insertPost
     if (st.bindI64(1, r.userId).isErr() || st.bindTextBytes(2, r.body, 0, r.bodyLength).isErr()) {
       settle(st)
@@ -1586,6 +2080,10 @@ export class FeedServer {
     }
     const s = st.step()
     if (s.isErr() || !s.value) {
+      if (s.isErr() && (s.error & 255) === SQLITE_BUSY) {
+        this.writeBusy = true
+        this.writeBusyCode = s.error
+      }
       settle(st)
       return false
     }
@@ -1610,6 +2108,58 @@ export class FeedServer {
     return !out.failed
   }
 
+  /** 1 when post `id` exists, 0 when it does not, -1 when SQLite failed: asked inside the group's write transaction. */
+  postFound(id: i64): i32 {
+    const e: Statement = this.postExists
+    if (e.bindI64(1, id).isErr()) {
+      settle(e)
+      return -1
+    }
+    const found = e.step()
+    settle(e)
+    if (found.isErr()) {
+      return -1
+    }
+    return found.value ? 1 : 0
+  }
+
+  /** `createPost` with the group's `created_at` bound: the id from `lastInsertRowid`, the time from `stampNow`. */
+  createPostAt(r: Req): boolean {
+    const st: Statement = this.insertPostAt
+    const at: u8[] = this.stampNow.bytes
+    if (
+      st.bindI64(1, r.userId).isErr() ||
+      st.bindTextBytes(2, r.body, 0, r.bodyLength).isErr() ||
+      st.bindTextBytes(3, at, 0, 24).isErr()
+    ) {
+      settle(st)
+      return false
+    }
+    const s = st.step()
+    settle(st)
+    if (s.isErr()) {
+      if ((s.error & 255) === SQLITE_BUSY) {
+        this.writeBusy = true
+        this.writeBusyCode = s.error
+      }
+      return false
+    }
+    this.noteTailStamp(at, 24)
+    const out: Out = r.out
+    out.open()
+    out.bytes(this.createdOpen, 0, 14)
+    out.int(this.db.lastInsertRowid())
+    out.bytes(this.frag[1], 0, 8)
+    out.string(r.body, 0, r.bodyLength)
+    out.bytes(this.frag[2], 0, 14)
+    out.string(at, 0, 24)
+    out.bytes(this.frag[3], 0, 10)
+    out.string(r.name, 0, r.nameLength)
+    out.bytes(this.createdClose, 0, 17)
+    r.status = 201
+    return !out.failed
+  }
+
   /**
    * Likes `r`'s post as its user and writes the answer into `r.out`; false
    * when SQLite failed. The post is looked up first, inside the group's
@@ -1620,28 +2170,36 @@ export class FeedServer {
    * sixteen 4 KiB pages a like.
    */
   like(r: Req): boolean {
-    const e: Statement = this.postExists
-    if (e.bindI64(1, r.postId).isErr()) {
-      settle(e)
-      return false
+    if (!r.seen) {
+      const found: i32 = this.postFound(r.postId)
+      if (found < 0) {
+        return false
+      }
+      if (found === 0) {
+        r.status = 404
+        return true
+      }
     }
-    const found = e.step()
-    settle(e)
-    if (found.isErr()) {
-      return false
-    }
-    if (!found.value) {
-      r.status = 404
-      return true
-    }
-    const st: Statement = this.insertLike
+    const st: Statement = this.useStamp ? this.insertLikeAt : this.insertLike
     if (st.bindI64(1, r.userId).isErr() || st.bindI64(2, r.postId).isErr()) {
       settle(st)
       return false
     }
+    if (this.useStamp) {
+      // A Result only in a `const`: one inside a `&&` was kept by the arena.
+      const at = st.bindTextBytes(3, this.stampNow.bytes, 0, 24)
+      if (at.isErr()) {
+        settle(st)
+        return false
+      }
+    }
     const s = st.step()
     settle(st)
     if (s.isErr()) {
+      if ((s.error & 255) === SQLITE_BUSY) {
+        this.writeBusy = true
+        this.writeBusyCode = s.error
+      }
       return false
     }
     // Nothing inserted: the user has liked the post already.

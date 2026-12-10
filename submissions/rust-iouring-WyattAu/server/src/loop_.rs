@@ -36,6 +36,11 @@ use crate::router::{self, errors, Dispatch, Route};
 use crate::store::Store;
 
 const RECV_BUF_SIZE: usize = 2048;
+/// Direct-descriptor slot table size (URING_SLOTS): connections live in
+/// the kernel's registered-files table without consuming RLIMIT_NOFILE.
+/// 400k slots ≈ 3MB of kernel memory; the token's 20-bit slot field
+/// addresses up to 1M.
+const SLOT_COUNT: u32 = 400_000;
 /// Ring: 32k SQ (kernel max for a plain ring; SQPOLL clamps lower).
 /// The SQ only holds queued-but-unsubmitted SQEs — a burst drain of a
 /// 16k-connection pass re-arms that many recvs in ONE batch, which a
@@ -90,7 +95,12 @@ struct GraveEntry {
     token: Token,
     conn: Conn,
     pending_ops: u8,
-    close_landed: bool,
+    /// Direct-descriptor mode: the Fixed-close op is submitted only
+    /// after `pending_ops` drains (the kernel returns EBUSY for closing
+    /// a registered file with ops in flight); normal-fd mode closes
+    /// immediately (close(2) semantics tolerate in-flight ops — the
+    /// buffers outlive them via this entry).
+    close_submitted: bool,
 }
 
 impl OutFrame {
@@ -201,6 +211,10 @@ pub struct Server {
     /// (queued creates COPY their bytes out at enqueue time — the pass cap
     /// can leave items queued across this clear)
     scratch: Vec<u8>,
+    /// Direct-descriptor slot allocator: freed slots (their Fixed-close
+    /// CQE landed) recycle before fresh indices
+    free_slots: Vec<u32>,
+    next_slot: u32,
     /// env flags read once at startup (per-send getenv walks the whole
     /// environment at request rate)
     loop_debug: bool,
@@ -210,14 +224,27 @@ pub struct Server {
 impl Server {
     pub fn new(cfg: Config) -> Result<Self, String> {
         let store = Store::open(&cfg.sqlite_path, &cfg.jwt_secret)?;
-        // A/B levers from env (SPEC keeps config env-only):
-        // URING_SQPOLL=1, URING_COOP=1, URING_ISSUER=1, URING_DEFER=1
+        // A/B levers from env (SPEC keeps config env-only): the FAST
+        // flags are ON by default now — DEFER_TASKRUN+COOP_TASKRUN
+        // avoid the IPI-wake/taskwork overheads the plain ring pays
+        // (the 6.8 ladder kernel supports both; the setup ladder below
+        // falls back to the plain ring on EINVAL). URING_DEFER=0 etc.
+        // turn them off. The registered-files table (direct
+        // descriptors) is the NOFILE fd-wall bypass: connections live
+        // in the kernel's table without consuming RLIMIT_NOFILE, so
+        // keep-alive scales past 65k and the churn governor retires.
+        let off = |k: &str| std::env::var(k).as_deref() == Ok("0");
         let on = |k: &str| std::env::var(k).as_deref() == Ok("1");
+        let slots: u32 = std::env::var("URING_SLOTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(400_000);
         let flags = uring_kit::uring::UringFlags {
             sqpoll: on("URING_SQPOLL"),
-            coop_taskrun: on("URING_COOP"),
-            single_issuer: on("URING_ISSUER"),
-            defer_taskrun: on("URING_DEFER"),
+            coop_taskrun: !off("URING_COOP"),
+            single_issuer: !off("URING_ISSUER"),
+            defer_taskrun: !off("URING_DEFER"),
+            registered_files: Some(slots),
         };
         let engine = {
             // SQPOLL historically caps usable entries lower; keep the
@@ -226,24 +253,45 @@ impl Server {
             // Ladder on ENOMEM/EPERM: big rings exceed the box's memlock
             // accounting on stock units (observed: 32k-entry ENOMEM with
             // an 8MB RLIMIT_MEMLOCK). Any of these sizes clears the
-            // 16k-connection band; the largest that fits wins.
+            // 16k-connection band; the largest that fits wins. The
+            // second ladder drops the setup flags (DEFER_TASKRUN needs
+            // SINGLE_ISSUER and a 5.19+ kernel; EINVAL on older ones),
+            // the third drops the direct-descriptor table too (5.19-
+            // kernels) — the plain ring is the compatibility floor.
+            let mut no_files = flags;
+            no_files.registered_files = None;
             let ladder = [cap, 16_384u32.min(cap), 8_192, 4_096];
             let mut built = None;
             let mut last_err = String::new();
-            for entries in ladder {
-                match uring_kit::uring::UringEngine::new_with_flags(entries, None, flags) {
-                    Ok(e) => {
-                        eprintln!("loop: ring entries = {entries}");
-                        built = Some(e);
-                        break;
+            for attempt_flags in [
+                flags,
+                no_files,
+                uring_kit::uring::UringFlags::default(),
+            ] {
+                for entries in ladder {
+                    match uring_kit::uring::UringEngine::new_with_flags(entries, None, attempt_flags) {
+                        Ok(e) => {
+                            eprintln!(
+                                "loop: ring entries = {entries} defer={} coop={} direct_files={}",
+                                attempt_flags.defer_taskrun,
+                                attempt_flags.coop_taskrun,
+                                attempt_flags.registered_files.is_some()
+                            );
+                            built = Some(e);
+                            break;
+                        }
+                        Err(e)
+                            if e.raw_os_error() == Some(libc::ENOMEM)
+                                || e.raw_os_error() == Some(libc::EPERM)
+                                || e.raw_os_error() == Some(libc::EINVAL) =>
+                        {
+                            last_err = e.to_string();
+                        }
+                        Err(e) => return Err(format!("ring setup: {e}")),
                     }
-                    Err(e)
-                        if e.raw_os_error() == Some(libc::ENOMEM)
-                            || e.raw_os_error() == Some(libc::EPERM) =>
-                    {
-                        last_err = e.to_string();
-                    }
-                    Err(e) => return Err(format!("ring setup: {e}")),
+                }
+                if built.is_some() {
+                    break;
                 }
             }
             built.ok_or_else(|| format!("ring setup: {last_err}"))?
@@ -297,6 +345,8 @@ impl Server {
             stats_commit_busy: 0,
             stats_commit_fail: 0,
             stats_pass_splits: 0,
+            free_slots: Vec::new(),
+            next_slot: 0,
             loop_debug: std::env::var_os("LOOP_DEBUG").is_some(),
             resp_log: std::env::var_os("RESP_LOG").is_some(),
             body_pool: Vec::new(),
@@ -536,11 +586,15 @@ impl Server {
                 let spent_frame = conn.outbox.pop_front();
                 if conn.outbox.front().is_some() {
                     self.submit_write_front(fd, generation);
+                } else if self.engine.direct_files() {
+                    // keep-alive: the connection persists (no NOFILE
+                    // cost); re-arm the read for the next request
+                    self.submit_read(fd, generation);
                 } else {
-                    // Connection: close per response: the server closes
-                    // after each write and the client reconnects per
-                    // request (the fd budget = the in-flight count only;
-                    // the POST EOFs from the mid-think closes are gone)
+                    // close-per-response churn (the NOFILE fallback
+                    // mode): the server closes after each write and the
+                    // client reconnects per request (the fd budget = the
+                    // in-flight count only)
                     self.close_conn(fd, generation);
                 }
                 if let Some(frame) = spent_frame {
@@ -550,8 +604,10 @@ impl Server {
             }
             Op::Close => {
                 self.stats_close_cqes += 1;
-                // close(2) landed: the graveyard entry frees once its
-                // in-flight op (if any) has also completed
+                // close landed: the kernel freed the direct-descriptor
+                // slot (Fixed mode) or the fd (normal mode); the
+                // graveyard entry frees once its in-flight op (if any)
+                // has also completed — grave_complete recycles the slot
                 self.grave_complete(cqe.token.generation(), true);
             }
             Op::Connect | Op::Splice => {}
@@ -687,7 +743,7 @@ impl Server {
         }]);
         // the fd rides in the token's 16-bit slot: the CQE routes
         // straight back to the connection, no generation->fd map
-        let token = Token::new(Op::Read, fd as u16, generation, 0);
+        let token = Token::new(Op::Read, fd as u32, generation, 0);
         if let Some(c) = self.conns.get_mut(&fd) {
             if c.generation == generation {
                 c.op_in_flight = true;
@@ -728,7 +784,7 @@ impl Server {
             },
         ]);
         let _ = conn; // borrow ends here; iov points at outbox-owned memory
-        let token = Token::new(Op::Write, fd as u16, generation, 0);
+        let token = Token::new(Op::Write, fd as u32, generation, 0);
         if let Some(c) = self.conns.get_mut(&fd) {
             if c.generation == generation {
                 c.op_in_flight = true;
@@ -740,8 +796,17 @@ impl Server {
     }
 
     fn admit(&mut self, fd: RawFd) {
-        if self.conns.len() >= POOL_CAPACITY {
-            // connection budget exhausted (F55): close; k6 reconnects
+        let direct = self.engine.direct_files();
+        // Capacity: in direct mode the NOFILE wall is gone — the bound
+        // is the registered-slot table (400k slots); in the fallback
+        // (normal-fd) mode the POOL_CAPACITY fd budget still applies.
+        let cap: usize = if direct {
+            (SLOT_COUNT - 16) as usize
+        } else {
+            POOL_CAPACITY
+        };
+        if self.conns.len() >= cap {
+            // connection budget exhausted: close; the client reconnects
             unsafe { libc::close(fd) };
             return;
         }
@@ -751,19 +816,41 @@ impl Server {
         // previous segment is still unacked, which is the classic
         // sub-second tail at connection scale (nginx/HAProxy default it
         // on; the conformance suite can't see it — content, not timing).
-        // One setsockopt per accept (~2.9k/s churn) is free.
+        // One setsockopt per accept is free.
         let _ = uring_kit::net::set_nodelay(fd);
-        self.engine
-            .add_stream(fd, Token::new(Op::Read, 0, 0, 0));
+        // Direct-descriptor mode: the slot replaces the fd as the
+        // connection identity (register_conn closes the process fd —
+        // the fd wall is bypassed, keep-alive scales to the table).
+        let key: RawFd = if direct {
+            match self.alloc_slot() {
+                Some(slot) => {
+                    if let Err(e) = self.engine.register_conn(slot, fd) {
+                        eprintln!("admit: register slot {slot}: {e}");
+                        self.free_slots.push(slot);
+                        unsafe { libc::close(fd) };
+                        return;
+                    }
+                    slot as RawFd
+                }
+                None => {
+                    unsafe { libc::close(fd) };
+                    return;
+                }
+            }
+        } else {
+            self.engine
+                .add_stream(fd, Token::new(Op::Read, 0, 0, 0));
+            fd
+        };
         let generation = self.next_generation;
         // 24-bit generation (the token field width): wraps every
         // 16.7M admits instead of every 65,536 — a stale CQE can no
         // longer collide with a live connection's generation
         self.next_generation = (self.next_generation + 1) & 0x00FF_FFFF;
         self.conns.insert(
-            fd,
+            key,
             Conn {
-                fd,
+                fd: key,
                 generation,
                 recv_buf: vec![0u8; RECV_BUF_SIZE],
                 buf: Vec::new(),
@@ -773,7 +860,22 @@ impl Server {
                 op_in_flight: false,
             },
         );
-        self.submit_read(fd, generation);
+        self.submit_read(key, generation);
+    }
+
+    /// Slot allocator for direct-descriptor mode: reuse freed slots
+    /// first (the kernel frees a slot when its Fixed-close CQE lands),
+    /// else hand out fresh indices up to the table size.
+    fn alloc_slot(&mut self) -> Option<u32> {
+        if let Some(s) = self.free_slots.pop() {
+            return Some(s);
+        }
+        if self.next_slot < SLOT_COUNT {
+            let s = self.next_slot;
+            self.next_slot += 1;
+            return Some(s);
+        }
+        None
     }
 
     fn close_conn(&mut self, fd: RawFd, generation: u32) {
@@ -788,14 +890,21 @@ impl Server {
         // freed heap.
         let pending_ops = u8::from(conn.op_in_flight);
         conn.op_in_flight = false;
-        let token = Token::new(Op::Close, fd as u16, generation, 0);
-        self.graveyard.push(GraveEntry {
+        let token = Token::new(Op::Close, fd as u32, generation, 0);
+        let mut entry = GraveEntry {
             token,
             conn,
             pending_ops,
-            close_landed: false,
-        });
-        let _ = self.engine.close(token, fd);
+            close_submitted: false,
+        };
+        // Direct-descriptor mode: a Fixed-close with ops in flight fails
+        // EBUSY — defer until the graveyard's op CQEs drain. Normal-fd
+        // mode closes immediately (close(2) semantics tolerate it).
+        if pending_ops == 0 || !self.engine.direct_files() {
+            entry.close_submitted = true;
+            let _ = self.engine.close(token, fd);
+        }
+        self.graveyard.push(entry);
     }
 
     /// A graveyard conn's op CQE (or close CQE) landed: account for it
@@ -810,12 +919,28 @@ impl Server {
             return;
         };
         if close_landed {
-            self.graveyard[pos].close_landed = true;
-        } else {
-            self.graveyard[pos].pending_ops = self.graveyard[pos].pending_ops.saturating_sub(1);
-        }
-        if self.graveyard[pos].close_landed && self.graveyard[pos].pending_ops == 0 {
+            // the close CQE: the kernel freed the direct-descriptor slot
+            // (the fd/slot value is reusable). In direct mode the entry
+            // frees here only if no ops were pending — but the close was
+            // submitted exactly when pending_ops hit 0, so it is 0.
+            let slot = self.graveyard[pos].token.slot();
             self.graveyard.swap_remove(pos);
+            if self.engine.direct_files() {
+                self.free_slots.push(slot);
+            }
+            return;
+        }
+        // an in-flight op landed
+        self.graveyard[pos].pending_ops = self.graveyard[pos].pending_ops.saturating_sub(1);
+        if self.graveyard[pos].pending_ops == 0 && !self.graveyard[pos].close_submitted {
+            // direct-descriptor mode: the deferred Fixed-close (EBUSY
+            // avoidance) — all in-flight ops have drained
+            let (token, fd) = {
+                let e = &self.graveyard[pos];
+                (e.token, e.token.slot() as RawFd)
+            };
+            self.graveyard[pos].close_submitted = true;
+            let _ = self.engine.close(token, fd);
         }
     }
 
@@ -1230,17 +1355,19 @@ impl Server {
         }
         // E06: head and body stay separate pieces (writev sends both; the
         // body memcpy into a single frame buffer is gone)
-        // Connection: close per response: the server closes after each
-        // write and the client reconnects per request. This removes the
-        // dead-connection POST EOFs (the server closing a kept-alive
-        // connection mid-think, the VU's next non-idempotent POST hitting
-        // the dead fd — the a4d88f8-era 6.7% EOFs at every load level),
-        // keeps the fd budget at the in-flight count only (no per-VU
-        // fd pinning past NOFILE=65535), and trades one TCP handshake
-        // per request (~0.25ms on the ladder's RTT). arjay's #1 entry
-        // does the same via its checkpoint/sidecar patterns.
+        // Connection mode: in direct-descriptor mode connections do NOT
+        // consume RLIMIT_NOFILE (they live in the kernel's registered
+        // table), so keep-alive scales to 400k slots — keep the
+        // connection (the per-request handshake cost, ~0.25ms RTT +
+        // accept+admit+close ~5-10µs, vanishes). In the fallback
+        // (normal-fd) mode the close-per-response churn remains: the
+        // NOFILE wall forces it past 65k conns (the a4d88f8-era EOFs
+        // were the server closing kept-alive conns mid-think; the
+        // idle_close 30s sweep bounds that in both modes — the VU
+        // model's longest gap is ~23s).
+        let keep_alive = self.engine.direct_files();
         let mut head = self.take_head();
-        Self::build_head_into(status, body.len(), true, &mut head);
+        Self::build_head_into(status, body.len(), !keep_alive, &mut head);
         let mut frame = OutFrame {
             head,
             body,
@@ -1296,17 +1423,23 @@ impl Server {
             if let Some(mut c) = self.conns.remove(&fd) {
                 // DEFERRED FREE: keep the conn alive until the close CQE
                 // AND its in-flight recv (an idle keep-alive conn always
-                // has one armed) complete
+                // has one armed) complete. Direct mode defers the
+                // Fixed-close until the recv drains (EBUSY avoidance —
+                // same protocol as close_conn).
                 let pending_ops = u8::from(c.op_in_flight);
                 c.op_in_flight = false;
-                let token = Token::new(Op::Close, fd as u16, c.generation, 0);
-                self.graveyard.push(GraveEntry {
+                let token = Token::new(Op::Close, fd as u32, c.generation, 0);
+                let mut entry = GraveEntry {
                     token,
                     conn: c,
                     pending_ops,
-                    close_landed: false,
-                });
-                let _ = self.engine.close(token, fd);
+                    close_submitted: false,
+                };
+                if pending_ops == 0 || !self.engine.direct_files() {
+                    entry.close_submitted = true;
+                    let _ = self.engine.close(token, fd);
+                }
+                self.graveyard.push(entry);
             }
         }
     }

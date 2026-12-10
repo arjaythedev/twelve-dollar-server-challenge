@@ -254,6 +254,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "hash-fast"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec5ca97a9a7fe833d34aedfb0b114dafa0ac5adf13185359e59c8e3fffd7cd3b"
+
+[[package]]
 name = "hashbrown"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -703,10 +709,11 @@ dependencies = [
 
 [[package]]
 name = "uring-kit"
-version = "0.1.5"
+version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "967fe32011d9a1dacf624f5726e95473ea1159f3ece85926ac344847a9abb337"
+checksum = "c44e9bde6ed8ab798a2cbaa5a33e6919a97ea1d6a7b4bd8866e462f5dc91bb69"
 dependencies = [
+ "hash-fast",
  "io-uring",
  "libc",
  "socket2",

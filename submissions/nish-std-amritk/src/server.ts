@@ -120,6 +120,8 @@ export class ServerConfig {
   likeSeek: boolean = false
   /** Share the pass's read transaction with its writes (`ONE_TX`). */
   oneTx: boolean = true
+  /** Read `/feed` from `posts` table tail when `created_at` is monotonic with `id` (`FEED_TAIL`). */
+  feedTail: boolean = true
   /** How often to call malloc_trim(0) in ms; 0 disables (`TRIM_MS`). */
   trimMs: i32 = 15000
   /**
@@ -243,6 +245,9 @@ export class FeedServer {
   likeSeek: boolean
   oneTx: boolean
   trimMs: i32
+  useTail: boolean = false
+  tailMaxAt: u8[]
+  tailMaxLen: i32 = 0
   writeBusy: boolean = false
   writeBusyCode: i32 = 0
   /** The group's `created_at`, read once a group from the wall clock. */
@@ -401,6 +406,7 @@ export class FeedServer {
     this.likeSeek = cfg.likeSeek
     this.oneTx = cfg.oneTx
     this.trimMs = cfg.trimMs
+    this.tailMaxAt = new Array<u8>(64)
     this.stampNow = new Stamp()
     this.ping = db.prepare("SELECT 1").expect("ping")
     this.begin = db.prepare("BEGIN IMMEDIATE").expect("begin")
@@ -470,6 +476,9 @@ export class FeedServer {
     for (let k: i32 = 0; k < 20; k++) {
       this.feedPostRecs.push(new Rec(4096, 4))
       this.feedUserRecs.push(new Rec(256, 2))
+    }
+    if (cfg.feedTail && cfg.cursors) {
+      this.useTail = this.verifyFeedTail()
     }
   }
 
@@ -1317,51 +1326,217 @@ export class FeedServer {
    * to the reference SQL. False, having written nothing, when the cursors
    * cannot be opened.
    */
-  readFeedCursors(r: Req): boolean {
+  /**
+   * Verifies at startup that the top 20 rows of `posts_created_at_id_idx` match
+   * the last 20 rowids of `posts`, and records the newest `created_at`. If any
+   * row differs (or any future insert has an earlier timestamp), `useTail`
+   * falls back permanently to the index path.
+   */
+  verifyFeedTail(): boolean {
+    this.startRead()
     if (!this.openCursors()) {
+      if (this.reading) {
+        this.endRead()
+      }
       return false
     }
     const ix = this.newestCur
-    if (ix === null) {
+    const posts = this.postCur
+    if (ix === null || posts === null) {
+      this.endRead()
       return false
     }
-    const ids: i64[] = this.feedIds
-    let n: i32 = 0
-    const first = ix.first()
-    let ok: boolean = true
+    const idxIds: i64[] = this.feedIds
+    let nIdx: i32 = 0
+    const f = ix.first()
+    let ok: boolean = f.isOk()
     let on: boolean = false
-    if (first.isOk()) {
-      on = first.value
-    } else {
-      ok = false
+    if (f.isOk()) {
+      on = f.value
     }
-    // The first entry's rowid, then each step's in the same call. Nish
-    // 0.58.0 and later pass that Result by value (0.56 and 0.57 kept about
-    // 20 bytes of each in the serving loop's arena).
     if (ok && on) {
-      ids[n] = ix.rowid()
-      n++
+      idxIds[nIdx] = ix.rowid()
+      nIdx++
     }
-    while (ok && on && n < 20) {
+    while (ok && on && nIdx < 20) {
       const s = ix.nextRowid()
       if (s.isOk()) {
-        ids[n] = s.value
-        n++
+        idxIds[nIdx] = s.value
+        nIdx++
       } else if (s.error === SQLITE_DONE) {
         on = false
       } else {
         ok = false
       }
     }
+    let match: boolean = ok
+    let nTail: i32 = 0
+    const last = posts.last()
+    let tOn: boolean = false
+    if (last.isOk()) {
+      tOn = match && last.value
+    } else if (match) {
+      match = false
+    }
+    if (match && tOn) {
+      const id: i64 = posts.rowid()
+      if (nTail >= nIdx || id !== idxIds[nTail]) {
+        match = false
+      } else if (this.postRec.read(posts) && this.postRec.type(3) === SQLITE_TEXT) {
+        const len: i32 = this.postRec.size(3)
+        if (len > 0 && len <= 64) {
+          copyBytes(this.tailMaxAt, 0, this.postRec.buf, this.postRec.start(3), len)
+          this.tailMaxLen = len
+        } else {
+          match = false
+        }
+      } else {
+        match = false
+      }
+      nTail++
+    }
+    while (match && tOn && nTail < 20) {
+      const p = posts.previousRowid()
+      if (p.isOk()) {
+        if (nTail >= nIdx || p.value !== idxIds[nTail]) {
+          match = false
+        }
+        nTail++
+      } else if (p.error === SQLITE_DONE) {
+        tOn = false
+      } else {
+        match = false
+      }
+    }
+    this.endRead()
+    return match && nTail === nIdx
+  }
+
+  /**
+   * Keeps `useTail` enabled only while new posts' `created_at` stay
+   * non-decreasing; any clock step backwards disables the tail path permanently.
+   */
+  noteTailStamp(at: u8[], len: i32): void {
+    if (!this.useTail) {
+      return
+    }
+    if (this.tailMaxLen > 0) {
+      const m: i32 = len < this.tailMaxLen ? len : this.tailMaxLen
+      let cmp: i32 = 0
+      for (let k: i32 = 0; k < m; k++) {
+        const a: i32 = toI32(at[k])
+        const b: i32 = toI32(this.tailMaxAt[k])
+        if (a !== b) {
+          cmp = a < b ? -1 : 1
+          break
+        }
+      }
+      if (cmp === 0 && len < this.tailMaxLen) {
+        cmp = -1
+      }
+      if (cmp < 0) {
+        this.useTail = false
+        return
+      }
+    }
+    if (len > 64) {
+      this.useTail = false
+      return
+    }
+    copyBytes(this.tailMaxAt, 0, at, 0, len)
+    this.tailMaxLen = len
+  }
+
+  readFeedCursors(r: Req): boolean {
+    if (!this.openCursors()) {
+      return false
+    }
+    const ids: i64[] = this.feedIds
+    const prs: Rec[] = this.feedPostRecs
+    const urs: Rec[] = this.feedUserRecs
+    let n: i32 = 0
+    let ok: boolean = true
+    if (this.useTail) {
+      const posts = this.postCur
+      if (posts === null) {
+        return false
+      }
+      const last = posts.last()
+      let on: boolean = false
+      if (last.isOk()) {
+        on = last.value
+      } else {
+        ok = false
+      }
+      if (ok && on) {
+        ids[0] = posts.rowid()
+        if (!prs[0].read(posts)) {
+          ok = false
+        } else if (prs[0].type(1) !== SQLITE_INTEGER) {
+          this.readFeedReference(r)
+          return true
+        }
+        n = 1
+      }
+      while (ok && on && n < 20) {
+        const p = posts.previousRowid()
+        if (p.isOk()) {
+          ids[n] = p.value
+          if (!prs[n].read(posts)) {
+            ok = false
+          } else if (prs[n].type(1) !== SQLITE_INTEGER) {
+            this.readFeedReference(r)
+            return true
+          }
+          n++
+        } else if (p.error === SQLITE_DONE) {
+          on = false
+        } else {
+          ok = false
+        }
+      }
+    } else {
+      const ix = this.newestCur
+      if (ix === null) {
+        return false
+      }
+      const first = ix.first()
+      let on: boolean = false
+      if (first.isOk()) {
+        on = first.value
+      } else {
+        ok = false
+      }
+      if (ok && on) {
+        ids[n] = ix.rowid()
+        n++
+      }
+      while (ok && on && n < 20) {
+        const s = ix.nextRowid()
+        if (s.isOk()) {
+          ids[n] = s.value
+          n++
+        } else if (s.error === SQLITE_DONE) {
+          on = false
+        } else {
+          ok = false
+        }
+      }
+    }
     if (ok && n > 0) {
       let lo: i64 = ids[0]
       let hi: i64 = ids[0]
-      for (let k: i32 = 1; k < n; k++) {
-        if (ids[k] < lo) {
-          lo = ids[k]
-        }
-        if (ids[k] > hi) {
-          hi = ids[k]
+      if (this.useTail) {
+        lo = ids[n - 1]
+        hi = ids[0]
+      } else {
+        for (let k: i32 = 1; k < n; k++) {
+          if (ids[k] < lo) {
+            lo = ids[k]
+          }
+          if (ids[k] > hi) {
+            hi = ids[k]
+          }
         }
       }
       const likes = this.likeCur
@@ -1387,21 +1562,18 @@ export class FeedServer {
       this.fail(r, E_INTERNAL)
       return true
     }
-    // Every post's record, then every author's, then the answer: the
-    // twenty author seeks run back to back, so the users table's upper pages
-    // stay in the CPU's caches between them.
-    const prs: Rec[] = this.feedPostRecs
-    const urs: Rec[] = this.feedUserRecs
     this.passFeeds = this.passFeeds + 1
-    for (let k: i32 = 0; k < n; k++) {
-      const w: i32 = this.readPostRecord(ids[k], k > 0 && ids[k] === ids[k - 1] - 1, prs[k], k)
-      if (w < 0) {
-        this.fail(r, E_INTERNAL)
-        return true
-      }
-      if (w === 0) {
-        this.readFeedReference(r)
-        return true
+    if (!this.useTail) {
+      for (let k: i32 = 0; k < n; k++) {
+        const w: i32 = this.readPostRecord(ids[k], k > 0 && ids[k] === ids[k - 1] - 1, prs[k], k)
+        if (w < 0) {
+          this.fail(r, E_INTERNAL)
+          return true
+        }
+        if (w === 0) {
+          this.readFeedReference(r)
+          return true
+        }
       }
     }
     for (let k: i32 = 0; k < n; k++) {
@@ -1834,6 +2006,7 @@ export class FeedServer {
     if (this.useStamp) {
       return this.createPostAt(r)
     }
+    this.useTail = false
     const st: Statement = this.insertPost
     if (st.bindI64(1, r.userId).isErr() || st.bindTextBytes(2, r.body, 0, r.bodyLength).isErr()) {
       settle(st)
@@ -1905,6 +2078,7 @@ export class FeedServer {
       }
       return false
     }
+    this.noteTailStamp(at, 24)
     const out: Out = r.out
     out.open()
     out.bytes(this.createdOpen, 0, 14)

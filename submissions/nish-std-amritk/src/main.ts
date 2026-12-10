@@ -322,13 +322,14 @@ export const main = (): i32 => {
   cfg.passRounds = envInt("PASS_ROUNDS", 1)
   cfg.acceptMax = (getenv("ACCEPT_MAX") ?? "0") === "0" ? 0 : envInt("ACCEPT_MAX", 0)
   cfg.exitAfterMs = envInt("EXIT_AFTER_MS", 0)
-  cfg.batchUs = (getenv("BATCH_US") ?? "1000") === "0" ? 0 : envInt("BATCH_US", 1000)
+  cfg.batchUs = (getenv("BATCH_US") ?? "250") === "0" ? 0 : envInt("BATCH_US", 250)
   cfg.batchMs = (getenv("BATCH_MS") ?? "1") === "0" ? 0 : envInt("BATCH_MS", 1)
   const mmapMib: i32 = envInt("MMAP_MIB", 0)
   // RING=0 keeps the descriptors. Otherwise a child probes for rings; the
   // workers fork after it, so every one listens the same way.
   const rings: boolean = (getenv("RING") ?? "1") !== "0" && ringsWork()
   const workers: i32 = envInt("WORKERS", rings ? 1 : 5)
+  cfg.feedTail = workers === 1 && (getenv("FEED_TAIL") ?? "1") !== "0"
   cfg.slots = envInt("SLOTS", rings ? 350000 : 60000)
   // One process on rings keeps a 64 MiB page cache, which measured 2.4% less
   // CPU a request than 16 MiB; five on descriptors keep 16 MiB each.

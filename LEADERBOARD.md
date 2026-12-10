@@ -1804,7 +1804,10 @@ p95 218.3 / p99 545.3 ms, 0 err, 81 % CPU, 64 µs/req, 150 MB), 42/42 tests; 125
 probe on p99 (~1.0 s), 140,000 on p95/p99 and 160,000 on p95/p99 and errors. #601 at `5dee23b` (whole DB resident,
 adaptive `cache_size`, 2026-12-10; not merged: below the merged row) held **125,000** (12,160 req/s, p95 384.9 / p99
 735.0 ms, 0 err, 82 % CPU, 63 µs/req, 164 MB), 42/42 tests; 130,000 failed the 2-minute probe on p99 (1.23 s), 140,000
-on p95/p99 and 160,000 on p95/p99 and errors. Before that, #576 at `35ac7b4` (queued
+on p95/p99 and 160,000 on p95/p99 and errors. #601 at `207dc7a` (direct descriptors, ring-setup ladder, uring-kit
+0.1.7, 2026-12-10; not merged: below the merged row) held **63,000** (6,180 req/s, p95 44.4 / p99 139.5 ms, 0 err,
+29 % CPU, 44 µs/req, 433 MB), 42/42 tests; 65,000, 70,000 and 80,000 failed the 2-minute probe on errors (1.1 %,
+11.1 % and 26.2 % EOF / connection resets, all on `GET /feed`, at 32–56 % CPU). Before that, #576 at `35ac7b4` (queued
 `POST /posts` own their bytes instead of pointing into the per-pass scratch arena, env flags read once at startup,
 2026-12-07) held **125,000** (12,160 req/s, p95 421.0 / p99 692.4 ms, 0 err, 77 % CPU, 59 µs/req, 153 MB), 42/42
 tests; 130,000, 140,000 and 160,000 failed the 2-minute probe on p95 (524 ms at 130,000). It beat the merged #570, but

@@ -1,0 +1,45 @@
+package handlers
+
+import "errors"
+import "http"
+import "sqlite"
+import "time"
+
+func degraded(request int, msg string) int {
+  http.json(request, 503, "{\"status\":\"degraded\",\"db\":\"unreachable\",\"error\":\"" + msg + "\"}")
+  return 0
+}
+
+func uptime() int {
+  let start int = parseInt(setting("TRUX_STARTED_AT_MS"))
+  if start <= 0 {
+    return 0
+  }
+  let now int = time.nowUnixMillis()
+  if now <= start {
+    return 0
+  }
+  return (now - start) / 1000
+}
+
+pub func health(request int) int {
+  let db *sqlite.DB, err error = openDB()
+  if err != nil {
+    return degraded(request, errors.message(err))
+  }
+  let stmt *sqlite.Stmt, perr error = sqlite.prepare(db, "SELECT 1")
+  if perr != nil {
+    return degraded(request, errors.message(perr))
+  }
+  let has bool, serr error = sqlite.step(stmt)
+  let _ error = sqlite.finalize(stmt)
+  if serr != nil || !has {
+    let msg string = "select failed"
+    if serr != nil {
+      msg = errors.message(serr)
+    }
+    return degraded(request, msg)
+  }
+  http.json(request, 200, "{\"status\":\"ok\",\"db\":\"ok\",\"uptime_s\":" + intToString(uptime()) + "}")
+  return 0
+}

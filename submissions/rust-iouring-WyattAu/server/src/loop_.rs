@@ -302,6 +302,21 @@ impl Server {
                 for entries in ladder {
                     match uring_kit::uring::UringEngine::new_with_flags(entries, None, attempt_flags) {
                         Ok(e) => {
+                            // A small direct-descriptor table (~64.5k on a
+                            // hard-65k box) is WORSE than no table in
+                            // churn mode: admit would pay register+close
+                            // per connection (a ~1s accept-loop stall at
+                            // the 128k-VU probe storm — 81.8% connection
+                            // refused). Keep-alive needs >= 100k slots;
+                            // below that, rebuild as a plain ring and
+                            // churn with plain fds.
+                            if e.direct_files() && e.file_table_size() < 100_000 {
+                                last_err = format!(
+                                    "table {} too small for keep-alive",
+                                    e.file_table_size()
+                                );
+                                continue;
+                            }
                             eprintln!(
                                 "loop: ring entries = {entries} defer={} coop={} direct_files={}",
                                 attempt_flags.defer_taskrun,
@@ -515,6 +530,7 @@ impl Server {
                         // subsequent client connect stalls until timeout
                         // (the NOFILE=65535 fd wall at scale).
                         let raw = e.raw_os_error().unwrap_or(0);
+                        eprintln!("accept error: {e} (multishot={})", self.engine.direct_files());
                         if raw == libc::EMFILE || raw == libc::ENFILE {
                             if let Some((&oldest_fd, oldest)) = self
                                 .conns

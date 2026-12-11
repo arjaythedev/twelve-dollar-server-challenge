@@ -215,6 +215,9 @@ pub struct Server {
     /// CQE landed) recycle before fresh indices
     free_slots: Vec<u32>,
     next_slot: u32,
+    /// the 2KB recv-buffer pool: churn admits recycle instead of
+    /// allocating (29k connects/s x alloc+memset was a lifecycle cost)
+    recv_pool: Vec<Vec<u8>>,
     /// env flags read once at startup (per-send getenv walks the whole
     /// environment at request rate)
     loop_debug: bool,
@@ -268,6 +271,7 @@ impl Server {
             single_issuer: !off("URING_ISSUER"),
             defer_taskrun: !off("URING_DEFER"),
             registered_files: file_ladder[0],
+            multishot_accept: true,
         };
         let engine = {
             // SQPOLL historically caps usable entries lower; keep the
@@ -282,6 +286,7 @@ impl Server {
             // compatibility floor.
             let mut no_files = flags;
             no_files.registered_files = None;
+            no_files.multishot_accept = false;
             let mut attempts: Vec<uring_kit::uring::UringFlags> = Vec::new();
             for files in &file_ladder {
                 let mut f = flags;
@@ -371,6 +376,7 @@ impl Server {
             stats_pass_splits: 0,
             free_slots: Vec::new(),
             next_slot: 0,
+            recv_pool: Vec::new(),
             loop_debug: std::env::var_os("LOOP_DEBUG").is_some(),
             resp_log: std::env::var_os("RESP_LOG").is_some(),
             body_pool: Vec::new(),
@@ -819,6 +825,24 @@ impl Server {
         }
     }
 
+    /// Takes a recv buffer from the pool (or a fresh 2KB one). The
+    /// churn lifecycle allocates one per accepted connection — at 29k
+    /// connects/s the alloc+memset was a measurable lifecycle cost.
+    fn take_recv(&mut self) -> Vec<u8> {
+        match self.recv_pool.pop() {
+            Some(v) => v,
+            None => vec![0u8; RECV_BUF_SIZE],
+        }
+    }
+
+    /// Returns a recv buffer to the pool (capped: the pool holds at
+    /// most the recent peak; excess drops to the allocator).
+    fn return_recv(&mut self, v: Vec<u8>) {
+        if self.recv_pool.len() < 8_192 {
+            self.recv_pool.push(v);
+        }
+    }
+
     fn admit(&mut self, fd: RawFd) {
         let direct = self.engine.direct_files();
         // Capacity: in direct mode the NOFILE wall is gone — the bound
@@ -871,12 +895,13 @@ impl Server {
         // 16.7M admits instead of every 65,536 — a stale CQE can no
         // longer collide with a live connection's generation
         self.next_generation = (self.next_generation + 1) & 0x00FF_FFFF;
+        let recv = self.take_recv();
         self.conns.insert(
             key,
             Conn {
                 fd: key,
                 generation,
-                recv_buf: vec![0u8; RECV_BUF_SIZE],
+                recv_buf: recv,
                 buf: Vec::new(),
                 consumed: 0,
                 outbox: VecDeque::new(),
@@ -948,10 +973,12 @@ impl Server {
             // frees here only if no ops were pending — but the close was
             // submitted exactly when pending_ops hit 0, so it is 0.
             let slot = self.graveyard[pos].token.slot();
+            let buf = std::mem::take(&mut self.graveyard[pos].conn.recv_buf);
             self.graveyard.swap_remove(pos);
             if self.engine.direct_files() {
                 self.free_slots.push(slot);
             }
+            self.return_recv(buf);
             return;
         }
         // an in-flight op landed
@@ -1389,7 +1416,14 @@ impl Server {
         // were the server closing kept-alive conns mid-think; the
         // idle_close 30s sweep bounds that in both modes — the VU
         // model's longest gap is ~23s).
-        let keep_alive = self.engine.direct_files();
+        // Keep-alive only on a LARGE direct-descriptor table: a
+        // hard-65k NOFILE box caps the table ~64.5k slots, and
+        // keep-alive at 65k+ VUs starves slots (accepted-then-RST'd
+        // /feed connects — the two 63k runs). Churn (close-per-
+        // response) keeps the concurrent count at the in-flight
+        // requests and scales to any VU count.
+        let keep_alive =
+            self.engine.direct_files() && self.engine.file_table_size() >= 100_000;
         let mut head = self.take_head();
         Self::build_head_into(status, body.len(), !keep_alive, &mut head);
         let mut frame = OutFrame {
@@ -1425,7 +1459,7 @@ impl Server {
         // requests arrived). The table bounds everything; a truly
         // full table rejects at accept (a clean, retryable failure)
         // instead of racing an in-flight request.
-        if self.engine.direct_files() {
+        if self.engine.direct_files() && self.engine.file_table_size() >= 100_000 {
             return;
         }
         // The fd-pressure governor's safety tier: above 60k conns the

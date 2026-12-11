@@ -319,15 +319,19 @@ pub fn sql_feed(conn: &Connection, max: usize) -> Result<Vec<u8>, String> {
                'author', u.username, \
                'like_count', (SELECT COUNT(*) FROM likes l WHERE l.post_id = p.id))) \
              FROM (SELECT id, user_id, body, created_at FROM posts \
+                   INDEXED BY posts_created_at_id_idx \
                    ORDER BY created_at DESC, id DESC LIMIT ?1) p \
              JOIN users u ON u.id = p.user_id",
         )
         .map_err(|e| e.to_string())?;
-    let feed_json: Option<Vec<u8>> = st
+    // json_group_array returns TEXT (rusqlite's Vec<u8> FromSql only
+    // accepts BLOB — the Text case errored and silently demoted every
+    // feed to the shim; the feed_sql/feed_shim gauges caught it)
+    let feed_json: Option<String> = st
         .query_row([max as i64], |r| r.get(0))
         .map_err(|e| e.to_string())?;
     // an empty feed: the aggregate over zero rows yields NULL -> []
-    let feed_json = feed_json.unwrap_or_else(|| b"[]".to_vec());
+    let feed_json = feed_json.unwrap_or_else(|| "[]".to_string()).into_bytes();
     let mut out = Vec::with_capacity(feed_json.len() + 16);
     out.extend_from_slice(b"{\"posts\":");
     out.extend_from_slice(&feed_json);

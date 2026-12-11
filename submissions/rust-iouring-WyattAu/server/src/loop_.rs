@@ -196,6 +196,10 @@ pub struct Server {
     /// passes that split at MAX_PASS_BATCH (the tail deferred to the
     /// next window — the batch-window health instrument)
     stats_pass_splits: u64,
+    /// the feed degradation-ladder counters (which tier served)
+    stats_feed_sql: u64,
+    stats_feed_shim: u64,
+    stats_feed_fallback: u64,
     /// recycled response-body buffers (single-threaded free-list): the
     /// 6KB feed bodies were ~40% of the allocation volume under load
     /// (_mi_page_malloc_zero 3.3% + mi_free 1.3% in the live profile)
@@ -389,6 +393,9 @@ impl Server {
             stats_commit_busy: 0,
             stats_commit_fail: 0,
             stats_pass_splits: 0,
+            stats_feed_sql: 0,
+            stats_feed_shim: 0,
+            stats_feed_fallback: 0,
             free_slots: Vec::new(),
             next_slot: 0,
             recv_pool: Vec::new(),
@@ -474,7 +481,7 @@ impl Server {
                 self.stats_next_log_ms = self.now_ms + 5_000;
                 let n = self.stats_passes.max(1);
                 eprintln!(
-                    "STATS conns={} queue_max={} cycles/5s={} cqes/5s={} (read={} write={} close={} accept={}) passes/5s={} pass_avg_us={} pass_max_us={} wr_busy={} wr_other={} commit_busy={} commit_fail={} splits={}",
+                    "STATS conns={} queue_max={} cycles/5s={} cqes/5s={} (read={} write={} close={} accept={}) passes/5s={} pass_avg_us={} pass_max_us={} wr_busy={} wr_other={} commit_busy={} commit_fail={} splits={} feed_sql={} feed_shim={} feed_fb={}",
                     self.conns.len(),
                     self.stats_queue_max,
                     self.stats_cycles,
@@ -490,7 +497,10 @@ impl Server {
                     self.stats_write_other,
                     self.stats_commit_busy,
                     self.stats_commit_fail,
-                    self.stats_pass_splits
+                    self.stats_pass_splits,
+                    self.stats_feed_sql,
+                    self.stats_feed_shim,
+                    self.stats_feed_fallback
                 );
                 self.stats_cycles = 0;
                 self.stats_cqes = 0;
@@ -507,6 +517,9 @@ impl Server {
                 self.stats_commit_busy = 0;
                 self.stats_commit_fail = 0;
                 self.stats_pass_splits = 0;
+                self.stats_feed_sql = 0;
+                self.stats_feed_shim = 0;
+                self.stats_feed_fallback = 0;
             }
             self.idle_close();
         }
@@ -1064,38 +1077,47 @@ impl Server {
                 }
                 QueuedKind::Feed => {
                     // The degradation ladder, fastest first:
-                    // 1. sql_feed — ONE statement builds the whole body
-                    //    inside SQLite (C-speed rows, native escaping,
-                    //    one memcpy into the pooled body)
-                    // 2. the shim (B-tree cursor walk) on any SQL error
+                    // 1. the shim (B-tree cursor walk) — measured ~5us/req
+                    //    end-to-end on the direct-mode STATS; the SQL-side
+                    //    json_group_array assembly measured ~70x slower
+                    //    (CL-040/CL-041: the trick helps entries WITHOUT a
+                    //    fast cursor path — ours already had one)
+                    // 2. sql_feed (one statement in SQLite) on shim error
                     // 3. fallback_feed (row-by-row SQL) last
                     let mut body = self.take_body();
-                    match handlers::sql_feed(&self.store.writer_conn(), 20) {
-                        Ok(b) => body = b,
+                    match handlers::reader_feed_emit(&self.store, 20, &mut body) {
+                        Ok(()) => {
+                            self.stats_feed_shim += 1;
+                        }
                         Err(_) => {
-                            if handlers::reader_feed_emit(&self.store, 20, &mut body).is_err() {
-                                // degradation ladder: fallback feed (SPEC SQL)
-                                let mut b = Vec::with_capacity(6144);
-                                b.extend_from_slice(b"{\"posts\":[");
-                                let feed =
-                                    handlers::fallback_feed(&self.store.writer_conn(), 20);
-                                for (i, p) in feed.iter().enumerate() {
-                                    if i > 0 {
-                                        b.push(b',');
+                            self.stats_feed_sql += 1;
+                            match handlers::sql_feed(&self.store.writer_conn(), 20) {
+                                Ok(b) => body = b,
+                                Err(_) => {
+                                    self.stats_feed_fallback += 1;
+                                    // degradation ladder: fallback feed (SPEC SQL)
+                                    let mut b = Vec::with_capacity(6144);
+                                    b.extend_from_slice(b"{\"posts\":[");
+                                    let feed =
+                                        handlers::fallback_feed(&self.store.writer_conn(), 20);
+                                    for (i, p) in feed.iter().enumerate() {
+                                        if i > 0 {
+                                            b.push(b',');
+                                        }
+                                        let pref = json::PostRef {
+                                            id: p.id,
+                                            body: &p.body,
+                                            created_at: &p.created_at,
+                                            author: &p.author,
+                                            like_count: p.like_count,
+                                        };
+                                        let mut tmp = [0u8; 3072]; // escaped-body worst case
+                                        let n = json::write_post_json(&mut tmp, &pref);
+                                        b.extend_from_slice(&tmp[..n]);
                                     }
-                                    let pref = json::PostRef {
-                                        id: p.id,
-                                        body: &p.body,
-                                        created_at: &p.created_at,
-                                        author: &p.author,
-                                        like_count: p.like_count,
-                                    };
-                                    let mut tmp = [0u8; 3072]; // escaped-body worst case
-                                    let n = json::write_post_json(&mut tmp, &pref);
-                                    b.extend_from_slice(&tmp[..n]);
+                                    b.extend_from_slice(b"]}");
+                                    body = b;
                                 }
-                                b.extend_from_slice(b"]}");
-                                body = b;
                             }
                         }
                     }

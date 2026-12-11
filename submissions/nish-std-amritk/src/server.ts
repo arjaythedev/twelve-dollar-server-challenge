@@ -129,6 +129,10 @@ export class ServerConfig {
   walHoldFrames: i64 = 0
   /** Safety cap on a single WAL restart write-hold in ms (`WAL_HOLD_MAX_MS`). */
   walHoldMaxMs: i32 = 400
+  /** Batch writes across passes for this many ms before committing (`WRITE_WIN_MS`, 0 disables). */
+  writeWinMs: i32 = 0
+  /** Keep a read transaction open across read-only passes up to this many ms (`KEEP_READ_MS`, 0 disables). */
+  keepReadMs: i32 = 0
   /**
    * Return from the loop this many ms after it starts, so the process exits
    * normally (`EXIT_AFTER_MS`; 0, the default, never). Only build.sh's
@@ -336,6 +340,10 @@ export class FeedServer {
   shmHead: u8[]
   walHoldFrames: i64 = 0
   walHoldMaxMs: i32 = 400
+  writeWinMs: i32 = 0
+  writeWinStartMs: i64 = 0
+  keepReadMs: i32 = 0
+  readStartMs: i64 = 0
   walHolding: boolean = false
   walHoldStartMs: i64 = 0
   walCheckMs: i64 = 0
@@ -428,6 +436,8 @@ export class FeedServer {
     this.shmHead = new Array<u8>(104)
     this.walHoldFrames = cfg.walHoldFrames
     this.walHoldMaxMs = cfg.walHoldMaxMs
+    this.writeWinMs = cfg.writeWinMs
+    this.keepReadMs = cfg.keepReadMs
     this.tailMaxAt = new Array<u8>(64)
     this.stampNow = new Stamp()
     this.ping = db.prepare("SELECT 1").expect("ping")
@@ -526,8 +536,17 @@ export class FeedServer {
     let sMaxPassNs: i64 = 0
     let sBusyNs: i64 = 0
     while (true) {
-      // A held write group retries within 1 ms.
-      const waitMs: i32 = this.held || (this.walHolding && this.writes.length > 0) ? 1 : 1000
+      // A held write group or active write/read window wakes promptly.
+      let waitMs: i32 = 1000
+      if (this.held || (this.walHolding && this.writes.length > 0)) {
+        waitMs = 1
+      } else if (this.writes.length > 0 && this.writeWinMs > 0) {
+        const rem: i64 = toI64(this.writeWinMs) - (this.passMs - this.writeWinStartMs)
+        waitMs = rem <= toI64(1) ? 1 : toI32(rem)
+      } else if (this.reading && this.keepReadMs > 0) {
+        const rem: i64 = toI64(this.keepReadMs) - (this.passMs - this.readStartMs)
+        waitMs = rem <= toI64(1) ? 1 : toI32(rem)
+      }
       const n: i32 = this.batchUs > 0
         ? pollWaitBatchUs(this.loop, ready, waitMs, this.batchMin, this.batchUs)
         : pollWait(this.loop, ready, waitMs)
@@ -535,12 +554,18 @@ export class FeedServer {
         if (n === -4 || n === -11 || n === -12 || n === -16) {
           continue
         }
+        if (this.reading) {
+          this.endRead()
+        }
         return 1
       }
       // The pass's two clock reads: every activity stamp and the Date header
       // of the pass take them, rather than each request reading both clocks.
       this.passMs = toI64(Date.now())
       if (this.exitAfterMs > 0 && this.passMs - sAt0 >= toI64(this.exitAfterMs)) {
+        if (this.reading) {
+          this.endRead()
+        }
         return 0
       }
       const t0: i64 = this.stats ? monotonicNanos() : toI64(0)
@@ -565,7 +590,12 @@ export class FeedServer {
         }
         rounds++
       }
-      if (this.reading && (!this.oneTx || this.writes.length === 0 || this.walHolding)) {
+      const wantCommitNow: boolean =
+        !this.walHolding &&
+        this.writes.length > 0 &&
+        (this.writeWinMs <= 0 || this.held || this.passMs - this.writeWinStartMs >= toI64(this.writeWinMs) || this.writes.length >= 256)
+      const readExpired: boolean = this.keepReadMs <= 0 || this.passMs - this.readStartMs >= toI64(this.keepReadMs)
+      if (this.reading && (this.walHolding || (wantCommitNow && !this.oneTx) || (!wantCommitNow && readExpired))) {
         this.endRead()
       }
       if (this.walHolding && this.passMs - this.walCheckMs >= toI64(2)) {
@@ -592,21 +622,22 @@ export class FeedServer {
           }
         }
       }
-      // Every pass tries the waiting writes, a group held by the write lock
-      // included (`commitWrites` clears `held` once BEGIN IMMEDIATE takes
-      // it). A group's answers can serve writes pipelined behind them, which
-      // join the next group: it commits now rather than after the next
-      // wait, unless the lock is taken or a WAL restart hold is active.
+      // Try waiting writes once the write window expires (or immediately when
+      // WRITE_WIN_MS=0, held, or batch >= 256).
+      const doCommit: boolean =
+        !this.walHolding &&
+        this.writes.length > 0 &&
+        (this.writeWinMs <= 0 || this.held || this.passMs - this.writeWinStartMs >= toI64(this.writeWinMs) || this.writes.length >= 256)
       let groups: i32 = 0
       const tc: i64 = this.stats ? monotonicNanos() : toI64(0)
-      while (!this.walHolding && this.writes.length > 0 && groups < 8 && (groups === 0 || !this.held)) {
+      while (doCommit && !this.walHolding && this.writes.length > 0 && groups < 8 && (groups === 0 || !this.held)) {
         this.commitWrites()
         if (this.reading && (!this.oneTx || this.writes.length === 0)) {
           this.endRead()
         }
         groups++
       }
-      if (this.reading) {
+      if (this.reading && (this.walHolding || this.keepReadMs <= 0 || this.passMs - this.readStartMs >= toI64(this.keepReadMs))) {
         this.endRead()
       }
       if (!this.walHolding && this.walHoldFrames > toI64(0) && this.passMs >= this.walHoldCooldownUntil && this.passMs - this.walCheckMs >= toI64(50)) {
@@ -622,6 +653,9 @@ export class FeedServer {
             this.walHolding = true
             this.walHoldStartMs = this.passMs
             this.walHolds = this.walHolds + toI64(1)
+            if (this.reading) {
+              this.endRead()
+            }
           }
         }
       }
@@ -1115,6 +1149,9 @@ export class FeedServer {
       }
       r.bodyLength = n
       r.status = 1
+      if (this.writes.length === 0) {
+        this.writeWinStartMs = this.passMs
+      }
       this.writes.push(r.index)
     } else {
       // A like's post, looked up now through the pass's posts cursor: found,
@@ -1129,6 +1166,9 @@ export class FeedServer {
         }
       }
       r.status = 1
+      if (this.writes.length === 0) {
+        this.writeWinStartMs = this.passMs
+      }
       this.writes.push(r.index)
     }
   }
@@ -1143,6 +1183,9 @@ export class FeedServer {
   startRead(): void {
     if (!this.reading) {
       this.reading = this.db.beginRead().isOk()
+      if (this.reading) {
+        this.readStartMs = this.passMs
+      }
     }
   }
 

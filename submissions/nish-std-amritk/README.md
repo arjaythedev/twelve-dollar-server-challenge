@@ -17,7 +17,22 @@ scored 295,000 (#606), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
 
-- **Nish 0.65.0 io_uring tuning (`WAIT_CHUNK=256`, `SLOTS=380000`)**
+- **20 ms write-window batching & cross-pass read transactions (`WRITE_WIN_MS=20`, `KEEP_READ_MS=20`)**
+  (`src/server.ts`, `src/main.ts`): on the single-process ring build, reads
+  answer immediately while writes accumulate for up to `20 ms` (or 256 writes)
+  before committing in one SQLite transaction, and `TX_READ` stays open across
+  read-only passes for up to `20 ms` (always ending immediately on commit or
+  WAL restart hold). Every read still queries SQLite B-tree cursors fresh
+  (no cross-request caching), while keeping the per-position cursors parked on
+  the current snapshot and cutting SQLite write commits, `pwrite64`/`fsync`/
+  `fcntl` overhead, and WAL frame churn. In strictly alternating 250K A/B
+  probes (with realistic `k6` headers), this cut app CPU by `-3.55` to `-5.0`
+  points (`-7–10%` relative, down to `41.6%` avg / `39.7%` best), `commitMs`
+  by `-22%`, passive checkpointer time by `-17%`, and peak RAM by `-62` to
+  `-85 MB` (`631–661 MB` at 250K), while lifting 320K hold throughput by
+  `+7.7%` and cutting 320K listen overflows by `-95%`.
+
+- **Nish 0.65.0 io_uring tuning (`WAIT_CHUNK=256`, `BATCH_US=1000`, `SLOTS=350000`)**
   (amritk/nish#2972, #2998, #3001, #3015; `src/server.ts`, `src/main.ts`):
   uses a 2-tier `rbuf` LIFO cache (`NR_RECV_FIRST=256` B + `rcache2=512` B) so
   100% of `GET` and `POST` requests skip `malloc`/`free` while keeping backlog
@@ -404,6 +419,11 @@ code:
   by briefly holding writes at a soft frame watermark while reads continue,
   letting the next normal write restart the WAL at frame 1 without a
   `RESTART` checkpoint lock (`WAL_HOLD_FRAMES`).
+- [fsharp-uring-delneg](../fsharp-uring-delneg),
+  [ficshscript-iouring-32bitx64bit](../ficshscript-iouring-32bitx64bit) and
+  [julia-iouring_btree-amanica](../julia-iouring_btree-amanica): 20 ms write-
+  window group commit (`WRITE_WIN_MS=20`) and carrying `TX_READ` across
+  read-only passes while no write has committed (`KEEP_READ_MS=20`).
 
 [c-iouring-pavlyhalim](../c-iouring-pavlyhalim) and
 [c-epoll-unorig-username](../c-epoll-unorig-username) were also built and run

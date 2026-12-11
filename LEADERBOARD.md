@@ -1826,7 +1826,10 @@ plain ring, 2026-12-11; not merged: below the merged row) held **133,000** (12,9
 160,000 also 0.08 % timeouts), and 140,000 passed it but failed the 5-minute hold on p99 (1.18 s). #601 at `d522fa3`
 (`/feed` assembled in SQL with `json_group_array` first, 2026-12-11; not merged: below the merged row) held **6,000**
 (578 req/s, p95 392.7 / p99 639.4 ms, 0 err, 89 % CPU, 1,431 µs/req, 80 MB), 42/42 tests; 6,500, 7,500, 10,000 and
-20,000 failed the 2-minute probe on p95/p99 at 92–100 % CPU. Before that, #576 at `35ac7b4` (queued
+20,000 failed the 2-minute probe on p95/p99 at 92–100 % CPU. #601 at `cd1a516` (B-tree shim `/feed` first again, SQL
+feed second, 2026-12-11; not merged: below the merged row) held **135,000** (13,194 req/s, p95 231.7 / p99 678.7 ms,
+0 err, 81 % CPU, 57 µs/req, 175 MB), 42/42 tests; 140,000 and 160,000 failed the 2-minute probe on p95/p99 (160,000
+also 0.005 % EOF). Before that, #576 at `35ac7b4` (queued
 `POST /posts` own their bytes instead of pointing into the per-pass scratch arena, env flags read once at startup,
 2026-12-07) held **125,000** (12,160 req/s, p95 421.0 / p99 692.4 ms, 0 err, 77 % CPU, 59 µs/req, 153 MB), 42/42
 tests; 130,000, 140,000 and 160,000 failed the 2-minute probe on p95 (524 ms at 130,000). It beat the merged #570, but

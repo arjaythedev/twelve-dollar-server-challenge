@@ -1922,6 +1922,10 @@ row and isn't merged.
 Re-run at #607's new head `a922121` (compact connection rows, pooled partial buffers, pollWait retry, 2026-12-10):
 **270,000** held 5 min (25,861 req/s, p95 45.8 / p99 451.4 ms, 74 % CPU, 0 errors, 954 MB; 280,000 failed the 2-minute
 probe on p95/p99 (862 ms / 1.31 s)), 42/42 tests, still below the merged row, not merged.
+Re-run at #607's head `6ad785f` (Nish 0.64.0, SLOTS 380000, WAIT_CHUNK 256, 2026-12-11): **257,000** held 5 min
+(24,756 req/s, p95 18.1 / p99 195.7 ms, 71 % CPU, 0 errors, 927 MB; 270,000 passed 2 min but failed 5 min on p99
+1.31 s, 280,000 failed the 2-minute probe on p95/p99 (397 ms / 1.23 s)), 42/42 tests, still below the merged row, not
+merged.
 
 ## Patches (ᵖ) and failures
 

@@ -12,25 +12,28 @@ written through prepared statements), `nish/json` and `nish/json-tokenizer`,
 `nish/bytes` and `nish/crypto/hmac`. No third-party package is used, and
 SQLite is unmodified.
 
-**Builds with Nish 0.64.0.** Changes since the version of this entry that
+**Builds with Nish 0.65.0.** Changes since the version of this entry that
 scored 295,000 (#606), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
 
-- **Nish 0.64.0 io_uring tuning (`WAIT_CHUNK=256`, `SLOTS=380000`)**
-  (amritk/nish#2972, #2998, #3001; `src/server.ts`, `src/main.ts`): lowers the
-  initial queued receive buffer (`NR_RECV_FIRST` 1,024 → 128 B) so small
-  queued HTTP requests under backlog do not inflate `anon` RSS into global
-  OOM while still draining kernel socket buffers (`sock = 0 MB`); trims
+- **Nish 0.65.0 io_uring tuning (`WAIT_CHUNK=256`, `SLOTS=380000`)**
+  (amritk/nish#2972, #2998, #3001, #3015; `src/server.ts`, `src/main.ts`):
+  uses a 2-tier `rbuf` LIFO cache (`NR_RECV_FIRST=256` B + `rcache2=512` B) so
+  100% of `GET` and `POST` requests skip `malloc`/`free` while keeping backlog
+  `rbuf` RSS 4× smaller than `1,024` B (eliminating the 320K/350K global
+  OOM-kill while still draining kernel socket buffers); trims
   `UR_SENDPOOL_MAX` (512 → 128 per ring, saving ~15–18 MiB across 5–6 rings);
-  raises `ACCEPT_DEPTH` (32 → 256) to eliminate ramp listen-queue overflows;
-  and raises `NISH_POLL_CHUNK` (64 → 256) to match `NR_EVENTS`/`EVENTS_MAX`.
-  On 2/2 strictly alternating 250K probes on the replica, this cut app CPU
-  by ~5.0 points (`54.7%` → `50.3%`, ~`-8–9%`), cut `HOLD p99` from `1,318 ms`
-  to `582–625 ms` (`pass=true`), and eliminated the 320K/350K global OOM-kill
-  (holding 320K with 0 errors and `-35%` p99 vs `CHUNK=64`, and holding 350K
-  for 5 minutes with 0 hold errors). Also retries transient `pollWaitBatchUs`
-  errors (`-11`, `-12`, `-16`) alongside `-4` (`EINTR`).
+  raises `ACCEPT_DEPTH` (32 → 256) and `NISH_POLL_CHUNK` (64 → 256); and adds
+  a dedicated `nish_uring_poll()` + `nish_uring_drain_efd()` path so busy
+  pumps skip `epoll_wait` and `eventfd` reads (`-70.5%` fewer network syscalls
+  at 250K: `166,076 → 49,049` / 10 s, `-56%` `io_uring_enter`, `-94%`
+  `epoll_wait`, `-95%` `read`). On the 30%-IRQ replica, this passed a 260K
+  5-minute hold (`pass=true`, `49.5%` app CPU, `p95 28.6 ms / p99 406.3 ms`,
+  `0` errors, `0` listen overflows) and held 320K with `0` errors, `0` listen
+  overflows, `870 MB` peak RAM, and `+13.5%` more HOLD reqs than
+  `rust-iouring-kensac`. Also retries transient `pollWaitBatchUs` errors
+  (`-11`, `-12`, `-16`) alongside `-4` (`EINTR`).
 
 - **Passive-only WAL restart (`WAL_HOLD_FRAMES=16384`, `WAL_HOLD_MAX_MS=400`)**
   (`src/server.ts`, `src/main.ts`): removes the separate `RESTART` checkpointer

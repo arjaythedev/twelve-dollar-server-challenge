@@ -1816,7 +1816,11 @@ on p95/p99 and 160,000 on p95/p99 and errors. #601 at `207dc7a` (direct descript
 direct-descriptor mode, own `RLIMIT_NOFILE` raised to the hard limit, 2026-12-10; not merged: below the merged row) held
 **63,000** again (6,188 req/s, p95 46.2 / p99 186.2 ms, 0 err, 26 % CPU, 39 µs/req, 433 MB), 42/42 tests; 65,000,
 70,000 and 80,000 again failed the 2-minute probe on errors (1.1 %, 11.2 % and 26.3 % EOF / connection resets, all on
-`GET /feed`, at 29–54 % CPU). Before that, #576 at `35ac7b4` (queued
+`GET /feed`, at 29–54 % CPU). #601 at `6c4afc4` (multishot accept, recv-buffer pool, keep-alive only with a ≥100k-slot
+direct-file table, uring-kit 0.1.8, 2026-12-11; not merged: below the merged row) held **122,000** (11,938 req/s, p95
+175.4 / p99 455.9 ms, 0 err, 76 % CPU, 59 µs/req, 211 MB), 42/42 tests; 140,000 and 160,000 failed the 2-minute probe
+on p95/p99, 135,000 passed it but failed the 5-minute hold on p95/p99 (2.90 / 4.50 s), and 128,000 failed the 5-minute
+hold on errors (81.8 %, connection refused). Before that, #576 at `35ac7b4` (queued
 `POST /posts` own their bytes instead of pointing into the per-pass scratch arena, env flags read once at startup,
 2026-12-07) held **125,000** (12,160 req/s, p95 421.0 / p99 692.4 ms, 0 err, 77 % CPU, 59 µs/req, 153 MB), 42/42
 tests; 130,000, 140,000 and 160,000 failed the 2-minute probe on p95 (524 ms at 130,000). It beat the merged #570, but

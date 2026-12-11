@@ -1063,36 +1063,43 @@ impl Server {
                     }
                 }
                 QueuedKind::Feed => {
-                    // E18 zero-copy emission: rows streamed from the mmap
-                    // during the backward walk (no PostFull intermediates)
+                    // The degradation ladder, fastest first:
+                    // 1. sql_feed — ONE statement builds the whole body
+                    //    inside SQLite (C-speed rows, native escaping,
+                    //    one memcpy into the pooled body)
+                    // 2. the shim (B-tree cursor walk) on any SQL error
+                    // 3. fallback_feed (row-by-row SQL) last
                     let mut body = self.take_body();
-                    match handlers::reader_feed_emit(&self.store, 20, &mut body) {
-                        Ok(()) => (200u16, body),
+                    match handlers::sql_feed(&self.store.writer_conn(), 20) {
+                        Ok(b) => body = b,
                         Err(_) => {
-                            // degradation ladder: fallback feed (SPEC SQL)
-                            let mut b = Vec::with_capacity(6144);
-                            b.extend_from_slice(b"{\"posts\":[");
-                            let feed =
-                                handlers::fallback_feed(&self.store.writer_conn(), 20);
-                            for (i, p) in feed.iter().enumerate() {
-                                if i > 0 {
-                                    b.push(b',');
+                            if handlers::reader_feed_emit(&self.store, 20, &mut body).is_err() {
+                                // degradation ladder: fallback feed (SPEC SQL)
+                                let mut b = Vec::with_capacity(6144);
+                                b.extend_from_slice(b"{\"posts\":[");
+                                let feed =
+                                    handlers::fallback_feed(&self.store.writer_conn(), 20);
+                                for (i, p) in feed.iter().enumerate() {
+                                    if i > 0 {
+                                        b.push(b',');
+                                    }
+                                    let pref = json::PostRef {
+                                        id: p.id,
+                                        body: &p.body,
+                                        created_at: &p.created_at,
+                                        author: &p.author,
+                                        like_count: p.like_count,
+                                    };
+                                    let mut tmp = [0u8; 3072]; // escaped-body worst case
+                                    let n = json::write_post_json(&mut tmp, &pref);
+                                    b.extend_from_slice(&tmp[..n]);
                                 }
-                                let pref = json::PostRef {
-                                    id: p.id,
-                                    body: &p.body,
-                                    created_at: &p.created_at,
-                                    author: &p.author,
-                                    like_count: p.like_count,
-                                };
-                                let mut tmp = [0u8; 3072]; // escaped-body worst case
-                                let n = json::write_post_json(&mut tmp, &pref);
-                                b.extend_from_slice(&tmp[..n]);
+                                b.extend_from_slice(b"]}");
+                                body = b;
                             }
-                            b.extend_from_slice(b"]}");
-                            (200u16, b)
                         }
                     }
+                    (200u16, body)
                 }
                 QueuedKind::PostGet(id) => {
                     // E19 fused emit: one reader pass, mmap views, no row

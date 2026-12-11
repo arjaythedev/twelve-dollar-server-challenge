@@ -52,7 +52,7 @@ const R_CREATE: i32 = 4
 const R_LIKE: i32 = 5
 
 /** The most events one `pollWait` answers (the runtime's chunk). */
-const WAIT_CHUNK: i32 = 64
+const WAIT_CHUNK: i32 = 256
 
 /** `pollWait`'s token for the listener; a connection's is its index in `conns`. */
 const TOKEN_LISTENER: i32 = -1
@@ -531,7 +531,10 @@ export class FeedServer {
       const n: i32 = this.batchUs > 0
         ? pollWaitBatchUs(this.loop, ready, waitMs, this.batchMin, this.batchUs)
         : pollWait(this.loop, ready, waitMs)
-      if (n < 0 && n !== -4) {
+      if (n < 0) {
+        if (n === -4 || n === -11 || n === -12 || n === -16) {
+          continue
+        }
         return 1
       }
       // The pass's two clock reads: every activity stamp and the Date header

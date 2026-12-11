@@ -1942,6 +1942,9 @@ merged.
 Re-run at #607's head `b0d3055` (Nish 0.65.0, 2-tier rbuf cache, 2026-12-11): **270,000** held 5 min (25,859 req/s,
 p95 87.4 / p99 331.6 ms, 77 % CPU, 0 errors, 972 MB; 280,000 failed the 2-minute probe on p95/p99 (1.34 / 3.37 s)),
 42/42 tests, still below the merged row, not merged.
+Re-run at #607's head `bacfa83` (BATCH_US 1000, SLOTS 350000, 2026-12-11): **290,000** held 5 min (27,525 req/s, p95
+188.0 / p99 820.0 ms, 76 % CPU, 0 errors, 948 MB; 300,000 failed the 2-minute probe on p95/p99 (952 ms / 1.38 s)),
+42/42 tests, still below the merged row, not merged.
 
 ## Patches (ᵖ) and failures
 

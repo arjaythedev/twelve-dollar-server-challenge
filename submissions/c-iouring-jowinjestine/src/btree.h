@@ -2,10 +2,14 @@
  * transaction. Compiled in the same translation unit as the unmodified amalgamation. Every page
  * comes through SQLite's pager, WAL and page cache; only the bytecode interpreter is skipped,
  * because both queries are known ahead of time. Anything unexpected returns -1 and the caller
- * runs the reference SQL instead. Nothing read here outlives the request. */
+ * runs the reference SQL instead. No row data outlives a request; user-page references last until bt_close before commit. */
 #ifndef BTREE_H
 #define BTREE_H
 
+#ifndef BT_HOLD
+#define BT_HOLD 1
+#endif
+#define BT_HELD 1024
 #define FEED_N 20
 #define LIKES_SPAN 512 /* count likes with one index walk when the feed's ids lie within this span */
 static const int opt_tail = 1, opt_batch = 1; /* the two read-path variants (both measured; see README) */
@@ -22,6 +26,9 @@ struct bt {
   int ok;   /* the schema matches; plans are enabled */
   uint8_t *spill;
   uint32_t spill_cap;
+  MemPage *held[BT_HELD];
+  u16 held_slot[BT_HELD];
+  unsigned nheld;
 };
 
 static Pgno bt_rootpage(sqlite3 *c, const char *name) {
@@ -99,6 +106,13 @@ static int bt_open(struct bt *b) {
   return 0;
 }
 static void bt_close(struct bt *b) {
+  /* No row or key is remembered: only a pager reference until this transaction ends. */
+  for (unsigned i = 0; i < b->nheld; i++) {
+    MemPage **p = &b->held[b->held_slot[i]];
+    releasePageNotNull(*p);
+    *p = NULL;
+  }
+  b->nheld = 0;
   if (!b->open) return;
   for (int i = 0; i < NCUR; i++) sqlite3BtreeCloseCursor(b->cur[i]);
   b->open = 0;
@@ -386,6 +400,24 @@ static void bt_release_hits(struct bt_hit *h, int n) {
   for (int i = 0; i < n; i++)
     if (h[i].pg) releasePageNotNull(h[i].pg);
 }
+/* Return a reference owned by the caller; the table holds a separate reference.
+ * Only users is eligible: this server never writes that table. Hash collisions
+ * use the ordinary pager path, so the table cannot grow or evict a live reference. */
+static int bt_user_page(struct bt *b, Pgno root, Pgno pgno, MemPage **out) {
+  unsigned slot = pgno & (BT_HELD - 1);
+  if (BT_HOLD && root == b->root[CUR_USERS] && b->held[slot] && b->held[slot]->pgno == pgno) {
+    *out = b->held[slot];
+    sqlite3PagerRef((*out)->pDbPage);
+    return SQLITE_OK;
+  }
+  int rc = getAndInitPage(b->bt->pBt, pgno, out, PAGER_GET_READONLY);
+  if (rc == SQLITE_OK && BT_HOLD && root == b->root[CUR_USERS] && !b->held[slot]) {
+    b->held[slot] = *out;
+    sqlite3PagerRef((*out)->pDbPage);
+    b->held_slot[b->nheld++] = (u16)slot;
+  }
+  return rc;
+}
 static int bt_seek_many(struct bt *b, Pgno root, const i64 *key, int n, struct bt_hit *hit) {
   BtShared *bs = b->bt->pBt;
   struct bt_pageinfo pages[FEED_N];
@@ -400,7 +432,7 @@ static int bt_seek_many(struct bt *b, Pgno root, const i64 *key, int n, struct b
       while (p < np && pages[p].pg->pgno != next[i]) p++;
       if (p == np) {
         MemPage *pg;
-        if (getAndInitPage(bs, next[i], &pg, PAGER_GET_READONLY) != SQLITE_OK) pg = NULL;
+        if (bt_user_page(b, root, next[i], &pg) != SQLITE_OK) pg = NULL;
         if (!pg || !pg->intKey || pg->nCell == 0 || pg->nOverflow || depth >= BTCURSOR_MAX_DEPTH || (leaf >= 0 && pg->leaf != leaf)) {
           if (pg) releasePageNotNull(pg);
           for (int k = 0; k < np; k++) releasePageNotNull(pages[k].pg);

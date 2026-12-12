@@ -733,6 +733,8 @@ static void stats(uint64_t dt_ns) {
   unsigned open = 0;
   fprintf(stderr, "rings open=");
   for (unsigned i = 0; i < NR; i++) { open += R[i].open; fprintf(stderr, "%s%u%s", i ? "," : "", R[i].open, R[i].accept_armed ? "*" : ""); }
+  unsigned long long retry_enters = 0;
+  for (unsigned i = 0; i < NR; i++) retry_enters += R[i].r.sq_retry_enters;
   T_reqs += S.reqs; T_accepts += S.accepts; T_closes += S.closes;
   double dt = (double)dt_ns / 1e9;
   struct rusage ru;
@@ -750,7 +752,7 @@ static void stats(uint64_t dt_ns) {
           "fallback=%llu errors=%llu cache_miss=%d maxrss=%ldMB cpu=%.2fs max_turn=%.1fms max_commit=%.1fms wal_pwrites=%llu "
           "bulk_max=%.0fms hold_max=%.1fms hold_total=%.1fms hold_timeouts=%llu tail_frames_max=%llu tail_short=%llu passes_max=%llu "
           "wait_max=%.1fms majflt=%ld tail_restarts=%llu begin_busy=%llu heap=%zuMB heap_free=%zuMB arenas=%u trims=%llu slices=%llu "
-          "poll_events=%llu poll_ends=%llu poll_rearms=%llu eventfd_events=%llu\n",
+          "poll_events=%llu poll_ends=%llu poll_rearms=%llu eventfd_events=%llu sq_retry_enters=%llu\n",
           (unsigned long long)T_reqs, (double)S.reqs / dt, (double)S.batches / dt, S.batches ? (double)S.cqes / (double)S.batches : 0.0,
           (unsigned long long)S.max_batch, (unsigned long long)S.accepts, (unsigned long long)S.closes, (unsigned long long)S.enobufs,
           (unsigned long long)S.reads, (unsigned long long)S.deferred, (unsigned long long)S.rq_max, (unsigned long long)S.ready_max,
@@ -763,7 +765,7 @@ static void stats(uint64_t dt_ns) {
           (unsigned long long)A.db.n_tail_restart, (unsigned long long)A.db.n_begin_busy, mi.arena >> 20, mi.fordblks >> 20, arenas_mapped, n_trims,
           (unsigned long long)sliced_ready_passes, (unsigned long long)S.poll_events,
           (unsigned long long)S.poll_ends, (unsigned long long)S.poll_rearmed,
-          (unsigned long long)S.eventfd_events);
+          (unsigned long long)S.eventfd_events, retry_enters);
   if (MG.enabled) fprintf(stderr,
       " tcp_memgov rcvbuf=%d pressure=%d psi_some10=%.2f psi_full10=%.2f cg_mem=%lluMB cg_max=%lluMB cg_sock=%lluMB tcp_mem_pages=%lu changes=%llu samples=%llu\n",
       MG.current_rcvbuf, MG.current_rcvbuf == MG.pressure_rcvbuf, MG.psi_some10, MG.psi_full10,

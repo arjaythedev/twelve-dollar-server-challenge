@@ -68,6 +68,12 @@ roughly 250–290k on the benchmark box. See "Running locally" for how that was 
 - GET /feed: when the 20 newest posts have consecutive ids (the usual case), their like counts come from
   one range scan instead of 20 lookups; otherwise the plain query. Same JSON, live data on every request.
   Blast ~+12% req/s; at 200k users p95 fell from 12–43 ms to 4–18 ms.
+- Short write holds at the WAL's tail: once the WAL has 16,384 frames, the checkpoint thread keeps copying
+  while writes go on until no more than 1,024 frames are left, then holds writes (reads go on) while it
+  copies those and the WAL restarts; 32,768 frames stays as the cap. With it, every connection on SQLite's
+  `unix-excl` VFS (no `-shm` file, no file locks per transaction) and the checkpoint thread at nice 19.
+  280k users: p99 1,361 (a fail) / 59 / 86 → 39 / 46 / 56 ms; 310k users: p99 380 → 76 ms, p95 56 → 32 ms
+  (4 alternating 5-minute pairs, better in each). Each part alone was neutral or worse here.
 
 ## Credits
 
@@ -95,6 +101,10 @@ The code is our own, in Julia, but most of the design follows what other entries
 - **[ficshscript-iouring-32bitx64bit](../ficshscript-iouring-32bitx64bit/)** (#583): opening the rings at
   startup, and its warning that a mid-run `io_uring_setup` can fail with `ENOMEM`. Found and measured first in
   our other entry, [julia-iouring_btree-amanica](../julia-iouring_btree-amanica/).
+- **[nish-std-amritk](../nish-std-amritk/)** (#606): the tail holds (hold writes for the last 1,024 frames once the
+  WAL has 16,384, cap at 32,768), and **[rust-iouring-kensac](../rust-iouring-kensac/)** (#264): the `unix-excl`
+  VFS and the checkpoint thread at nice 19. Both measured first, and ported here exactly, from
+  [julia-iouring_btree-amanica](../julia-iouring_btree-amanica/).
 - **[asm-epoll-umitaltintas](../asm-epoll-umitaltintas/)**: single-shot accepts kept in flight instead of
   one multishot accept, which stalled under bursts.
 - **[c-iouring-meros](../c-iouring-meros/)** and **[c-iouring-pavlyhalim](../c-iouring-pavlyhalim/)**:
@@ -374,4 +384,30 @@ wrk users (`GEN=users`, think time per connection) are cheap, so they reach the 
 | 11.5 FAIL_RING=3 fallback test | – | – | – |
 | 11.5 FAIL_RING=3 fallback test aot | – | 180,000 (152 MB) | – |
 | 11.6 confirm PRE_RINGS=5 try_ring | – | 280,000 (213 MB) | – |
+| 12.4 confirm rename | – | 280,000 (225 MB) | – |
+| 12.1 RCVBUF=16384 off 1 | – | 280,000 (213 MB) | – |
+| 12.1 RCVBUF=16384 on 1 | – | 280,000 (221 MB) | – |
+| 12.1 RCVBUF=16384 off 2 | – | 280,000 (216 MB) | – |
+| 12.1 RCVBUF=16384 on 2 | – | 280,000 (224 MB) | – |
+| 12.3 tail holds nish off 1 | – | 280,000 (256 MB) | – |
+| 12.3 tail holds nish on 1 | – | 280,000 (228 MB) | – |
+| 12.3 tail holds nish off 2 | – | 280,000 (224 MB) | – |
+| 12.3 tail holds nish on 2 | – | 280,000 (234 MB) | – |
+| 12.3 VFS=unix-excl off 1 | – | 280,000 (218 MB) | – |
+| 12.3 VFS=unix-excl on 1 | – | 280,000 (225 MB) | – |
+| 12.3 VFS=unix-excl off 2 | – | 280,000 (212 MB) | – |
+| 12.3 VFS=unix-excl on 2 | – | 280,000 (218 MB) | – |
+| 12.3 CKNICE=19 off 1 | – | 280,000 (260 MB) | – |
+| 12.3 CKNICE=19 on 1 | – | 280,000 (221 MB) | – |
+| 12.3 CKNICE=19 off 2 | – | 280,000 (215 MB) | – |
+| 12.3 CKNICE=19 on 2 | – | 280,000 (221 MB) | – |
+| 12.5 btree tail holds (CKNICE=19 VFS=unix-excl both) off 1 | – | – | – |
+| 12.5 btree tail holds (CKNICE=19 VFS=unix-excl both) on 1 | – | 280,000 (214 MB) | – |
+| 12.5 btree tail holds (CKNICE=19 VFS=unix-excl both) off 2 | – | 280,000 (230 MB) | – |
+| 12.5 btree tail holds (CKNICE=19 VFS=unix-excl both) on 2 | – | 280,000 (219 MB) | – |
+| 12.5 btree tail holds (CKNICE=19 VFS=unix-excl both) p3 off 1 | – | 280,000 (221 MB) | – |
+| 12.5 btree tail holds (CKNICE=19 VFS=unix-excl both) p3 on 1 | – | 280,000 (234 MB) | – |
+| 12.5 btree tail holds (CKNICE=19 VFS=unix-excl both) 310k off 1 | – | 310,000 (312 MB) | – |
+| 12.5 btree tail holds (CKNICE=19 VFS=unix-excl both) 310k on 1 | – | 310,000 (247 MB) | – |
+| 12.6 defaults 330k new | – | – | – |
 <!-- results:end -->

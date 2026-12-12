@@ -9,6 +9,7 @@
  */
 #include <pthread.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <time.h>
@@ -16,6 +17,15 @@
 #include "sqlite3.h"
 
 static sqlite3 *ck_db;
+/* From rust-iouring-kensac #264 (via julia-iouring_btree-amanica), set by src/db.jl: the VFS every C-side
+ * connection opens with ("unix-excl" by default: the WAL index in process memory, no -shm file, no file locks
+ * per transaction; empty: SQLite's default), and the checkpoint thread's nice value (19 by default; 0:
+ * unchanged), so on one CPU its copies and syscalls wait for the event loop. */
+static char jr_vfs_name[32];
+static const char *jr_vfs(void) { return jr_vfs_name[0] ? jr_vfs_name : NULL; }
+void jr_set_vfs(const char *name) { snprintf(jr_vfs_name, sizeof jr_vfs_name, "%s", name ? name : ""); }
+static int ck_nice;
+void jr_ckpt_set_nice(int nice) { ck_nice = nice; }
 static pthread_t ck_thread;
 static pthread_mutex_t ck_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ck_cv = PTHREAD_COND_INITIALIZER;
@@ -31,30 +41,53 @@ static int ck_restart;                  /* restart the WAL on this thread */
 static char ck_restart_sql[64];
 static atomic_long ck_restarts;
 static atomic_long ck_count, ck_holds, ck_hold_timeouts, ck_hold_ms_total, ck_max_pages;
+/* Tail holds (src/db.jl TAIL_PAGES, default 1024; 0: off), as in julia-iouring_btree-amanica (after nish-std-amritk #606):
+ * the thread keeps running PASSIVE checkpoints while writes go on until no more than ck_tail frames are left
+ * to copy, then holds writes while it copies that tail and the WAL restarts: a short hold when the checkpoint
+ * has nearly caught up, instead of a long one at HOLD_PAGES (which stays as the cap) that waits for the whole
+ * backlog. ck_tail_min (default 16384): no tail hold below this WAL size. */
+static int ck_tail, ck_tail_min;
+static atomic_long ck_tail_holds;
 
 #define HOLD_TIMEOUT_MS 500
 
 static long long now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
 static void *ck_main(void *arg) {
     (void)arg;
+    if (ck_nice) setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), ck_nice);
     for (;;) {
         pthread_mutex_lock(&ck_mu);
         while (!ck_wanted) pthread_cond_wait(&ck_cv, &ck_mu);
         ck_wanted = 0;
         atomic_store(&ck_running, 1);
         pthread_mutex_unlock(&ck_mu);
+        int prev_done = -1, stuck = 0;  /* tail holds: a backlog that stops shrinking (a reader pins frames) */
         for (;;) {
             int log = 0, done = 0;
             int rc = sqlite3_wal_checkpoint_v2(ck_db, "main", SQLITE_CHECKPOINT_PASSIVE, &log, &done);
             atomic_fetch_add(&ck_count, 1);
             if (rc != SQLITE_OK && rc != SQLITE_BUSY)
                 fprintf(stderr, "checkpoint failed: %s\n", sqlite3_errmsg(ck_db));
-            if (!atomic_load(&ck_hold)) break;
+            if (!atomic_load(&ck_hold)) {
+                if (ck_tail <= 0 || rc != SQLITE_OK || done >= log || log < ck_tail_min) break;
+                if (log - done > ck_tail) {                 /* still a backlog: copy more, writes go on */
+                    if (done <= prev_done) { if (++stuck >= 3) break; usleep(1000); }
+                    else stuck = 0;
+                    prev_done = done;
+                    continue;
+                }
+                atomic_store(&ck_hold_since_ms, now_ms());  /* the tail: hold writes while it is copied */
+                atomic_store(&ck_hold_pages, log);
+                atomic_fetch_add(&ck_holds, 1);
+                atomic_fetch_add(&ck_tail_holds, 1);
+                atomic_store(&ck_hold, 1);
+                continue;
+            }
             /* A PASSIVE checkpoint never blocks writers, so under steady writes it never finds every frame
              * copied and the WAL never starts again from the beginning: it would grow without limit. While
              * writes are held no frames are added, so it catches up; the next write then restarts the WAL. */
@@ -110,7 +143,7 @@ int jr_ckpt_start(sqlite3 *main_db, const char *path, int threshold_pages, int h
     ck_threshold = threshold_pages;
     ck_hold_base = hold_pages;
     atomic_store(&ck_hold_at, hold_pages);
-    int rc = sqlite3_open_v2(path, &ck_db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, NULL);
+    int rc = sqlite3_open_v2(path, &ck_db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, jr_vfs());
     if (rc != SQLITE_OK) return rc;
     sqlite3_exec(ck_db, "PRAGMA synchronous=NORMAL", NULL, NULL, NULL);
     sqlite3_busy_timeout(ck_db, 0);
@@ -127,6 +160,9 @@ int jr_ckpt_start(sqlite3 *main_db, const char *path, int threshold_pages, int h
     return SQLITE_OK;
 }
 
+/* Before jr_ckpt_start, when tail holds are on. */
+void jr_ckpt_set_tail(int tail_pages, int tail_min) { ck_tail = tail_pages; ck_tail_min = tail_min; }
+long jr_ckpt_tail_holds(void) { return atomic_load(&ck_tail_holds); }
 int jr_ckpt_hold(void) { return atomic_load(&ck_hold); }
 long jr_ckpt_count(void) { return atomic_load(&ck_count); }
 long jr_ckpt_holds(void) { return atomic_load(&ck_holds); }
@@ -135,7 +171,7 @@ long jr_ckpt_hold_ms(void) { return atomic_load(&ck_hold_ms_total); }
 long jr_ckpt_restarts(void) { return atomic_load(&ck_restarts); }
 long jr_ckpt_max_pages(void) { return atomic_load(&ck_max_pages); }
 /* Major page faults of the process so far (debug stats): code or data read back from disk under memory pressure. */
-long jr_majflt(void) { struct rusage r; return getrusage(RUSAGE_SELF, &r) == 0 ? r.ru_majflt : -1; }
+long jr_majflt(void) { struct rusage usage; return getrusage(RUSAGE_SELF, &usage) == 0 ? usage.ru_majflt : -1; }
 
 /* ---- writer thread (io_uring transport; off by default, JR_WRITER=on; PLAN 5.9) ----
  *
@@ -171,9 +207,9 @@ static int w_efd = -1;
 static atomic_long w_batches, w_jobs_total, w_max_us, w_hold_waits;
 
 static long long now_us(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (long long)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long long)now.tv_sec * 1000000 + now.tv_nsec / 1000;
 }
 
 static int w_step_reset(sqlite3_stmt *st) {
@@ -182,7 +218,7 @@ static int w_step_reset(sqlite3_stmt *st) {
     return rc;
 }
 
-static void w_run(jr_job *J, long n, const char *B) {
+static void w_run(jr_job *jobs, long count, const char *bytes) {
     /* The checkpoint thread holds writes while it catches up (see ck_main): wait here, not in the loop. */
     if (atomic_load(&ck_hold)) {
         atomic_fetch_add(&w_hold_waits, 1);
@@ -190,40 +226,40 @@ static void w_run(jr_job *J, long n, const char *B) {
     }
     long long t0 = now_us();
     int ok = w_step_reset(w_begin) == SQLITE_DONE;
-    for (long i = 0; ok && i < n; i++) {
-        jr_job *j = &J[i];
-        if (j->kind == 1) {
-            sqlite3_bind_int64(w_post, 1, j->uid);
-            sqlite3_bind_text(w_post, 2, B + j->off, (int)j->len, SQLITE_STATIC);
+    for (long idx = 0; ok && idx < count; idx++) {
+        jr_job *job = &jobs[idx];
+        if (job->kind == 1) {
+            sqlite3_bind_int64(w_post, 1, job->uid);
+            sqlite3_bind_text(w_post, 2, bytes + job->off, (int)job->len, SQLITE_STATIC);
             if (sqlite3_step(w_post) == SQLITE_ROW) {
-                j->id = sqlite3_column_int64(w_post, 0);
-                const unsigned char *t = sqlite3_column_text(w_post, 1);
-                int tl = sqlite3_column_bytes(w_post, 1);
-                if (tl > (int)sizeof j->ts) tl = sizeof j->ts;
-                memcpy(j->ts, t, tl);
-                j->tlen = tl;
+                job->id = sqlite3_column_int64(w_post, 0);
+                const unsigned char *created = sqlite3_column_text(w_post, 1);
+                int created_len = sqlite3_column_bytes(w_post, 1);
+                if (created_len > (int)sizeof job->ts) created_len = sizeof job->ts;
+                memcpy(job->ts, created, created_len);
+                job->tlen = created_len;
                 ok = sqlite3_step(w_post) == SQLITE_DONE;
-                j->rc = 1;
+                job->rc = 1;
             } else ok = 0;
             sqlite3_reset(w_post);
         } else {
-            sqlite3_bind_int64(w_like, 1, j->uid);
-            sqlite3_bind_int64(w_like, 2, j->pid);
+            sqlite3_bind_int64(w_like, 1, job->uid);
+            sqlite3_bind_int64(w_like, 2, job->pid);
             ok = w_step_reset(w_like) == SQLITE_DONE;
-            if (ok) j->rc = sqlite3_changes(w_db) == 1 ? 1 : 2;
+            if (ok) job->rc = sqlite3_changes(w_db) == 1 ? 1 : 2;
         }
     }
     if (ok) ok = w_step_reset(w_commit) == SQLITE_DONE;
     if (!ok) {
         /* Nothing of this batch is committed: every request gets a 500. */
-        fprintf(stderr, "writer: batch of %ld failed: %s\n", n, sqlite3_errmsg(w_db));
+        fprintf(stderr, "writer: batch of %ld failed: %s\n", count, sqlite3_errmsg(w_db));
         if (!sqlite3_get_autocommit(w_db)) w_step_reset(w_rollback);
-        for (long i = 0; i < n; i++) J[i].rc = -1;
+        for (long idx = 0; idx < count; idx++) jobs[idx].rc = -1;
     }
     long us = (long)(now_us() - t0);
     if (us > atomic_load(&w_max_us)) atomic_store(&w_max_us, us);
     atomic_fetch_add(&w_batches, 1);
-    atomic_fetch_add(&w_jobs_total, n);
+    atomic_fetch_add(&w_jobs_total, count);
 }
 
 static void *w_main(void *arg) {
@@ -231,9 +267,9 @@ static void *w_main(void *arg) {
     for (;;) {
         pthread_mutex_lock(&w_mu);
         while (w_jobs == NULL) pthread_cond_wait(&w_cv, &w_mu);
-        jr_job *J = w_jobs; long n = w_n; const char *B = w_bytes;
+        jr_job *jobs = w_jobs; long count = w_n; const char *bytes = w_bytes;
         pthread_mutex_unlock(&w_mu);
-        w_run(J, n, B);
+        w_run(jobs, count, bytes);
         pthread_mutex_lock(&w_mu);
         w_jobs = NULL;
         pthread_mutex_unlock(&w_mu);
@@ -246,7 +282,7 @@ static void *w_main(void *arg) {
 /* Opens the writer's connection and starts the thread. Returns the eventfd that signals a finished batch,
  * or -1. */
 int jr_w_start(const char *path) {
-    if (sqlite3_open_v2(path, &w_db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, NULL) != SQLITE_OK) return -1;
+    if (sqlite3_open_v2(path, &w_db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, jr_vfs()) != SQLITE_OK) return -1;
     sqlite3_exec(w_db, "PRAGMA synchronous=NORMAL", NULL, NULL, NULL);
     sqlite3_exec(w_db, "PRAGMA cache_size=-16384", NULL, NULL, NULL);
     sqlite3_busy_timeout(w_db, 5000);
@@ -270,9 +306,9 @@ int jr_w_start(const char *path) {
 sqlite3 *jr_w_db(void) { return w_db; }
 
 /* Hands a batch to the thread. Only called when the previous batch has signalled the eventfd. */
-void jr_w_submit(jr_job *jobs, long n, const char *bytes) {
+void jr_w_submit(jr_job *jobs, long count, const char *bytes) {
     pthread_mutex_lock(&w_mu);
-    w_n = n; w_bytes = bytes; w_jobs = jobs;
+    w_n = count; w_bytes = bytes; w_jobs = jobs;
     pthread_cond_signal(&w_cv);
     pthread_mutex_unlock(&w_mu);
 }

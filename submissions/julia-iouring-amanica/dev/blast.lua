@@ -10,15 +10,15 @@ local KEEP = 1000
 
 function init(args)
   math.randomseed(os.time() + tonumber(tostring({}):match("0x(%x+)") or "0", 16) % 100000)
-  local f = assert(io.open("/seed/tokens.json"))
-  local s = f:read("*a"); f:close()
+  local file = assert(io.open("/seed/tokens.json"))
+  local text = file:read("*a"); file:close()
   local seen = 0
-  for name, tok in s:gmatch('"username":"([^"]+)","token":"([^"]+)"') do
+  for name, tok in text:gmatch('"username":"([^"]+)","token":"([^"]+)"') do
     seen = seen + 1
-    local k = seen <= KEEP and seen or math.random(seen)
-    if k <= KEEP then tokens[k] = tok; names[k] = name end
+    local slot = seen <= KEEP and seen or math.random(seen)
+    if slot <= KEEP then tokens[slot] = tok; names[slot] = name end
   end
-  s = nil
+  text = nil
   collectgarbage("collect")
   assert(#tokens > 0, "no tokens parsed from /seed/tokens.json")
 end
@@ -29,38 +29,38 @@ local function some_id()
 end
 
 function request()
-  local x = math.random() * 2.17
-  if x < 1 or nids == 0 then
+  local pick = math.random() * 2.17
+  if pick < 1 or nids == 0 then
     return wrk.format("GET", "/feed")
-  elseif x < 2 then
+  elseif pick < 2 then
     return wrk.format("GET", "/posts/" .. some_id())
   end
-  local u = math.random(#tokens)
-  local h = { ["Authorization"] = "Bearer " .. tokens[u] }
-  if x < 2.15 then
-    return wrk.format("POST", "/posts/" .. some_id() .. "/like", h)
+  local user = math.random(#tokens)
+  local headers = { ["Authorization"] = "Bearer " .. tokens[user] }
+  if pick < 2.15 then
+    return wrk.format("POST", "/posts/" .. some_id() .. "/like", headers)
   end
-  h["Content-Type"] = "application/json"
-  return wrk.format("POST", "/posts", h,
-    string.format('{"body":"%s says hi at %d (blast %d)"}', names[u], os.time(), math.random(1e9)))
+  headers["Content-Type"] = "application/json"
+  return wrk.format("POST", "/posts", headers,
+    string.format('{"body":"%s says hi at %d (blast %d)"}', names[user], os.time(), math.random(1e9)))
 end
 
 function response(status, headers, body)
   if status == 200 and body:sub(1, 10) == '{"posts":[' then
-    local n = 0
-    for id in body:gmatch('{"id":(%d+)') do n = n + 1; ids[n] = id end
-    if n > 0 then nids = n end
+    local count = 0
+    for id in body:gmatch('{"id":(%d+)') do count = count + 1; ids[count] = id end
+    if count > 0 then nids = count end
   end
 end
 
-function done(s, lat, req)
+function done(summary, lat, req)
   io.write(string.format(
     'BLAST_JSON {"requests":%d,"duration_us":%d,"err_status":%d,"err_connect":%d,"err_read":%d,' ..
     '"err_write":%d,"err_timeout":%d,"p50_us":%d,"p95_us":%d,"p99_us":%d,"max_us":%d,"mean_us":%.1f}\n',
-    s.requests, s.duration, s.errors.status, s.errors.connect, s.errors.read, s.errors.write,
-    s.errors.timeout, lat:percentile(50), lat:percentile(95), lat:percentile(99), lat.max, lat.mean))
+    summary.requests, summary.duration, summary.errors.status, summary.errors.connect, summary.errors.read, summary.errors.write,
+    summary.errors.timeout, lat:percentile(50), lat:percentile(95), lat:percentile(99), lat.max, lat.mean))
   -- 200 latency quantiles (0.5% steps), so several wrk shards can be merged (GEN=users)
-  local q = {}
-  for i = 1, 200 do q[i] = string.format("%d", lat:percentile(i * 0.5)) end
-  io.write('BLAST_Q [' .. table.concat(q, ",") .. ']\n')
+  local quantiles = {}
+  for step = 1, 200 do quantiles[step] = string.format("%d", lat:percentile(step * 0.5)) end
+  io.write('BLAST_Q [' .. table.concat(quantiles, ",") .. ']\n')
 end

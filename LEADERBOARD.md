@@ -1952,6 +1952,10 @@ probe on p95/p99 (933 ms / 1.70 s)), 42/42 tests, still below the merged row, no
 Re-run at #607's head `f741056` (literal JSON keys, small-int fast path, 2026-12-12): **290,000** held 5 min (27,510
 req/s, p95 294.2 / p99 573.1 ms, 77 % CPU, 0 errors, 976 MB; 300,000 failed the 2-minute probe on p95/p99 (780 ms /
 1.25 s)), 42/42 tests, still below the merged row, not merged.
+Re-run at #607's head `c7094cf` (Nish 0.66.0 with a WAL-coalescing VFS shim, x86-64-v3, CHECKPOINT_MS 2000,
+2026-12-12): **266,000** held 5 min (25,470 req/s, p95 97.5 / p99 742.3 ms, 66 % CPU, 0 errors, 1,549 MB; 280,000
+passed 2 min but failed 5 min on p99 4.03 s, 290,000 failed the 2-minute probe on p99 1.08 s), 42/42 tests, still below
+the merged row, not merged.
 
 ## Patches (ᵖ) and failures
 

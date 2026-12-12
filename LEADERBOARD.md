@@ -1978,6 +1978,9 @@ p95 173.6 / p99 633.1 ms, 74 % CPU, 0 errors, 914 MB; 290,000 and 300,000 failed
 Re-run at #607's head `3c36ea2` (`WRITE_WIN_MS` and `KEEP_READ_MS` defaults 20 → 0, 2026-12-12): **290,000** held 5 min
 (27,531 req/s, p95 218.3 / p99 416.8 ms, 78 % CPU, 0 errors, 924 MB; 300,000 failed the 2-minute probe on p95/p99
 (1.18 / 1.93 s)), 42/42 tests, still below the merged row, not merged.
+Re-run at #607's head `b1e58ba` (`RING_RESERVE` 327680 → 327000, array bounds guards, 2026-12-12): **250,000** held 5 min
+(24,149 req/s, p95 10.7 / p99 51.1 ms, 63 % CPU, 0 errors, 1,175 MB; 260,000 failed the 2-minute probe on p95/p99
+(514 ms / 1.21 s)), 42/42 tests, still below the merged row, not merged.
 
 ᶷ **c-uring-festoinc** stays on its merged #610 row. Follow-up PR **#611** (`e8d02d5`, multishot recv, direct JSON
 serialization, HMAC ctx reuse, 2026-12-12): **150,000** held 5 min (14,763 req/s, p95 6.9 / p99 87.4 ms, 62 % CPU, 0

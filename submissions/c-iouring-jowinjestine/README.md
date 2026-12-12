@@ -407,3 +407,13 @@ seed and PGO binary, preferably from a separate k6 host, and collect
 p95/p99, errors, CPU/request, RAM, `enobufs`, retransmissions and TCP
 memory. A smaller receive window may hurt throughput, so **do not enable
 without an A/B win**. No performance claim until the official benchmark.
+
+## Completion order during bursts
+
+With `FAIR_CQ_REAP=1`, when two or more rings have completions and their total
+exceeds the remaining answer budget, the main sweep serves up to 64 completions
+from each active ring per turn. It rotates the first active ring between bursts.
+Every ring keeps its own completion order. The sweep ends after serving the
+entries visible at its start. The normal sweeps during backlog processing and
+single-shot reads continue as before. The stats report cumulative
+`split_cq_passes`. Set `FAIR_CQ_REAP=0` for the baseline sweep order.

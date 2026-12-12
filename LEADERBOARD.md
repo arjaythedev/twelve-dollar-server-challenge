@@ -1956,6 +1956,9 @@ Re-run at #607's head `c7094cf` (Nish 0.66.0 with a WAL-coalescing VFS shim, x86
 2026-12-12): **266,000** held 5 min (25,470 req/s, p95 97.5 / p99 742.3 ms, 66 % CPU, 0 errors, 1,549 MB; 280,000
 passed 2 min but failed 5 min on p99 4.03 s, 290,000 failed the 2-minute probe on p99 1.08 s), 42/42 tests, still below
 the merged row, not merged.
+Re-run at #607's head `52d17ab` (CHECKPOINT_MS 2000 → 250, 2026-12-12): **270,000** held 5 min (25,882 req/s, p95 23.3 /
+p99 154.1 ms, 67 % CPU, 0 errors, 837 MB; 280,000 failed the 2-minute probe on p95/p99 (352 ms / 3.08 s)), 42/42 tests,
+still below the merged row, not merged.
 
 ᶷ **c-uring-festoinc** stays on its merged #610 row. Follow-up PR **#611** (`e8d02d5`, multishot recv, direct JSON
 serialization, HMAC ctx reuse, 2026-12-12): **150,000** held 5 min (14,763 req/s, p95 6.9 / p99 87.4 ms, 62 % CPU, 0

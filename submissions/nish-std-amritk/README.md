@@ -17,6 +17,15 @@ scored 295,000 (#606), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
 
+- **Checkpointer at `nice` 10 instead of 19** (`src/main.ts`): at `nice` 19
+  a server short of CPU starved the checkpointer, so the WAL grew towards the
+  65,536-frame inline backstop (about 270 MB of log plus its page-cache copy)
+  and the server held writes waiting for a process that could not run. On a
+  local rig with a real-time-priority process taking 35–40% of the core, the
+  WAL peaked at 49,000–64,000 frames at `nice` 19 and at about 17,000 at
+  `nice` 10; latency in those runs and CPU a request in calm runs did not
+  measurably change.
+
 - **Pre-allocated 5 × 65,535-slot io_uring rings (`RING_RESERVE=327000`)**
   (`src/main.ts`): pre-allocates 5 exact wide rings (`327,675` slots, avoiding
   an unused 6th ring) at startup instead of lazily creating the 5th ring at
@@ -68,7 +77,7 @@ machine) or in instructions a request:
 - **Passive-only WAL restart (`WAL_HOLD_FRAMES=16384`, `WAL_HOLD_MAX_MS=400`)**
   (`src/server.ts`, `src/main.ts`): removes the separate `RESTART` checkpointer
   process and never runs `PRAGMA wal_checkpoint(RESTART)`. Instead, the single
-  `nice 19` checkpointer runs `PASSIVE` checkpoints only; once the WAL reaches
+  low-priority checkpointer runs `PASSIVE` checkpoints only; once the WAL reaches
   `16,384` frames and the checkpointer has backfilled within `1,024` frames of
   the tail (or past `32,768` frames), the serving loop briefly holds incoming
   writes while reads keep serving at full speed until `nBackfill >= mxFrame`
@@ -242,7 +251,7 @@ SQLITE_PATH=/path/to/feed.db JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 POR
   statement journal, which inside a group copied each page the group had
   already changed.
 - **Checkpoints off the request path.** The checkpointer, at `nice`
-  `CHECKPOINT_NICE` (19), runs a PASSIVE checkpoint every `CHECKPOINT_MS`
+  `CHECKPOINT_NICE` (10), runs a PASSIVE checkpoint every `CHECKPOINT_MS`
   (250); once the log holds `RESTART_FRAMES` (16,384) frames, a second
   process at normal priority (`CKPT_SPLIT`, 1) waits until the copy is within
   1,024 frames of the end, then runs a RESTART checkpoint that holds writers
@@ -305,7 +314,7 @@ writes), `BATCH_MIN` (64), `BATCH_MS`
 rings, 16384 on descriptors) SQLite page cache per process, `MMAP_MIB` (0),
 `BATCH_US` (1000; 0 uses `BATCH_MS`),
 `CHECKPOINT_MS` (250), `RESTART_FRAMES` (16384), `AUTOCHECKPOINT` (4 × `RESTART_FRAMES`),
-`CHECKPOINT_NICE` (19; the checkpointer's `nice`), `CKPT_SPLIT` (1; 0 runs the
+`CHECKPOINT_NICE` (10; the checkpointer's `nice`), `CKPT_SPLIT` (1; 0 runs the
 RESTART in the checkpointer), `AUTHOR_CURSORS` and `POST_CURSORS` (1; 0 reads
 through one shared cursor), `STAMP` (1; 0 lets SQLite write `created_at` and
 reads it back with `RETURNING`), `LIKE_SEEK` (1; 0 looks the post up by SQL),

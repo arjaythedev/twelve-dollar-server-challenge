@@ -389,7 +389,7 @@ export const main = (): i32 => {
     return index === PREFORK_STOPPED ? 0 : 1
   }
   if (index === workers) {
-    return checkpointer(cfg.sqlitePath, envInt("CHECKPOINT_MS", 250), toI64(restartFrames), envInt("CHECKPOINT_NICE", 19), (getenv("STATS") ?? "0") === "1", !split && !passiveRestart, cfg.walHoldFrames)
+    return checkpointer(cfg.sqlitePath, envInt("CHECKPOINT_MS", 2000), toI64(restartFrames), envInt("CHECKPOINT_NICE", 19), (getenv("STATS") ?? "0") === "1", !split && !passiveRestart, cfg.walHoldFrames)
   }
   if (split && index === workers + 1) {
     return restarter(cfg.sqlitePath, envInt("RESTART_POLL_MS", 50), toI64(restartFrames), toI64(envInt("TAIL_FRAMES", 1024)), (getenv("STATS") ?? "0") === "1")

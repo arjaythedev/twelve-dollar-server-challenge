@@ -41,20 +41,14 @@ machine) or in instructions a request:
   cut `pwrite64` syscalls by ~79% and app CPU from `25` to `23 µs/req` on the
   benchmark box.
 
-- **20 ms write-window batching & cross-pass read transactions (`WRITE_WIN_MS=20`, `KEEP_READ_MS=20`)**
-  (`src/server.ts`, `src/main.ts`): on the single-process ring build, reads
-  answer immediately while writes accumulate for up to `20 ms` (or 256 writes)
-  before committing in one SQLite transaction, and `TX_READ` stays open across
-  read-only passes for up to `20 ms` (always ending immediately on commit or
-  WAL restart hold). Every read still queries SQLite B-tree cursors fresh
-  (no cross-request caching), while keeping the per-position cursors parked on
-  the current snapshot and cutting SQLite write commits, `pwrite64`/`fsync`/
-  `fcntl` overhead, and WAL frame churn. In strictly alternating 250K A/B
-  probes (with realistic `k6` headers), this cut app CPU by `-3.55` to `-5.0`
-  points (`-7–10%` relative, down to `41.6%` avg / `39.7%` best), `commitMs`
-  by `-22%`, passive checkpointer time by `-17%`, and peak RAM by `-62` to
-  `-85 MB` (`631–661 MB` at 250K), while lifting 320K hold throughput by
-  `+7.7%` and cutting 320K listen overflows by `-95%`.
+- **Optional write-window batching (`WRITE_WIN_MS=0`, `KEEP_READ_MS=0`)**
+  (`src/server.ts`, `src/main.ts`): available via env vars, but disabled by
+  default now that Nish 0.66.0's `nish-wal` VFS coalesces WAL frame writes per
+  commit. Committing each pass immediately without holding `TX_READ` open
+  across passes keeps the `PASSIVE` checkpointer unblocked and cut 290K
+  `HOLD p99` by `-60%` (`231 → 92.8 ms`, `max 669 → 390 ms`, `-1.0` CPU pt)
+  and passed 310K (`HOLD p95 171 / p99 660 ms`, `778 MB`, `0` listen
+  overflows) on the 32%-IRQ replica.
 
 - **Nish 0.65.0 io_uring tuning (`WAIT_CHUNK=256`, `BATCH_US=1000`, `SLOTS=350000`)**
   (amritk/nish#2972, #2998, #3001, #3015; `src/server.ts`, `src/main.ts`):

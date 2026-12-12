@@ -5,83 +5,83 @@ const TXT = Buf(2048)       # decoded body of POST /posts
 const BKEY = Buf(64)
 const BF = Fields()
 
-@inline function err!(b::Buf, status::Int, msg::String)
-    reset!(b)
-    putstr!(b, "{\"error\":\"")
-    putstr!(b, msg)
-    putstr!(b, "\"}")
+@inline function err!(body::Buf, status::Int, msg::String)
+    reset!(body)
+    putstr!(body, "{\"error\":\"")
+    putstr!(body, msg)
+    putstr!(body, "\"}")
     status
 end
 
-# Positive decimal integer in d[s:e], or -1.
-function parse_id(d::Vector{UInt8}, s::Int, e::Int)
-    (1 <= e - s + 1 <= 18) || return -1
-    v = 0
-    @inbounds for i in s:e
-        c = d[i]
-        isdigitb(c) || return -1
-        v = v * 10 + Int(c - 0x30)
+# Positive decimal integer in data[from:to], or -1.
+function parse_id(data::Vector{UInt8}, from::Int, to::Int)
+    (1 <= to - from + 1 <= 18) || return -1
+    value = 0
+    @inbounds for i in from:to
+        digit = data[i]
+        isdigitb(digit) || return -1
+        value = value * 10 + Int(digit - 0x30)
     end
-    v > 0 ? v : -1
+    value > 0 ? value : -1
 end
 
-function has_slash(d::Vector{UInt8}, s::Int, e::Int)
-    @inbounds for i in s:e
-        d[i] == UInt8('/') && return true
+function has_slash(data::Vector{UInt8}, from::Int, to::Int)
+    @inbounds for i in from:to
+        data[i] == UInt8('/') && return true
     end
     false
 end
 
 # (status, user_id) from the Authorization header.
-function authenticate(d::Vector{UInt8}, r::Req)
-    r.as == 0 && return (AUTH_MISSING, 0)
-    bytes_startswith(d, r.as, r.ae, "Bearer ") || return (AUTH_MISSING, 0)
-    s = r.as + 7
-    @inbounds while s <= r.ae && d[s] == UInt8(' ')
-        s += 1
+function authenticate(data::Vector{UInt8}, req::Req)
+    req.as == 0 && return (AUTH_MISSING, 0)
+    bytes_startswith(data, req.as, req.ae, "Bearer ") || return (AUTH_MISSING, 0)
+    token_start = req.as + 7
+    @inbounds while token_start <= req.ae && data[token_start] == UInt8(' ')
+        token_start += 1
     end
-    s <= r.ae || return (AUTH_INVALID, 0)
-    verify_jwt(d, s, r.ae, time())
+    token_start <= req.ae || return (AUTH_INVALID, 0)
+    verify_jwt(data, token_start, req.ae, time())
 end
 
-function auth_error!(b::Buf, st::Int)
-    st == AUTH_MISSING && return err!(b, 401, "missing bearer token")
-    st == AUTH_PAYLOAD && return err!(b, 401, "invalid token payload")
-    err!(b, 401, "invalid or expired token")
+function auth_error!(body::Buf, auth::Int)
+    auth == AUTH_MISSING && return err!(body, 401, "missing bearer token")
+    auth == AUTH_PAYLOAD && return err!(body, 401, "invalid token payload")
+    err!(body, 401, "invalid or expired token")
 end
 
-function h_health!(b::Buf)
+function h_health!(body::Buf)
     if health_ok()
-        putstr!(b, "{\"status\":\"ok\",\"db\":\"ok\",\"uptime_s\":")
-        putint!(b, floor(Int, time() - START[]))
-        pushb!(b, UInt8('}'))
+        putstr!(body, "{\"status\":\"ok\",\"db\":\"ok\",\"uptime_s\":")
+        putint!(body, floor(Int, time() - START[]))
+        pushb!(body, UInt8('}'))
         return 200
     end
     msg = db_errmsg()
-    putstr!(b, "{\"status\":\"degraded\",\"db\":\"unreachable\",\"error\":")
-    GC.@preserve msg putjsonstr!(b, pointer(msg), sizeof(msg))
-    pushb!(b, UInt8('}'))
+    putstr!(body, "{\"status\":\"degraded\",\"db\":\"unreachable\",\"error\":")
+    GC.@preserve msg putjsonstr!(body, pointer(msg), sizeof(msg))
+    pushb!(body, UInt8('}'))
     503
 end
 
-h_feed!(b::Buf) = feed!(READ, b) ? 200 : err!(b, 500, "internal server error")
+h_feed!(body::Buf) = feed!(READ, body) ? 200 : err!(body, 500, "internal server error")
 
-function h_post!(b::Buf, id::Int)
-    r = post!(READ, b, id)
-    r == 1 ? 200 : r == 0 ? err!(b, 404, "post not found") : err!(b, 500, "internal server error")
+function h_post!(body::Buf, id::Int)
+    result = post!(READ, body, id)
+    result == 1 ? 200 : result == 0 ? err!(body, 404, "post not found") : err!(body, 500, "internal server error")
 end
 
 # One code point at TXT[i]: (cp, nbytes); invalid UTF-8 gives (-1, 1).
-@inline function utf8_at(d::Vector{UInt8}, i::Int, e::Int)
-    @inbounds c = d[i]
-    c < 0x80 && return (Int(c), 1)
-    n = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : c >= 0xc0 ? 2 : 0
-    (n == 0 || i + n - 1 > e) && return (-1, 1)
-    cp = Int(c & (0x7f >> n))
-    @inbounds for k in 1:n-1
-        cp = (cp << 6) | Int(d[i+k] & 0x3f)
+@inline function utf8_at(data::Vector{UInt8}, pos::Int, to::Int)
+    @inbounds lead = data[pos]
+    lead < 0x80 && return (Int(lead), 1)
+    nbytes = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 0
+    (nbytes == 0 || pos + nbytes - 1 > to) && return (-1, 1)
+    cp = Int(lead & (0x7f >> nbytes))
+    @inbounds for k in 1:nbytes-1
+        cp = (cp << 6) | Int(data[pos+k] & 0x3f)
     end
-    (cp, n)
+    (cp, nbytes)
 end
 
 # String.prototype.trim whitespace and line terminators.
@@ -89,95 +89,95 @@ end
     (0x09 <= cp <= 0x0d) || cp == 0x20 || cp == 0xa0 || cp == 0x1680 || (0x2000 <= cp <= 0x200a) ||
     cp == 0x2028 || cp == 0x2029 || cp == 0x202f || cp == 0x205f || cp == 0x3000 || cp == 0xfeff
 
-function h_create!(b::Buf, d::Vector{UInt8}, r::Req)
-    st, uid = authenticate(d, r)
-    st == AUTH_OK || return auth_error!(b, st)
-    scan_doc!(BF, BKEY, d, r.bs, r.bs + r.bl - 1, ("body",)) || return err!(b, 400, "malformed JSON body")
-    (BF.isobject && BF.typ[1] == JT_STRING) || return err!(b, 400, "body is required")
-    decode_string!(TXT, d, BF.vs[1], BF.ve[1])
-    t = TXT.data
-    s = 1; e = TXT.len
-    while s <= e
-        cp, n = utf8_at(t, s, e)
+function h_create!(body::Buf, data::Vector{UInt8}, req::Req)
+    auth, uid = authenticate(data, req)
+    auth == AUTH_OK || return auth_error!(body, auth)
+    scan_doc!(BF, BKEY, data, req.bs, req.bs + req.bl - 1, ("body",)) || return err!(body, 400, "malformed JSON body")
+    (BF.isobject && BF.typ[1] == JT_STRING) || return err!(body, 400, "body is required")
+    decode_string!(TXT, data, BF.vs[1], BF.ve[1])
+    text = TXT.data
+    from = 1; to = TXT.len
+    while from <= to
+        cp, nbytes = utf8_at(text, from, to)
         isjsspace(cp) || break
-        s += n
+        from += nbytes
     end
-    while e >= s
-        j = e
-        @inbounds while j > s && (t[j] & 0xc0) == 0x80
-            j -= 1
+    while to >= from
+        char_start = to
+        @inbounds while char_start > from && (text[char_start] & 0xc0) == 0x80
+            char_start -= 1
         end
-        cp, n = utf8_at(t, j, e)
-        (j + n - 1 == e && isjsspace(cp)) || break
-        e = j - 1
+        cp, nbytes = utf8_at(text, char_start, to)
+        (char_start + nbytes - 1 == to && isjsspace(cp)) || break
+        to = char_start - 1
     end
-    e >= s || return err!(b, 400, "body is required")
+    to >= from || return err!(body, 400, "body is required")
     units = 0                                     # UTF-16 length, like JavaScript's .length
-    @inbounds for i in s:e
-        c = t[i]
-        (c & 0xc0) == 0x80 && continue
-        units += c >= 0xf0 ? 2 : 1
+    @inbounds for i in from:to
+        byte = text[i]
+        (byte & 0xc0) == 0x80 && continue
+        units += byte >= 0xf0 ? 2 : 1
     end
-    units <= 500 || return err!(b, 400, "body must be at most 500 characters")
-    W_ON[] && return GC.@preserve t w_add_post!(uid, pointer(t, s), e - s + 1, USERNAME)
-    ok = GC.@preserve t create_post!(b, uid, pointer(t, s), e - s + 1, USERNAME)
-    ok ? 201 : err!(b, 500, "internal server error")
+    units <= 500 || return err!(body, 400, "body must be at most 500 characters")
+    W_ON[] && return GC.@preserve text w_add_post!(uid, pointer(text, from), to - from + 1, USERNAME)
+    ok = GC.@preserve text create_post!(body, uid, pointer(text, from), to - from + 1, USERNAME)
+    ok ? 201 : err!(body, 500, "internal server error")
 end
 
-function h_like!(b::Buf, d::Vector{UInt8}, r::Req, s::Int, e::Int)
-    st, uid = authenticate(d, r)
-    st == AUTH_OK || return auth_error!(b, st)
-    id = parse_id(d, s, e)
-    id > 0 || return err!(b, 400, "invalid post id")
-    ex = post_exists(READ, id)
-    ex == 0 && return err!(b, 404, "post not found")
-    ex < 0 && return err!(b, 500, "internal server error")
+function h_like!(body::Buf, data::Vector{UInt8}, req::Req, from::Int, to::Int)
+    auth, uid = authenticate(data, req)
+    auth == AUTH_OK || return auth_error!(body, auth)
+    id = parse_id(data, from, to)
+    id > 0 || return err!(body, 400, "invalid post id")
+    exists = post_exists(READ, id)
+    exists == 0 && return err!(body, 404, "post not found")
+    exists < 0 && return err!(body, 500, "internal server error")
     W_ON[] && return w_add_like!(uid, id)
-    lk = insert_like(uid, id)
-    lk < 0 && return err!(b, 500, "internal server error")
-    put_like!(b, lk, id)
+    like = insert_like(uid, id)
+    like < 0 && return err!(body, 500, "internal server error")
+    put_like!(body, like, id)
 end
 
-# Like reply for lk (1 new, 2 already liked); returns the status.
-function put_like!(b::Buf, lk::Int, id::Int)
-    putstr!(b, lk == 1 ? "{\"liked\":true,\"already_liked\":false,\"post_id\":" :
+# Like reply for like (1 new, 2 already liked); returns the status.
+function put_like!(body::Buf, like::Int, id::Int)
+    putstr!(body, like == 1 ? "{\"liked\":true,\"already_liked\":false,\"post_id\":" :
                          "{\"liked\":true,\"already_liked\":true,\"post_id\":")
-    putint!(b, id)
-    pushb!(b, UInt8('}'))
-    lk == 1 ? 201 : 200
+    putint!(body, id)
+    pushb!(body, UInt8('}'))
+    like == 1 ? 201 : 200
 end
 
-function route!(b::Buf, d::Vector{UInt8}, r::Req)
-    ps = r.ps; pe = r.pe
-    if r.method == M_GET
-        bytes_eq(d, ps, pe, "/feed") && return h_feed!(b)
-        bytes_eq(d, ps, pe, "/health") && return h_health!(b)
-        if bytes_startswith(d, ps, pe, "/posts/") && !has_slash(d, ps + 7, pe)
-            id = parse_id(d, ps + 7, pe)
-            id > 0 || return err!(b, 400, "invalid post id")
-            return h_post!(b, id)
+function route!(body::Buf, data::Vector{UInt8}, req::Req)
+    ps = req.ps; pe = req.pe
+    if req.method == M_GET
+        bytes_eq(data, ps, pe, "/feed") && return h_feed!(body)
+        bytes_eq(data, ps, pe, "/health") && return h_health!(body)
+        if bytes_startswith(data, ps, pe, "/posts/") && !has_slash(data, ps + 7, pe)
+            id = parse_id(data, ps + 7, pe)
+            id > 0 || return err!(body, 400, "invalid post id")
+            return h_post!(body, id)
         end
-    elseif r.method == M_POST
-        bytes_eq(d, ps, pe, "/posts") && return h_create!(b, d, r)
-        if bytes_startswith(d, ps, pe, "/posts/") && pe - ps + 1 >= 12 &&
-           bytes_eq(d, pe - 4, pe, "/like") && !has_slash(d, ps + 7, pe - 5)
-            return h_like!(b, d, r, ps + 7, pe - 5)
+    elseif req.method == M_POST
+        bytes_eq(data, ps, pe, "/posts") && return h_create!(body, data, req)
+        if bytes_startswith(data, ps, pe, "/posts/") && pe - ps + 1 >= 12 &&
+           bytes_eq(data, pe - 4, pe, "/like") && !has_slash(data, ps + 7, pe - 5)
+            return h_like!(body, data, req, ps + 7, pe - 5)
         end
     end
-    err!(b, 404, "not found")
+    err!(body, 404, "not found")
 end
 
 const RESP = Buf(32768)
 
-function handle!(out::Buf, d::Vector{UInt8}, r::Req)
+function handle!(out::Buf, data::Vector{UInt8}, req::Req)
     reset!(RESP)
     status = try
-        route!(RESP, d, r)
-    catch ex
-        @error "handler failed" exception = (ex, catch_backtrace())
+        route!(RESP, data, req)
+    catch err
+        @error "handler failed" exception = (err, catch_backtrace())
         err!(RESP, 500, "internal server error")
     end
     status == DEFER && return true          # the writer thread's batch answers it (uring.jl)
-    write_response!(out, status, RESP, r.keepalive)
+    write_response!(out, status, RESP, req.keepalive)
     false
 end

@@ -38,6 +38,14 @@ mid-run is logged and skipped (the open connections keep being served) instead o
 writeback of the WAL every 8 MB (`WALKICK_MB`): with the disk capped at 20 MB/s it halved the time writes were
 held, but with 300 write IOPS it stalled the checkpoint thread and the WAL grew to 245k pages; left off.
 
+After #573's 266,000 run: **nish-std-amritk's checkpoint holds** (#606). Writes are held for the tail of a checkpoint
+(no more than 1,024 frames left) once the WAL has 16,384 frames, and the full hold, for the whole
+backlog, comes only at 32,768 frames (was 15,000). At 280k for 5 minutes, 3 of 3 valid pairs: p99
+28/30/36 ms vs 45/46/53 ms, and writes were held about half as long (10.7 s vs 23 s). Also tried this
+round, no gain: `TCP_DEFER_ACCEPT` with `TCP_QUICKACK=0` on the listener (`DEFACC`/`QUICKACK0`),
+`SO_RCVBUF=16384` on the listener (`RCVBUF`), and the feed read from the end of the posts table
+(`FEED_TAIL=on`: p99 not consistently better, and a 0.6-0.9 s startup check).
+
 Julia 1.13.3, compiled ahead of time (`juliac --trim`) · no framework · SQLite 3.54.1 (amalgamation compiled from source, called with `ccall`) ·
 JWT HMAC from Ubuntu's OpenSSL 3 (`libssl3t64`) · **direct** (no Nginx: serves `0.0.0.0:80`)
 
@@ -152,7 +160,10 @@ The code is our own, in Julia, but most of the design follows what other entries
 - **[ficshscript-iouring-32bitx64bit](../ficshscript-iouring-32bitx64bit/)** (#583): opening the rings at
   startup rather than mid-ramp, and entering a secondary ring only when it has work (`ring_needs_enter`:
   SQEs, `IORING_SQ_TASKRUN`, `IORING_SQ_CQ_OVERFLOW`). The WAL writeback kick we tried and left off is theirs
-  too, after fsharp-uring-delneg and c-iouring-jowinjestine (#486).
+  too, after fsharp-uring-delneg and c-iouring-jowinjestine (#486). The listener's `TCP_DEFER_ACCEPT`
+  that we tried and left off is also theirs.
+- **[nish-std-amritk](../nish-std-amritk/)** (#606): the checkpoint holds: writes held for the last 1,024
+  frames once the WAL has 16,384, and the full hold only as a cap at 32,768.
 - **[rust-epoll-scooter1337](../rust-epoll-scooter1337/)**: the feed range scan: find the 20 newest ids,
   fetch rows and like counts with range scans when they are close together, and fall back to the plain
   query otherwise. Ours is a narrower variant (only consecutive ids; the counts come from one scan).
@@ -409,5 +420,11 @@ wrk users (`GEN=users`, think time per connection) are cheap, so they reach the 
 | fault: ring 2 refused | – | – | – |
 | defaults 5m: nonfatal ring | – | 280,000 (225 MB) | – |
 | nish hold A/B 5m: ours | – | 280,000 (214 MB) | – |
-| nish hold A/B 5m: tail1024 min16384 cap32768 | – | 280,000 (220 MB) | – |
+| nish hold A/B 5m: tail1024 min16384 cap32768 | – | 280,000 (226 MB) | – |
+| sockopt A/B: off | – | 280,000 (215 MB) | – |
+| sockopt A/B: defacc+quickack0 | – | 280,000 (216 MB) | – |
+| feedtail A/B: off | – | 280,000 (212 MB) | – |
+| feedtail A/B: on | – | 280,000 (256 MB) | – |
+| renamed: ours | – | 280,000 (223 MB) | – |
+| rcvbuf A/B 5m: 16384 | – | 280,000 (268 MB) | – |
 <!-- results:end -->

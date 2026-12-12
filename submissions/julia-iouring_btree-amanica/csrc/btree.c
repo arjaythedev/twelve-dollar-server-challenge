@@ -51,37 +51,37 @@ static long bt_reads, bt_errors;
 static long faults;     /* dev only (dev/btreediff.jl, jr_bt_fault): the next `faults` reads fail */
 
 static Pgno rootpage(const char *name) {
-    sqlite3_stmt *s;
-    Pgno r = 0;
-    if (sqlite3_prepare_v2(bdb, "SELECT rootpage FROM sqlite_schema WHERE name = ?1", -1, &s, 0)) return 0;
-    sqlite3_bind_text(s, 1, name, -1, SQLITE_STATIC);
-    if (sqlite3_step(s) == SQLITE_ROW) r = (Pgno)sqlite3_column_int64(s, 0);
-    sqlite3_finalize(s);
-    return r;
+    sqlite3_stmt *stmt;
+    Pgno root = 0;
+    if (sqlite3_prepare_v2(bdb, "SELECT rootpage FROM sqlite_schema WHERE name = ?1", -1, &stmt, 0)) return 0;
+    sqlite3_bind_text(stmt, 1, name, -1, SQLITE_STATIC);
+    if (sqlite3_step(stmt) == SQLITE_ROW) root = (Pgno)sqlite3_column_int64(stmt, 0);
+    sqlite3_finalize(stmt);
+    return root;
 }
 
 /* The record decoders below assume this exact layout: refuse to start on anything else. */
 static int layout(const char *sql, const char *want) {
-    sqlite3_stmt *s;
+    sqlite3_stmt *stmt;
     char got[512];
-    size_t n = 0;
+    size_t used = 0;
     got[0] = 0;
-    if (sqlite3_prepare_v2(bdb, sql, -1, &s, 0)) return 0;
-    while (sqlite3_step(s) == SQLITE_ROW) {
-        const char *c = (const char *)sqlite3_column_text(s, 0);
-        n += snprintf(got + n, sizeof got - n, "%s%s", n ? "," : "", c ? c : "");
-        if (n >= sizeof got) break;
+    if (sqlite3_prepare_v2(bdb, sql, -1, &stmt, 0)) return 0;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const char *col = (const char *)sqlite3_column_text(stmt, 0);
+        used += snprintf(got + used, sizeof got - used, "%s%s", used ? "," : "", col ? col : "");
+        if (used >= sizeof got) break;
     }
-    sqlite3_finalize(s);
+    sqlite3_finalize(stmt);
     return strcmp(got, want) == 0;
 }
 
 static KeyInfo *keyinfo(int nkey, int nextra, int desc) {
-    KeyInfo *k = sqlite3KeyInfoAlloc(bdb, nkey, nextra);
-    if (!k) return 0;
-    for (int i = 0; i < nkey + nextra; i++) k->aColl[i] = bdb->pDfltColl;
-    for (int i = 0; i < nkey; i++) k->aSortFlags[i] = desc ? KEYINFO_ORDER_DESC : 0;
-    return k;
+    KeyInfo *info = sqlite3KeyInfoAlloc(bdb, nkey, nextra);
+    if (!info) return 0;
+    for (int i = 0; i < nkey + nextra; i++) info->aColl[i] = bdb->pDfltColl;
+    for (int i = 0; i < nkey; i++) info->aSortFlags[i] = desc ? KEYINFO_ORDER_DESC : 0;
+    return info;
 }
 
 /* 0 ok, else a message for the log. db: the event loop's connection (its schema is loaded). */
@@ -157,118 +157,118 @@ static int fail(void) {
 
 /* ---- record decoding (SQLite's record format: header of varint serial types, then the values) ---- */
 
-static inline u32 st_size(u64 t) {
+static inline u32 st_size(u64 serial_type) {
     static const u8 sz[12] = {0, 1, 2, 3, 4, 6, 8, 8, 0, 0, 0, 0};
-    return t < 12 ? sz[t] : (u32)((t - 12) >> 1);
+    return serial_type < 12 ? sz[serial_type] : (u32)((serial_type - 12) >> 1);
 }
 
-/* Serial types and offsets of the first n columns of record p[0:len). 1 ok, 0 malformed. */
-static int decode(const u8 *p, u32 len, int n, u64 *types, u32 *offs) {
-    u64 h;
-    u32 i = sqlite3GetVarint(p, &h);
-    if (h > len || h < (u64)i) return 0;
-    u32 off = (u32)h;
-    for (int k = 0; k < n; k++) {
-        if (i >= h) return 0;
-        i += sqlite3GetVarint(p + i, &types[k]);
+/* Serial types and offsets of the first ncols columns of record rec[0:len). 1 ok, 0 malformed. */
+static int decode(const u8 *rec, u32 len, int ncols, u64 *types, u32 *offs) {
+    u64 hdr_size;
+    u32 hdr_pos = sqlite3GetVarint(rec, &hdr_size);
+    if (hdr_size > len || hdr_size < (u64)hdr_pos) return 0;
+    u32 off = (u32)hdr_size;
+    for (int k = 0; k < ncols; k++) {
+        if (hdr_pos >= hdr_size) return 0;
+        hdr_pos += sqlite3GetVarint(rec + hdr_pos, &types[k]);
         offs[k] = off;
         off += st_size(types[k]);
-        if (off > len || i > h) return 0;
+        if (off > len || hdr_pos > hdr_size) return 0;
     }
     return 1;
 }
 
-/* Integer value of serial type t at q. 1 ok, 0 not an integer. */
-static inline int int_at(u64 t, const u8 *q, i64 *v) {
-    if (t >= 1 && t <= 6) {
-        u32 k = st_size(t);
-        i64 x = (i8)q[0];
-        for (u32 j = 1; j < k; j++) x = (x << 8) | q[j];
-        *v = x;
+/* Integer value of serial type serial_type at ptr. 1 ok, 0 not an integer. */
+static inline int int_at(u64 serial_type, const u8 *ptr, i64 *out) {
+    if (serial_type >= 1 && serial_type <= 6) {
+        u32 nbytes = st_size(serial_type);
+        i64 value = (i8)ptr[0];
+        for (u32 j = 1; j < nbytes; j++) value = (value << 8) | ptr[j];
+        *out = value;
         return 1;
     }
-    if (t == 8 || t == 9) { *v = (i64)(t - 8); return 1; }
+    if (serial_type == 8 || serial_type == 9) { *out = (i64)(serial_type - 8); return 1; }
     return 0;
 }
 
-static inline int is_text(u64 t) { return t >= 13 && (t & 1); }
+static inline int is_text(u64 serial_type) { return serial_type >= 13 && (serial_type & 1); }
 
 /* The current entry's record: all of it, from the page or (overflow) copied into spill. */
-static const u8 *record(BtCursor *c, u32 *len) {
+static const u8 *record(BtCursor *cursor, u32 *len) {
     u32 amt = 0;
-    u32 total = sqlite3BtreePayloadSize(c);     /* first: it parses the cell that PayloadFetch then returns */
-    const u8 *p = sqlite3BtreePayloadFetch(c, &amt);
-    if (amt >= total) { *len = total; return p; }
-    if (total > sizeof spill || sqlite3BtreePayload(c, 0, total, spill) != SQLITE_OK) return 0;
+    u32 total = sqlite3BtreePayloadSize(cursor);     /* first: it parses the cell that PayloadFetch then returns */
+    const u8 *payload = sqlite3BtreePayloadFetch(cursor, &amt);
+    if (amt >= total) { *len = total; return payload; }
+    if (total > sizeof spill || sqlite3BtreePayload(cursor, 0, total, spill) != SQLITE_OK) return 0;
     *len = total;
     return spill;
 }
 
 /* Table cursor to rowid id: 1 found, 0 absent, -1 error. */
-static int seek_row(BtCursor *c, i64 id) {
+static int seek_row(BtCursor *cursor, i64 id) {
     int res = 0;
-    if (sqlite3BtreeTableMoveto(c, id, 0, &res) != SQLITE_OK) return -1;
-    return res == 0 && !sqlite3BtreeEof(c);
+    if (sqlite3BtreeTableMoveto(cursor, id, 0, &res) != SQLITE_OK) return -1;
+    return res == 0 && !sqlite3BtreeEof(cursor);
 }
 
-/* Index cursor to the first entry whose leading integer column is >= k: 1 on an entry, 0 none, -1 error. */
-static int seek_ge(BtCursor *c, i64 k) {
-    Mem m;
-    UnpackedRecord r;
+/* Index cursor to the first entry whose leading integer column is >= key: 1 on an entry, 0 none, -1 error. */
+static int seek_ge(BtCursor *cursor, i64 key) {
+    Mem mem;
+    UnpackedRecord rec;
     int res = 0;
-    memset(&m, 0, sizeof m);
-    m.flags = MEM_Int;
-    m.u.i = k;
-    memset(&r, 0, sizeof r);
-    r.pKeyInfo = ki_likes;
-    r.aMem = &m;
-    r.nField = 1;
-    r.default_rc = +1;      /* entries equal on the key sort after it: land next to the first of them */
-    if (sqlite3BtreeIndexMoveto(c, &r, &res) != SQLITE_OK) return -1;
-    if (sqlite3BtreeEof(c)) return 0;
-    if (res < 0) {          /* on the entry just before: step to the first one >= k */
-        int rc = sqlite3BtreeNext(c, 0);
+    memset(&mem, 0, sizeof mem);
+    mem.flags = MEM_Int;
+    mem.u.i = key;
+    memset(&rec, 0, sizeof rec);
+    rec.pKeyInfo = ki_likes;
+    rec.aMem = &mem;
+    rec.nField = 1;
+    rec.default_rc = +1;      /* entries equal on the key sort after it: land next to the first of them */
+    if (sqlite3BtreeIndexMoveto(cursor, &rec, &res) != SQLITE_OK) return -1;
+    if (sqlite3BtreeEof(cursor)) return 0;
+    if (res < 0) {          /* on the entry just before: step to the first one >= key */
+        int rc = sqlite3BtreeNext(cursor, 0);
         if (rc == SQLITE_DONE) return 0;
         if (rc != SQLITE_OK) return -1;
     }
     return 1;
 }
 
-/* Likes of lo <= post_id <= hi, one walk of likes_post_id_idx (post_id, rowid): n[post_id - lo]
- * counts the entries (n has hi - lo + 1 zeroed slots). 0 ok, -1 error. */
-static int count_likes(i64 lo, i64 hi, int64_t *n) {
-    BtCursor *c = cur[3];
-    int r = seek_ge(c, lo);
-    if (r <= 0) return r;
+/* Likes of lo <= post_id <= hi, one walk of likes_post_id_idx (post_id, rowid): counts[post_id - lo]
+ * counts the entries (counts has hi - lo + 1 zeroed slots). 0 ok, -1 error. */
+static int count_likes(i64 lo, i64 hi, int64_t *counts) {
+    BtCursor *cursor = cur[3];
+    int found = seek_ge(cursor, lo);
+    if (found <= 0) return found;
     for (;;) {
         u32 amt = 0;
-        sqlite3BtreePayloadSize(c);                 /* parses the cell for PayloadFetch */
-        const u8 *p = sqlite3BtreePayloadFetch(c, &amt);
-        i64 v;
+        sqlite3BtreePayloadSize(cursor);                 /* parses the cell for PayloadFetch */
+        const u8 *payload = sqlite3BtreePayloadFetch(cursor, &amt);
+        i64 post_id;
         /* Usually a 3-byte header (both serial types one byte), all on the page. */
-        if (amt >= 3 && p[0] == 3 && p[1] < 0x80 && p[2] < 0x80 && 3 + st_size(p[1]) <= amt) {
-            if (!int_at(p[1], p + 3, &v)) return -1;
+        if (amt >= 3 && payload[0] == 3 && payload[1] < 0x80 && payload[2] < 0x80 && 3 + st_size(payload[1]) <= amt) {
+            if (!int_at(payload[1], payload + 3, &post_id)) return -1;
         } else {
             u32 len;
-            u64 t[1];
-            u32 o[1];
-            const u8 *q = record(c, &len);
-            if (!q || !decode(q, len, 1, t, o) || !int_at(t[0], q + o[0], &v)) return -1;
+            u64 types[1];
+            u32 offsets[1];
+            const u8 *rec = record(cursor, &len);
+            if (!rec || !decode(rec, len, 1, types, offsets) || !int_at(types[0], rec + offsets[0], &post_id)) return -1;
         }
-        if (v > hi) return 0;
-        if (v >= lo) n[v - lo]++;
-        int rc = sqlite3BtreeNext(c, 0);
+        if (post_id > hi) return 0;
+        if (post_id >= lo) counts[post_id - lo]++;
+        int rc = sqlite3BtreeNext(cursor, 0);
         if (rc == SQLITE_DONE) return 0;
         if (rc != SQLITE_OK) return -1;
     }
 }
 
-static const u8 *keep(const u8 *p, u32 n) {
-    if (arena_len + n > ARENA) return 0;
-    u8 *d = arena + arena_len;
-    memcpy(d, p, n);
-    arena_len += n;
-    return d;
+static const u8 *keep(const u8 *src, u32 nbytes) {
+    if (arena_len + nbytes > ARENA) return 0;
+    u8 *dst = arena + arena_len;
+    memcpy(dst, src, nbytes);
+    arena_len += nbytes;
+    return dst;
 }
 
 /* Post row id (posts: id = rowid, user_id, body, created_at) and its author into *row; copy: text into the
@@ -276,38 +276,38 @@ static const u8 *keep(const u8 *p, u32 n) {
  * user (the SQL join drops the row), -1 error. */
 static int row_at(i64 id, jr_row *row, int copy);
 static int row_of(i64 id, jr_row *row, int copy) {
-    int r = seek_row(cur[0], id);
-    if (r <= 0) return r;
+    int found = seek_row(cur[0], id);
+    if (found <= 0) return found;
     return row_at(id, row, copy);
 }
 
 /* The same, for the row the posts cursor is on. */
 static int row_at(i64 id, jr_row *row, int copy) {
-    int r;
+    int found;
     u32 len;
-    const u8 *p = record(cur[0], &len);
-    u64 t[4];
-    u32 o[4];
+    const u8 *post_rec = record(cur[0], &len);
+    u64 types[4];
+    u32 offsets[4];
     i64 uid;
-    if (!p || !decode(p, len, 4, t, o) || !int_at(t[1], p + o[1], &uid) || !is_text(t[2]) || !is_text(t[3]))
+    if (!post_rec || !decode(post_rec, len, 4, types, offsets) || !int_at(types[1], post_rec + offsets[1], &uid) || !is_text(types[2]) || !is_text(types[3]))
         return -1;
     row->id = id;
-    row->blen = (int32_t)st_size(t[2]);
-    row->clen = (int32_t)st_size(t[3]);
-    row->body = p + o[2];
-    row->ca = p + o[3];
+    row->blen = (int32_t)st_size(types[2]);
+    row->clen = (int32_t)st_size(types[3]);
+    row->body = post_rec + offsets[2];
+    row->ca = post_rec + offsets[3];
     if (copy) {
         row->body = keep(row->body, row->blen);
         row->ca = keep(row->ca, row->clen);
         if (!row->body || !row->ca) return -1;
     }
-    r = seek_row(cur[1], uid);
-    if (r < 0) return -1;
-    if (r == 0) return 2;
-    const u8 *q = record(cur[1], &len);
-    if (!q || !decode(q, len, 2, t, o) || !is_text(t[1])) return -1;
-    row->alen = (int32_t)st_size(t[1]);
-    row->au = q + o[1];
+    found = seek_row(cur[1], uid);
+    if (found < 0) return -1;
+    if (found == 0) return 2;
+    const u8 *user_rec = record(cur[1], &len);
+    if (!user_rec || !decode(user_rec, len, 2, types, offsets) || !is_text(types[1])) return -1;
+    row->alen = (int32_t)st_size(types[1]);
+    row->au = user_rec + offsets[1];
     if (copy && !(row->au = keep(row->au, row->alen))) return -1;
     return 1;
 }
@@ -316,9 +316,9 @@ static int row_at(i64 id, jr_row *row, int copy) {
 int jr_bt_post(int64_t id, jr_row *row) {
     if (ensure()) return fail();
     bt_reads++;
-    int r = row_of(id, row, 0);
-    if (r < 0) return fail();
-    if (r != 1) return 0;   /* absent, or no such user: the SQL join finds no row either */
+    int found = row_of(id, row, 0);
+    if (found < 0) return fail();
+    if (found != 1) return 0;   /* absent, or no such user: the SQL join finds no row either */
     row->likes = 0;
     return count_likes(id, id, &row->likes) < 0 ? fail() : 1;
 }
@@ -327,25 +327,25 @@ int jr_bt_post(int64_t id, jr_row *row) {
 int jr_bt_exists(int64_t id) {
     if (ensure()) return fail();
     bt_reads++;
-    int r = seek_row(cur[0], id);
-    return r < 0 ? fail() : r;
+    int found = seek_row(cur[0], id);
+    return found < 0 ? fail() : found;
 }
 
-/* Like counts of rows[0..n): one walk of likes_post_id_idx when the ids are within SPAN, else a seek each. */
-static int fill_likes(jr_row *rows, int n) {
+/* Like counts of rows[0..nrows): one walk of likes_post_id_idx when the ids are within SPAN, else a seek each. */
+static int fill_likes(jr_row *rows, int nrows) {
     i64 mn = INT64_MAX, mx = INT64_MIN;
-    for (int k = 0; k < n; k++) {
+    for (int k = 0; k < nrows; k++) {
         rows[k].likes = 0;
         if (rows[k].id < mn) mn = rows[k].id;
         if (rows[k].id > mx) mx = rows[k].id;
     }
-    if (n > 0 && mx - mn < SPAN) {
+    if (nrows > 0 && mx - mn < SPAN) {
         static int64_t cnt[SPAN];
         memset(cnt, 0, (size_t)(mx - mn + 1) * sizeof cnt[0]);
         if (count_likes(mn, mx, cnt) < 0) return -1;
-        for (int k = 0; k < n; k++) rows[k].likes = cnt[rows[k].id - mn];
+        for (int k = 0; k < nrows; k++) rows[k].likes = cnt[rows[k].id - mn];
     } else {
-        for (int k = 0; k < n; k++)
+        for (int k = 0; k < nrows; k++)
             if (count_likes(rows[k].id, rows[k].id, &rows[k].likes) < 0) return -1;
     }
     return 0;
@@ -353,21 +353,21 @@ static int fill_likes(jr_row *rows, int n) {
 
 /* The feed as the table's last rows, newest first (tail_ok). Same returns as jr_bt_feed. */
 static int feed_tail(jr_row *rows) {
-    BtCursor *c = cur[0];
-    int empty = 1, n = 0;
-    if (sqlite3BtreeLast(c, &empty) != SQLITE_OK) return fail();
-    while (!empty && n < 20) {
-        i64 id = sqlite3BtreeIntegerKey(c);
-        int r = row_at(id, &rows[n], 1);
-        if (r < 0) return fail();
-        if (r == 2) return -2;
-        n++;
-        if (n == 20) break;
-        int rc = sqlite3BtreePrevious(c, 0);
+    BtCursor *cursor = cur[0];
+    int empty = 1, nrows = 0;
+    if (sqlite3BtreeLast(cursor, &empty) != SQLITE_OK) return fail();
+    while (!empty && nrows < 20) {
+        i64 id = sqlite3BtreeIntegerKey(cursor);
+        int found = row_at(id, &rows[nrows], 1);
+        if (found < 0) return fail();
+        if (found == 2) return -2;
+        nrows++;
+        if (nrows == 20) break;
+        int rc = sqlite3BtreePrevious(cursor, 0);
         if (rc == SQLITE_DONE) break;
         if (rc != SQLITE_OK) return fail();
     }
-    return fill_likes(rows, n) < 0 ? fail() : n;
+    return fill_likes(rows, nrows) < 0 ? fail() : nrows;
 }
 
 /* GET /feed: the 20 newest posts (posts_created_at_id_idx: created_at DESC, id DESC, rowid) into rows[20],
@@ -378,18 +378,18 @@ int jr_bt_feed(jr_row *rows) {
     bt_reads++;
     arena_len = 0;
     if (tail_ok) return feed_tail(rows);
-    BtCursor *c = cur[2];
-    int empty = 1, n = 0;
-    if (sqlite3BtreeFirst(c, &empty) != SQLITE_OK) return fail();
-    while (!empty && n < 20) {
+    BtCursor *cursor = cur[2];
+    int empty = 1, nrows = 0;
+    if (sqlite3BtreeFirst(cursor, &empty) != SQLITE_OK) return fail();
+    while (!empty && nrows < 20) {
         u32 len;
-        u64 t[2];
-        u32 o[2];
+        u64 types[2];
+        u32 offsets[2];
         i64 id;
-        const u8 *p = record(c, &len);
-        if (!p || !decode(p, len, 2, t, o) || !int_at(t[1], p + o[1], &id)) return fail();
-        rows[n++].id = id;
-        int rc = sqlite3BtreeNext(c, 0);
+        const u8 *rec = record(cursor, &len);
+        if (!rec || !decode(rec, len, 2, types, offsets) || !int_at(types[1], rec + offsets[1], &id)) return fail();
+        rows[nrows++].id = id;
+        int rc = sqlite3BtreeNext(cursor, 0);
         if (rc == SQLITE_DONE) break;
         if (rc != SQLITE_OK) return fail();
     }
@@ -397,57 +397,57 @@ int jr_bt_feed(jr_row *rows) {
      * (the usual case: hi, hi-1, ..., since ids and created_at both grow with each insert), else one seek
      * per post. */
     i64 mn = INT64_MAX, mx = INT64_MIN;
-    int dense = n > 0;
-    for (int k = 0; k < n; k++) {
+    int dense = nrows > 0;
+    for (int k = 0; k < nrows; k++) {
         rows[k].likes = 0;
         if (rows[k].id < mn) mn = rows[k].id;
         if (rows[k].id > mx) mx = rows[k].id;
         if (rows[k].id != rows[0].id - k) dense = 0;
     }
-    if (n > 0 && mx - mn < SPAN) {
+    if (nrows > 0 && mx - mn < SPAN) {
         static int64_t cnt[SPAN];
         memset(cnt, 0, (size_t)(mx - mn + 1) * sizeof cnt[0]);
         if (count_likes(mn, mx, cnt) < 0) return fail();
-        for (int k = 0; k < n; k++) rows[k].likes = cnt[rows[k].id - mn];
+        for (int k = 0; k < nrows; k++) rows[k].likes = cnt[rows[k].id - mn];
     } else {
-        for (int k = 0; k < n; k++)
+        for (int k = 0; k < nrows; k++)
             if (count_likes(rows[k].id, rows[k].id, &rows[k].likes) < 0) return fail();
     }
     /* Rows: for hi, hi-1, ..., lo one seek to lo and then the next rows in the table, else a seek each. */
     int walk = 0;
     if (dense) {
-        int r = seek_row(cur[0], mn);
-        if (r < 0) return fail();
-        walk = r;
+        int found = seek_row(cur[0], mn);
+        if (found < 0) return fail();
+        walk = found;
     }
     int up = walk;                          /* the order is fixed once: walking up from lo, newest last */
-    for (int i = 0; i < n; i++) {
-        int k = up ? n - 1 - i : i;
+    for (int i = 0; i < nrows; i++) {
+        int k = up ? nrows - 1 - i : i;
         int64_t likes = rows[k].likes;
-        int r;
+        int found;
         if (walk && i > 0) {
             int rc = sqlite3BtreeNext(cur[0], 0);
             if (rc != SQLITE_OK && rc != SQLITE_DONE) return fail();
             /* the next row is not the next id (none deleted between: the feed index said so) */
             if (rc == SQLITE_DONE || sqlite3BtreeIntegerKey(cur[0]) != rows[k].id) walk = 0;
         }
-        r = walk ? row_at(rows[k].id, &rows[k], 1) : row_of(rows[k].id, &rows[k], 1);
-        if (r <= 0) return fail();          /* an index entry without its row: corrupt */
-        if (r == 2) return -2;
+        found = walk ? row_at(rows[k].id, &rows[k], 1) : row_of(rows[k].id, &rows[k], 1);
+        if (found <= 0) return fail();          /* an index entry without its row: corrupt */
+        if (found == 2) return -2;
         rows[k].likes = likes;
     }
-    return n;
+    return nrows;
 }
 
 /* After a post is inserted (its id and created_at): keeps tail_ok only while created_at does not step back. */
-void jr_bt_note_post(int64_t id, const u8 *ca, int n) {
+void jr_bt_note_post(int64_t id, const u8 *ca, int ca_len) {
     if (!tail_ok) return;
     sqlite3_bind_int64(st_prev_ca, 1, id);
     if (sqlite3_step(st_prev_ca) == SQLITE_ROW) {
-        const u8 *p = sqlite3_column_text(st_prev_ca, 0);
-        int m = sqlite3_column_bytes(st_prev_ca, 0);
-        int c = p ? memcmp(ca, p, (size_t)(n < m ? n : m)) : -1;
-        if (c < 0 || (c == 0 && n < m)) tail_ok = 0;
+        const u8 *prev_ca = sqlite3_column_text(st_prev_ca, 0);
+        int prev_len = sqlite3_column_bytes(st_prev_ca, 0);
+        int cmp = prev_ca ? memcmp(ca, prev_ca, (size_t)(ca_len < prev_len ? ca_len : prev_len)) : -1;
+        if (cmp < 0 || (cmp == 0 && ca_len < prev_len)) tail_ok = 0;
     }
     sqlite3_reset(st_prev_ca);
 }
@@ -456,4 +456,4 @@ int jr_bt_tail_on(void) { return tail_ok; }
 
 long jr_bt_reads(void) { return bt_reads; }
 long jr_bt_errors(void) { return bt_errors; }
-void jr_bt_fault(long n) { faults = n; }
+void jr_bt_fault(long count) { faults = count; }

@@ -34,26 +34,26 @@ function init_jwt(secret::String)
     nothing
 end
 
-const B64URL = let t = fill(Int8(-1), 256)
-    for (i, c) in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
-        t[UInt8(c)+1] = Int8(i - 1)
+const B64URL = let table = fill(Int8(-1), 256)
+    for (i, char) in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+        table[UInt8(char)+1] = Int8(i - 1)
     end
-    t
+    table
 end
 
-function b64url_decode!(out::Buf, d::Vector{UInt8}, s::Int, e::Int)
+function b64url_decode!(out::Buf, data::Vector{UInt8}, from::Int, to::Int)
     reset!(out)
-    @inbounds while e >= s && d[e] == UInt8('=')      # tolerate padding
-        e -= 1
+    @inbounds while to >= from && data[to] == UInt8('=')      # tolerate padding
+        to -= 1
     end
-    n = e - s + 1
-    n % 4 == 1 && return false
+    nchars = to - from + 1
+    nchars % 4 == 1 && return false
     acc = UInt32(0)
     bits = 0
-    @inbounds for i in s:e
-        v = B64URL[d[i]+1]
-        v < 0 && return false
-        acc = (acc << 6) | UInt32(v)
+    @inbounds for i in from:to
+        sextet = B64URL[data[i]+1]
+        sextet < 0 && return false
+        acc = (acc << 6) | UInt32(sextet)
         bits += 6
         if bits >= 8
             bits -= 8
@@ -63,45 +63,45 @@ function b64url_decode!(out::Buf, d::Vector{UInt8}, s::Int, e::Int)
     true
 end
 
-@inline function str_is(f::Fields, k::Int, d::Vector{UInt8}, scratch::Buf, lit::String)
-    f.typ[k] == JT_STRING || return false
-    decode_string!(scratch, d, f.vs[k], f.ve[k])
+@inline function str_is(fields::Fields, idx::Int, data::Vector{UInt8}, scratch::Buf, lit::String)
+    fields.typ[idx] == JT_STRING || return false
+    decode_string!(scratch, data, fields.vs[idx], fields.ve[idx])
     bufeq(scratch, lit)
 end
 
-# Verifies the token d[s:e]. Returns (status, user_id); on AUTH_OK the username is in USERNAME.
-function verify_jwt(d::Vector{UInt8}, s::Int, e::Int, now::Float64)
-    d1 = 0; d2 = 0
-    @inbounds for i in s:e
-        if d[i] == UInt8('.')
-            if d1 == 0
-                d1 = i
-            elseif d2 == 0
-                d2 = i
+# Verifies the token data[from:to]. Returns (status, user_id); on AUTH_OK the username is in USERNAME.
+function verify_jwt(data::Vector{UInt8}, from::Int, to::Int, now::Float64)
+    dot1 = 0; dot2 = 0
+    @inbounds for i in from:to
+        if data[i] == UInt8('.')
+            if dot1 == 0
+                dot1 = i
+            elseif dot2 == 0
+                dot2 = i
             else
                 return (AUTH_INVALID, 0)
             end
         end
     end
-    (d1 > s && d2 > d1 + 1 && d2 < e) || return (AUTH_INVALID, 0)
+    (dot1 > from && dot2 > dot1 + 1 && dot2 < to) || return (AUTH_INVALID, 0)
 
-    b64url_decode!(JHDR, d, s, d1 - 1) || return (AUTH_INVALID, 0)
+    b64url_decode!(JHDR, data, from, dot1 - 1) || return (AUTH_INVALID, 0)
     scan_doc!(JF, JKEY, JHDR.data, 1, JHDR.len, ("alg",)) || return (AUTH_INVALID, 0)
     (JF.isobject && str_is(JF, 1, JHDR.data, JKEY, "HS256")) || return (AUTH_INVALID, 0)
 
-    b64url_decode!(JSIG, d, d2 + 1, e) || return (AUTH_INVALID, 0)
+    b64url_decode!(JSIG, data, dot2 + 1, to) || return (AUTH_INVALID, 0)
     JSIG.len == 32 || return (AUTH_INVALID, 0)
     if HMAC_ONESHOT
-        GC.@preserve d ccall((:HMAC, LIBCRYPTO), Ptr{UInt8},
+        GC.@preserve data ccall((:HMAC, LIBCRYPTO), Ptr{UInt8},
             (Ptr{Cvoid}, Ptr{UInt8}, Cint, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Ptr{Cuint}),
-            EVP_SHA256[], JWT_KEY, length(JWT_KEY), pointer(d, s), d2 - s, MAC, C_NULL)
+            EVP_SHA256[], JWT_KEY, length(JWT_KEY), pointer(data, from), dot2 - from, MAC, C_NULL)
     else
-        c = HCTX[]                  # Init_ex with a NULL key: same key, pads already hashed
+        ctx = HCTX[]                  # Init_ex with a NULL key: same key, pads already hashed
         ok = ccall((:HMAC_Init_ex, LIBCRYPTO), Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Cint, Ptr{Cvoid}, Ptr{Cvoid}),
-                c, C_NULL, 0, C_NULL, C_NULL) == 1
-        ok &= GC.@preserve d ccall((:HMAC_Update, LIBCRYPTO), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Csize_t),
-                c, pointer(d, s), d2 - s) == 1
-        ok &= ccall((:HMAC_Final, LIBCRYPTO), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Ptr{Cuint}), c, MAC, C_NULL) == 1
+                ctx, C_NULL, 0, C_NULL, C_NULL) == 1
+        ok &= GC.@preserve data ccall((:HMAC_Update, LIBCRYPTO), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Csize_t),
+                ctx, pointer(data, from), dot2 - from) == 1
+        ok &= ccall((:HMAC_Final, LIBCRYPTO), Cint, (Ptr{Cvoid}, Ptr{UInt8}, Ptr{Cuint}), ctx, MAC, C_NULL) == 1
         ok || return (AUTH_INVALID, 0)
     end
     diff = 0x00
@@ -110,7 +110,7 @@ function verify_jwt(d::Vector{UInt8}, s::Int, e::Int, now::Float64)
     end
     diff == 0x00 || return (AUTH_INVALID, 0)
 
-    b64url_decode!(JPAY, d, d1 + 1, d2 - 1) || return (AUTH_INVALID, 0)
+    b64url_decode!(JPAY, data, dot1 + 1, dot2 - 1) || return (AUTH_INVALID, 0)
     scan_doc!(JF, JKEY, JPAY.data, 1, JPAY.len, ("exp", "sub", "username")) || return (AUTH_INVALID, 0)
     JF.isobject || return (AUTH_INVALID, 0)
     JF.typ[1] == JT_NUMBER || return (AUTH_INVALID, 0)
@@ -121,9 +121,9 @@ function verify_jwt(d::Vector{UInt8}, s::Int, e::Int, now::Float64)
     uid = 0
     (1 <= JSUB.len <= 18) || return (AUTH_PAYLOAD, 0)
     @inbounds for i in 1:JSUB.len
-        c = JSUB.data[i]
-        isdigitb(c) || return (AUTH_PAYLOAD, 0)
-        uid = uid * 10 + Int(c - 0x30)
+        digit = JSUB.data[i]
+        isdigitb(digit) || return (AUTH_PAYLOAD, 0)
+        uid = uid * 10 + Int(digit - 0x30)
     end
     uid > 0 || return (AUTH_PAYLOAD, 0)
     JF.typ[3] == JT_STRING || return (AUTH_PAYLOAD, 0)

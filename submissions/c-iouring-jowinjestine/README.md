@@ -407,3 +407,35 @@ seed and PGO binary, preferably from a separate k6 host, and collect
 p95/p99, errors, CPU/request, RAM, `enobufs`, retransmissions and TCP
 memory. A smaller receive window may hurt throughput, so **do not enable
 without an A/B win**. No performance claim until the official benchmark.
+
+
+## December 2026 isolated experiment: repeatable baseline and candidate comparisons
+
+Run the unmodified official workload from a separate load-generator host, alternating AB/BA order. Each run starts a prebuilt binary on a fresh seed copy, checks health, records the binary hash, exports k6 summaries and captures the server log. This changes no runtime code.
+
+See `bench_compare.py --help`; use exact #486 as both control and candidate first.
+
+The starting runtime is merged #486 (`5b6bfd3`, official 300,000 users),
+on a branch from current upstream main. No official capacity gain is claimed.
+Treat each experiment as independent; do not stack these branches for the first comparison.
+
+Validate 42/42 conformance first. Then alternate control/candidate on the same
+1-vCPU / 2-GB server, with a separate load generator, the official `bench/load.js`,
+60-second ramps and full 5-minute holds at 300K, 310K and 320K. Start each run
+on a fresh seed copy and record PGO success, effective settings, p95/p99,
+errors, CPU/request, RAM, queue lengths and checkpoint/recovery counters.
+Repeat close comparisons; a short probe or one low-p99 run is not a capacity result.
+
+Example (run from the load-generator checkout; paths after --server live on the server):
+
+```bash
+python3 submissions/c-iouring-jowinjestine/bench_compare.py \
+  --server deploy@SERVER --control /srv/control/submissions/c-iouring-jowinjestine \
+  --candidate /srv/candidate/submissions/c-iouring-jowinjestine \
+  --seed /srv/seed/feed.db --url http://SERVER:3000 --output results-486-ab
+```
+
+Build both binaries beforehand and verify optimized PGO builds. Baseline-versus-baseline
+uses identical folders/binaries. k6 runs locally; SSH only starts/stops the server.
+Inspect `*.summary.json`, `*.run.json` and `*.server.log`; nonzero k6 exits are retained.
+The output directory must be new. Remote temporary databases/logs are retained for debugging.

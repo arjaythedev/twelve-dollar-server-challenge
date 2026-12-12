@@ -192,7 +192,7 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 | 81 | java-nio-giandinhthai | #575 | Java 21 (FFM io_uring, SQLite B-tree reads) | **200,000** | 19,677 | 26.5 | 182.5 | 0.00 | 75 | 35 | 841 | 2026-12-06 |
 | 86 | dexlang-iouring-ensamuel7 | #251 | DexLang (generated C, io_uring) | **199,000** | 19,425 | 316 | 579 | 0.00 | 89 | 43 | 713 | 2026-11-01 |
 | 87 | cider-mither-pomilon | #558 | Cider (native x86-64, io_uring, SQLite B-tree reads) | **195,000** | 19,199 | 11.5 | 114.3 | 0.00 | 81 | 39 | 1,186 | 2026-11-28 |
-| 87 | c-uring-festoinc | #610 | C++20 (io_uring, SQLite B-tree reads) | **195,000** | 19,172 | 41.4 | 197.6 | 0.00 | 80 | 39 | 1,255 | 2026-12-12 |
+| 87 | c-uring-festoinc | #610 | C++20 (io_uring, SQLite B-tree reads) | **195,000** ᶷ | 19,172 | 41.4 | 197.6 | 0.00 | 80 | 39 | 1,255 | 2026-12-12 |
 | 89 | sql-oneselect-grMLEqomlkkU5Eeinz4brIrOVCUCkJuN | #243 | SQL (one SELECT over a virtual table, C io_uring) | **190,000** | 18,653 | 129 | 573 | 0.00 | 94 | 47 | 1,205 | 2026-11-02 |
 | 90 | csharp-iouring-oswaldosierra | #157 | C# (Native AOT, io_uring) | **189,000** | 18,592 | 20 | 51 | 0.00 | 88 | 44 | 1,176 | 2026-10-28 |
 | 90 | csharp-iouring-AlexandruLT | #196 | C# (Native AOT, io_uring) | **189,000** | 18,599 | 19.5 | 212 | 0.00 | 84 | 42 | 693 | 2026-10-29 |
@@ -1956,6 +1956,11 @@ Re-run at #607's head `c7094cf` (Nish 0.66.0 with a WAL-coalescing VFS shim, x86
 2026-12-12): **266,000** held 5 min (25,470 req/s, p95 97.5 / p99 742.3 ms, 66 % CPU, 0 errors, 1,549 MB; 280,000
 passed 2 min but failed 5 min on p99 4.03 s, 290,000 failed the 2-minute probe on p99 1.08 s), 42/42 tests, still below
 the merged row, not merged.
+
+ᶷ **c-uring-festoinc** stays on its merged #610 row. Follow-up PR **#611** (`e8d02d5`, multishot recv, direct JSON
+serialization, HMAC ctx reuse, 2026-12-12): **150,000** held 5 min (14,763 req/s, p95 6.9 / p99 87.4 ms, 62 % CPU, 0
+errors, 1,260 MB; 155,000 and 160,000 failed the 2-minute probe on p95/p99 (686 ms / 3.61 s, 1.16 / 9.77 s)), 42/42
+tests, so it's below the merged row and isn't merged.
 
 ## Patches (ᵖ) and failures
 

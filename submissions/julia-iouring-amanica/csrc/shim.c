@@ -8,6 +8,7 @@
  * It never touches Julia, so it is outside Julia's GC and scheduler. Public SQLite API only.
  */
 #include <pthread.h>
+#include <sys/resource.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <time.h>
@@ -133,6 +134,8 @@ long jr_ckpt_hold_timeouts(void) { return atomic_load(&ck_hold_timeouts); }
 long jr_ckpt_hold_ms(void) { return atomic_load(&ck_hold_ms_total); }
 long jr_ckpt_restarts(void) { return atomic_load(&ck_restarts); }
 long jr_ckpt_max_pages(void) { return atomic_load(&ck_max_pages); }
+/* Major page faults of the process so far (debug stats): code or data read back from disk under memory pressure. */
+long jr_majflt(void) { struct rusage r; return getrusage(RUSAGE_SELF, &r) == 0 ? r.ru_majflt : -1; }
 
 /* ---- writer thread (io_uring transport; off by default, JR_WRITER=on; PLAN 5.9) ----
  *

@@ -24,6 +24,8 @@
 # Env: CKPT (auto: SQLite's automatic checkpoint on the event loop, for A/B; default: background thread),
 #      HOLD_PAGES (WAL pages at which writes wait for the checkpoint; 0: never; default in src/db.jl),
 #      RESTART (loop: the event loop's next write restarts the WAL, for A/B; default: the checkpoint thread),
+#      WWIN_MS (write window, ms; 0: off; default 20 in src/db.jl),
+#      PRE_RINGS (io_uring rings opened at startup; default 5), TASKRUN_SKIP (on: enter idle rings only with work; default off), FAIL_RING (test: rings N and up fail to open),
 #      AOT (0: run src/main.jl on the JIT, for A/B; default: the juliac --trim build from build.sh),
 #      HMAC (oneshot: OpenSSL HMAC() per token, for A/B; default: one keyed HMAC_CTX re-initialised per token),
 #      WRITER (on: a writer thread commits the writes in batches, for A/B; default: writes on the event loop),
@@ -185,7 +187,7 @@ stress_run() { # stress_run <n> <duration>
   [ -n "${IO_WBPS:-}" ] && io+=(--device-write-bps "$dev:$IO_WBPS")
   [ -n "${IO_RIOPS:-}" ] && io+=(--device-read-iops "$dev:$IO_RIOPS")
   [ -n "${IO_WIOPS:-}" ] && io+=(--device-write-iops "$dev:$IO_WIOPS")
-  box -d --name "$name" "${dataopt[@]}" "${io[@]}" -e JR_DEBUG="$DEBUG" -e JR_TRANSPORT="${TRANSPORT:-}" -e JR_CKPT="${CKPT:-}" -e JR_HOLD_PAGES="${HOLD_PAGES:-}" -e JR_RESTART="${RESTART:-}" -e JR_WWIN_MS="${WWIN_MS:-}" -e JR_GROUP="${GROUP:-}" -e JR_READTXN="${READTXN:-}" -e JR_NBUF="${NBUF:-}" -e JR_WAITN="${WAITN:-}" -e JR_WAIT_NS="${WAIT_NS:-}" -e JR_WRITER="${WRITER:-}" -e JR_HMAC="${HMAC:-}" -e JR_AOT="${AOT:-}" -e JR_PROFILE="${PROFILE:-}" -e JR_FEED="${FEED:-}" -e JR_ENTRY="$ENTRY" -e JR_SQLITE_OPT="${SQLITE_OPT:-}" -e JR_PGO="${PGO:-}" -e JR_PRAGMAS="${PRAGMAS:-}" --sysctl net.ipv4.ip_local_port_range="1024 65535" \
+  box -d --name "$name" "${dataopt[@]}" "${io[@]}" -e JR_DEBUG="$DEBUG" -e JR_TRANSPORT="${TRANSPORT:-}" -e JR_CKPT="${CKPT:-}" -e JR_HOLD_PAGES="${HOLD_PAGES:-}" -e JR_RESTART="${RESTART:-}" -e JR_WWIN_MS="${WWIN_MS:-}" -e JR_PRE_RINGS="${PRE_RINGS:-}" -e JR_TASKRUN_SKIP="${TASKRUN_SKIP:-}" -e JR_FAIL_RING="${FAIL_RING:-}" -e JR_GROUP="${GROUP:-}" -e JR_READTXN="${READTXN:-}" -e JR_NBUF="${NBUF:-}" -e JR_WAITN="${WAITN:-}" -e JR_WAIT_NS="${WAIT_NS:-}" -e JR_WRITER="${WRITER:-}" -e JR_HMAC="${HMAC:-}" -e JR_AOT="${AOT:-}" -e JR_PROFILE="${PROFILE:-}" -e JR_FEED="${FEED:-}" -e JR_ENTRY="$ENTRY" -e JR_SQLITE_OPT="${SQLITE_OPT:-}" -e JR_PGO="${PGO:-}" -e JR_PRAGMAS="${PRAGMAS:-}" --sysctl net.ipv4.ip_local_port_range="1024 65535" \
     "$IMAGE" bash /src/submissions/julia-iouring-amanica/dev/in-container.sh serve >/dev/null
   for _ in $(seq 600); do
     podman exec "$name" curl -sf http://127.0.0.1:3000/health >/dev/null 2>&1 && break
@@ -210,7 +212,7 @@ stress_run() { # stress_run <n> <duration>
   commit="$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo none)"
   git -C "$HERE" status --porcelain -- . 2>/dev/null | grep -q . && commit="$commit+dirty"
   RUN_PASS=0
-  local notes="${NOTES:+$NOTES; }DATA=$DATA${CKPT:+; CKPT=$CKPT}${HOLD_PAGES:+; HOLD_PAGES=$HOLD_PAGES}${RESTART:+; RESTART=$RESTART}${WWIN_MS:+; WWIN_MS=$WWIN_MS}${GROUP:+; GROUP=$GROUP}${WRITER:+; WRITER=$WRITER}${HMAC:+; HMAC=$HMAC}${AOT:+; AOT=$AOT}${PROFILE:+; PROFILE=$PROFILE}${FEED:+; FEED=$FEED}${ENTRY:+; ENTRY=$ENTRY}${SQLITE_OPT:+; SQLITE_OPT=$SQLITE_OPT}${PGO:+; PGO=$PGO}${WAITN:+; WAITN=$WAITN}${WAIT_NS:+; WAIT_NS=$WAIT_NS}${PRAGMAS:+; PRAGMAS=$PRAGMAS}${IO_RBPS:+; IO_RBPS=$IO_RBPS}${IO_WBPS:+; IO_WBPS=$IO_WBPS}${IO_RIOPS:+; IO_RIOPS=$IO_RIOPS}${IO_WIOPS:+; IO_WIOPS=$IO_WIOPS}"
+  local notes="${NOTES:+$NOTES; }DATA=$DATA${CKPT:+; CKPT=$CKPT}${HOLD_PAGES:+; HOLD_PAGES=$HOLD_PAGES}${RESTART:+; RESTART=$RESTART}${WWIN_MS:+; WWIN_MS=$WWIN_MS}${PRE_RINGS:+; PRE_RINGS=$PRE_RINGS}${TASKRUN_SKIP:+; TASKRUN_SKIP=$TASKRUN_SKIP}${FAIL_RING:+; FAIL_RING=$FAIL_RING}${GROUP:+; GROUP=$GROUP}${WRITER:+; WRITER=$WRITER}${HMAC:+; HMAC=$HMAC}${AOT:+; AOT=$AOT}${PROFILE:+; PROFILE=$PROFILE}${FEED:+; FEED=$FEED}${ENTRY:+; ENTRY=$ENTRY}${SQLITE_OPT:+; SQLITE_OPT=$SQLITE_OPT}${PGO:+; PGO=$PGO}${WAITN:+; WAITN=$WAITN}${WAIT_NS:+; WAIT_NS=$WAIT_NS}${PRAGMAS:+; PRAGMAS=$PRAGMAS}${IO_RBPS:+; IO_RBPS=$IO_RBPS}${IO_WBPS:+; IO_WBPS=$IO_WBPS}${IO_RIOPS:+; IO_RIOPS=$IO_RIOPS}${IO_WIOPS:+; IO_WIOPS=$IO_WIOPS}"
   DEBUG="$DEBUG" GEN="$GEN" LABEL="${LABEL//,/;}" NOTES="${notes//,/;}" CPUS="$CPUS" MEM="$MEM" VUS="$n" RAMP="$RAMP_UP" \
     DUR="$dur" COMMIT="$commit" tools record "$out" "$rc" "$CSV" && RUN_PASS=1
   true

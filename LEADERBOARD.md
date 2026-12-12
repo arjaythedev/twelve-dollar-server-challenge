@@ -1969,6 +1969,9 @@ still below the merged row, not merged.
 Re-run at #607's head `d42dcf4` (`RING_RESERVE` default 0 → 327680, 2026-12-12): **280,000** held 5 min (26,684 req/s,
 p95 173.6 / p99 633.1 ms, 74 % CPU, 0 errors, 914 MB; 290,000 and 300,000 failed the 2-minute probe on p95/p99 (602 ms /
 1.46 s, 692 ms / 1.26 s)), 42/42 tests, still below the merged row, not merged.
+Re-run at #607's head `3c36ea2` (`WRITE_WIN_MS` and `KEEP_READ_MS` defaults 20 → 0, 2026-12-12): **290,000** held 5 min
+(27,531 req/s, p95 218.3 / p99 416.8 ms, 78 % CPU, 0 errors, 924 MB; 300,000 failed the 2-minute probe on p95/p99
+(1.18 / 1.93 s)), 42/42 tests, still below the merged row, not merged.
 
 ᶷ **c-uring-festoinc** stays on its merged #610 row. Follow-up PR **#611** (`e8d02d5`, multishot recv, direct JSON
 serialization, HMAC ctx reuse, 2026-12-12): **150,000** held 5 min (14,763 req/s, p95 6.9 / p99 87.4 ms, 62 % CPU, 0

@@ -1,0 +1,11 @@
+/home/wyatt/dev/src/arjaythedev/twelve-dollar-server-challenge/submissions/rust-iouring-WyattAu/target-pgo/release/build/libsqlite3-sys/7d1409457864319c/out/libsqlite3_sys-7d1409457864319c.d: /home/wyatt/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libsqlite3-sys-0.30.1/src/lib.rs /home/wyatt/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libsqlite3-sys-0.30.1/src/error.rs /home/wyatt/dev/src/arjaythedev/twelve-dollar-server-challenge/submissions/rust-iouring-WyattAu/target-pgo/release/build/libsqlite3-sys/290117cb448111b3/out/bindgen.rs
+
+/home/wyatt/dev/src/arjaythedev/twelve-dollar-server-challenge/submissions/rust-iouring-WyattAu/target-pgo/release/build/libsqlite3-sys/7d1409457864319c/out/liblibsqlite3_sys-7d1409457864319c.rlib: /home/wyatt/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libsqlite3-sys-0.30.1/src/lib.rs /home/wyatt/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libsqlite3-sys-0.30.1/src/error.rs /home/wyatt/dev/src/arjaythedev/twelve-dollar-server-challenge/submissions/rust-iouring-WyattAu/target-pgo/release/build/libsqlite3-sys/290117cb448111b3/out/bindgen.rs
+
+/home/wyatt/dev/src/arjaythedev/twelve-dollar-server-challenge/submissions/rust-iouring-WyattAu/target-pgo/release/build/libsqlite3-sys/7d1409457864319c/out/liblibsqlite3_sys-7d1409457864319c.rmeta: /home/wyatt/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libsqlite3-sys-0.30.1/src/lib.rs /home/wyatt/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libsqlite3-sys-0.30.1/src/error.rs /home/wyatt/dev/src/arjaythedev/twelve-dollar-server-challenge/submissions/rust-iouring-WyattAu/target-pgo/release/build/libsqlite3-sys/290117cb448111b3/out/bindgen.rs
+
+/home/wyatt/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libsqlite3-sys-0.30.1/src/lib.rs:
+/home/wyatt/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/libsqlite3-sys-0.30.1/src/error.rs:
+/home/wyatt/dev/src/arjaythedev/twelve-dollar-server-challenge/submissions/rust-iouring-WyattAu/target-pgo/release/build/libsqlite3-sys/290117cb448111b3/out/bindgen.rs:
+
+# env-dep:OUT_DIR=/home/wyatt/dev/src/arjaythedev/twelve-dollar-server-challenge/submissions/rust-iouring-WyattAu/target-pgo/release/build/libsqlite3-sys/290117cb448111b3/out

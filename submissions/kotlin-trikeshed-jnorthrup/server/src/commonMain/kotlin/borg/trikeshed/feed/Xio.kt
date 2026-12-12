@@ -43,6 +43,15 @@ expect class Poller(host: String, port: Int) {
     fun read(h: Handle, dst: ByteArray, off: Int, len: Int): Int
 
     /**
+     * The bytes waiting for [h] without copying them, [out] set to their start and end, or null when the platform has no
+     * pending buffer to lend ([read] then). Valid until the next read or reap: [consumed] gives them back.
+     */
+    fun view(h: Handle, out: IntArray): ByteArray?
+
+    /** [n] of [h]'s viewed bytes are used. */
+    fun consumed(h: Handle, n: Int)
+
+    /**
      * Writes at most min([len], [WRITE_CALL]) bytes from [src] at [off] in one call: the count, less than that when the
      * socket is full (0 included), -1 on error.
      */
@@ -222,6 +231,8 @@ class Output {
  */
 class Xio(val poller: Poller, val feed: Feed, val store: FeedStore, val commitWindowNanos: Long = COMMIT_WINDOW_NANOS) {
     val rx = ByteArray(READ_BUDGET)
+    /** [Poller.view]'s start and end, reused per read. */
+    val view = IntArray(2)
     val request = Request()
     val send = Out()
     val output = Output()
@@ -271,18 +282,27 @@ class Xio(val poller: Poller, val feed: Feed, val store: FeedStore, val commitWi
             return
         }
         try {
-            val n = poller.read(c.handle, rx, 0, rx.size)
-            if (n < 0) { close(c); return }
-            if (n == 0) return
             send.size = 0
-            val held = h.held
-            if (held == null) frame(c, rx, 0, n) else {
-                val to = h.heldSize + n
-                val src = if (to > held.size) held.copyOf(maxOf(held.size * 2, to)) else held
-                rx.copyInto(src, h.heldSize, 0, n)
-                h.held = null
-                h.heldSize = 0
-                frame(c, src, 0, to)
+            val v = if (h.held == null) poller.view(c.handle, view) else null
+            if (v != null) {
+                val from = view[0]
+                val to = view[1]
+                if (to <= from) return
+                frame(c, v, from, to, false)
+                poller.consumed(c.handle, to - from)
+            } else {
+                val n = poller.read(c.handle, rx, 0, rx.size)
+                if (n < 0) { close(c); return }
+                if (n == 0) return
+                val held = h.held
+                if (held == null) frame(c, rx, 0, n) else {
+                    val to = h.heldSize + n
+                    val src = if (to > held.size) held.copyOf(maxOf(held.size * 2, to)) else held
+                    rx.copyInto(src, h.heldSize, 0, n)
+                    h.held = null
+                    h.heldSize = 0
+                    frame(c, src, 0, to)
+                }
             }
             emit(c)
         } catch (_: Throwable) {
@@ -414,7 +434,7 @@ class Xio(val poller: Poller, val feed: Feed, val store: FeedStore, val commitWi
      * body moves to [BodyRead]. A queued write stops it: the bytes behind the write wait in [HeaderRead.held] for
      * [toRead] to frame them again, so responses leave in request order.
      */
-    fun frame(c: Conn, src: ByteArray, start: Int, to: Int) {
+    fun frame(c: Conn, src: ByteArray, start: Int, to: Int, owned: Boolean = true) {
         val r = request
         var from = start
         while (from < to && !c.closing && !c.awaiting) {
@@ -427,7 +447,8 @@ class Xio(val poller: Poller, val feed: Feed, val store: FeedStore, val commitWi
         }
         if (from < to && !c.closing) {
             val h = c.header
-            h.held = if (src === rx) src.copyOfRange(from, to) else src.copyInto(src, 0, from, to)
+            /* The rest of a partial request must outlive [src]: the reap buffer and the handle's input are reused. */
+            h.held = if (!owned) src.copyOfRange(from, to) else if (src === rx) src.copyOfRange(from, to) else src.copyInto(src, 0, from, to)
             h.heldSize = to - from
             if (c.awaiting) h.replay = true
         }

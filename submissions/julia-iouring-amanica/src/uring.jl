@@ -30,6 +30,16 @@ const SETUP_SUBMIT_ALL = UInt32(1) << 7
 const SETUP_COOP_TASKRUN = UInt32(1) << 8
 const SETUP_SINGLE_ISSUER = UInt32(1) << 12
 const SETUP_DEFER_TASKRUN = UInt32(1) << 13
+const SETUP_TASKRUN_FLAG = UInt32(1) << 9
+const SQ_CQ_OVERFLOW = UInt32(2)
+const SQ_TASKRUN = UInt32(4)
+# Secondary rings are entered only when they have SQEs, deferred work (the kernel sets IORING_SQ_TASKRUN with
+# SETUP_TASKRUN_FLAG) or overflowed completions, and at least every 8th pass (idea: ficshscript-iouring-32bitx64bit
+# #583, ring_needs_enter; ported from our btree entry). Each idle enter was a syscall per ring per pass. Neutral
+# here: 280k 5 min, 2 interleaved pairs, all PASS at 83% CPU (PLAN 11.4), so off by default.
+# JR_TASKRUN_SKIP: dev A/B only (dev/ct.sh TASKRUN_SKIP=on); empty: off.
+const TASKRUN_SKIP = get(ENV, "JR_TASKRUN_SKIP", "") == "on"
+const SKIP_ON = Ref(false)      # TASKRUN_SKIP, and the rings were set up with SETUP_TASKRUN_FLAG
 const FEAT_SINGLE_MMAP = UInt32(1)
 const FEAT_EXT_ARG = UInt32(1) << 8
 
@@ -71,6 +81,30 @@ const WAITN = let v = get(ENV, "JR_WAITN", ""); isempty(v) ? 64 : parse(Int, v) 
 const WAIT_NS = let v = get(ENV, "JR_WAIT_NS", ""); isempty(v) ? 1_000_000 : parse(Int, v) end
 const ARENA_SIZE = 1 << 20
 const MAX_RINGS = 8
+# Rings opened at startup (idea: ficshscript-iouring-32bitx64bit #583, PRE_RINGS=6; ported from our btree entry).
+# Opening one mid-ramp (a 16 MB buffer pool, the slot arrays, the mmaps) on the loop thread, while connections pour
+# in, gave passes of 250-660 ms, ENOBUFS storms and connect timeouts at 280k (PLAN 10.9). Rings with no connection,
+# accept or SQE are not entered. 5 rings: 327k slots at RLIMIT_NOFILE 65535; their buffer pools are only touched once
+# used. JR_PRE_RINGS: dev A/B only (dev/ct.sh PRE_RINGS=); empty: 5.
+const PRE_RINGS = let v = get(ENV, "JR_PRE_RINGS", ""); isempty(v) ? 5 : clamp(parse(Int, v), 1, MAX_RINGS) end
+const RING_FAILED = Ref(false)  # a ring could not be set up (ENOMEM near the 2 GB wall): no more tries
+# JR_FAIL_RING=N: dev test only, rings N and up fail to set up (checks the fallback below); empty: none.
+const FAIL_RING = let v = get(ENV, "JR_FAIL_RING", ""); isempty(v) ? typemax(Int) : parse(Int, v) end
+
+# Another ring, or nothing if it cannot be set up: the server keeps serving on the rings it has. (A mid-run
+# io_uring_setup can fail with ENOMEM: its CQ is one contiguous allocation; ficshscript-iouring-32bitx64bit #583.)
+function try_ring(idx::Int, nslots::Int, flags::UInt32)
+    RING_FAILED[] && return nothing
+    try
+        idx >= FAIL_RING && error("JR_FAIL_RING test")
+        q, _ = Ring(idx, nslots, flags)
+        return q
+    catch
+        RING_FAILED[] = true
+        logln("io_uring: ring $idx not opened (errno: $(Libc.strerror(Libc.errno()))), serving on $idx ring(s)")
+        return nothing
+    end
+end
 const ACCEPT_ERR_SHOWN = Ref(false)
 
 @inline ud(op, ring, arena, gen, slot) = (UInt64(op) << 60) | (UInt64(ring) << 56) | (UInt64(arena) << 48) |
@@ -140,6 +174,19 @@ mutable struct Ring
     inlen::Vector{Int}
     held::Vector{Bool}          # waits in U.held: a POST in its inbuf until the write hold ends
     waiting::Vector{Bool}       # its reply waits for the writer thread: later requests stay in inbuf
+    sq_flags_p::Ptr{UInt32}
+    skipped::Int                # passes since this ring was last entered (TASKRUN_SKIP)
+end
+
+# Whether a secondary ring needs an enter this pass.
+@inline function needs_enter(q::Ring)
+    q.to_submit > 0 && return true
+    (q.open > 0 || q.accepts > 0) || return false
+    SKIP_ON[] || return true
+    f = unsafe_load(q.sq_flags_p, 1, :acquire)
+    (f & (SQ_TASKRUN | SQ_CQ_OVERFLOW) != 0 || q.skipped >= 8) && return true
+    q.skipped += 1
+    false
 end
 
 mutable struct Uring
@@ -169,6 +216,9 @@ mutable struct Uring
     nobufs::Int
     backlogs::Int
     wait_ns::UInt64             # time blocked in io_uring_enter waiting for completions
+    held_t0::UInt64             # when U.held last became non-empty; the longest such wait, and waits over 500 ms
+    max_held_ns::UInt64
+    held_long::Int
     wbuf::Vector{UInt64}        # the eventfd read of the writer thread
 end
 
@@ -246,7 +296,8 @@ function ring_setup(p::Vector{UInt8}, pp::Ptr{UInt8}, idx::Int, nslots::Int, fla
         nslots, 0, 0, true,
         zeros(UInt32, nslots), fill(false, nslots), fill(false, nslots), fill(false, nslots), fill(false, nslots),
         fill(Ptr{UInt8}(0), nslots), zeros(Int, nslots), zeros(Int, nslots),
-        fill(EMPTY, nslots), fill(EMPTY, nslots), zeros(Int, nslots), fill(EMPTY, nslots), zeros(Int, nslots), fill(false, nslots), fill(false, nslots))
+        fill(EMPTY, nslots), fill(EMPTY, nslots), zeros(Int, nslots), fill(EMPTY, nslots), zeros(Int, nslots), fill(false, nslots), fill(false, nslots),
+        Ptr{UInt32}(rp + gu32(pp, sq_off + 16)), 0)
     ring.sq_tail = unsafe_load(ring.sq_tail_p)
     for b in 0:NBUF-1
         give_buf!(ring, b)
@@ -463,6 +514,7 @@ function on_data!(U::Uring, r::Ring, slot::Int, d::Vector{UInt8}, s::Int, n::Int
         end
         if REQ.method == M_POST && !W_ON[] && write_hold()   # stays in the input until the hold ends
             if !r.held[i]
+                @dbg isempty(U.held) && (U.held_t0 = time_ns())
                 r.held[i] = true
                 push!(U.held, (r.idx, slot, r.gen[i]))
             end
@@ -656,8 +708,7 @@ function top_up_accepts!(U::Uring)
                 break
             end
         end
-        if next == 0 && length(U.rings) < MAX_RINGS
-            q, _ = Ring(length(U.rings), U.nslots, U.flags)
+        if next == 0 && length(U.rings) < MAX_RINGS && (q = try_ring(length(U.rings), U.nslots, U.flags)) !== nothing
             push!(U.rings, q)
             next = length(U.rings)
             logln("io_uring: ring $(next - 1) opened ($(sum(x -> x.open, U.rings)) connections)")
@@ -675,12 +726,22 @@ end
 
 function uring_init(lfd::Cint)
     nslots = nofile_limit()
-    want = SETUP_CQSIZE | SETUP_SUBMIT_ALL | SETUP_COOP_TASKRUN | SETUP_SINGLE_ISSUER | SETUP_DEFER_TASKRUN
+    want = SETUP_CQSIZE | SETUP_SUBMIT_ALL | SETUP_COOP_TASKRUN | SETUP_SINGLE_ISSUER | SETUP_DEFER_TASKRUN |
+        (TASKRUN_SKIP ? SETUP_TASKRUN_FLAG : UInt32(0))
     r, flags = Ring(0, nslots, want)
     U = Uring(lfd, [r], 1, flags, [Arena(Vector{UInt8}(undef, ARENA_SIZE), 0, 0)], 1, Buf(1 << 16),
         Vector{UInt8}[], Dict{UInt64,Vector{UInt8}}(), Tuple{Int,Int,UInt32}[], 1, 0, Tuple{Int,Int,UInt32}[], Tuple{Int,Int,UInt32}[],
-        Int64[0, WAIT_NS], zeros(UInt64, 3), nslots, 0, 0, 0, 0, UInt64(0), zeros(Int, MAX_RINGS), 0, 0, UInt64(0), zeros(UInt64, 1))
+        Int64[0, WAIT_NS], zeros(UInt64, 3), nslots, 0, 0, 0, 0, UInt64(0), zeros(Int, MAX_RINGS), 0, 0, UInt64(0), UInt64(0), UInt64(0), 0, zeros(UInt64, 1))
     U.evarg[3] = UInt(pointer(U.timeout))                    # getevents_arg.ts
+    for k in 2:PRE_RINGS
+        q = try_ring(k - 1, nslots, flags)
+        q === nothing && break
+        q.accepting = false
+        push!(U.rings, q)
+    end
+    SKIP_ON[] = TASKRUN_SKIP && flags & SETUP_TASKRUN_FLAG != 0
+    TASKRUN_SKIP && logln("io_uring: secondary rings entered only with work: $(SKIP_ON[])")
+    PRE_RINGS > 1 && logln("io_uring: $(length(U.rings)) rings opened at startup")
     logln("io_uring: flags=0x$(string(flags, base = 16)) slots/ring=$nslots buffers=$NBUF x $BUFSZ B")
     U
 end
@@ -715,7 +776,8 @@ function serve_uring(U::Uring)
             ret = GC.@preserve U enter(r0, WAITN, ENTER_GETEVENTS | ENTER_EXT_ARG, Ptr{Cvoid}(pointer(U.evarg)), 24)
             @dbg U.wait_ns += time_ns() - tw
             for k in 2:length(rings)
-                enter(rings[k], 0, ENTER_GETEVENTS)
+                q = rings[k]
+                needs_enter(q) && (q.skipped = 0; enter(q, 0, ENTER_GETEVENTS))
             end
         end
         if ret < 0
@@ -760,6 +822,7 @@ function serve_uring(U::Uring)
         U.returned = 0
         # The write hold ended: run the POSTs that waited (they may start waiting again if a new hold began).
         if !isempty(U.held) && !write_hold()
+            @dbg (hd = time_ns() - U.held_t0; U.max_held_ns = max(U.max_held_ns, hd); hd > 500_000_000 && (U.held_long += 1))
             U.held, U.held2 = U.held2, U.held
             for (ri, slot, g) in U.held2
                 q = rings[ri+1]
@@ -791,9 +854,11 @@ function serve_uring(U::Uring)
                     " restarts=$(ccall((:jr_ckpt_restarts, LIBJR), Clong, ())) max_write_ms=$(MAX_WRITE_NS[] ÷ 1_000_000)" *
                     " wbatches=$(ccall((:jr_w_batches, LIBJR), Clong, ())) wjobs=$(ccall((:jr_w_jobs, LIBJR), Clong, ()))" *
                     " w_hold_waits=$(ccall((:jr_w_hold_waits, LIBJR), Clong, ()))" *
-                    " w_max_batch_ms=$(ccall((:jr_w_take_max_us, LIBJR), Clong, ()) ÷ 1000)")
+                    " w_max_batch_ms=$(ccall((:jr_w_take_max_us, LIBJR), Clong, ()) ÷ 1000) majflt=$(ccall((:jr_majflt, LIBJR), Clong, ()))" *
+                    " max_held_ms=$(U.max_held_ns ÷ 1_000_000) held_long=$(U.held_long)")
                 MAX_WRITE_NS[] = 0
                 U.wait_ns = 0
+                U.max_held_ns = 0
                 U.passes = 0; U.ncqes = 0; U.max_pass_ns = 0; U.backlogs = 0; U.nobufs = 0; fill!(U.ring_cqes, 0)
             end
         end

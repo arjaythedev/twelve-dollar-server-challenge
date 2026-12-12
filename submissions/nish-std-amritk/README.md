@@ -17,8 +17,8 @@ scored 295,000 (#606), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
 
-- **Nish 0.66.0 coalesced WAL VFS (`nish-wal`), `x86-64-v3` + SQLite build flags, and `CHECKPOINT_MS=2000`**
-  (amritk/nish#3072; `build.sh`, `src/main.ts`, `src/out.ts`, `src/server.ts`):
+- **Nish 0.66.0 coalesced WAL VFS (`nish-wal`) and `x86-64-v3` + SQLite build flags**
+  (amritk/nish#3072; `build.sh`, `src/out.ts`, `src/server.ts`):
   Nish 0.66.0 registers a transparent Linux `sqlite3_vfs` wrapper over stock
   `unix` that coalesces sequential 24-byte WAL frame header + 4 KiB page
   writes into a single `<=124 KiB` `pwrite64` and flushes on every commit
@@ -26,11 +26,10 @@ machine) or in instructions a request:
   `xFileSize`, and `xClose` (unmodified SQLite, full durability before
   responding). `build.sh` compiles with `--cpu x86-64-v3` and
   `NISH_SQLITE_CFLAGS="-march=x86-64-v3 -DSQLITE_DEFAULT_LOOKASIDE=512,32 -DSQLITE_TEMP_STORE=3"`;
-  `CHECKPOINT_MS=2000` cuts redundant checkpointer `fsync`s while still waking
-  within `10 ms` on WAL restart holds; and `src/out.ts` / `src/server.ts` write
-  JSON keys as inline literal bytes with a small-int fast path and a packed
-  80-byte `Req` struct. Together these cut `pwrite64` syscalls by ~79% and
-  `fsync`s by ~60%.
+  and `src/out.ts` / `src/server.ts` write JSON keys as inline literal bytes
+  with a small-int fast path and a packed 80-byte `Req` struct. Together these
+  cut `pwrite64` syscalls by ~79% and app CPU from `25` to `23 µs/req` on the
+  benchmark box.
 
 - **20 ms write-window batching & cross-pass read transactions (`WRITE_WIN_MS=20`, `KEEP_READ_MS=20`)**
   (`src/server.ts`, `src/main.ts`): on the single-process ring build, reads
@@ -304,7 +303,7 @@ writes), `BATCH_MIN` (64), `BATCH_MS`
 (350000 on rings, 60000 on descriptors) per process, `CACHE_KIB` (65536 on
 rings, 16384 on descriptors) SQLite page cache per process, `MMAP_MIB` (0),
 `BATCH_US` (1000; 0 uses `BATCH_MS`),
-`CHECKPOINT_MS` (2000), `RESTART_FRAMES` (16384), `AUTOCHECKPOINT` (4 × `RESTART_FRAMES`),
+`CHECKPOINT_MS` (250), `RESTART_FRAMES` (16384), `AUTOCHECKPOINT` (4 × `RESTART_FRAMES`),
 `CHECKPOINT_NICE` (19; the checkpointer's `nice`), `CKPT_SPLIT` (1; 0 runs the
 RESTART in the checkpointer), `AUTHOR_CURSORS` and `POST_CURSORS` (1; 0 reads
 through one shared cursor), `STAMP` (1; 0 lets SQLite write `created_at` and

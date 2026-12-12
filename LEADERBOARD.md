@@ -1724,6 +1724,10 @@ Re-run at `70e14b0` (each pass waits for up to 64 completions or 1 ms, SWAR JSON
 merged row): **208,000** (20,390 req/s, p95 11.4 / p99 58.1 ms, 0 err, 71 % CPU, 32 µs/req, 651 MB, 2026-12-03), 42/42
 tests: 230,000 and 219,000 failed the 5-minute hold on p99 (1.95 s at 79 % CPU; 3.40 s at 77 % CPU, 0 errors) and 240,000
 the 2-minute probe on p95/p99 (567 ms / 1.23 s at 80 % CPU).
+Its newer PR **#609** at `40d727f` (five io_uring rings opened at startup, optional skip of idle rings; not merged: it
+scored below the merged row) held **230,000** (22,364 req/s, p95 24.9 / p99 160.4 ms, 0 err, 73 % CPU, 30 µs/req, 707 MB,
+2026-12-12), 42/42 tests: 240,000 failed the 2-minute probe on p95/p99 (672 ms / 2.26 s at 77 % CPU, 0 errors) and
+320,000 with 70 % connection refused.
 
 ᵉ **go-iouring-DblD** stays on its merged #498 row. Its follow-up **#523** (`a0a8a72`, profile-guided build recorded by
 `build.sh` on a scratch database, a look ahead at connections, faster JSON writers; not merged: it scored below the merged

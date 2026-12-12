@@ -26,11 +26,15 @@ Since #573 (266,000 on the box; 280k held 2 minutes but not 5, refused connectio
 are opened at startup**, and a ring other than ring 0 is entered only when it has work. Locally a 5-minute 280k
 run failed the same way, and its log showed why: each ring opened mid-ramp (at 180k and 242k connections: a 16 MB
 buffer pool, the slot arrays, the mmaps, on the loop thread) set off passes of 400-1,500 ms, receives that ran
-out of buffers (ENOBUFS, 164-568k), and clients timing out. The rings are now created with
-`IORING_SETUP_TASKRUN_FLAG`, and the loop enters ring 1-4 only when it has SQEs to submit, the kernel flags
-deferred work or overflowed completions, or every 8th pass, instead of one syscall per ring per pass. At 280k for
-5 minutes (2 runs each): rings on demand failed 2 of 2 (p99 5.9-6.2 s), 5 rings alone passed 1 of 2, 5 rings
-with the skip passed 2 of 2 (worst pass 40-81 ms, no ENOBUFS, p99 74-114 ms). Also tried: starting the disk's
+out of buffers (ENOBUFS, 164-568k), and clients timing out. A ring with no connection is not
+entered. At 280k for 5 minutes (2 runs each): rings on demand failed 2 of 2 (p99 5.9-6.2 s); 5 rings passed 1 of
+2 here (the failure in a noisy stretch of the host) and 2 of 2 on julia-iouring-amanica (p99 51-58 ms, worst
+pass 35-59 ms vs 83-143 ms on demand). Entering ring 1-4 only when the kernel flags work
+(`IORING_SETUP_TASKRUN_FLAG`, `JR_TASKRUN_SKIP=on`) passed 2 of 2 but cost CPU (81-90% vs 73-86%): off.
+On the box, #573's code with rings on demand failed its 5-minute holds with refused connections (the process
+gone, not slow). The likely cause: a ring opened mid-run needs a 1 MB contiguous kernel allocation, which can fail near the
+2 GB wall, and that error ended the process. Rings now open at startup, and a ring that can't be opened
+mid-run is logged and skipped (the open connections keep being served) instead of ending the process. Also tried: starting the disk's
 writeback of the WAL every 8 MB (`WALKICK_MB`): with the disk capped at 20 MB/s it halved the time writes were
 held, but with 300 write IOPS it stalled the checkpoint thread and the WAL grew to 245k pages; left off.
 
@@ -402,4 +406,8 @@ wrk users (`GEN=users`, think time per connection) are cheap, so they reach the 
 | prering A/B 5m: 5 | – | 280,000 (241 MB) | – |
 | prering A/B 5m: 5+skip | – | 280,000 (223 MB) | – |
 | defaults 5m: prering+skip | – | 280,000 (230 MB) | – |
+| fault: ring 2 refused | – | – | – |
+| defaults 5m: nonfatal ring | – | 280,000 (225 MB) | – |
+| nish hold A/B 5m: ours | – | 280,000 (214 MB) | – |
+| nish hold A/B 5m: tail1024 min16384 cap32768 | – | 280,000 (220 MB) | – |
 <!-- results:end -->

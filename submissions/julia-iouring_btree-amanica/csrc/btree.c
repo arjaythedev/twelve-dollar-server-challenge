@@ -33,6 +33,14 @@ static u8 arena[ARENA];
 static u32 arena_len;
 static u8 spill[4096 + 2200];
 
+/* Feed from the table's tail (JR_FEED_TAIL=on; idea: nish-std-amritk #606 FEED_TAIL, ficshscript #583
+ * CUR_POSTS_TAIL): when created_at never decreases as the rowid grows, the feed's order (created_at DESC, id DESC)
+ * is the rowid order, and the 20 newest posts are the table's last 20 rows. jr_bt_init checks that over the whole
+ * table; jr_bt_note_post checks each new post against the row before it and turns this off for good on the first
+ * that steps back (a clock set back, a post inserted with an older date). Otherwise the index walk as before. */
+static int tail_ok;
+static sqlite3_stmt *st_prev_ca;
+
 typedef struct {            /* mirrored by JRow in src/db.jl */
     int64_t id, likes;
     const u8 *body, *ca, *au;
@@ -97,6 +105,12 @@ const char *jr_bt_init(sqlite3 *db) {
     root_feed_idx = rootpage("posts_created_at_id_idx");
     root_likes_idx = rootpage("likes_post_id_idx");
     if (!root_posts || !root_users || !root_feed_idx || !root_likes_idx) return "root pages";
+    const char *ft = getenv("JR_FEED_TAIL");
+    tail_ok = ft && strcmp(ft, "on") == 0 &&
+        layout("SELECT count(*) FROM (SELECT created_at < lag(created_at) OVER (ORDER BY id) AS bad FROM posts) "
+               "WHERE bad", "0") &&
+        sqlite3_prepare_v3(db, "SELECT created_at FROM posts WHERE id < ?1 ORDER BY id DESC LIMIT 1", -1,
+                           SQLITE_PREPARE_PERSISTENT, &st_prev_ca, 0) == SQLITE_OK;
     ki_feed = keyinfo(2, 1, 1);
     ki_likes = keyinfo(1, 1, 0);
     if (!ki_feed || !ki_likes) return "keyinfo";
@@ -317,6 +331,45 @@ int jr_bt_exists(int64_t id) {
     return r < 0 ? fail() : r;
 }
 
+/* Like counts of rows[0..n): one walk of likes_post_id_idx when the ids are within SPAN, else a seek each. */
+static int fill_likes(jr_row *rows, int n) {
+    i64 mn = INT64_MAX, mx = INT64_MIN;
+    for (int k = 0; k < n; k++) {
+        rows[k].likes = 0;
+        if (rows[k].id < mn) mn = rows[k].id;
+        if (rows[k].id > mx) mx = rows[k].id;
+    }
+    if (n > 0 && mx - mn < SPAN) {
+        static int64_t cnt[SPAN];
+        memset(cnt, 0, (size_t)(mx - mn + 1) * sizeof cnt[0]);
+        if (count_likes(mn, mx, cnt) < 0) return -1;
+        for (int k = 0; k < n; k++) rows[k].likes = cnt[rows[k].id - mn];
+    } else {
+        for (int k = 0; k < n; k++)
+            if (count_likes(rows[k].id, rows[k].id, &rows[k].likes) < 0) return -1;
+    }
+    return 0;
+}
+
+/* The feed as the table's last rows, newest first (tail_ok). Same returns as jr_bt_feed. */
+static int feed_tail(jr_row *rows) {
+    BtCursor *c = cur[0];
+    int empty = 1, n = 0;
+    if (sqlite3BtreeLast(c, &empty) != SQLITE_OK) return fail();
+    while (!empty && n < 20) {
+        i64 id = sqlite3BtreeIntegerKey(c);
+        int r = row_at(id, &rows[n], 1);
+        if (r < 0) return fail();
+        if (r == 2) return -2;
+        n++;
+        if (n == 20) break;
+        int rc = sqlite3BtreePrevious(c, 0);
+        if (rc == SQLITE_DONE) break;
+        if (rc != SQLITE_OK) return fail();
+    }
+    return fill_likes(rows, n) < 0 ? fail() : n;
+}
+
 /* GET /feed: the 20 newest posts (posts_created_at_id_idx: created_at DESC, id DESC, rowid) into rows[20],
  * text copied into the arena. Returns the number of rows (fewer than 20 only when there are fewer posts),
  * -1 error, -2 a post without a user (the caller runs the SQL query, which skips it). */
@@ -324,6 +377,7 @@ int jr_bt_feed(jr_row *rows) {
     if (ensure()) return fail();
     bt_reads++;
     arena_len = 0;
+    if (tail_ok) return feed_tail(rows);
     BtCursor *c = cur[2];
     int empty = 1, n = 0;
     if (sqlite3BtreeFirst(c, &empty) != SQLITE_OK) return fail();
@@ -384,6 +438,21 @@ int jr_bt_feed(jr_row *rows) {
     }
     return n;
 }
+
+/* After a post is inserted (its id and created_at): keeps tail_ok only while created_at does not step back. */
+void jr_bt_note_post(int64_t id, const u8 *ca, int n) {
+    if (!tail_ok) return;
+    sqlite3_bind_int64(st_prev_ca, 1, id);
+    if (sqlite3_step(st_prev_ca) == SQLITE_ROW) {
+        const u8 *p = sqlite3_column_text(st_prev_ca, 0);
+        int m = sqlite3_column_bytes(st_prev_ca, 0);
+        int c = p ? memcmp(ca, p, (size_t)(n < m ? n : m)) : -1;
+        if (c < 0 || (c == 0 && n < m)) tail_ok = 0;
+    }
+    sqlite3_reset(st_prev_ca);
+}
+void jr_bt_tail_off(void) { tail_ok = 0; }
+int jr_bt_tail_on(void) { return tail_ok; }
 
 long jr_bt_reads(void) { return bt_reads; }
 long jr_bt_errors(void) { return bt_errors; }

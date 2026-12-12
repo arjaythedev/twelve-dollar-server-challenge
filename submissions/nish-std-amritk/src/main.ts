@@ -430,7 +430,10 @@ export const main = (): i32 => {
   if ((getenv("QUICKACK") ?? "0") === "0") {
     netSetOption(listener, NET_TCP_QUICKACK, 0)
   }
-  const ringReserve: i32 = (getenv("RING_RESERVE") ?? "0") === "0" ? 0 : envInt("RING_RESERVE", 0)
+  // Pre-allocate 5 x 65,536-slot rings (327,680 slots) at startup so crossing
+  // 262,144 connections during the 60 s ramp never stalls accept() on
+  // io_uring_setup + io_uring_register_files (which overflowed the listen queue).
+  const ringReserve: i32 = (getenv("RING_RESERVE") ?? "327680") === "0" ? 0 : envInt("RING_RESERVE", 327680)
   if (rings && ringReserve > 0) {
     netSetOption(listener, NET_RING_RESERVE, ringReserve)
   }

@@ -17,6 +17,16 @@ scored 295,000 (#606), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
 
+- **Pre-allocated 5 × 65,536-slot io_uring rings (`RING_RESERVE=327680`)**
+  (`src/main.ts`): pre-allocates 5 wide rings at startup instead of lazily
+  creating the 5th ring at `262,144` connections mid-ramp, eliminating the
+  `io_uring_setup` / `io_uring_register_files` event-loop stall that caused
+  listen-queue overflows (`+2,176` to `+3,276`) and multi-second ramp p99
+  spikes at `>=280,000` users. On the 31%-IRQ replica with realistic `k6`
+  headers, this cut 290K `HOLD p99` from `1,460 ms` to `328 ms` (`max 959 ms`,
+  `0` listen overflows, `pass=true`) and passed 300K (`WHOLE p99 567 ms`,
+  `753 MB` peak, `0` listen overflows, `0` errors).
+
 - **Nish 0.66.0 coalesced WAL VFS (`nish-wal`) and `x86-64-v3` + SQLite build flags**
   (amritk/nish#3072; `build.sh`, `src/out.ts`, `src/server.ts`):
   Nish 0.66.0 registers a transparent Linux `sqlite3_vfs` wrapper over stock
@@ -310,8 +320,8 @@ through one shared cursor), `STAMP` (1; 0 lets SQLite write `created_at` and
 reads it back with `RETURNING`), `LIKE_SEEK` (1; 0 looks the post up by SQL),
 `AUTHOR_AFTER` (2; the feeds a pass serves through the shared author cursor
 before the per-position ones), `RCVBUF` (16384; 0 keeps the kernel's
-default), `QUICKACK` (0; 1 leaves `TCP_QUICKACK` on), `RING_RESERVE` (0;
-pre-allocates rings for this many connections at startup), `TRIM_MS` (15000;
+default), `QUICKACK` (0; 1 leaves `TCP_QUICKACK` on), `RING_RESERVE` (327680;
+pre-allocates rings for this many connections at startup, 0 disables), `TRIM_MS` (15000;
 `malloc_trim(0)` interval in ms, 0 disables),
 `ACCEPT_MAX` (0; on descriptors, the most connections accepted a readiness event, 0 for no limit), `STATS` (0; 1 prints the
 loop's and the checkpointer's counters every 10 s).

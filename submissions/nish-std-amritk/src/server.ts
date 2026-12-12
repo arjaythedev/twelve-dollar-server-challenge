@@ -201,10 +201,11 @@ const settle = (st: Statement, _stepped: boolean = true): void => {
 
 /** Whether `b[start, end)` is the ASCII `s`. */
 const bytesAre = (b: u8[], start: i32, end: i32, s: string): boolean => {
-  if (end - start !== toI32(s.length)) {
+  const len: i32 = toI32(s.length)
+  if (end - start !== len || start < 0 || end > toI32(b.length)) {
     return false
   }
-  for (let k: i32 = 0; k < end - start; k++) {
+  for (let k: i32 = 0; k < len; k++) {
     if (toI32(b[start + k]) !== toI32(s.charCodeAt(k))) {
       return false
     }
@@ -214,7 +215,7 @@ const bytesAre = (b: u8[], start: i32, end: i32, s: string): boolean => {
 
 /** `b[start, end)` as a positive decimal id, or -1: SPEC.md's "invalid post id" for anything else. */
 const idOf = (b: u8[], start: i32, end: i32): i64 => {
-  if (end <= start || end - start > 15) {
+  if (start < 0 || end <= start || end - start > 15 || end > toI32(b.length)) {
     return -1
   }
   let v: i64 = 0
@@ -1231,7 +1232,7 @@ export class FeedServer {
     const d = this.likeCur
     if (a !== null && b !== null && c !== null && d !== null) {
       this.cursorsOpen =
-        this.db.reopenCursor(a, "posts_created_at_id_idx", "created_at DESC,id DESC,rowid").isOk() &&
+        (this.useTail || this.db.reopenCursor(a, "posts_created_at_id_idx", "created_at DESC,id DESC,rowid").isOk()) &&
         this.db.reopenCursor(b, "posts", "id,user_id,body,created_at").isOk() &&
         this.db.reopenCursor(c, "users", "id,username,created_at").isOk() &&
         this.db.reopenCursor(d, "likes_post_id_idx", "post_id,rowid").isOk()
@@ -1590,7 +1591,7 @@ export class FeedServer {
         }
         n = 1
       }
-      while (ok && on && n < 20) {
+      while (ok && on && n < 20 && n < toI32(ids.length) && n < toI32(prs.length)) {
         const p = posts.previousRowid()
         if (p.isOk()) {
           ids[n] = p.value
@@ -1652,20 +1653,24 @@ export class FeedServer {
         }
       }
       const likes = this.likeCur
+      const lk: i64[] = this.likes
       if (likes !== null && hi - lo < toI64(RANGE_MAX)) {
         // One seek and one walk of likes_post_id_idx for all of them.
         const span: i64[] = this.likeSpan
         ok = likes.countRange(lo, hi, span).isOk()
-        for (let k: i32 = 0; k < n && ok; k++) {
-          this.likes[k] = span[toI32(ids[k] - lo)]
+        for (let k: i32 = 0; k < n && k < toI32(ids.length) && k < toI32(lk.length) && ok; k++) {
+          const idx: i32 = toI32(ids[k] - lo)
+          if (idx >= 0 && idx < toI32(span.length)) {
+            lk[k] = span[idx]
+          }
         }
       } else {
-        for (let k: i32 = 0; k < n && ok; k++) {
+        for (let k: i32 = 0; k < n && k < toI32(ids.length) && k < toI32(lk.length) && ok; k++) {
           const c: i64 = this.countLikes(ids[k])
           if (c < 0) {
             ok = false
           } else {
-            this.likes[k] = c
+            lk[k] = c
           }
         }
       }
@@ -1676,7 +1681,7 @@ export class FeedServer {
     }
     this.passFeeds = this.passFeeds + 1
     if (!this.useTail) {
-      for (let k: i32 = 0; k < n; k++) {
+      for (let k: i32 = 0; k < n && k < toI32(ids.length) && k < toI32(prs.length); k++) {
         const w: i32 = this.readPostRecord(ids[k], k > 0 && ids[k] === ids[k - 1] - 1, prs[k], k)
         if (w < 0) {
           this.fail(r, E_INTERNAL)
@@ -1688,7 +1693,7 @@ export class FeedServer {
         }
       }
     }
-    for (let k: i32 = 0; k < n; k++) {
+    for (let k: i32 = 0; k < n && k < toI32(prs.length) && k < toI32(urs.length); k++) {
       const w: i32 = this.readAuthorRecord(prs[k], urs[k], k)
       if (w < 0) {
         this.fail(r, E_INTERNAL)
@@ -1700,14 +1705,15 @@ export class FeedServer {
       }
     }
     const out: Out = this.out
+    const lkOut: i64[] = this.likes
     out.open()
     out.bytes(this.feedOpen, 0, 10)
-    for (let k: i32 = 0; k < n; k++) {
+    for (let k: i32 = 0; k < n && k < toI32(ids.length) && k < toI32(prs.length) && k < toI32(urs.length) && k < toI32(lkOut.length); k++) {
       if (k > 0) {
         out.byte(44)
       }
       this.writePostHead(ids[k], prs[k], urs[k], out)
-      out.int(this.likes[k])
+      out.int(lkOut[k])
       out.byte(125)
     }
     out.byte(93)

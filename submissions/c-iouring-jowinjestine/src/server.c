@@ -112,6 +112,7 @@ static uint64_t *ready, *held, *rq, *poll_rearms;
 static unsigned n_poll_rearms, poll_rearms_cap;
 static unsigned nready, ready_cap, nheld, held_cap, nrq, rq_head, rq_cap;
 static unsigned answers_left;
+static int fresh_first = 1;
 
 static struct {
   uint64_t batches, cqes, reqs, accepts, closes, enobufs, reads, deferred, rq_max, ready_max, max_batch, cq_overflow, cancels;
@@ -1074,6 +1075,8 @@ int main(int argc, char **argv) {
   recv_bufs = (unsigned)env_long("RECV_BUFS", 8192);
   answers_per_pass = (unsigned)env_long("ANSWERS_PER_PASS", 2048);
   reap_every = (unsigned)env_long("REAP_EVERY", 512);
+  fresh_first = env_long("FRESH_FIRST", 1) != 0;
+  fprintf(stderr, "fresh_first=%d (FIFO reserve: one quarter of a pass)\n", fresh_first);
   poll_idle = env_long("IDLE_POLL", 0) != 0;
   eventfd_wake = env_long("EVENTFD_WAKE", 0) != 0;
   recv_buf_size = (unsigned)env_long("RECV_SIZE", RECV_BUF_SIZE_DEFAULT);
@@ -1145,9 +1148,24 @@ int main(int argc, char **argv) {
     writes_ok = !A.db.writes_held;
     if (writes_ok && db_begin_write(&A.db) < 0) writes_ok = 0; /* the tail thread is restarting the log: this batch reads only */
     answers_left = answers_per_pass;
-    run_ready(); /* oldest first: what earlier batches read, before this batch's arrivals can take the answer slots */
-    unsigned ncq = reap_all();
-    ncq += read_rounds();
+    unsigned ncq;
+    if (fresh_first && nready) {
+      /* Guaranteed FIFO progress, then let fresh CQEs use the remaining slots.
+       * run_ready may reap with answers_left=0, so new arrivals never bypass
+       * earlier bytes on their own connection. */
+      unsigned reserve = answers_per_pass / 4;
+      if (!reserve) reserve = 1;
+      answers_left = reserve;
+      run_ready();
+      answers_left += answers_per_pass - reserve;
+      ncq = reap_all();
+      ncq += read_rounds();
+      run_ready(); /* use any budget not consumed by fresh arrivals */
+    } else {
+      run_ready();
+      ncq = reap_all();
+      ncq += read_rounds();
+    }
     if (writes_ok && nheld) release_held();
     uint64_t tc = now_ns();
     int failed = db_commit(&A.db) < 0;

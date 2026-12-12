@@ -1834,7 +1834,10 @@ also 0.005 % EOF). #601 at `db6bf68` (PGO profile recorded on the box in `build.
 the merged row, and the head moved to `9885b0a` during the run, which is queued) held **126,000** (12,330 req/s, p95
 146.6 / p99 488.8 ms, 0 err, 77 % CPU, 58 µs/req, 177 MB), 42/42 tests; 160,000, 150,000 and 145,000 failed the
 2-minute probe on p95/p99 (160,000 also 0.02 % timeouts), and 140,000 and 133,000 passed it but failed the 5-minute
-hold on p95/p99. Before that, #576 at `35ac7b4` (queued
+hold on p95/p99. #601 at `9885b0a` (PGO training fixes in `build.sh`, profile recorded on the box, 2026-12-12; not
+merged: below the merged row) held **130,000** (12,704 req/s, p95 246.0 / p99 764.8 ms, 0 err, 79 % CPU, 58 µs/req,
+176 MB), 42/42 tests; 160,000, 140,000 and 135,000 failed the 2-minute probe on p95/p99 (160,000 also 3 EOF). Before
+that, #576 at `35ac7b4` (queued
 `POST /posts` own their bytes instead of pointing into the per-pass scratch arena, env flags read once at startup,
 2026-12-07) held **125,000** (12,160 req/s, p95 421.0 / p99 692.4 ms, 0 err, 77 % CPU, 59 µs/req, 153 MB), 42/42
 tests; 130,000, 140,000 and 160,000 failed the 2-minute probe on p95 (524 ms at 130,000). It beat the merged #570, but

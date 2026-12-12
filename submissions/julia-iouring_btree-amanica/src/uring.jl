@@ -30,6 +30,18 @@ const SETUP_SUBMIT_ALL = UInt32(1) << 7
 const SETUP_COOP_TASKRUN = UInt32(1) << 8
 const SETUP_SINGLE_ISSUER = UInt32(1) << 12
 const SETUP_DEFER_TASKRUN = UInt32(1) << 13
+const SETUP_TASKRUN_FLAG = UInt32(1) << 9
+const SQ_CQ_OVERFLOW = UInt32(2)
+const SQ_TASKRUN = UInt32(4)
+# Secondary rings are entered only when they have SQEs, deferred work (the kernel sets IORING_SQ_TASKRUN with
+# SETUP_TASKRUN_FLAG) or overflowed completions, and at least every 8th pass (idea: ficshscript-iouring-32bitx64bit
+# #583, ring_needs_enter). Each idle enter was a syscall per ring per pass. With PRE_RINGS=5 at 280k for 5 min
+# (2 runs each): 5 rings alone passed 1 of 2, with this 2 of 2 (max pass 40-81 ms, no ENOBUFS, p99 74-114 ms).
+# But on julia-iouring-amanica (same loop) 5 rings alone passed 2 of 2 too, with less CPU (83% vs 88-90%), and
+# here CPU was 73/86% without vs 81/89% with: at this load the kernel nearly always flags work, so the flag
+# only adds cost. Off by default. JR_TASKRUN_SKIP: dev A/B only (dev/ct.sh TASKRUN_SKIP=on); empty: off.
+const TASKRUN_SKIP = get(ENV, "JR_TASKRUN_SKIP", "") == "on"
+const SKIP_ON = Ref(false)      # TASKRUN_SKIP, and the rings were set up with SETUP_TASKRUN_FLAG
 const FEAT_SINGLE_MMAP = UInt32(1)
 const FEAT_EXT_ARG = UInt32(1) << 8
 
@@ -71,7 +83,16 @@ const WAITN = let v = get(ENV, "JR_WAITN", ""); isempty(v) ? 64 : parse(Int, v) 
 const WAIT_NS = let v = get(ENV, "JR_WAIT_NS", ""); isempty(v) ? 1_000_000 : parse(Int, v) end
 const ARENA_SIZE = 1 << 20
 const MAX_RINGS = 8
+# Rings opened at startup (idea: ficshscript-iouring-32bitx64bit #583, PRE_RINGS=6). Opening one mid-ramp (a 16 MB
+# buffer pool, the slot arrays, the mmaps) on the loop thread, while connections pour in, was where a 5-min 280k
+# run lost it: passes of 400-660 ms, ENOBUFS storms, connects timing out (PLAN). Rings with no connection, accept
+# or SQE are not entered. At 280k for 5 min, rings opened on demand failed 2 of 2 (passes up to 1.5 s, 164-568k
+# ENOBUFS, client timeouts). 5 rings: 327k slots at RLIMIT_NOFILE 65535; their buffer pools are only touched
+# once used. JR_PRE_RINGS: dev A/B only (dev/ct.sh PRE_RINGS=); empty: 5.
+const PRE_RINGS = let v = get(ENV, "JR_PRE_RINGS", ""); isempty(v) ? 5 : clamp(parse(Int, v), 1, MAX_RINGS) end
 const ACCEPT_ERR_SHOWN = Ref(false)
+const RING_FAILED = Ref(false)  # opening a ring mid-run failed once: don't try again
+const FAIL_RING = let v = get(ENV, "JR_FAIL_RING", ""); isempty(v) ? typemax(Int) : parse(Int, v) end  # dev only
 
 @inline ud(op, ring, arena, gen, slot) = (UInt64(op) << 60) | (UInt64(ring) << 56) | (UInt64(arena) << 48) |
                                          (UInt64(gen % UInt32) << 16) | UInt64(slot)
@@ -140,6 +161,19 @@ mutable struct Ring
     inlen::Vector{Int}
     held::Vector{Bool}          # waits in U.held: a POST in its inbuf until the write hold ends
     waiting::Vector{Bool}       # its reply waits for the writer thread: later requests stay in inbuf
+    sq_flags_p::Ptr{UInt32}
+    skipped::Int                # passes since this ring was last entered (TASKRUN_SKIP)
+end
+
+# Whether a secondary ring needs an enter this pass.
+@inline function needs_enter(q::Ring)
+    q.to_submit > 0 && return true
+    (q.open > 0 || q.accepts > 0) || return false
+    SKIP_ON[] || return true
+    f = unsafe_load(q.sq_flags_p, 1, :acquire)
+    (f & (SQ_TASKRUN | SQ_CQ_OVERFLOW) != 0 || q.skipped >= 8) && return true
+    q.skipped += 1
+    false
 end
 
 mutable struct Uring
@@ -185,6 +219,7 @@ function Ring(idx::Int, nslots::Int, flags::UInt32)
 end
 
 function ring_setup(p::Vector{UInt8}, pp::Ptr{UInt8}, idx::Int, nslots::Int, flags::UInt32)
+    idx >= FAIL_RING && error("io_uring_setup: dev fault (JR_FAIL_RING)")
     fd = -1
     for f in (flags, flags & ~(SETUP_DEFER_TASKRUN | SETUP_SINGLE_ISSUER), SETUP_CQSIZE)
         fill!(p, 0x00)
@@ -246,7 +281,8 @@ function ring_setup(p::Vector{UInt8}, pp::Ptr{UInt8}, idx::Int, nslots::Int, fla
         nslots, 0, 0, true,
         zeros(UInt32, nslots), fill(false, nslots), fill(false, nslots), fill(false, nslots), fill(false, nslots),
         fill(Ptr{UInt8}(0), nslots), zeros(Int, nslots), zeros(Int, nslots),
-        fill(EMPTY, nslots), fill(EMPTY, nslots), zeros(Int, nslots), fill(EMPTY, nslots), zeros(Int, nslots), fill(false, nslots), fill(false, nslots))
+        fill(EMPTY, nslots), fill(EMPTY, nslots), zeros(Int, nslots), fill(EMPTY, nslots), zeros(Int, nslots), fill(false, nslots), fill(false, nslots),
+        Ptr{UInt32}(rp + gu32(pp, sq_off + 16)), 0)
     ring.sq_tail = unsafe_load(ring.sq_tail_p)
     for b in 0:NBUF-1
         give_buf!(ring, b)
@@ -656,11 +692,24 @@ function top_up_accepts!(U::Uring)
                 break
             end
         end
-        if next == 0 && length(U.rings) < MAX_RINGS
-            q, _ = Ring(length(U.rings), U.nslots, U.flags)
-            push!(U.rings, q)
-            next = length(U.rings)
-            logln("io_uring: ring $(next - 1) opened ($(sum(x -> x.open, U.rings)) connections)")
+        if next == 0 && length(U.rings) < MAX_RINGS && !RING_FAILED[]
+            # Under memory pressure (the box: 2 GB, no swap) a ring's contiguous CQ allocation can fail mid-run
+            # (ENOMEM). That must not end the process, which then refused every connection while it restarted:
+            # log it once and serve the connections we have; new ones wait in the listen backlog.
+            q = try
+                Ring(length(U.rings), U.nslots, U.flags)[1]
+            catch
+                # no exception text: string(::Any) of the caught value fails juliac --trim verification
+                RING_FAILED[] = true
+                logln("io_uring: could not open ring $(length(U.rings)) ($(sum(x -> x.open, U.rings)) connections): " *
+                      Libc.strerror(Libc.errno()))
+                nothing
+            end
+            if q !== nothing
+                push!(U.rings, q)
+                next = length(U.rings)
+                logln("io_uring: ring $(next - 1) opened ($(sum(x -> x.open, U.rings)) connections)")
+            end
         end
         next == 0 && return nothing
         U.acc = next
@@ -675,12 +724,27 @@ end
 
 function uring_init(lfd::Cint)
     nslots = nofile_limit()
-    want = SETUP_CQSIZE | SETUP_SUBMIT_ALL | SETUP_COOP_TASKRUN | SETUP_SINGLE_ISSUER | SETUP_DEFER_TASKRUN
+    want = SETUP_CQSIZE | SETUP_SUBMIT_ALL | SETUP_COOP_TASKRUN | SETUP_SINGLE_ISSUER | SETUP_DEFER_TASKRUN |
+        (TASKRUN_SKIP ? SETUP_TASKRUN_FLAG : UInt32(0))
     r, flags = Ring(0, nslots, want)
     U = Uring(lfd, [r], 1, flags, [Arena(Vector{UInt8}(undef, ARENA_SIZE), 0, 0)], 1, Buf(1 << 16),
         Vector{UInt8}[], Dict{UInt64,Vector{UInt8}}(), Tuple{Int,Int,UInt32}[], 1, 0, Tuple{Int,Int,UInt32}[], Tuple{Int,Int,UInt32}[],
         Int64[0, WAIT_NS], zeros(UInt64, 3), nslots, 0, 0, 0, 0, UInt64(0), zeros(Int, MAX_RINGS), 0, 0, UInt64(0), zeros(UInt64, 1))
     U.evarg[3] = UInt(pointer(U.timeout))                    # getevents_arg.ts
+    for k in 2:PRE_RINGS
+        q = try
+            Ring(k - 1, nslots, flags)[1]
+        catch
+            logln("io_uring: ring $(k - 1) not opened at startup: " * Libc.strerror(Libc.errno()))
+            nothing
+        end
+        q === nothing && break
+        q.accepting = false
+        push!(U.rings, q)
+    end
+    SKIP_ON[] = TASKRUN_SKIP && flags & SETUP_TASKRUN_FLAG != 0
+    TASKRUN_SKIP && logln("io_uring: secondary rings entered only with work: $(SKIP_ON[])")
+    PRE_RINGS > 1 && logln("io_uring: $(length(U.rings)) rings opened at startup")
     logln("io_uring: flags=0x$(string(flags, base = 16)) slots/ring=$nslots buffers=$NBUF x $BUFSZ B")
     U
 end
@@ -715,7 +779,8 @@ function serve_uring(U::Uring)
             ret = GC.@preserve U enter(r0, WAITN, ENTER_GETEVENTS | ENTER_EXT_ARG, Ptr{Cvoid}(pointer(U.evarg)), 24)
             @dbg U.wait_ns += time_ns() - tw
             for k in 2:length(rings)
-                enter(rings[k], 0, ENTER_GETEVENTS)
+                q = rings[k]
+                needs_enter(q) && (q.skipped = 0; enter(q, 0, ENTER_GETEVENTS))
             end
         end
         if ret < 0
@@ -784,7 +849,7 @@ function serve_uring(U::Uring)
                     " max_pass_ms=$(U.max_pass_ns ÷ 1_000_000) backlog_passes=$(U.backlogs) nobufs=$(U.nobufs)" *
                     " ring_cqes=$(join(U.ring_cqes[1:length(U.rings)], '/')) arenas=$(length(U.arenas))" *
                     " loop_wait_pct=$(round(Int, U.wait_ns / 1e7 / (now - st.at)))" *
-                    " ckpts=$(ccall((:jr_ckpt_count, LIBJR), Clong, ())) holds=$(ccall((:jr_ckpt_holds, LIBJR), Clong, ())) tail_holds=$(ccall((:jr_ckpt_tail_holds, LIBJR), Clong, ()))" *
+                    " ckpts=$(ccall((:jr_ckpt_count, LIBJR), Clong, ())) holds=$(ccall((:jr_ckpt_holds, LIBJR), Clong, ())) tail_holds=$(ccall((:jr_ckpt_tail_holds, LIBJR), Clong, ())) kicks=$(ccall((:jr_ckpt_kicks, LIBJR), Clong, ())) majflt=$(ccall((:jr_majflt, LIBJR), Clong, ()))" *
                     " hold_timeouts=$(ccall((:jr_ckpt_hold_timeouts, LIBJR), Clong, ()))" *
                     " hold_ms=$(ccall((:jr_ckpt_hold_ms, LIBJR), Clong, ()))" *
                     " wal_max_pages=$(ccall((:jr_ckpt_max_pages, LIBJR), Clong, ()))" *

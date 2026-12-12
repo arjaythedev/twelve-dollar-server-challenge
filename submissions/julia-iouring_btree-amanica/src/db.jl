@@ -415,6 +415,8 @@ function create_post!(b::Buf, uid::Int, p::Ptr{UInt8}, n::Int, author::Buf)
     end
     tp = col_text(st, 1)
     GC.@preserve author put_post_created!(b, col_int(st, 0), tp, col_bytes(st, 1), p, n, pointer(author.data), author.len)
+    # The feed from the table's tail (csrc/btree.c, JR_FEED_TAIL) stays on only while created_at never steps back.
+    BTREE && ccall((:jr_bt_note_post, LIBJR), Cvoid, (Int64, Ptr{UInt8}, Cint), col_int(st, 0), tp, col_bytes(st, 1))
     rc = step(st)                   # run to completion: the autocommit happens here
     reset(st)
     @dbg MAX_WRITE_NS[] = max(MAX_WRITE_NS[], time_ns() - t0)
@@ -486,6 +488,7 @@ function w_start(path::String)
     W_EFD[] = fd
     WB[] = WBatch(); WB_FLY[] = WBatch()
     W_ON[] = true
+    BTREE && ccall((:jr_bt_tail_off, LIBJR), Cvoid, ())    # its inserts bypass create_post!'s check
     true
 end
 # The connection that commits: the checkpoint thread's WAL hook goes on it.

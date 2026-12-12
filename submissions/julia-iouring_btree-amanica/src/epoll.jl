@@ -9,6 +9,13 @@ const SOL_SOCKET = Cint(1)
 const SO_REUSEADDR = Cint(2)
 const IPPROTO_TCP = Cint(6)
 const TCP_NODELAY = Cint(1)
+const TCP_DEFER_ACCEPT = Cint(9)
+const TCP_QUICKACK = Cint(12)
+# Listener options (ideas: ficshscript-iouring-32bitx64bit #592 TCP_DEFER_ACCEPT=1 and TCP_QUICKACK=0 after listen,
+# nish-std-amritk #606 QUICKACK=0): an accept completes only once the first request is in (one wakeup, not two),
+# and no bare ACKs. JR_DEFACC=1 / JR_QUICKACK0=1: dev A/B only (dev/ct.sh DEFACC= QUICKACK0=); empty: off.
+const DEFACC = get(ENV, "JR_DEFACC", "") == "1"
+const QUICKACK0 = get(ENV, "JR_QUICKACK0", "") == "1"
 const MSG_NOSIGNAL = Cint(0x4000)
 const EPOLLIN = UInt32(0x001)
 const EPOLLOUT = UInt32(0x004)
@@ -71,6 +78,8 @@ function listen_tcp(host::String, port::Int)
     ccall(:bind, Cint, (Cint, Ptr{UInt8}, Cuint), fd, addr, 16) == 0 ||
         error("bind $host:$port: $(Libc.strerror(Libc.errno()))")
     ccall(:listen, Cint, (Cint, Cint), fd, 65535) == 0 || error("listen: $(Libc.strerror(Libc.errno()))")
+    DEFACC && setopt(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, Cint(1))
+    QUICKACK0 && setopt(fd, IPPROTO_TCP, TCP_QUICKACK, Cint(0))
     fd
 end
 

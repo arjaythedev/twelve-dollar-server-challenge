@@ -7,6 +7,7 @@
  * until the checkpoint has caught up.
  * It never touches Julia, so it is outside Julia's GC and scheduler. Public SQLite API only.
  */
+#define _GNU_SOURCE             /* sync_file_range */
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -15,6 +16,7 @@
 #include <unistd.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#include <fcntl.h>
 #include "sqlite3.h"
 
 static sqlite3 *ck_db;
@@ -33,10 +35,24 @@ static int ck_nice;
  * a long one when the WAL reaches HOLD_PAGES, which then waited for the whole backlog. Until the tail is that
  * small the thread keeps copying with writes going on. HOLD_PAGES stays as the bound. */
 static int ck_tail;
+/* JR_TAIL_MIN (0: any size): a tail hold only once the WAL has at least this many frames (nish-std-amritk #606:
+ * 16,384, within 1,024 of the end; the full hold at HOLD_PAGES then only as a cap, theirs 32,768). Below it the
+ * thread stops after one pass, as without tail holds. */
+static int ck_tail_min;
 /* JR_CKLOOP=on (dev A/B; the julia-iouring-amanica session's idea): with no hold, keep checkpointing every 1 ms
  * until every frame is copied, so a checkpoint lands in a write-free gap (the write window) and the next write
  * restarts the WAL, instead of one checkpoint per wake. */
 static int ck_loop;
+/* JR_WALKICK_MB (0: off; fsharp-uring-delneg #437/#516, c-iouring-jowinjestine #486, as in
+ * ficshscript-iouring-32bitx64bit #583): every that many MiB of new WAL frames the commit hook wakes this
+ * thread, which starts writeback of the WAL's and the database's dirty pages (sync_file_range WRITE, no wait).
+ * The disk then writes them steadily, instead of all at once when a checkpoint's or a WAL restart's fsync
+ * needs them, which is what makes a hold long. The fds stay open for the process's life: closing one would
+ * drop SQLite's POSIX locks on the file. */
+static int ck_kick_pages, ck_kick_last, ck_kick_wanted;
+static int ck_db_fd = -1, ck_wal_fd = -1;
+static char ck_wal_path[4096];
+static atomic_long ck_kicks;
 static pthread_t ck_thread;
 static pthread_mutex_t ck_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ck_cv = PTHREAD_COND_INITIALIZER;
@@ -67,10 +83,19 @@ static void *ck_main(void *arg) {
     if (ck_nice) setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), ck_nice);
     for (;;) {
         pthread_mutex_lock(&ck_mu);
-        while (!ck_wanted) pthread_cond_wait(&ck_cv, &ck_mu);
+        while (!ck_wanted && !ck_kick_wanted) pthread_cond_wait(&ck_cv, &ck_mu);
+        int want = ck_wanted, kick = ck_kick_wanted;
         ck_wanted = 0;
-        atomic_store(&ck_running, 1);
+        ck_kick_wanted = 0;
+        if (want) atomic_store(&ck_running, 1);
         pthread_mutex_unlock(&ck_mu);
+        if (kick) {
+            if (ck_wal_fd < 0) ck_wal_fd = open(ck_wal_path, O_RDONLY | O_CLOEXEC);
+            if (ck_wal_fd >= 0) sync_file_range(ck_wal_fd, 0, 0, SYNC_FILE_RANGE_WRITE);
+            if (ck_db_fd >= 0) sync_file_range(ck_db_fd, 0, 0, SYNC_FILE_RANGE_WRITE);
+            atomic_fetch_add(&ck_kicks, 1);
+        }
+        if (!want) continue;
         int prev_done = -1, stuck = 0;
         for (;;) {
             int log = 0, done = 0;
@@ -80,7 +105,7 @@ static void *ck_main(void *arg) {
                 fprintf(stderr, "checkpoint failed: %s\n", sqlite3_errmsg(ck_db));
             if (!atomic_load(&ck_hold)) {
                 if (rc != SQLITE_OK || done >= log) break;                   /* all copied: the next write restarts */
-                if (ck_tail <= 0) {
+                if (ck_tail <= 0 || log < ck_tail_min) {
                     if (!ck_loop) break;
                     usleep(1000);
                     continue;
@@ -138,9 +163,15 @@ static int ck_hook(void *arg, sqlite3 *db, const char *name, int pages) {
         atomic_fetch_add(&ck_holds, 1);
         atomic_store(&ck_hold, 1);
     }
-    if (hold || (pages >= ck_threshold && !atomic_load(&ck_running))) {
+    int kick = 0;
+    if (ck_kick_pages > 0) {                    /* ck_kick_last: this (the writing) thread only */
+        if (pages < ck_kick_last) ck_kick_last = 0;             /* the WAL started again */
+        if (pages - ck_kick_last >= ck_kick_pages) { kick = 1; ck_kick_last = pages; }
+    }
+    if (kick || hold || (pages >= ck_threshold && !atomic_load(&ck_running))) {
         pthread_mutex_lock(&ck_mu);
-        ck_wanted = 1;
+        if (kick) ck_kick_wanted = 1;
+        if (hold || (pages >= ck_threshold && !atomic_load(&ck_running))) ck_wanted = 1;
         pthread_cond_signal(&ck_cv);
         pthread_mutex_unlock(&ck_mu);
     }
@@ -154,6 +185,14 @@ int jr_ckpt_start(sqlite3 *main_db, const char *path, int threshold_pages, int h
     ck_tail = tail_pages;
     const char *cl = getenv("JR_CKLOOP");
     ck_loop = cl && cl[0] == 'o' && cl[1] == 'n';
+    const char *tm = getenv("JR_TAIL_MIN");
+    ck_tail_min = tm && *tm ? atoi(tm) : 0;
+    const char *km = getenv("JR_WALKICK_MB");
+    ck_kick_pages = km && *km ? atoi(km) * 256 : 0;             /* MiB of 4 KiB frames */
+    if (ck_kick_pages > 0) {
+        snprintf(ck_wal_path, sizeof ck_wal_path, "%s-wal", path);
+        ck_db_fd = open(path, O_RDONLY | O_CLOEXEC);
+    }
     ck_restart = restart;
     ck_threshold = threshold_pages;
     ck_hold_base = hold_pages;
@@ -181,6 +220,9 @@ long jr_ckpt_holds(void) { return atomic_load(&ck_holds); }
 long jr_ckpt_hold_timeouts(void) { return atomic_load(&ck_hold_timeouts); }
 long jr_ckpt_hold_ms(void) { return atomic_load(&ck_hold_ms_total); }
 long jr_ckpt_tail_holds(void) { return atomic_load(&ck_tail_holds); }
+long jr_ckpt_kicks(void) { return atomic_load(&ck_kicks); }
+/* Major page faults of the whole process so far (debug stats): pages, code included, read back from disk. */
+long jr_majflt(void) { struct rusage r; getrusage(RUSAGE_SELF, &r); return r.ru_majflt; }
 long jr_ckpt_restarts(void) { return atomic_load(&ck_restarts); }
 long jr_ckpt_max_pages(void) { return atomic_load(&ck_max_pages); }
 

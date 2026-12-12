@@ -144,23 +144,23 @@ export class ServerConfig {
 
 /** One request, from its head to its answer. */
 class Req {
+  postId: i64 = 0
+  userId: i64 = 0
+  name: u8[]
+  body: u8[]
+  /** A write's response, held until its group commits. */
+  out: Out
   index: i32
   slot: i32 = -1
   gen: i32 = 0
   route: i32 = 0
   /** An error decided before the request's end, as an index in `errors`; -1 for none. */
   error: i32 = -1
-  postId: i64 = 0
+  nameLength: i32 = 0
+  bodyLength: i32 = 0
+  status: i32 = 0
   /** A like's post, found by the pass's read transaction (posts are never deleted). */
   seen: boolean = false
-  userId: i64 = 0
-  name: u8[]
-  nameLength: i32 = 0
-  body: u8[]
-  bodyLength: i32 = 0
-  /** A write's response, held until its group commits. */
-  out: Out
-  status: i32 = 0
 
   constructor(index: i32) {
     this.index = index
@@ -1364,15 +1364,15 @@ export class FeedServer {
 
   /** Post `id`'s object from its record and its author's, into `out`, up to and including `"like_count":`. */
   writePostHead(id: i64, pr: Rec, ur: Rec, out: Out): void {
-    out.bytes(this.frag[0], 0, 6)
+    out.putIdOpen()
     out.int(id)
-    out.bytes(this.frag[1], 0, 8)
+    out.putBodyKey()
     out.string(pr.buf, pr.start(2), pr.size(2))
-    out.bytes(this.frag[2], 0, 14)
+    out.putCreatedKey()
     out.string(pr.buf, pr.start(3), pr.size(3))
-    out.bytes(this.frag[3], 0, 10)
+    out.putAuthorKey()
     out.string(ur.buf, ur.start(1), ur.size(1))
-    out.bytes(this.frag[4], 0, 14)
+    out.putLikeKey()
   }
 
   /**

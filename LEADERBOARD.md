@@ -1948,6 +1948,9 @@ Re-run at #607's head `bacfa83` (BATCH_US 1000, SLOTS 350000, 2026-12-11): **290
 Re-run at #607's head `c50c56d` (20 ms write-window group commit, read transaction kept open up to 20 ms, 2026-12-11):
 **290,000** held 5 min (27,581 req/s, p95 93.7 / p99 309.2 ms, 74 % CPU, 0 errors, 913 MB; 300,000 failed the 2-minute
 probe on p95/p99 (933 ms / 1.70 s)), 42/42 tests, still below the merged row, not merged.
+Re-run at #607's head `f741056` (literal JSON keys, small-int fast path, 2026-12-12): **290,000** held 5 min (27,510
+req/s, p95 294.2 / p99 573.1 ms, 77 % CPU, 0 errors, 976 MB; 300,000 failed the 2-minute probe on p95/p99 (780 ms /
+1.25 s)), 42/42 tests, still below the merged row, not merged.
 
 ## Patches (ᵖ) and failures
 

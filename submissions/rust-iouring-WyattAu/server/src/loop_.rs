@@ -200,6 +200,9 @@ pub struct Server {
     stats_feed_sql: u64,
     stats_feed_shim: u64,
     stats_feed_fallback: u64,
+    /// the PGO-training hook: requests served while
+    /// PGO_EXIT_AFTER_REQUESTS is set (build.sh's training run)
+    pgo_served: u64,
     /// recycled response-body buffers (single-threaded free-list): the
     /// 6KB feed bodies were ~40% of the allocation volume under load
     /// (_mi_page_malloc_zero 3.3% + mi_free 1.3% in the live profile)
@@ -396,6 +399,7 @@ impl Server {
             stats_feed_sql: 0,
             stats_feed_shim: 0,
             stats_feed_fallback: 0,
+            pgo_served: 0,
             free_slots: Vec::new(),
             next_slot: 0,
             recv_pool: Vec::new(),
@@ -1372,6 +1376,24 @@ impl Server {
         self.store.refresh_snapshot();
         // pass arena retired: all queued ranges were consumed above
         self.scratch.clear();
+
+        // PGO training hook (rule-10 compliant builds): build.sh starts
+        // this server with PGO_EXIT_AFTER_REQUESTS=N against a scratch
+        // DB, drives N requests, and the exit(0) flushes the LLVM
+        // profile counters via the runtime's atexit handler (SIGTERM
+        // skips that handler — CL-042). Never set in production.
+        if let Ok(target) = std::env::var("PGO_EXIT_AFTER_REQUESTS") {
+            self.pgo_served += n as u64;
+            if let Ok(t) = target.parse::<u64>() {
+                if self.pgo_served >= t {
+                    eprintln!(
+                        "pgo: {} requests served; exiting for the profile flush",
+                        self.pgo_served
+                    );
+                    std::process::exit(0);
+                }
+            }
+        }
     }
 
     /// Takes a response-head buffer from the recycle pool (or a fresh

@@ -1852,7 +1852,11 @@ the merged row, and the head moved to `9885b0a` during the run, which is queued)
 2-minute probe on p95/p99 (160,000 also 0.02 % timeouts), and 140,000 and 133,000 passed it but failed the 5-minute
 hold on p95/p99. #601 at `9885b0a` (PGO training fixes in `build.sh`, profile recorded on the box, 2026-12-12; not
 merged: below the merged row) held **130,000** (12,704 req/s, p95 246.0 / p99 764.8 ms, 0 err, 79 % CPU, 58 µs/req,
-176 MB), 42/42 tests; 160,000, 140,000 and 135,000 failed the 2-minute probe on p95/p99 (160,000 also 3 EOF). Before
+176 MB), 42/42 tests; 160,000, 140,000 and 135,000 failed the 2-minute probe on p95/p99 (160,000 also 3 EOF). #601 at
+`0e58903` (per-listener fixed slots, uring-kit 0.1.12, 2026-12-13; not merged: below the merged row) **confirmed no
+level**, 42/42 tests: the 2-minute probe passed at 20,000, 30,000 and 31,000 (2,418 req/s, p95 31.1 / p99 59.9 ms), but
+the box hard-reset about 3 minutes into every 5-minute hold from 31,000 down to 25,000 (61–71 % connection refused;
+app memory climbing to ~640 MB). Before
 that, #576 at `35ac7b4` (queued
 `POST /posts` own their bytes instead of pointing into the per-pass scratch arena, env flags read once at startup,
 2026-12-07) held **125,000** (12,160 req/s, p95 421.0 / p99 692.4 ms, 0 err, 77 % CPU, 59 µs/req, 153 MB), 42/42

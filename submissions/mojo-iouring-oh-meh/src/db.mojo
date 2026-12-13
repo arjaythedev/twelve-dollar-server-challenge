@@ -165,6 +165,8 @@ struct Db:
     var likes_idx_root: Int
     var cp: Int
     var cu: Int
+    var feed_users: Pointer[Int, MutUntrackedOrigin]
+    var feed_users_open: Bool
     var cl: Int
     var cursors_open: Bool
     var in_txn: Bool
@@ -204,6 +206,8 @@ struct Db:
         self.likes_idx_root = 0
         self.cp = 0
         self.cu = 0
+        self.feed_users = calloc_t[Int](FEED_N)
+        self.feed_users_open = False
         self.cl = 0
         self.cursors_open = False
         self.in_txn = False
@@ -243,9 +247,6 @@ struct Db:
         self.likes_idx_root = Int(self._scalar("SELECT rootpage FROM sqlite_master WHERE name='likes_post_id_idx'"))
         if self.posts_root <= 0 or self.users_root <= 0 or self.likes_idx_root <= 0:
             raise Error("schema: missing posts/users/likes_post_id_idx")
-        self.cp = external_call["bt_cursor_alloc", Int](self.h, c_int(0))
-        self.cu = external_call["bt_cursor_alloc", Int](self.h, c_int(0))
-        self.cl = external_call["bt_cursor_alloc", Int](self.h, c_int(1))
         self._prepare_all()
 
     def _prepare_all(mut self) raises:
@@ -286,6 +287,13 @@ struct Db:
         self.cp = external_call["bt_cursor_alloc", Int](self.h, c_int(0))
         self.cu = external_call["bt_cursor_alloc", Int](self.h, c_int(0))
         self.cl = external_call["bt_cursor_alloc", Int](self.h, c_int(1))
+        if self.cp == 0 or self.cu == 0 or self.cl == 0:
+            raise Error("cannot allocate read cursors")
+        for i in range(FEED_N):
+            var cur = external_call["bt_cursor_alloc", Int](self.h, c_int(0))
+            if cur == 0:
+                raise Error("cannot allocate feed cursor")
+            self.feed_users[unsafe_offset=i] = cur
         self._prepare_all()
 
     def _scalar(mut self, sql: String) -> Int64:
@@ -334,9 +342,13 @@ struct Db:
     def close_cursors(mut self):
         if not self.cursors_open:
             return
-        bt_close(self.cp)
-        bt_close(self.cu)
+        if self.feed_users_open:
+            for i in range(FEED_N):
+                bt_close(self.feed_users[unsafe_offset=FEED_N - 1 - i])
+            self.feed_users_open = False
         bt_close(self.cl)
+        bt_close(self.cu)
+        bt_close(self.cp)
         self.cursors_open = False
 
     # Commit the batch. False means the writes were rolled back.
@@ -412,12 +424,12 @@ struct Db:
                 break
         return n
 
-    # Username of user id (writes nothing if missing). Returns length.
-    def username(mut self, user_id: Int64, mut o: Out) -> Bool:
+    # Seek and decode the SQLite row for every request, even on a repeat seek.
+    def username(mut self, cursor: Int, user_id: Int64, mut o: Out) -> Bool:
         var res: c_int = 0
-        if bt_moveto(self.cu, user_id, res) != 0 or res != 0:
+        if bt_moveto(cursor, user_id, res) != 0 or res != 0:
             return False
-        self.urec.decode(bt_record(self.cu, self.scratch))
+        self.urec.decode(bt_record(cursor, self.scratch))
         o.put_json(self.urec.ptr_at(1), self.urec.len_at(1))
         return True
 
@@ -453,8 +465,15 @@ struct Db:
             if bt_next(self.cl) != 0:
                 break
         # Then the last 20 rows of posts, newest first.
+        # Keep each position on its own SQLite cursor until the write phase.
+        # A single-post lookup uses cu and cannot displace any of these.
+        if not self.feed_users_open:
+            for i in range(FEED_N):
+                if bt_open(self.h, self.feed_users[unsafe_offset=i], self.users_root) != 0:
+                    raise Error("feed cursor open failed")
+            self.feed_users_open = True
         var first = True
-        for _k in range(FEED_N):
+        for k in range(FEED_N):
             var id = bt_rowid(self.cp)
             self.rec.decode(bt_record(self.cp, self.scratch))
             if not first:
@@ -467,9 +486,9 @@ struct Db:
             o.put_lit('","created_at":"')
             o.put_bytes(self.rec.ptr_at(3), self.rec.len_at(3))
             o.put_lit('","author":"')
-            _ = self.username(self.rec.int_at(1), o)
+            _ = self.username(self.feed_users[unsafe_offset=k], self.rec.int_at(1), o)
             o.put_lit('","like_count":')
-            var cnt: Int64 = 0
+            var cnt: Int64
             if id >= lo and id <= max_id:
                 cnt = self.counts[unsafe_offset=Int(id - lo)]
             else:
@@ -510,7 +529,7 @@ struct Db:
         o.put_lit('","created_at":"')
         o.put_bytes(self.rec.ptr_at(3), self.rec.len_at(3))
         o.put_lit('","author":"')
-        _ = self.username(self.rec.int_at(1), o)
+        _ = self.username(self.cu, self.rec.int_at(1), o)
         o.put_lit('","like_count":')
         o.put_int(self.like_count(id))
         o.put_lit("}}")

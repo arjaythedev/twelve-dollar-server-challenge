@@ -11,7 +11,7 @@
 // one serving process holds them all, past the 65,535 descriptors a process
 // gets. Where it does not, five processes on descriptors hold SLOTS (60,000)
 // each. README.md lists the other optional variables.
-import { NET_LISTEN_RING, NET_LISTEN_RING_WIDE, NET_RING_RESERVE, NET_SO_RCVBUF, NET_TCP_QUICKACK, netRingState, netSetOption, pollCreate, pollWait, tcpListenFlags } from "nish:net"
+import { NET_LISTEN_RING, NET_LISTEN_RING_SPREAD, NET_LISTEN_RING_WIDE, NET_RING_RESERVE, NET_SO_RCVBUF, NET_TCP_QUICKACK, netRingState, netSetOption, pollCreate, pollWait, tcpListenFlags } from "nish:net"
 import { fileOpen, fileReadAt } from "nish:fs"
 import { getenv, monotonicNanos } from "nish:process"
 import { PREFORK_STOPPED, PreforkConfig, preforkWith } from "nish/net/prefork"
@@ -351,6 +351,9 @@ export const main = (): i32 => {
   cfg.passRounds = envInt("PASS_ROUNDS", 1)
   cfg.acceptMax = (getenv("ACCEPT_MAX") ?? "0") === "0" ? 0 : envInt("ACCEPT_MAX", 0)
   cfg.exitAfterMs = envInt("EXIT_AFTER_MS", 0)
+  cfg.lifoDepth = (getenv("LIFO_DEPTH") ?? "12288") === "0" ? 0 : envInt("LIFO_DEPTH", 12288)
+  cfg.queueAlways = (getenv("QUEUE_ALWAYS") ?? "0") === "1"
+  cfg.queueAgeMs = envInt("QUEUE_AGE_MS", 2000)
   cfg.batchUs = (getenv("BATCH_US") ?? "1000") === "0" ? 0 : envInt("BATCH_US", 1000)
   cfg.batchMs = (getenv("BATCH_MS") ?? "1") === "0" ? 0 : envInt("BATCH_MS", 1)
   const mmapMib: i32 = envInt("MMAP_MIB", 0)
@@ -412,7 +415,9 @@ export const main = (): i32 => {
   // One listener: Nish 0.54.0's NET_LISTEN_RING_SPREAD (eight SO_REUSEPORT
   // listeners) admits a ramp's whole burst at once and measured worse tails
   // on a replica of the box (README.md).
-  const ringFlags: i32 = NET_LISTEN_RING | NET_LISTEN_RING_WIDE
+  // `LISTEN_SPREAD=1` turns the eight listeners on, to measure them again.
+  const spread: i32 = (getenv("LISTEN_SPREAD") ?? "0") === "1" ? NET_LISTEN_RING_SPREAD : 0
+  const ringFlags: i32 = NET_LISTEN_RING | NET_LISTEN_RING_WIDE | spread
   const listener: i32 = tcpListenFlags(cfg.host, cfg.port, 4096, rings ? LISTEN_FLAGS | ringFlags : LISTEN_FLAGS)
   if (listener < 0) {
     console.log(`feed: cannot listen on ${cfg.host}:${cfg.port} (${listener})`)

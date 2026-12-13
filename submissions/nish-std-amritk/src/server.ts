@@ -31,6 +31,7 @@ import {
   BufPool,
   Conns,
   F_CLOSE,
+  F_QUEUED,
   F_WRITE,
   HEAD_BAD,
   HEAD_MORE,
@@ -38,6 +39,8 @@ import {
   Heads,
   M_GET,
   M_POST,
+  POOL_BUF,
+  POOL_TINY,
   parseHead,
 } from "./http"
 
@@ -53,6 +56,13 @@ const R_LIKE: i32 = 5
 
 /** The most events one `pollWait` answers (the runtime's chunk). */
 const WAIT_CHUNK: i32 = 256
+
+/** Waits one overloaded pass takes to read what has arrived before it serves (`gather`). */
+const GATHER_ROUNDS: i32 = 8
+/** Requests one overloaded pass serves from the queue before it reads arrivals again. */
+const QUEUE_BUDGET: i32 = 256
+/** The overload queue's slots (a power of two); with it full, arrivals are served as they are read. */
+const QUEUE_CAP: i32 = 262144
 
 /** `pollWait`'s token for the listener; a connection's is its index in `conns`. */
 const TOKEN_LISTENER: i32 = -1
@@ -133,6 +143,15 @@ export class ServerConfig {
   writeWinMs: i32 = 0
   /** Keep a read transaction open across read-only passes up to this many ms (`KEEP_READ_MS`, 0 disables). */
   keepReadMs: i32 = 0
+  /**
+   * Queued requests past which an overloaded loop serves the newest first
+   * (`LIFO_DEPTH`; 0 serves every pass as it is read, with no queue).
+   */
+  lifoDepth: i32 = 12288
+  /** Every pass goes through the queue, as an overloaded one does (`QUEUE_ALWAYS`, for tests). */
+  queueAlways: boolean = false
+  /** Once the oldest queued request has waited this long, newest-first passes give it a share (`QUEUE_AGE_MS`, 0 never). */
+  queueAgeMs: i32 = 2000
   /**
    * Return from the loop this many ms after it starts, so the process exits
    * normally (`EXIT_AFTER_MS`; 0, the default, never). Only build.sh's
@@ -352,6 +371,29 @@ export class FeedServer {
   walHolds: i64 = 0
   walHoldExpired: i64 = 0
   walMaxHoldMs: i64 = 0
+  /**
+   * The overload queue: connections whose input is read (`stash`) and not yet
+   * served, oldest at `qHead`, each with the generation it was queued under.
+   * A pass that comes back full, or finds the queue holding any, reads all
+   * that has arrived into it and then serves `QUEUE_BUDGET` of them: oldest
+   * first while it is short, newest first once it holds more than `lifoDepth`
+   * and until it is nearly empty again. A loop that fell behind (a stall of
+   * the machine, a burst) would otherwise make every later request wait its
+   * whole backlog out, for as long as the backlog takes to clear; served
+   * newest first, requests that arrive are answered at once and only the
+   * backlog itself waits for the spare time that clears it.
+   */
+  qConn: i32[]
+  qGen: i32[]
+  qAt: i64[]
+  queueAgeMs: i32
+  qHead: i32 = 0
+  qLen: i32 = 0
+  lifo: boolean = false
+  lifoDepth: i32
+  queueAlways: boolean
+  lifoPasses: i64 = 0
+  qPeak: i32 = 0
   /** The answer being written for a read. */
   out: Out
   /** A text column's bytes, between SQLite and `out`. */
@@ -406,6 +448,12 @@ export class FeedServer {
     this.batchUs = cfg.batchUs
     this.exitAfterMs = cfg.exitAfterMs
     this.stats = cfg.stats
+    this.lifoDepth = cfg.lifoDepth
+    this.queueAlways = cfg.queueAlways && cfg.lifoDepth > 0
+    this.qConn = new Array<i32>(cfg.lifoDepth > 0 ? QUEUE_CAP : 1)
+    this.qGen = new Array<i32>(cfg.lifoDepth > 0 ? QUEUE_CAP : 1)
+    this.qAt = new Array<i64>(cfg.lifoDepth > 0 ? QUEUE_CAP : 1)
+    this.queueAgeMs = cfg.queueAgeMs
     this.feed = db.prepare(`${POST_SQL} ORDER BY p.created_at DESC, p.id DESC LIMIT 20`).expect("feed")
     this.post = db.prepare(`${POST_SQL} WHERE p.id = ?1`).expect("post")
     this.insertPost = db
@@ -548,9 +596,12 @@ export class FeedServer {
         const rem: i64 = toI64(this.keepReadMs) - (this.passMs - this.readStartMs)
         waitMs = rem <= toI64(1) ? 1 : toI32(rem)
       }
-      const n: i32 = this.batchUs > 0
-        ? pollWaitBatchUs(this.loop, ready, waitMs, this.batchMin, this.batchUs)
-        : pollWait(this.loop, ready, waitMs)
+      // With requests queued the loop does not sleep: it reads what has come and serves on.
+      const n: i32 = this.qLen > 0
+        ? pollWait(this.loop, ready, 0)
+        : this.batchUs > 0
+          ? pollWaitBatchUs(this.loop, ready, waitMs, this.batchMin, this.batchUs)
+          : pollWait(this.loop, ready, waitMs)
       if (n < 0) {
         if (n === -4 || n === -11 || n === -12 || n === -16) {
           continue
@@ -570,8 +621,13 @@ export class FeedServer {
         return 0
       }
       const t0: i64 = this.stats ? monotonicNanos() : toI64(0)
-      for (let k: i32 = 0; k < n; k++) {
-        this.ready(ready[2 * k], ready[2 * k + 1])
+      const queued: boolean = this.lifoDepth > 0 && (n >= WAIT_CHUNK || this.qLen > 0 || (this.queueAlways && n > 0))
+      if (queued) {
+        this.gather(ready, n)
+      } else {
+        for (let k: i32 = 0; k < n; k++) {
+          this.ready(ready[2 * k], ready[2 * k + 1])
+        }
       }
       // A wait answers at most 64 events. One that came back full is taken
       // again at once, up to `passRounds` waits, so a loop that has fallen
@@ -581,7 +637,7 @@ export class FeedServer {
       let total: i32 = n
       let more: i32 = n
       let rounds: i32 = 1
-      while (more >= WAIT_CHUNK && rounds < this.passRounds) {
+      while (!queued && more >= WAIT_CHUNK && rounds < this.passRounds) {
         more = pollWait(this.loop, ready, 0)
         for (let k: i32 = 0; k < more; k++) {
           this.ready(ready[2 * k], ready[2 * k + 1])
@@ -590,6 +646,19 @@ export class FeedServer {
           total += more
         }
         rounds++
+      }
+      if (queued) {
+        // Everything that has arrived is read into the queue, a few waits'
+        // worth at most, and then the pass serves its share of the queue.
+        while (more >= WAIT_CHUNK && rounds < GATHER_ROUNDS) {
+          more = pollWait(this.loop, ready, 0)
+          if (more > 0) {
+            this.gather(ready, more)
+            total += more
+          }
+          rounds++
+        }
+        this.serveQueued()
       }
       const wantCommitNow: boolean =
         !this.walHolding &&
@@ -689,7 +758,9 @@ export class FeedServer {
         if (this.writes.length > 0) sWrites++
         if (n <= 0) sEmpty++
         if (this.passMs - sAt >= toI64(10000)) {
-          console.log(`stats passes=${sPasses} events=${sEvents} naps=${sNaps} big=${sBig} writesLeft=${sWrites} empty=${sEmpty} busyMs=${sBusyNs / toI64(1000000)} commitMs=${sCommitNs / toI64(1000000)} maxCommitMs=${sMaxCommitNs / toI64(1000000)} maxPassMs=${sMaxPassNs / toI64(1000000)} maxHeldMs=${this.maxHeldMs} walHolds=${this.walHolds} walExp=${this.walHoldExpired} walMaxMs=${this.walMaxHoldMs}`)
+          console.log(`stats passes=${sPasses} events=${sEvents} naps=${sNaps} big=${sBig} writesLeft=${sWrites} empty=${sEmpty} busyMs=${sBusyNs / toI64(1000000)} commitMs=${sCommitNs / toI64(1000000)} maxCommitMs=${sMaxCommitNs / toI64(1000000)} maxPassMs=${sMaxPassNs / toI64(1000000)} maxHeldMs=${this.maxHeldMs} walHolds=${this.walHolds} walExp=${this.walHoldExpired} walMaxMs=${this.walMaxHoldMs} q=${this.qLen} qPeak=${this.qPeak} lifoPasses=${this.lifoPasses}`)
+          this.qPeak = 0
+          this.lifoPasses = 0
           this.maxHeldMs = 0
           this.walHolds = 0
           this.walHoldExpired = 0
@@ -722,6 +793,126 @@ export class FeedServer {
       }
     } else if (token === TOKEN_LISTENER) {
       this.acceptAll()
+    }
+  }
+
+  /** An overloaded pass's events: input is read into the queue rather than served; the rest is handled as `ready` does. */
+  gather(ready: i32[], n: i32): void {
+    for (let k: i32 = 0; k < n && 2 * k + 1 < toI32(ready.length); k++) {
+      const token: i32 = ready[2 * k]
+      const events: i32 = ready[2 * k + 1]
+      if (token >= 0) {
+        if (this.conns.get(token, C_FD) >= 0) {
+          if ((events & WRITABLE) !== 0) {
+            this.writable(token)
+          }
+          if ((events & READABLE) !== 0 && this.conns.get(token, C_FD) >= 0) {
+            this.stash(token)
+          }
+        }
+      } else if (token === TOKEN_LISTENER) {
+        this.acceptAll()
+      }
+    }
+  }
+
+  /**
+   * Reads what `c`'s socket holds into `conns.pend[c]` without serving it,
+   * and queues `c` if it is not queued. A connection whose write waits for
+   * its commit, and any connection once the queue is full, is read and
+   * served as `readable` does.
+   */
+  stash(c: i32): void {
+    const conns: Conns = this.conns
+    if (conns.get(c, C_REQ) >= 0 || this.qLen >= QUEUE_CAP - 1) {
+      this.readable(c)
+      return
+    }
+    while (true) {
+      const kept: i32 = conns.get(c, C_PEND)
+      let buf: u8[] = conns.pend[c]
+      if (kept === 0) {
+        buf = this.pool.takeTiny()
+        conns.pend[c] = buf
+      } else if (kept + 64 > toI32(buf.length)) {
+        buf = this.grow(buf, kept, kept + POOL_TINY <= POOL_BUF ? POOL_BUF : kept + POOL_BUF)
+        conns.pend[c] = buf
+      }
+      const want: i32 = toI32(buf.length) - kept
+      const n: i32 = netRead(conns.get(c, C_FD), buf, kept, want)
+      if (n <= 0) {
+        if (kept === 0) {
+          this.pool.give(buf)
+          conns.pend[c] = conns.empty
+        }
+        if (n !== -11) {
+          this.closeConn(c)
+        }
+        return
+      }
+      conns.set(c, C_PEND, kept + n)
+      if (n < want) {
+        break
+      }
+    }
+    const flags: i32 = conns.get(c, C_FLAGS)
+    if ((flags & F_QUEUED) === 0) {
+      conns.set(c, C_FLAGS, flags | F_QUEUED)
+      const at: i32 = (this.qHead + this.qLen) & (QUEUE_CAP - 1)
+      this.qConn[at] = c
+      this.qGen[at] = conns.get(c, C_GEN)
+      this.qAt[at] = this.passMs
+      this.qLen = this.qLen + 1
+      if (this.qLen > this.qPeak) {
+        this.qPeak = this.qLen
+      }
+    }
+  }
+
+  /**
+   * Serves up to `QUEUE_BUDGET` queued connections: the oldest first, or,
+   * from when the queue passes `lifoDepth` until it is down to a sixteenth of
+   * that, the newest first (with an eighth of the pass for the oldest once
+   * they have waited `queueAgeMs`). An entry whose connection closed since, or was
+   * served by a later read, is passed over.
+   */
+  serveQueued(): void {
+    const conns: Conns = this.conns
+    if (!this.lifo && this.qLen > this.lifoDepth) {
+      this.lifo = true
+    } else if (this.lifo && this.qLen <= this.lifoDepth / 16) {
+      this.lifo = false
+    }
+    if (this.lifo) {
+      this.lifoPasses = this.lifoPasses + toI64(1)
+    }
+    let served: i32 = 0
+    while (served < QUEUE_BUDGET && this.qLen > 0) {
+      let at: i32 = this.qHead
+      // Newest first would leave the oldest waiting for as long as the
+      // overload lasts: once the oldest has waited `queueAgeMs`, an eighth
+      // of each pass goes to the front of the queue.
+      const aged: boolean = this.lifo && this.queueAgeMs > 0 && served < QUEUE_BUDGET / 8 && this.passMs - this.qAt[at] >= toI64(this.queueAgeMs)
+      if (this.lifo && !aged) {
+        at = (this.qHead + this.qLen - 1) & (QUEUE_CAP - 1)
+      } else {
+        this.qHead = (this.qHead + 1) & (QUEUE_CAP - 1)
+      }
+      this.qLen = this.qLen - 1
+      const c: i32 = this.qConn[at]
+      if (conns.get(c, C_FD) < 0 || conns.get(c, C_GEN) !== this.qGen[at]) {
+        continue
+      }
+      const flags: i32 = conns.get(c, C_FLAGS)
+      if ((flags & F_QUEUED) === 0) {
+        continue
+      }
+      conns.set(c, C_FLAGS, flags & ~F_QUEUED)
+      const len: i32 = conns.get(c, C_PEND)
+      if (len > 0 && conns.get(c, C_REQ) < 0) {
+        this.serve(c, conns.pend[c], len)
+        served++
+      }
     }
   }
 
@@ -775,7 +966,11 @@ export class FeedServer {
       if (kept > 0) {
         buf = conns.pend[c]
         at = kept
-        if (at + 4096 > toI32(buf.length)) {
+        // Room for the rest of a head: a queued request's small buffer moves to a pooled one.
+        if (toI32(buf.length) < POOL_BUF) {
+          buf = this.grow(buf, at, POOL_BUF)
+          conns.pend[c] = buf
+        } else if (at + 4096 > toI32(buf.length)) {
           buf = this.grow(buf, at, at + 4096)
           conns.pend[c] = buf
         }

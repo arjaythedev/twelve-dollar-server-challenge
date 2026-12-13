@@ -12,9 +12,9 @@ end
 
 # A log line straight to fd 1 (unbuffered, so nothing to flush): `stdout` is typed as an abstract IO,
 # which the trimmed build can't dispatch on.
-function logln(s::String)
-    t = s * "\n"
-    GC.@preserve t ccall(:write, Cssize_t, (Cint, Ptr{UInt8}, Csize_t), 1, t, sizeof(t))
+function logln(msg::String)
+    line = msg * "\n"
+    GC.@preserve line ccall(:write, Cssize_t, (Cint, Ptr{UInt8}, Csize_t), 1, line, sizeof(line))
     nothing
 end
 
@@ -41,29 +41,29 @@ function main()
     # JR_TRANSPORT (from TRANSPORT in config.sh, exported by start.sh): uring, epoll, or auto = io_uring
     # when the kernel allows it (seccomp, old kernel), else epoll.
     want = get(ENV, "JR_TRANSPORT", "auto")
-    U = nothing
+    uring = nothing
     if want != "epoll"
-        U = try
+        uring = try
             uring_init(lfd)
-        catch e
+        catch err
             want == "uring" && rethrow()
-            msg = e isa ErrorException && e.msg isa String ? e.msg::String : "setup failed"
+            msg = err isa ErrorException && err.msg isa String ? err.msg::String : "setup failed"
             logln("io_uring unavailable ($msg): using epoll")
             nothing
         end
     end
-    writer = U !== nothing && w_start(path)
-    ckpt = U !== nothing && ckpt_start(path)
+    writer = uring !== nothing && w_start(path)
+    ckpt = uring !== nothing && ckpt_start(path)
     # built in steps: one long string(...) or a*b*c*... call widens to Any (not trimmable)
-    s = "julia-iouring_btree-amanica julia=" * VERSION_STR
-    s *= AOT ? " build=aot " : " build=jit "
-    s *= BTREE ? "backend=btree " : "backend=sql "
-    s *= "transport=$(U === nothing ? "epoll" : "uring") ckpt=$(ckpt ? "thread" : "auto") "
-    s *= "hold_pages=$(ckpt ? HOLD_PAGES : 0) writer=$(writer ? 1 : 0) "
-    s *= "group=$(U !== nothing && GROUP && !writer ? 1 : 0) feed=$(FEED_RANGE ? "range" : "plain") "
-    s *= "debug=$(DEBUG ? 1 : 0) listening on $host:$port"
-    logln(s)
-    U === nothing ? serve(lfd) : serve_uring(U)
+    banner = "julia-iouring_btree-amanica julia=" * VERSION_STR
+    banner *= AOT ? " build=aot " : " build=jit "
+    banner *= BTREE ? "backend=btree " : "backend=sql "
+    banner *= "transport=$(uring === nothing ? "epoll" : "uring") ckpt=$(ckpt ? "thread" : "auto") "
+    banner *= "hold_pages=$(ckpt ? HOLD_PAGES : 0) writer=$(writer ? 1 : 0) "
+    banner *= "group=$(uring !== nothing && GROUP && !writer ? 1 : 0) feed=$(FEED_RANGE ? "range" : "plain") "
+    banner *= "debug=$(DEBUG ? 1 : 0) listening on $host:$port"
+    logln(banner)
+    uring === nothing ? serve(lfd) : serve_uring(uring)
 end
 
 end # module

@@ -67,19 +67,31 @@ function main(path)
             end
         end
     end
+    # a post inserted here by plain SQL: the server inserts only through create_post!, which tells the tail feed
+    # (JR_FEED_TAIL) the new row's created_at; do the same so a post dated back turns that off as on the server
+    st_last = J.db_prepare("SELECT id, created_at FROM posts ORDER BY id DESC LIMIT 1")
+    function rawpost(sql)
+        J.db_exec(sql)
+        J.step(st_last)
+        ccall((:jr_bt_note_post, J.LIBJR), Cvoid, (Int64, Ptr{UInt8}, Cint), J.col_int(st_last, 0), J.col_text(st_last, 1), J.col_bytes(st_last, 1))
+        J.reset(st_last)
+    end
+    tail0 = ccall((:jr_bt_tail_on, J.LIBJR), Cint, ())
+    println("tail feed: $(tail0 != 0)")
     m = maxid()
     check_reads("after-writes", rng, m)
     J.db_exec("PRAGMA wal_checkpoint(TRUNCATE)")
     check_reads("after-checkpoint", rng, m)
     # newest ids not contiguous: a post dated in the future, and one deleted from the middle (dev db only)
-    J.db_exec("INSERT INTO posts (user_id, body, created_at) VALUES (3, 'from the future', '2999-01-01T00:00:00.000Z')")
+    rawpost("INSERT INTO posts (user_id, body, created_at) VALUES (3, 'from the future', '2999-01-01T00:00:00.000Z')")
     J.db_exec("DELETE FROM posts WHERE id = $(m - 3)")
     check_reads("non-contiguous", rng, m + 1)
     pass!(() -> check_reads("non-contiguous-txn", rng, m + 1))
     # a post whose user is missing: the join drops it, so the B-tree feed falls back to SQL
     J.db_exec("PRAGMA foreign_keys=OFF")
-    J.db_exec("INSERT INTO posts (user_id, body) VALUES (999999999, 'orphan')")
+    rawpost("INSERT INTO posts (user_id, body) VALUES (999999999, 'orphan')")
     check_reads("orphan", rng, m + 2)
+    same("tail feed off after a post dated back", 0, ccall((:jr_bt_tail_on, J.LIBJR), Cint, ()))
     # B-tree errors: each read falls back to the SQL query, so the bytes stay the same (jr_bt_fault: the
     # next n reads fail as if a B-tree call had failed)
     e0 = ccall((:jr_bt_errors, J.LIBJR), Clong, ())
@@ -94,7 +106,7 @@ function main(path)
     # a record on overflow pages: the copy into spill. The schema's CHECK caps bodies at 500 chars (< 2.1 KB),
     # so a real row never overflows; this dev copy lifts the CHECK to run that path anyway.
     J.db_exec("PRAGMA ignore_check_constraints=ON")
-    J.db_exec("INSERT INTO posts (user_id, body) VALUES (5, '" * "long body ✓ "^320 * "')")
+    rawpost("INSERT INTO posts (user_id, body) VALUES (5, '" * "long body ✓ "^320 * "')")
     J.db_exec("PRAGMA ignore_check_constraints=OFF")
     big = maxid()
     J.db_exec("INSERT INTO likes (user_id, post_id) VALUES (1, $big), (2, $big)")

@@ -351,7 +351,7 @@ export const main = (): i32 => {
   cfg.passRounds = envInt("PASS_ROUNDS", 1)
   cfg.acceptMax = (getenv("ACCEPT_MAX") ?? "0") === "0" ? 0 : envInt("ACCEPT_MAX", 0)
   cfg.exitAfterMs = envInt("EXIT_AFTER_MS", 0)
-  cfg.batchUs = (getenv("BATCH_US") ?? "250") === "0" ? 0 : envInt("BATCH_US", 250)
+  cfg.batchUs = (getenv("BATCH_US") ?? "1000") === "0" ? 0 : envInt("BATCH_US", 1000)
   cfg.batchMs = (getenv("BATCH_MS") ?? "1") === "0" ? 0 : envInt("BATCH_MS", 1)
   const mmapMib: i32 = envInt("MMAP_MIB", 0)
   // RING=0 keeps the descriptors. Otherwise a child probes for rings; the
@@ -361,6 +361,8 @@ export const main = (): i32 => {
   cfg.feedTail = workers === 1 && (getenv("FEED_TAIL") ?? "1") !== "0"
   cfg.walHoldFrames = workers === 1 && (getenv("WAL_HOLD_FRAMES") ?? "16384") !== "0" ? toI64(envInt("WAL_HOLD_FRAMES", 16384)) : toI64(0)
   cfg.walHoldMaxMs = envInt("WAL_HOLD_MAX_MS", 400)
+  cfg.writeWinMs = workers === 1 ? envInt("WRITE_WIN_MS", 5) : 0
+  cfg.keepReadMs = workers === 1 ? envInt("KEEP_READ_MS", 0) : 0
   cfg.slots = envInt("SLOTS", rings ? 350000 : 60000)
   // One process on rings keeps a 64 MiB page cache, which measured 2.4% less
   // CPU a request than 16 MiB; five on descriptors keep 16 MiB each.
@@ -387,7 +389,7 @@ export const main = (): i32 => {
     return index === PREFORK_STOPPED ? 0 : 1
   }
   if (index === workers) {
-    return checkpointer(cfg.sqlitePath, envInt("CHECKPOINT_MS", 250), toI64(restartFrames), envInt("CHECKPOINT_NICE", 19), (getenv("STATS") ?? "0") === "1", !split && !passiveRestart, cfg.walHoldFrames)
+    return checkpointer(cfg.sqlitePath, envInt("CHECKPOINT_MS", 250), toI64(restartFrames), envInt("CHECKPOINT_NICE", 10), (getenv("STATS") ?? "0") === "1", !split && !passiveRestart, cfg.walHoldFrames)
   }
   if (split && index === workers + 1) {
     return restarter(cfg.sqlitePath, envInt("RESTART_POLL_MS", 50), toI64(restartFrames), toI64(envInt("TAIL_FRAMES", 1024)), (getenv("STATS") ?? "0") === "1")
@@ -428,7 +430,10 @@ export const main = (): i32 => {
   if ((getenv("QUICKACK") ?? "0") === "0") {
     netSetOption(listener, NET_TCP_QUICKACK, 0)
   }
-  const ringReserve: i32 = (getenv("RING_RESERVE") ?? "0") === "0" ? 0 : envInt("RING_RESERVE", 0)
+  // Pre-allocate 5 x 65,535-slot rings (327,675 slots) at startup so crossing
+  // 262,140 connections during the 60 s ramp never stalls accept() on
+  // io_uring_setup + io_uring_register_files (without allocating an empty 6th ring).
+  const ringReserve: i32 = (getenv("RING_RESERVE") ?? "327000") === "0" ? 0 : envInt("RING_RESERVE", 327000)
   if (rings && ringReserve > 0) {
     netSetOption(listener, NET_RING_RESERVE, ringReserve)
   }

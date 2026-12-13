@@ -23,13 +23,16 @@ const BASE_FDS = 23              # fds julia holds without connections (measured
 # ---------------------------------------------------------------- small helpers
 
 readall(path) = isfile(path) ? read(path, String) : ""
-fmt(x, d = 3) = x === nothing ? "" : Printf.format(Printf.Format("%.$(d)f"), x)
-kv(line) = Dict(m[1] => m[2] for m in eachmatch(r"(\w+)=(\S+)", line))
-median(xs) = (s = sort(xs); n = length(s); isodd(n) ? s[(n+1)÷2] : (s[n÷2] + s[n÷2+1]) / 2)
-function commas(x::Real)                      # 12345.6 -> "12,346"
-    s = string(round(Int, x))
-    neg = startswith(s, "-"); neg && (s = s[2:end])
-    parts = [s[max(1, i - 2):i] for i in length(s):-3:1]
+fmt(value, digits = 3) = value === nothing ? "" : Printf.format(Printf.Format("%.$(digits)f"), value)
+kv(line) = Dict(pair[1] => pair[2] for pair in eachmatch(r"(\w+)=(\S+)", line))
+function median(values)
+    sorted = sort(values); count = length(sorted)
+    isodd(count) ? sorted[(count+1)÷2] : (sorted[count÷2] + sorted[count÷2+1]) / 2
+end
+function commas(value::Real)                  # 12345.6 -> "12,346"
+    digits = string(round(Int, value))
+    neg = startswith(digits, "-"); neg && (digits = digits[2:end])
+    parts = [digits[max(1, last - 2):last] for last in length(digits):-3:1]
     (neg ? "-" : "") * join(reverse(parts), ",")
 end
 
@@ -38,14 +41,15 @@ function read_csv(path)
     isfile(path) || return Dict{String,String}[]
     lines = filter(!isempty, readlines(path))
     isempty(lines) && return Dict{String,String}[]
-    hdr = [get(RENAMED, h, h) for h in split(lines[1], ',')]
-    [Dict{String,String}(h => String(v) for (h, v) in zip(hdr, split(l, ','; limit = length(hdr)))) for l in lines[2:end]]
+    hdr = [get(RENAMED, name, name) for name in split(lines[1], ',')]
+    [Dict{String,String}(name => String(value) for (name, value) in zip(hdr, split(line, ','; limit = length(hdr))))
+     for line in lines[2:end]]
 end
 function write_csv(path, rows)
     open(path, "w") do io
         println(io, join(COLUMNS, ','))
-        for r in rows
-            println(io, join((replace(get(r, c, ""), ',' => ';') for c in COLUMNS), ','))
+        for row in rows
+            println(io, join((replace(get(row, col, ""), ',' => ';') for col in COLUMNS), ','))
         end
     end
 end
@@ -53,66 +57,73 @@ end
 # ---------------------------------------------------------------- record
 
 function record(out, rc, csv_path)
-    E(k, d = "") = get(ENV, k, d)
-    gen = E("GEN", "k6")
-    row = Dict{String,String}(c => "" for c in COLUMNS)
-    merge!(row, Dict("timestamp" => Dates.format(now(UTC), "yyyy-mm-ddTHH:MM:SSZ"), "commit" => E("COMMIT"),
-        "label" => E("LABEL"), "gen" => gen, "debug" => E("DEBUG", "0"), "cpus" => E("CPUS"), "mem" => E("MEM"),
-        "vus" => E("VUS"), "ramp" => gen == "blast" ? "" : E("RAMP"), "duration" => E("DUR"), "notes" => E("NOTES")))
+    env(name, default = "") = get(ENV, name, default)
+    gen = env("GEN", "k6")
+    row = Dict{String,String}(col => "" for col in COLUMNS)
+    merge!(row, Dict("timestamp" => Dates.format(now(UTC), "yyyy-mm-ddTHH:MM:SSZ"), "commit" => env("COMMIT"),
+        "label" => env("LABEL"), "gen" => gen, "debug" => env("DEBUG", "0"), "cpus" => env("CPUS"), "mem" => env("MEM"),
+        "vus" => env("VUS"), "ramp" => gen == "blast" ? "" : env("RAMP"), "duration" => env("DUR"), "notes" => env("NOTES")))
     ok = false
     failed = String[]
     connect_errs = 0                          # wrk: failed connects (users that never got in)
 
     if gen == "k6"
-        m = try
+        metrics = try
             JSON.parse(readall(joinpath(out, "summary.json")))["metrics"]
         catch
             nothing
         end
-        if m !== nothing
-            dur, fail, reqs = get(m, "http_req_duration", Dict()), get(m, "http_req_failed", Dict()), get(m, "http_reqs", Dict())
+        if metrics !== nothing
+            dur, fail = get(metrics, "http_req_duration", Dict()), get(metrics, "http_req_failed", Dict())
+            reqs = get(metrics, "http_reqs", Dict())
             row["requests"] = haskey(reqs, "count") ? string(round(Int, reqs["count"])) : ""
             row["req_s"] = fmt(get(reqs, "rate", nothing), 1)
             row["p95_ms"] = fmt(get(dur, "p(95)", nothing)); row["p99_ms"] = fmt(get(dur, "p(99)", nothing))
             row["max_ms"] = fmt(get(dur, "max", nothing), 1)
             row["err_pct"] = haskey(fail, "value") ? fmt(100 * fail["value"]) : ""
-            for k in ("http_req_duration", "http_req_failed"), (n, crossed) in get(get(m, k, Dict()), "thresholds", Dict())
-                crossed === true && push!(failed, n)
+            for metric in ("http_req_duration", "http_req_failed"),
+                (threshold, crossed) in get(get(metrics, metric, Dict()), "thresholds", Dict())
+                crossed === true && push!(failed, threshold)
             end
             ok = rc == 0
         else
             push!(failed, "k6 exit $rc")
         end
     else                                      # blast / users: one or more wrk shards
-        files = sort(filter(f -> occursin(r"^shard-\d+\.txt$", f), readdir(out)), by = f -> parse(Int, match(r"\d+", f).match))
+        files = sort(filter(name -> occursin(r"^shard-\d+\.txt$", name), readdir(out)),
+                     by = name -> parse(Int, match(r"\d+", name).match))
         files = isempty(files) ? [joinpath(out, "wrk.txt")] : joinpath.(out, files)
-        shards = Tuple{Any,Any}[]
-        for fn in files
-            t = readall(fn)
-            js = collect(eachmatch(r"BLAST_JSON (\{.*\})", t)); qs = collect(eachmatch(r"BLAST_Q (\[.*\])", t))
-            isempty(js) || push!(shards, (JSON.parse(js[end][1]), isempty(qs) ? nothing : JSON.parse(qs[end][1])))
+        shards = Tuple{Any,Any}[]                 # (summary, quantiles) per shard
+        for file in files
+            text = readall(file)
+            summaries = collect(eachmatch(r"BLAST_JSON (\{.*\})", text))
+            quantile_lines = collect(eachmatch(r"BLAST_Q (\[.*\])", text))
+            isempty(summaries) || push!(shards, (JSON.parse(summaries[end][1]),
+                                                 isempty(quantile_lines) ? nothing : JSON.parse(quantile_lines[end][1])))
         end
         if !isempty(shards)
             errkeys = ("err_status", "err_connect", "err_read", "err_write", "err_timeout")
-            reqs = sum(b["requests"] for (b, _) in shards)
-            errs = sum(b[k] for (b, _) in shards for k in errkeys)
-            connect_errs = sum(b["err_connect"] for (b, _) in shards)
-            rps = sum(b["requests"] / (b["duration_us"] / 1e6) for (b, _) in shards if b["duration_us"] > 0; init = 0.0)
-            function pct(p)               # merged quantile: each shard's 200 quantiles weighted by its request count
-                samples = sort([(Float64(v), b["requests"] / 200) for (b, q) in shards if q !== nothing for v in q])
-                isempty(samples) && return maximum(b[p == 95 ? "p95_us" : "p99_us"] for (b, _) in shards)
-                target, acc = sum(last.(samples)) * p / 100, 0.0
-                for (v, w) in samples
-                    acc += w
-                    acc >= target && return v
+            reqs = sum(summary["requests"] for (summary, _) in shards)
+            errs = sum(summary[key] for (summary, _) in shards for key in errkeys)
+            connect_errs = sum(summary["err_connect"] for (summary, _) in shards)
+            rps = sum(summary["requests"] / (summary["duration_us"] / 1e6)
+                      for (summary, _) in shards if summary["duration_us"] > 0; init = 0.0)
+            function pct(percent)         # merged quantile: each shard's 200 quantiles weighted by its request count
+                samples = sort([(Float64(latency), summary["requests"] / 200)
+                                for (summary, quantiles) in shards if quantiles !== nothing for latency in quantiles])
+                isempty(samples) && return maximum(summary[percent == 95 ? "p95_us" : "p99_us"] for (summary, _) in shards)
+                target, acc = sum(last.(samples)) * percent / 100, 0.0
+                for (latency, weight) in samples
+                    acc += weight
+                    acc >= target && return latency
                 end
                 samples[end][1]
             end
             p95, p99 = pct(95) / 1000, pct(99) / 1000
-            err = 100 * errs / max(reqs + sum(b["err_connect"] for (b, _) in shards), 1)
+            err = 100 * errs / max(reqs + connect_errs, 1)
             row["requests"] = string(round(Int, reqs)); row["req_s"] = fmt(rps, 1)
             row["p95_ms"] = fmt(p95); row["p99_ms"] = fmt(p99)
-            row["max_ms"] = fmt(maximum(b["max_us"] for (b, _) in shards) / 1000, 1); row["err_pct"] = fmt(err)
+            row["max_ms"] = fmt(maximum(summary["max_us"] for (summary, _) in shards) / 1000, 1); row["err_pct"] = fmt(err)
             row["est_users"] = gen == "blast" ? string(round(Int, rps * USERS_PER_REQ_S)) : ""
             p95 >= 500 && push!(failed, "p(95)<500")
             p99 >= 1000 && push!(failed, "p(99)<1000")
@@ -127,20 +138,22 @@ function record(out, rc, csv_path)
     row["failed_on"] = join(failed, " ")
 
     # host-side samples (dev/ct.sh sampler)
-    cpu, cg, rss, gm, fds = Int[], Int[], Int[], Float64[], Int[]
+    cpu, cg, rss, genmem, fds = Int[], Int[], Int[], Float64[], Int[]
     mainc, runq, thr = Int[], Int[], Int[]           # per window, paired with cpu
     sysc = Int[]                                      # main thread's kernel share (runs since 2026-11-10)
     for line in eachline(IOBuffer(readall(joinpath(out, "stats.log"))))
-        d = kv(line)
-        if haskey(d, "cpu")
-            push!(cpu, parse(Int, d["cpu"])); push!(cg, parse(Int, d["cgmem_mb"])); push!(rss, parse(Int, d["rss_mb"]))
-            haskey(d, "fds") && push!(fds, parse(Int, d["fds"]))
-            haskey(d, "main") && (push!(mainc, parse(Int, d["main"])); push!(runq, parse(Int, d["runq"]));
-                                  push!(thr, parse(Int, d["thr"])))
-            haskey(d, "sys") && push!(sysc, parse(Int, d["sys"]))
+        sample = kv(line)
+        if haskey(sample, "cpu")
+            push!(cpu, parse(Int, sample["cpu"])); push!(cg, parse(Int, sample["cgmem_mb"]))
+            push!(rss, parse(Int, sample["rss_mb"]))
+            haskey(sample, "fds") && push!(fds, parse(Int, sample["fds"]))
+            haskey(sample, "main") && (push!(mainc, parse(Int, sample["main"])); push!(runq, parse(Int, sample["runq"]));
+                                       push!(thr, parse(Int, sample["thr"])))
+            haskey(sample, "sys") && push!(sysc, parse(Int, sample["sys"]))
         end
-        mm = match(r"^([\d.]+)([kMG]?B)", get(d, "genmem", ""))
-        mm === nothing || push!(gm, parse(Float64, mm[1]) * Dict("B" => 1e-6, "kB" => 1e-3, "MB" => 1.0, "GB" => 1e3)[mm[2]])
+        mem = match(r"^([\d.]+)([kMG]?B)", get(sample, "genmem", ""))
+        mem === nothing ||
+            push!(genmem, parse(Float64, mem[1]) * Dict("B" => 1e-6, "kB" => 1e-3, "MB" => 1.0, "GB" => 1e3)[mem[2]])
     end
     busy = filter(>(2), cpu); isempty(busy) && (busy = cpu)
     log = readall(joinpath(out, "server.log"))
@@ -149,36 +162,37 @@ function record(out, rc, csv_path)
     isempty(busy) || (row["srv_cpu_avg"] = string(round(Int, sum(busy) / length(busy))))
     isempty(cpu) || (row["srv_cpu_max"] = string(maximum(cpu)))
     if !isempty(mainc)                      # averaged over the same busy windows as srv_cpu_avg
-        bi = [k for k in eachindex(cpu) if cpu[k] > 2]; isempty(bi) && (bi = collect(eachindex(cpu)))
-        avg(v) = string(round(Int, sum(v[bi]) / length(bi)))
+        busy_idx = [idx for idx in eachindex(cpu) if cpu[idx] > 2]; isempty(busy_idx) && (busy_idx = collect(eachindex(cpu)))
+        avg(values) = string(round(Int, sum(values[busy_idx]) / length(busy_idx)))
         row["srv_main_avg"] = avg(mainc); row["srv_runq_avg"] = avg(runq)
         length(sysc) == length(cpu) && (row["srv_main_sys_avg"] = avg(sysc))
         # (not the last sample: the throttling counter jumps while the container shuts down)
-        tb = filter(!=(length(thr)), bi); row["srv_thr_avg"] = isempty(tb) ? "0" : string(round(Int, sum(thr[tb]) / length(tb)))
+        thr_idx = filter(!=(length(thr)), busy_idx)
+        row["srv_thr_avg"] = isempty(thr_idx) ? "0" : string(round(Int, sum(thr[thr_idx]) / length(thr_idx)))
         row["srv_runq_max"] = string(maximum(runq))
     end
     isempty(rss) || (row["srv_rss_peak_mb"] = string(maximum(rss)))
     isempty(cg) || (row["srv_cgmem_peak_mb"] = string(maximum(cg)))
-    isempty(gm) || (row["gen_mem_peak"] = @sprintf("%.0fMB", maximum(gm)))
-    bm = match(r"boot_ms=(\d+)", log); bm === nothing || (row["boot_ms"] = bm[1])
+    isempty(genmem) || (row["gen_mem_peak"] = @sprintf("%.0fMB", maximum(genmem)))
+    boot = match(r"boot_ms=(\d+)", log); boot === nothing || (row["boot_ms"] = boot[1])
 
     # allocation / GC from the server's "stats" lines (--debug); only windows with real load count
-    st = [kv(l) for l in split(log, '\n') if startswith(l, "stats ")]
-    loaded = filter(x -> parse(Int, get(x, "reqs", "0")) >= 1000, st)
+    stats = [kv(line) for line in split(log, '\n') if startswith(line, "stats ")]
+    loaded = filter(window -> parse(Int, get(window, "reqs", "0")) >= 1000, stats)
     if !isempty(loaded)
-        per = sort([parse(Int, x["alloc_per_req"]) for x in loaded])
+        per = sort([parse(Int, window["alloc_per_req"]) for window in loaded])
         row["alloc_b_per_req"] = string(per[length(per)÷2+1])
-        row["gc_ms"] = string(sum(parse(Int, x["gc_ms"]) for x in st))
-        row["gc_max_pause_ms"] = string(maximum(parse(Int, x["max_pause_ms"]) for x in st))
-        lw = sort([parse(Int, x["loop_wait_pct"]) for x in loaded if haskey(x, "loop_wait_pct")])
-        isempty(lw) || (row["loop_wait_pct"] = string(lw[length(lw)÷2+1]))
+        row["gc_ms"] = string(sum(parse(Int, window["gc_ms"]) for window in stats))
+        row["gc_max_pause_ms"] = string(maximum(parse(Int, window["max_pause_ms"]) for window in stats))
+        loop_wait = sort([parse(Int, window["loop_wait_pct"]) for window in loaded if haskey(window, "loop_wait_pct")])
+        isempty(loop_wait) || (row["loop_wait_pct"] = string(loop_wait[length(loop_wait)÷2+1]))
     end
 
     # open connections (--debug): epoll sockets are fds (julia's fds minus the ones it holds anyway); io_uring
     # sockets are direct descriptors, not fds, so they come from the server's own stats lines
     conns = if row["transport"] == "uring"
-        cs = [parse(Int, x["conns"]) for x in st if haskey(x, "conns")]
-        isempty(cs) ? nothing : maximum(cs)
+        counts = [parse(Int, window["conns"]) for window in stats if haskey(window, "conns")]
+        isempty(counts) ? nothing : maximum(counts)
     else
         isempty(fds) ? nothing : maximum(fds) - BASE_FDS
     end
@@ -196,9 +210,9 @@ function record(out, rc, csv_path)
     end
 
     rows = read_csv(csv_path)
-    for r in rows
-        isempty(get(r, "gen", "")) && (r["gen"] = "k6")
-        isempty(get(r, "debug", "")) && (r["debug"] = "1")   # runs before the flag existed sampled everything
+    for old in rows
+        isempty(get(old, "gen", "")) && (old["gen"] = "k6")
+        isempty(get(old, "debug", "")) && (old["debug"] = "1")   # runs before the flag existed sampled everything
     end
     push!(rows, row)
     write_csv(csv_path, rows)
@@ -227,51 +241,51 @@ function report(csv_path, readme_path)
     steps = String[]
     best = Dict{String,Dict{String,Any}}()
     blast_runs = Dict{String,Vector{Float64}}()
-    for r in rows
-        lab = r["label"]
-        any(p -> startswith(lowercase(lab), p), ("probe", "smoke")) && continue   # measurements, not changes
-        haskey(best, lab) || (push!(steps, lab); best[lab] = Dict{String,Any}("k6" => nothing, "users" => nothing, "blast" => nothing))
-        r["pass"] == "1" || continue
-        gen = isempty(get(r, "gen", "")) ? "k6" : r["gen"]
+    for run in rows
+        label = run["label"]
+        any(prefix -> startswith(lowercase(label), prefix), ("probe", "smoke")) && continue   # measurements, not changes
+        haskey(best, label) || (push!(steps, label); best[label] = Dict{String,Any}("k6" => nothing, "users" => nothing, "blast" => nothing))
+        run["pass"] == "1" || continue
+        gen = isempty(get(run, "gen", "")) ? "k6" : run["gen"]
         if gen == "blast"                     # blast varies ~10% run to run: keep all, take the median
-            push!(get!(blast_runs, lab, Float64[]), parse(Float64, r["req_s"]))
+            push!(get!(blast_runs, label, Float64[]), parse(Float64, run["req_s"]))
             continue
         end
-        v = parse(Int, r["vus"])
-        b = best[lab]
-        if b[gen] === nothing || v > b[gen] || (v == b[gen] && gen == "users")
-            b[gen] = v
-            gen == "users" && (b["rss"] = get(r, "srv_rss_peak_mb", ""))
+        vus = parse(Int, run["vus"])
+        top = best[label]
+        if top[gen] === nothing || vus > top[gen] || (vus == top[gen] && gen == "users")
+            top[gen] = vus
+            gen == "users" && (top["rss"] = get(run, "srv_rss_peak_mb", ""))
         end
     end
-    for (lab, xs) in blast_runs
-        best[lab]["blast"] = median(xs); best[lab]["nblast"] = length(xs)
+    for (label, req_rates) in blast_runs
+        best[label]["blast"] = median(req_rates); best[label]["nblast"] = length(req_rates)
     end
     delta(cur, prev) = cur === nothing || prev === nothing ? "" : @sprintf(" (%+.0f%%)", 100 * (cur - prev) / prev)
 
-    L = ["Best local result per change. Raw runs: [stress-results.csv](stress-results.csv); how to run: above.",
+    lines = ["Best local result per change. Raw runs: [stress-results.csv](stress-results.csv); how to run: above.",
         "Blast req/s (max throughput at 1 CPU): median of the passing runs (they vary ~10%), with % change against the",
         "previous change and the number of runs. Changes under ~10% are noise unless they repeat.",
         "k6 / wrk users = highest passing run (not always a full ladder). k6 is capped near 20k users on this host;",
         "wrk users (`GEN=users`, think time per connection) are cheap, so they reach the connection limits.", "",
         "| change | k6 users | wrk users (server RSS) | blast req/s |", "|---|--:|--:|--:|"]
     prev = Dict{String,Any}("k6" => nothing, "users" => nothing, "blast" => nothing)
-    for lab in steps
-        b = best[lab]
-        k6 = b["k6"] === nothing ? "–" : commas(b["k6"])
-        us = b["users"] === nothing ? "–" : "$(commas(b["users"])) ($(isempty(get(b, "rss", "")) ? "?" : b["rss"]) MB)"
-        bl = b["blast"] === nothing ? "–" : "$(commas(b["blast"]))$(delta(b["blast"], prev["blast"])), n=$(get(b, "nblast", 1))"
-        push!(L, "| $lab | $k6 | $us | $bl |")
-        for g in ("k6", "users", "blast")
-            b[g] === nothing || (prev[g] = b[g])
+    for label in steps
+        top = best[label]
+        k6 = top["k6"] === nothing ? "–" : commas(top["k6"])
+        users = top["users"] === nothing ? "–" : "$(commas(top["users"])) ($(isempty(get(top, "rss", "")) ? "?" : top["rss"]) MB)"
+        blast = top["blast"] === nothing ? "–" : "$(commas(top["blast"]))$(delta(top["blast"], prev["blast"])), n=$(get(top, "nblast", 1))"
+        push!(lines, "| $label | $k6 | $users | $blast |")
+        for gen in ("k6", "users", "blast")
+            top[gen] === nothing || (prev[gen] = top[gen])
         end
     end
 
     readme = read(readme_path, String)
-    bm, em = "<!-- results:begin -->", "<!-- results:end -->"
-    block = bm * "\n" * join(L, "\n") * "\n" * em
-    if occursin(bm, readme)
-        readme = first(split(readme, bm)) * block * last(split(readme, em))
+    begin_mark, end_mark = "<!-- results:begin -->", "<!-- results:end -->"
+    block = begin_mark * "\n" * join(lines, "\n") * "\n" * end_mark
+    if occursin(begin_mark, readme)
+        readme = first(split(readme, begin_mark)) * block * last(split(readme, end_mark))
     else
         readme = rstrip(readme) * "\n\n## Progress\n\n" * block * "\n"
     end

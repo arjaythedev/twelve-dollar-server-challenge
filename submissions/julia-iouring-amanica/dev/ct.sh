@@ -23,7 +23,13 @@
 #   (JR_DEBUG=1). Off by default so measuring costs nothing; the CSV's debug column says which.
 # Env: CKPT (auto: SQLite's automatic checkpoint on the event loop, for A/B; default: background thread),
 #      HOLD_PAGES (WAL pages at which writes wait for the checkpoint; 0: never; default in src/db.jl),
+#      TAIL_PAGES + TAIL_MIN (tail holds, nish #606: hold once the WAL has TAIL_MIN pages and a checkpoint left
+#      at most TAIL_PAGES to copy; defaults 1024 and 16384; TAIL_PAGES=0: off),
+#      VFS (default unix-excl; VFS=default: SQLite's), CKNICE (checkpoint thread nice, default 19; 0: unchanged),
 #      RESTART (loop: the event loop's next write restarts the WAL, for A/B; default: the checkpoint thread),
+#      WWIN_MS (write window, ms; 0: off; default 20 in src/db.jl),
+#      PRE_RINGS (io_uring rings opened at startup; default 5), TASKRUN_SKIP (on: enter idle rings only with work; default off), FAIL_RING (test: rings N and up fail to open),
+#      RCVBUF (listener SO_RCVBUF bytes), QUICKACK (off: TCP_QUICKACK 0), DEFER_ACCEPT (seconds): socket A/Bs, default kernel,
 #      AOT (0: run src/main.jl on the JIT, for A/B; default: the juliac --trim build from build.sh),
 #      HMAC (oneshot: OpenSSL HMAC() per token, for A/B; default: one keyed HMAC_CTX re-initialised per token),
 #      WRITER (on: a writer thread commits the writes in batches, for A/B; default: writes on the event loop),
@@ -96,7 +102,7 @@ box() {
 # the generator container's memory and, with --debug, julia's open fds (~ connections + ~23).
 sampler() { # sampler <server> <generator>
   set +e +o pipefail   # a failed read must not end the sampling
-  local srv="$1" g="$2" pid cg prev="" usec thr csy now_ns mem rss fds gm run wait stime TICKS
+  local srv="$1" gen_name="$2" pid cg prev="" usec thr csy now_ns mem rss fds gm run wait stime TICKS
   TICKS="$(getconf CLK_TCK)"
   pid="$(podman inspect -f '{{.State.Pid}}' "$srv" 2>/dev/null)" || return 0
   cg="/sys/fs/cgroup$(cut -d: -f3- "/proc/$pid/cgroup" 2>/dev/null)"
@@ -114,7 +120,7 @@ sampler() { # sampler <server> <generator>
       rss="$(awk '/^VmRSS/{print $2}' "/proc/$pid/status" 2>/dev/null)"
       fds=""   # /proc/<pid>/fd of a rootless container is only readable inside podman's user namespace
       [ "$DEBUG" = 1 ] && fds=" fds=$(podman unshare ls "/proc/$pid/fd" 2>/dev/null | wc -l || true)"
-      gm="$(podman stats --no-stream --format '{{.MemUsage}}' "$g" 2>/dev/null | cut -d' ' -f1)"
+      gm="$(podman stats --no-stream --format '{{.MemUsage}}' "$gen_name" 2>/dev/null | cut -d' ' -f1)"
       echo "$(date +%T) cpu=$(( (usec - $1) * 100000 / (now_ns - $2) )) main=$(( (run - $3) * 100 / (now_ns - $2) )) sys=$(( (stime - $6) * 100 * 1000000000 / TICKS / (now_ns - $2) )) csys=$(( (csy - $7) * 100000 / (now_ns - $2) )) runq=$(( (wait - $4) * 100 / (now_ns - $2) )) thr=$(( (${thr:-0} - $5) * 100000 / (now_ns - $2) )) cgmem_mb=$(( mem >> 20 )) rss_mb=$(( ${rss:-0} >> 10 ))$fds genmem=${gm:-?}"
     fi
     [ -n "$usec" ] && prev="$usec $now_ns $run $wait ${thr:-0} $stime $csy"
@@ -137,21 +143,21 @@ run_k6() { # run_k6 <server> <name> <n> <dur> <out>   (bench/load.js, the scorin
 # users: shard start times are spread over RAMP_UP (wrk opens all its connections at once), and all
 # shards end together. Output: <out>/shard-<i>.txt, merged by record.py.
 run_wrk() { # run_wrk <server> <name> <n> <dur> <out> <lua> <stagger 0|1>
-  local n="$3" per shards t dur_s ramp_s script i c off len
+  local nconns="$3" per shards threads dur_s ramp_s script shard conns off len
   per="${CONNS_PER_SHARD:-5000}"
-  shards="${SHARDS:-$(( (n + per - 1) / per ))}"; [ "$shards" -lt 1 ] && shards=1
-  per=$(( (n + shards - 1) / shards ))
-  t="$WRK_THREADS"; [ "$per" -lt "$t" ] && t="$per"
+  shards="${SHARDS:-$(( (nconns + per - 1) / per ))}"; [ "$shards" -lt 1 ] && shards=1
+  per=$(( (nconns + shards - 1) / shards ))
+  threads="$WRK_THREADS"; [ "$per" -lt "$threads" ] && threads="$per"
   dur_s="$(secs "$4")"; ramp_s=0; [ "$7" = 1 ] && ramp_s="$(secs "$RAMP_UP")"
   script=""
-  for ((i = 0; i < shards; i++)); do
-    c=$(( i < shards - 1 ? per : n - per * (shards - 1) )); [ "$c" -lt 1 ] && break
-    off="$(awk "BEGIN{printf \"%.2f\", $ramp_s * $i / $shards}")"
+  for ((shard = 0; shard < shards; shard++)); do
+    conns=$(( shard < shards - 1 ? per : nconns - per * (shards - 1) )); [ "$conns" -lt 1 ] && break
+    off="$(awk "BEGIN{printf \"%.2f\", $ramp_s * $shard / $shards}")"
     len="$(awk "BEGIN{printf \"%d\", $ramp_s - $off + $dur_s}")"
-    script+="( sleep $off; exec wrk -t$(( c < t ? c : t )) -c$c -d${len}s --timeout 10s -s $6 http://127.0.0.$(( i % 250 + 1 )):3000 > /out/shard-$i.txt 2>&1 ) & "
+    script+="( sleep $off; exec wrk -t$(( conns < threads ? conns : threads )) -c$conns -d${len}s --timeout 10s -s $6 http://127.0.0.$(( shard % 250 + 1 )):3000 > /out/shard-$shard.txt 2>&1 ) & "
   done
   script+="wait"
-  echo "   $shards shard(s) x ~$per connections, $t thread(s) each$([ "$7" = 1 ] && echo ", started over $RAMP_UP")"
+  echo "   $shards shard(s) x ~$per connections, $threads thread(s) each$([ "$7" = 1 ] && echo ", started over $RAMP_UP")"
   podman run --rm --name "$2" --network "container:$1" --ulimit nofile="$(ulimit -Hn)":"$(ulimit -Hn)" \
     -v "$HERE/dev/blast.lua:/blast.lua:ro" -v "$HERE/dev/users.lua:/users.lua:ro" \
     -v "$ROOT/seed/tokens.json:/seed/tokens.json:ro" -v "$5:/out" --entrypoint sh "$WRK_IMAGE" -c "$script"
@@ -159,19 +165,19 @@ run_wrk() { # run_wrk <server> <name> <n> <dur> <out> <lua> <stagger 0|1>
 
 run_blast() { # warm-up (JIT, page cache) first, not recorded
   mkdir -p "$5/warmup"
-  local d="$4"; set -- "$1" "$2" "$3" "$WARMUP" "$5/warmup"; run_wrk "$@" /blast.lua 0 >/dev/null
-  set -- "$1" "$2" "$3" "$d" "${5%/warmup}"; run_wrk "$@" /blast.lua 0
+  local dur="$4"; set -- "$1" "$2" "$3" "$WARMUP" "$5/warmup"; run_wrk "$@" /blast.lua 0 >/dev/null
+  set -- "$1" "$2" "$3" "$dur" "${5%/warmup}"; run_wrk "$@" /blast.lua 0
 }
 run_users() { run_wrk "$@" /users.lua 1; }
 
 # One run. Sets RUN_PASS=1/0.
 stress_run() { # stress_run <n> <duration>
-  local n="$1" dur="$2" out name gname rc=0 statpid commit
-  out="$HERE/results/$(date +%Y%m%d-%H%M%S)-$GEN$n"; mkdir -p "$out"
-  name="jr-srv-$$-$n"; gname="jr-gen-$$-$n"
+  local load="$1" dur="$2" out name gname rc=0 statpid commit
+  out="$HERE/results/$(date +%Y%m%d-%H%M%S)-$GEN$load"; mkdir -p "$out"
+  name="jr-srv-$$-$load"; gname="jr-gen-$$-$load"
   # shellcheck disable=SC2064
   # remove this run's containers however the script ends (an interrupted run left idle servers behind)
-  local vol="jr-data-$$-$n" dataopt=(-e JR_DATA=/work/data)
+  local vol="jr-data-$$-$load" dataopt=(-e JR_DATA=/work/data)
   [ "$DATA" = volume ] && dataopt=(-v "$vol:/data:U" -e JR_DATA=/data)
   trap "podman rm -f $name $gname >/dev/null 2>&1; podman volume rm -f $vol >/dev/null 2>&1 || true" EXIT
   trap "podman rm -f $name $gname >/dev/null 2>&1; podman volume rm -f $vol >/dev/null 2>&1; exit 130" INT TERM HUP PIPE
@@ -185,7 +191,7 @@ stress_run() { # stress_run <n> <duration>
   [ -n "${IO_WBPS:-}" ] && io+=(--device-write-bps "$dev:$IO_WBPS")
   [ -n "${IO_RIOPS:-}" ] && io+=(--device-read-iops "$dev:$IO_RIOPS")
   [ -n "${IO_WIOPS:-}" ] && io+=(--device-write-iops "$dev:$IO_WIOPS")
-  box -d --name "$name" "${dataopt[@]}" "${io[@]}" -e JR_DEBUG="$DEBUG" -e JR_TRANSPORT="${TRANSPORT:-}" -e JR_CKPT="${CKPT:-}" -e JR_HOLD_PAGES="${HOLD_PAGES:-}" -e JR_RESTART="${RESTART:-}" -e JR_WWIN_MS="${WWIN_MS:-}" -e JR_GROUP="${GROUP:-}" -e JR_READTXN="${READTXN:-}" -e JR_NBUF="${NBUF:-}" -e JR_WAITN="${WAITN:-}" -e JR_WAIT_NS="${WAIT_NS:-}" -e JR_WRITER="${WRITER:-}" -e JR_HMAC="${HMAC:-}" -e JR_AOT="${AOT:-}" -e JR_PROFILE="${PROFILE:-}" -e JR_FEED="${FEED:-}" -e JR_ENTRY="$ENTRY" -e JR_SQLITE_OPT="${SQLITE_OPT:-}" -e JR_PGO="${PGO:-}" -e JR_PRAGMAS="${PRAGMAS:-}" --sysctl net.ipv4.ip_local_port_range="1024 65535" \
+  box -d --name "$name" "${dataopt[@]}" "${io[@]}" -e JR_DEBUG="$DEBUG" -e JR_TRANSPORT="${TRANSPORT:-}" -e JR_CKPT="${CKPT:-}" -e JR_HOLD_PAGES="${HOLD_PAGES:-}" -e JR_TAIL_PAGES="${TAIL_PAGES:-}" -e JR_TAIL_MIN="${TAIL_MIN:-}" -e JR_VFS="${VFS:-}" -e JR_CKNICE="${CKNICE:-}" -e JR_RESTART="${RESTART:-}" -e JR_WWIN_MS="${WWIN_MS:-}" -e JR_PRE_RINGS="${PRE_RINGS:-}" -e JR_TASKRUN_SKIP="${TASKRUN_SKIP:-}" -e JR_FAIL_RING="${FAIL_RING:-}" -e JR_RCVBUF="${RCVBUF:-}" -e JR_QUICKACK="${QUICKACK:-}" -e JR_DEFER_ACCEPT="${DEFER_ACCEPT:-}" -e JR_GROUP="${GROUP:-}" -e JR_READTXN="${READTXN:-}" -e JR_NBUF="${NBUF:-}" -e JR_WAITN="${WAITN:-}" -e JR_WAIT_NS="${WAIT_NS:-}" -e JR_WRITER="${WRITER:-}" -e JR_HMAC="${HMAC:-}" -e JR_AOT="${AOT:-}" -e JR_PROFILE="${PROFILE:-}" -e JR_FEED="${FEED:-}" -e JR_ENTRY="$ENTRY" -e JR_SQLITE_OPT="${SQLITE_OPT:-}" -e JR_PGO="${PGO:-}" -e JR_PRAGMAS="${PRAGMAS:-}" --sysctl net.ipv4.ip_local_port_range="1024 65535" \
     "$IMAGE" bash /src/submissions/julia-iouring-amanica/dev/in-container.sh serve >/dev/null
   for _ in $(seq 600); do
     podman exec "$name" curl -sf http://127.0.0.1:3000/health >/dev/null 2>&1 && break
@@ -197,10 +203,10 @@ stress_run() { # stress_run <n> <duration>
     echo "FAIL: server not healthy (log: ${out#"$HERE"/}/server.log):" >&2; tail -20 "$out/server.log" >&2
     return 1
   fi
-  echo "== GEN=$GEN N=$n DURATION=$dur -> ${out#"$HERE"/}"
+  echo "== GEN=$GEN N=$load DURATION=$dur -> ${out#"$HERE"/}"
   sampler "$name" "$gname" > "$out/stats.log" 2>&1 &
   statpid=$!
-  "run_$GEN" "$name" "$gname" "$n" "$dur" "$out" || rc=$?
+  "run_$GEN" "$name" "$gname" "$load" "$dur" "$out" || rc=$?
   podman logs "$name" > "$out/server.log" 2>&1 || true
   podman exec "$name" cat /sys/fs/cgroup/io.stat > "$out/io.stat" 2>/dev/null || true   # bytes/ops the server did
   podman rm -f "$name" >/dev/null 2>&1 || true
@@ -210,17 +216,17 @@ stress_run() { # stress_run <n> <duration>
   commit="$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo none)"
   git -C "$HERE" status --porcelain -- . 2>/dev/null | grep -q . && commit="$commit+dirty"
   RUN_PASS=0
-  local notes="${NOTES:+$NOTES; }DATA=$DATA${CKPT:+; CKPT=$CKPT}${HOLD_PAGES:+; HOLD_PAGES=$HOLD_PAGES}${RESTART:+; RESTART=$RESTART}${WWIN_MS:+; WWIN_MS=$WWIN_MS}${GROUP:+; GROUP=$GROUP}${WRITER:+; WRITER=$WRITER}${HMAC:+; HMAC=$HMAC}${AOT:+; AOT=$AOT}${PROFILE:+; PROFILE=$PROFILE}${FEED:+; FEED=$FEED}${ENTRY:+; ENTRY=$ENTRY}${SQLITE_OPT:+; SQLITE_OPT=$SQLITE_OPT}${PGO:+; PGO=$PGO}${WAITN:+; WAITN=$WAITN}${WAIT_NS:+; WAIT_NS=$WAIT_NS}${PRAGMAS:+; PRAGMAS=$PRAGMAS}${IO_RBPS:+; IO_RBPS=$IO_RBPS}${IO_WBPS:+; IO_WBPS=$IO_WBPS}${IO_RIOPS:+; IO_RIOPS=$IO_RIOPS}${IO_WIOPS:+; IO_WIOPS=$IO_WIOPS}"
-  DEBUG="$DEBUG" GEN="$GEN" LABEL="${LABEL//,/;}" NOTES="${notes//,/;}" CPUS="$CPUS" MEM="$MEM" VUS="$n" RAMP="$RAMP_UP" \
+  local notes="${NOTES:+$NOTES; }DATA=$DATA${CKPT:+; CKPT=$CKPT}${HOLD_PAGES:+; HOLD_PAGES=$HOLD_PAGES}${TAIL_PAGES:+; TAIL_PAGES=$TAIL_PAGES}${TAIL_MIN:+; TAIL_MIN=$TAIL_MIN}${VFS:+; VFS=$VFS}${CKNICE:+; CKNICE=$CKNICE}${RESTART:+; RESTART=$RESTART}${WWIN_MS:+; WWIN_MS=$WWIN_MS}${PRE_RINGS:+; PRE_RINGS=$PRE_RINGS}${TASKRUN_SKIP:+; TASKRUN_SKIP=$TASKRUN_SKIP}${FAIL_RING:+; FAIL_RING=$FAIL_RING}${RCVBUF:+; RCVBUF=$RCVBUF}${QUICKACK:+; QUICKACK=$QUICKACK}${DEFER_ACCEPT:+; DEFER_ACCEPT=$DEFER_ACCEPT}${GROUP:+; GROUP=$GROUP}${WRITER:+; WRITER=$WRITER}${HMAC:+; HMAC=$HMAC}${AOT:+; AOT=$AOT}${PROFILE:+; PROFILE=$PROFILE}${FEED:+; FEED=$FEED}${ENTRY:+; ENTRY=$ENTRY}${SQLITE_OPT:+; SQLITE_OPT=$SQLITE_OPT}${PGO:+; PGO=$PGO}${WAITN:+; WAITN=$WAITN}${WAIT_NS:+; WAIT_NS=$WAIT_NS}${PRAGMAS:+; PRAGMAS=$PRAGMAS}${IO_RBPS:+; IO_RBPS=$IO_RBPS}${IO_WBPS:+; IO_WBPS=$IO_WBPS}${IO_RIOPS:+; IO_RIOPS=$IO_RIOPS}${IO_WIOPS:+; IO_WIOPS=$IO_WIOPS}"
+  DEBUG="$DEBUG" GEN="$GEN" LABEL="${LABEL//,/;}" NOTES="${notes//,/;}" CPUS="$CPUS" MEM="$MEM" VUS="$load" RAMP="$RAMP_UP" \
     DUR="$dur" COMMIT="$commit" tools record "$out" "$rc" "$CSV" && RUN_PASS=1
   true
 }
 
 ladder() { # ladder <start> <max> <dur>
-  local n="$1" max="$2" dur="$3" lo=0 hi=0 tol mid
-  while [ "$n" -le "$max" ]; do
-    stress_run "$n" "$dur"
-    if [ "$RUN_PASS" = 1 ]; then lo="$n"; n=$((n * 2)); else hi="$n"; break; fi
+  local load="$1" max="$2" dur="$3" lo=0 hi=0 tol mid
+  while [ "$load" -le "$max" ]; do
+    stress_run "$load" "$dur"
+    if [ "$RUN_PASS" = 1 ]; then lo="$load"; load=$((load * 2)); else hi="$load"; break; fi
   done
   if [ "$hi" = 0 ]; then echo "== passed up to $lo (MAX=$max reached)"; return; fi
   while :; do                                  # narrow down to within 5% (min 250 users / 8 connections)
@@ -256,10 +262,10 @@ case "$cmd" in
   stress) only_run; image; stress_run "${1:-$def_n}" "${2:-$def_dur}"; report >/dev/null; [ "$RUN_PASS" = 1 ] ;;
   ladder) only_run; image; ladder "${1:-$def_start}" "${2:-$def_max}" "${3:-$def_dur}"; report ;;
   report) report ;;
-  clean) n="$(podman ps -a --format '{{.Names}}' | grep -E '^jr-(srv|gen)-' || true)"
+  clean) leftovers="$(podman ps -a --format '{{.Names}}' | grep -E '^jr-(srv|gen)-' || true)"
          # generators first: they share their server's network namespace, so podman refuses the server before them
-         for c in $(echo "$n" | grep '^jr-gen-') $(echo "$n" | grep '^jr-srv-'); do podman rm -f "$c" >/dev/null; done
-         v="$(podman volume ls --format '{{.Name}}' | grep '^jr-data-' || true)"
-         [ -n "$v" ] && podman volume rm -f $v >/dev/null; echo "removed: ${n:-no containers} ${v:-no volumes}" ;;
+         for container in $(echo "$leftovers" | grep '^jr-gen-') $(echo "$leftovers" | grep '^jr-srv-'); do podman rm -f "$container" >/dev/null; done
+         volumes="$(podman volume ls --format '{{.Name}}' | grep '^jr-data-' || true)"
+         [ -n "$volumes" ] && podman volume rm -f $volumes >/dev/null; echo "removed: ${leftovers:-no containers} ${volumes:-no volumes}" ;;
   *) sed -n '2,30p' "$0"; exit 2 ;;
 esac

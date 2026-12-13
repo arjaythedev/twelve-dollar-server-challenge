@@ -115,9 +115,9 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 | 5 | rust-iouring-rkkautsar | #355 | Rust (io_uring, SQLite B-tree reads) | **300,000** ᴿ | 28,417 | 107.7 | 345.0 | 0.00 | 96 | 30 | 1,159 | 2026-11-09 |
 | 5 | swift-iouring-akbashev | #376 | Swift (io_uring, SQLite B-tree reads) | **300,000** ᴬ | 28,183 | 112.1 | 942.5 | 0.00 | 92 | 29 | 1,240 | 2026-11-09 |
 | 5 | c-iouring-jowinjestine | #486 | C (io_uring, SQLite B-tree reads) | **300,000** ᴸ | 28,394 | 199.6 | 425.2 | 0.00 | 83 | 26 | 1,503 | 2026-11-17 |
-| 8 | c-iouring-pavlyhalim | #245 | C (io_uring, SQLite B-tree reads) | **295,000** | 28,013 | 28 | 117 | 0.00 | 81 | 26 | 1,536 | 2026-11-01 |
-| 8 | cpp-io_uring-0329-at | #526 | C++ (io_uring, SQLite B-tree reads) | **295,000** ᴹ | 28,011 | 21.1 | 178.9 | 0.00 | 74 | 24 | 1,135 | 2026-11-30 |
-| 8 | nish-std-amritk | #606 | Nish (TypeScript subset → LLVM native, io_uring, SQLite B-tree reads, PGO) | **295,000** ᶲ | 28,026 | 17.8 | 103.5 | 0.00 | 73 | 23 | 918 | 2026-12-10 |
+| 5 | nish-std-amritk | #607 | Nish (TypeScript subset → LLVM native, io_uring, SQLite B-tree reads, PGO) | **300,000** ᶲ | 28,460 | 26.2 | 168.5 | 0.00 | 72 | 23 | 876 | 2026-12-13 |
+| 9 | c-iouring-pavlyhalim | #245 | C (io_uring, SQLite B-tree reads) | **295,000** | 28,013 | 28 | 117 | 0.00 | 81 | 26 | 1,536 | 2026-11-01 |
+| 9 | cpp-io_uring-0329-at | #526 | C++ (io_uring, SQLite B-tree reads) | **295,000** ᴹ | 28,011 | 21.1 | 178.9 | 0.00 | 74 | 24 | 1,135 | 2026-11-30 |
 | 11 | rust-native-scooter1337 | #267 | Rust (io_uring, SQLite B-tree reads) | **290,000** | 27,580 | 26.5 | 514 | 0.00 | 80 | 26 | 1,035 | 2026-11-02 |
 | 11 | objc-uring-delneg | #326 | Objective-C (GNUstep, io_uring, SQLite B-tree reads) | **290,000** ᵋ | 27,547 | 43 | 614 | 0.00 | 81 | 26 | 658 | 2026-11-06 |
 | 13 | lean-derive-hargup | #153 | Lean 4 (generated C, io_uring) | **280,000** | 26,683 | 141 | 316 | 0.00 | 92 | 31 | 836 | 2026-10-28 |
@@ -1947,7 +1947,12 @@ FrankenPHP 1.13.6, dependency updates, 2026-12-09): **18,000** held 5 min (1,770
 CPU, 0 errors, 1,044 MB; 18,500 and 19,000 failed the 2-minute probe on p95/p99), 42/42 tests, so it's below the merged
 row and isn't merged.
 
-ᶲ **nish-std-amritk** stays on its merged #606 row (`093ee80`). Follow-up PR **#607** (`248d1f8`, Nish 0.62.2 → 0.63.0,
+ᶲ **nish-std-amritk** is scored at its follow-up PR **#607** at commit **`2284579`** (`WRITE_WIN_MS` default 0 → 5:
+writes within 5 ms share one commit; merged 2026-12-13, above #606's 295,000 row): **300,000** (28,460 req/s, p95 26.2 /
+p99 168.5 ms, 0 err, 72 % CPU, 23 µs/req, 876 MB, 2026-12-13), 42/42 tests: 310,000 failed the 2-minute probe on p99
+(3.08 s at 75 % CPU, 0 errors) and 320,000 on p95/p99 (602 ms / 1.23 s at 77 % CPU, 0 errors).
+Its merged #606 code (`093ee80`) held **295,000** (28,026 req/s, p95 17.8 / p99 103.5 ms, 0 err, 73 % CPU, 23 µs/req,
+918 MB, 2026-12-10). Earlier #607 heads: `248d1f8` (Nish 0.62.2 → 0.63.0,
 2026-12-10): **280,000** held 5 min (26,667 req/s, p95 258.5 / p99 780.2 ms, 75 % CPU, 0 errors, 949 MB; 290,000 and
 300,000 failed the 2-minute probe on p99 (2.47 / 11.5 s)), 42/42 tests, so it's below the merged row and isn't merged.
 Re-run at #607's new head `a922121` (compact connection rows, pooled partial buffers, pollWait retry, 2026-12-10):

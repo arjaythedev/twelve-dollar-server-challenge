@@ -81,14 +81,53 @@ export class Out {
     }
     const buf: u8[] = this.buf
     let o: i32 = this.end
+    if (o < 0 || o + 21 > toI32(buf.length)) {
+      return
+    }
+    if (v >= 0 && v < 10) {
+      buf[o] = toU8(48 + toI32(v))
+      this.end = o + 1
+      return
+    }
+    if (v >= 10 && v < 100) {
+      const n32: i32 = toI32(v)
+      const q: i32 = n32 / 10
+      buf[o] = toU8(48 + q)
+      buf[o + 1] = toU8(48 + n32 - q * 10)
+      this.end = o + 2
+      return
+    }
+    if (v >= 100 && v <= 2147483647) {
+      let n32: i32 = toI32(v)
+      let digits: i32 = 3
+      let bound: i32 = 1000
+      while (digits < 10 && n32 >= bound) {
+        digits++
+        if (digits < 10) {
+          bound = bound * 10
+        }
+      }
+      let k: i32 = o + digits - 1
+      while (n32 >= 10) {
+        const q: i32 = n32 / 10
+        if (k >= 0 && k < toI32(buf.length)) {
+          buf[k] = toU8(48 + n32 - q * 10)
+        }
+        n32 = q
+        k--
+      }
+      if (k >= 0 && k < toI32(buf.length)) {
+        buf[k] = toU8(48 + n32)
+      }
+      this.end = o + digits
+      return
+    }
     let n: i64 = v
     if (n < 0) {
       buf[o] = toU8(45)
       o++
       n = -n
     }
-    // The digits are counted by comparison, then written last to first with
-    // one division each.
     let digits: i32 = 1
     let bound: i64 = 10
     while (digits < 19 && n >= bound) {
@@ -100,12 +139,128 @@ export class Out {
     let k: i32 = o + digits - 1
     while (n >= 10) {
       const q: i64 = n / 10
-      buf[k] = toU8(48 + toI32(n - q * 10))
+      if (k >= 0 && k < toI32(buf.length)) {
+        buf[k] = toU8(48 + toI32(n - q * 10))
+      }
       n = q
       k--
     }
-    buf[k] = toU8(48 + toI32(n))
+    if (k >= 0 && k < toI32(buf.length)) {
+      buf[k] = toU8(48 + toI32(n))
+    }
     this.end = o + digits
+  }
+
+  /** Appends the literal `{"id":` directly without a runtime memcpy call. */
+  putIdOpen(): void {
+    if (!this.room(6)) {
+      return
+    }
+    const buf: u8[] = this.buf
+    const o: i32 = this.end
+    if (o >= 0 && o + 6 <= toI32(buf.length)) {
+      buf[o] = 123
+      buf[o + 1] = 34
+      buf[o + 2] = 105
+      buf[o + 3] = 100
+      buf[o + 4] = 34
+      buf[o + 5] = 58
+      this.end = o + 6
+    }
+  }
+
+  /** Appends `,"body":` directly. */
+  putBodyKey(): void {
+    if (!this.room(8)) {
+      return
+    }
+    const buf: u8[] = this.buf
+    const o: i32 = this.end
+    if (o >= 0 && o + 8 <= toI32(buf.length)) {
+      buf[o] = 44
+      buf[o + 1] = 34
+      buf[o + 2] = 98
+      buf[o + 3] = 111
+      buf[o + 4] = 100
+      buf[o + 5] = 121
+      buf[o + 6] = 34
+      buf[o + 7] = 58
+      this.end = o + 8
+    }
+  }
+
+  /** Appends `,"created_at":` directly. */
+  putCreatedKey(): void {
+    if (!this.room(14)) {
+      return
+    }
+    const buf: u8[] = this.buf
+    const o: i32 = this.end
+    if (o >= 0 && o + 14 <= toI32(buf.length)) {
+      buf[o] = 44
+      buf[o + 1] = 34
+      buf[o + 2] = 99
+      buf[o + 3] = 114
+      buf[o + 4] = 101
+      buf[o + 5] = 97
+      buf[o + 6] = 116
+      buf[o + 7] = 101
+      buf[o + 8] = 100
+      buf[o + 9] = 95
+      buf[o + 10] = 97
+      buf[o + 11] = 116
+      buf[o + 12] = 34
+      buf[o + 13] = 58
+      this.end = o + 14
+    }
+  }
+
+  /** Appends `,"author":` directly. */
+  putAuthorKey(): void {
+    if (!this.room(10)) {
+      return
+    }
+    const buf: u8[] = this.buf
+    const o: i32 = this.end
+    if (o >= 0 && o + 10 <= toI32(buf.length)) {
+      buf[o] = 44
+      buf[o + 1] = 34
+      buf[o + 2] = 97
+      buf[o + 3] = 117
+      buf[o + 4] = 116
+      buf[o + 5] = 104
+      buf[o + 6] = 111
+      buf[o + 7] = 114
+      buf[o + 8] = 34
+      buf[o + 9] = 58
+      this.end = o + 10
+    }
+  }
+
+  /** Appends `,"like_count":` directly. */
+  putLikeKey(): void {
+    if (!this.room(14)) {
+      return
+    }
+    const buf: u8[] = this.buf
+    const o: i32 = this.end
+    if (o >= 0 && o + 14 <= toI32(buf.length)) {
+      buf[o] = 44
+      buf[o + 1] = 34
+      buf[o + 2] = 108
+      buf[o + 3] = 105
+      buf[o + 4] = 107
+      buf[o + 5] = 101
+      buf[o + 6] = 95
+      buf[o + 7] = 99
+      buf[o + 8] = 111
+      buf[o + 9] = 117
+      buf[o + 10] = 110
+      buf[o + 11] = 116
+      buf[o + 12] = 34
+      buf[o + 13] = 58
+      this.end = o + 14
+    }
   }
 
   /** `src[off, off + len)`, UTF-8, as a JSON string with its quotes. */

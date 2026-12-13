@@ -1,5 +1,5 @@
 # Minimal JSON reader: validates a whole document and picks out a few top-level object fields.
-# Positions are 1-based indices into a byte vector; `e` is the last valid index.
+# Positions are 1-based indices into a byte vector; `last` is the last valid index.
 
 const JT_MISSING = 0
 const JT_STRING = 1
@@ -17,255 +17,256 @@ mutable struct Fields
 end
 Fields() = Fields(false, zeros(Int, MAXFIELDS), zeros(Int, MAXFIELDS), zeros(Int, MAXFIELDS))
 
-@inline isws(c::UInt8) = c == 0x20 || c == 0x09 || c == 0x0a || c == 0x0d
-@inline function skipws(d::Vector{UInt8}, i::Int, e::Int)
-    @inbounds while i <= e && isws(d[i])
-        i += 1
+@inline isws(byte::UInt8) = byte == 0x20 || byte == 0x09 || byte == 0x0a || byte == 0x0d
+@inline function skipws(data::Vector{UInt8}, pos::Int, last::Int)
+    @inbounds while pos <= last && isws(data[pos])
+        pos += 1
     end
-    i
+    pos
 end
-@inline isdigitb(c::UInt8) = 0x30 <= c <= 0x39
-@inline function ishex(c::UInt8)
-    isdigitb(c) || (0x61 <= c <= 0x66) || (0x41 <= c <= 0x46)
+@inline isdigitb(byte::UInt8) = 0x30 <= byte <= 0x39
+@inline function ishex(byte::UInt8)
+    isdigitb(byte) || (0x61 <= byte <= 0x66) || (0x41 <= byte <= 0x46)
 end
 
 # Each scan_* returns the index just past the value, or 0 on a syntax error.
-function scan_string(d::Vector{UInt8}, i::Int, e::Int)
+function scan_string(data::Vector{UInt8}, pos::Int, last::Int)
     @inbounds begin
-        (i <= e && d[i] == UInt8('"')) || return 0
-        i += 1
-        while i <= e
-            c = d[i]
-            if c == UInt8('"')
-                return i + 1
-            elseif c == UInt8('\\')
-                i + 1 <= e || return 0
-                x = d[i+1]
-                if x == UInt8('u')
-                    i + 5 <= e || return 0
-                    for k in 2:5
-                        ishex(d[i+k]) || return 0
+        (pos <= last && data[pos] == UInt8('"')) || return 0
+        pos += 1
+        while pos <= last
+            byte = data[pos]
+            if byte == UInt8('"')
+                return pos + 1
+            elseif byte == UInt8('\\')
+                pos + 1 <= last || return 0
+                escape = data[pos+1]
+                if escape == UInt8('u')
+                    pos + 5 <= last || return 0
+                    for hex_at in 2:5
+                        ishex(data[pos+hex_at]) || return 0
                     end
-                    i += 6
-                elseif x in (UInt8('"'), UInt8('\\'), UInt8('/'), UInt8('b'), UInt8('f'), UInt8('n'), UInt8('r'), UInt8('t'))
-                    i += 2
+                    pos += 6
+                elseif escape in (UInt8('"'), UInt8('\\'), UInt8('/'), UInt8('b'), UInt8('f'), UInt8('n'), UInt8('r'), UInt8('t'))
+                    pos += 2
                 else
                     return 0
                 end
-            elseif c < 0x20
+            elseif byte < 0x20
                 return 0
             else
-                i += 1
+                pos += 1
             end
         end
     end
     0
 end
 
-function scan_number(d::Vector{UInt8}, i::Int, e::Int)
+function scan_number(data::Vector{UInt8}, pos::Int, last::Int)
     @inbounds begin
-        i <= e && d[i] == UInt8('-') && (i += 1)
-        i <= e || return 0
-        if d[i] == UInt8('0')
-            i += 1
-        elseif isdigitb(d[i])
-            while i <= e && isdigitb(d[i]); i += 1; end
+        pos <= last && data[pos] == UInt8('-') && (pos += 1)
+        pos <= last || return 0
+        if data[pos] == UInt8('0')
+            pos += 1
+        elseif isdigitb(data[pos])
+            while pos <= last && isdigitb(data[pos]); pos += 1; end
         else
             return 0
         end
-        if i <= e && d[i] == UInt8('.')
-            i += 1
-            (i <= e && isdigitb(d[i])) || return 0
-            while i <= e && isdigitb(d[i]); i += 1; end
+        if pos <= last && data[pos] == UInt8('.')
+            pos += 1
+            (pos <= last && isdigitb(data[pos])) || return 0
+            while pos <= last && isdigitb(data[pos]); pos += 1; end
         end
-        if i <= e && (d[i] == UInt8('e') || d[i] == UInt8('E'))
-            i += 1
-            i <= e && (d[i] == UInt8('+') || d[i] == UInt8('-')) && (i += 1)
-            (i <= e && isdigitb(d[i])) || return 0
-            while i <= e && isdigitb(d[i]); i += 1; end
+        if pos <= last && (data[pos] == UInt8('e') || data[pos] == UInt8('E'))
+            pos += 1
+            pos <= last && (data[pos] == UInt8('+') || data[pos] == UInt8('-')) && (pos += 1)
+            (pos <= last && isdigitb(data[pos])) || return 0
+            while pos <= last && isdigitb(data[pos]); pos += 1; end
         end
     end
-    i
+    pos
 end
 
-@inline function scan_lit(d::Vector{UInt8}, i::Int, e::Int, lit::String)
-    n = sizeof(lit)
-    i + n - 1 <= e || return 0
-    @inbounds for k in 1:n
-        d[i+k-1] == codeunit(lit, k) || return 0
+@inline function scan_lit(data::Vector{UInt8}, pos::Int, last::Int, lit::String)
+    litlen = sizeof(lit)
+    pos + litlen - 1 <= last || return 0
+    @inbounds for offset in 1:litlen
+        data[pos+offset-1] == codeunit(lit, offset) || return 0
     end
-    i + n
+    pos + litlen
 end
 
-function scan_value(d::Vector{UInt8}, i::Int, e::Int, depth::Int)
+function scan_value(data::Vector{UInt8}, pos::Int, last::Int, depth::Int)
     depth > 64 && return 0
-    i > e && return 0
-    @inbounds c = d[i]
-    if c == UInt8('"')
-        return scan_string(d, i, e)
-    elseif c == UInt8('{')
-        i = skipws(d, i + 1, e)
-        i <= e || return 0
-        @inbounds d[i] == UInt8('}') && return i + 1
+    pos > last && return 0
+    @inbounds byte = data[pos]
+    if byte == UInt8('"')
+        return scan_string(data, pos, last)
+    elseif byte == UInt8('{')
+        pos = skipws(data, pos + 1, last)
+        pos <= last || return 0
+        @inbounds data[pos] == UInt8('}') && return pos + 1
         while true
-            i = scan_string(d, i, e); i == 0 && return 0
-            i = skipws(d, i, e)
-            (i <= e && @inbounds(d[i]) == UInt8(':')) || return 0
-            i = skipws(d, i + 1, e)
-            i = scan_value(d, i, e, depth + 1); i == 0 && return 0
-            i = skipws(d, i, e)
-            i <= e || return 0
-            @inbounds x = d[i]
-            x == UInt8('}') && return i + 1
-            x == UInt8(',') || return 0
-            i = skipws(d, i + 1, e)
+            pos = scan_string(data, pos, last); pos == 0 && return 0
+            pos = skipws(data, pos, last)
+            (pos <= last && @inbounds(data[pos]) == UInt8(':')) || return 0
+            pos = skipws(data, pos + 1, last)
+            pos = scan_value(data, pos, last, depth + 1); pos == 0 && return 0
+            pos = skipws(data, pos, last)
+            pos <= last || return 0
+            @inbounds sep = data[pos]
+            sep == UInt8('}') && return pos + 1
+            sep == UInt8(',') || return 0
+            pos = skipws(data, pos + 1, last)
         end
-    elseif c == UInt8('[')
-        i = skipws(d, i + 1, e)
-        i <= e || return 0
-        @inbounds d[i] == UInt8(']') && return i + 1
+    elseif byte == UInt8('[')
+        pos = skipws(data, pos + 1, last)
+        pos <= last || return 0
+        @inbounds data[pos] == UInt8(']') && return pos + 1
         while true
-            i = scan_value(d, i, e, depth + 1); i == 0 && return 0
-            i = skipws(d, i, e)
-            i <= e || return 0
-            @inbounds x = d[i]
-            x == UInt8(']') && return i + 1
-            x == UInt8(',') || return 0
-            i = skipws(d, i + 1, e)
+            pos = scan_value(data, pos, last, depth + 1); pos == 0 && return 0
+            pos = skipws(data, pos, last)
+            pos <= last || return 0
+            @inbounds sep = data[pos]
+            sep == UInt8(']') && return pos + 1
+            sep == UInt8(',') || return 0
+            pos = skipws(data, pos + 1, last)
         end
-    elseif c == UInt8('-') || isdigitb(c)
-        return scan_number(d, i, e)
-    elseif c == UInt8('t')
-        return scan_lit(d, i, e, "true")
-    elseif c == UInt8('f')
-        return scan_lit(d, i, e, "false")
-    elseif c == UInt8('n')
-        return scan_lit(d, i, e, "null")
+    elseif byte == UInt8('-') || isdigitb(byte)
+        return scan_number(data, pos, last)
+    elseif byte == UInt8('t')
+        return scan_lit(data, pos, last, "true")
+    elseif byte == UInt8('f')
+        return scan_lit(data, pos, last, "false")
+    elseif byte == UInt8('n')
+        return scan_lit(data, pos, last, "null")
     end
     0
 end
 
-@inline function hexval(c::UInt8)
-    c <= 0x39 ? Int(c - 0x30) : c >= 0x61 ? Int(c - 0x61 + 10) : Int(c - 0x41 + 10)
+@inline function hexval(byte::UInt8)
+    byte <= 0x39 ? Int(byte - 0x30) : byte >= 0x61 ? Int(byte - 0x61 + 10) : Int(byte - 0x41 + 10)
 end
-@inline function hex4(d::Vector{UInt8}, i::Int)
-    @inbounds (hexval(d[i]) << 12) | (hexval(d[i+1]) << 8) | (hexval(d[i+2]) << 4) | hexval(d[i+3])
+@inline function hex4(data::Vector{UInt8}, pos::Int)
+    @inbounds (hexval(data[pos]) << 12) | (hexval(data[pos+1]) << 8) | (hexval(data[pos+2]) << 4) | hexval(data[pos+3])
 end
 
-function pututf8!(b::Buf, cp::Int)
-    if cp < 0x80
-        pushb!(b, cp % UInt8)
-    elseif cp < 0x800
-        pushb!(b, (0xc0 | (cp >> 6)) % UInt8)
-        pushb!(b, (0x80 | (cp & 0x3f)) % UInt8)
-    elseif cp < 0x10000
-        pushb!(b, (0xe0 | (cp >> 12)) % UInt8)
-        pushb!(b, (0x80 | ((cp >> 6) & 0x3f)) % UInt8)
-        pushb!(b, (0x80 | (cp & 0x3f)) % UInt8)
+function pututf8!(buf::Buf, codepoint::Int)
+    if codepoint < 0x80
+        pushb!(buf, codepoint % UInt8)
+    elseif codepoint < 0x800
+        pushb!(buf, (0xc0 | (codepoint >> 6)) % UInt8)
+        pushb!(buf, (0x80 | (codepoint & 0x3f)) % UInt8)
+    elseif codepoint < 0x10000
+        pushb!(buf, (0xe0 | (codepoint >> 12)) % UInt8)
+        pushb!(buf, (0x80 | ((codepoint >> 6) & 0x3f)) % UInt8)
+        pushb!(buf, (0x80 | (codepoint & 0x3f)) % UInt8)
     else
-        pushb!(b, (0xf0 | (cp >> 18)) % UInt8)
-        pushb!(b, (0x80 | ((cp >> 12) & 0x3f)) % UInt8)
-        pushb!(b, (0x80 | ((cp >> 6) & 0x3f)) % UInt8)
-        pushb!(b, (0x80 | (cp & 0x3f)) % UInt8)
+        pushb!(buf, (0xf0 | (codepoint >> 18)) % UInt8)
+        pushb!(buf, (0x80 | ((codepoint >> 12) & 0x3f)) % UInt8)
+        pushb!(buf, (0x80 | ((codepoint >> 6) & 0x3f)) % UInt8)
+        pushb!(buf, (0x80 | (codepoint & 0x3f)) % UInt8)
     end
 end
 
-# Decodes an already-validated JSON string d[s:e] (quotes included) into b as UTF-8.
+# Decodes an already-validated JSON string data[first:last] (quotes included) into buf as UTF-8.
 # A lone surrogate becomes U+FFFD.
-function decode_string!(b::Buf, d::Vector{UInt8}, s::Int, e::Int)
-    reset!(b)
-    i = s + 1
-    last = e - 1
-    @inbounds while i <= last
-        c = d[i]
-        if c != UInt8('\\')
-            pushb!(b, c); i += 1
+function decode_string!(buf::Buf, data::Vector{UInt8}, first::Int, last::Int)
+    reset!(buf)
+    pos = first + 1
+    content_end = last - 1
+    @inbounds while pos <= content_end
+        byte = data[pos]
+        if byte != UInt8('\\')
+            pushb!(buf, byte); pos += 1
             continue
         end
-        x = d[i+1]
-        if x == UInt8('u')
-            cp = hex4(d, i + 2); i += 6
-            if 0xd800 <= cp <= 0xdbff && i + 5 <= last && d[i] == UInt8('\\') && d[i+1] == UInt8('u')
-                lo = hex4(d, i + 2)
-                if 0xdc00 <= lo <= 0xdfff
-                    cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00); i += 6
+        escape = data[pos+1]
+        if escape == UInt8('u')
+            codepoint = hex4(data, pos + 2); pos += 6
+            if 0xd800 <= codepoint <= 0xdbff && pos + 5 <= content_end && data[pos] == UInt8('\\') && data[pos+1] == UInt8('u')
+                low = hex4(data, pos + 2)
+                if 0xdc00 <= low <= 0xdfff
+                    codepoint = 0x10000 + ((codepoint - 0xd800) << 10) + (low - 0xdc00); pos += 6
                 end
             end
-            (0xd800 <= cp <= 0xdfff) && (cp = 0xfffd)
-            pututf8!(b, cp)
+            (0xd800 <= codepoint <= 0xdfff) && (codepoint = 0xfffd)
+            pututf8!(buf, codepoint)
         else
-            pushb!(b, x == UInt8('n') ? 0x0a : x == UInt8('t') ? 0x09 : x == UInt8('r') ? 0x0d :
-                      x == UInt8('b') ? 0x08 : x == UInt8('f') ? 0x0c : x)
-            i += 2
+            pushb!(buf, escape == UInt8('n') ? 0x0a : escape == UInt8('t') ? 0x09 : escape == UInt8('r') ? 0x0d :
+                        escape == UInt8('b') ? 0x08 : escape == UInt8('f') ? 0x0c : escape)
+            pos += 2
         end
     end
     nothing
 end
 
-# Validates d[s:e] as one JSON document. If it is an object, records the top-level fields named in
-# `keys` into f. Returns false on a syntax error. `key` is scratch for decoding key names.
-function scan_doc!(f::Fields, key::Buf, d::Vector{UInt8}, s::Int, e::Int, keys::NTuple{N,String}) where {N}
-    f.isobject = false
-    fill!(f.typ, JT_MISSING)
-    i = skipws(d, s, e)
-    i <= e || return false
-    @inbounds if d[i] != UInt8('{')
-        j = scan_value(d, i, e, 0)
-        return j != 0 && skipws(d, j, e) > e
+# Validates data[first:last] as one JSON document. If it is an object, records the top-level fields named in
+# `keys` into fields. Returns false on a syntax error. `key` is scratch for decoding key names.
+function scan_doc!(fields::Fields, key::Buf, data::Vector{UInt8}, first::Int, last::Int, keys::NTuple{NKeys,String}) where {NKeys}
+    fields.isobject = false
+    fill!(fields.typ, JT_MISSING)
+    pos = skipws(data, first, last)
+    pos <= last || return false
+    @inbounds if data[pos] != UInt8('{')
+        after = scan_value(data, pos, last, 0)
+        return after != 0 && skipws(data, after, last) > last
     end
-    f.isobject = true
-    i = skipws(d, i + 1, e)
-    i <= e || return false
-    @inbounds if d[i] == UInt8('}')
-        return skipws(d, i + 1, e) > e
+    fields.isobject = true
+    pos = skipws(data, pos + 1, last)
+    pos <= last || return false
+    @inbounds if data[pos] == UInt8('}')
+        return skipws(data, pos + 1, last) > last
     end
     while true
-        ks = i
-        i = scan_string(d, i, e); i == 0 && return false
-        ke = i - 1
-        i = skipws(d, i, e)
-        (i <= e && @inbounds(d[i]) == UInt8(':')) || return false
-        i = skipws(d, i + 1, e)
-        vs = i
-        i = scan_value(d, i, e, 1); i == 0 && return false
-        ve = i - 1
-        decode_string!(key, d, ks, ke)
-        for k in 1:N
-            if bufeq(key, keys[k])
-                @inbounds c = d[vs]
-                f.typ[k] = c == UInt8('"') ? JT_STRING : (c == UInt8('-') || isdigitb(c)) ? JT_NUMBER : JT_OTHER
-                f.vs[k] = vs
-                f.ve[k] = ve
+        key_start = pos
+        pos = scan_string(data, pos, last); pos == 0 && return false
+        key_end = pos - 1
+        pos = skipws(data, pos, last)
+        (pos <= last && @inbounds(data[pos]) == UInt8(':')) || return false
+        pos = skipws(data, pos + 1, last)
+        value_start = pos
+        pos = scan_value(data, pos, last, 1); pos == 0 && return false
+        value_end = pos - 1
+        decode_string!(key, data, key_start, key_end)
+        for field in 1:NKeys
+            if bufeq(key, keys[field])
+                @inbounds first_byte = data[value_start]
+                fields.typ[field] = first_byte == UInt8('"') ? JT_STRING :
+                    (first_byte == UInt8('-') || isdigitb(first_byte)) ? JT_NUMBER : JT_OTHER
+                fields.vs[field] = value_start
+                fields.ve[field] = value_end
             end
         end
-        i = skipws(d, i, e)
-        i <= e || return false
-        @inbounds x = d[i]
-        x == UInt8('}') && return skipws(d, i + 1, e) > e
-        x == UInt8(',') || return false
-        i = skipws(d, i + 1, e)
+        pos = skipws(data, pos, last)
+        pos <= last || return false
+        @inbounds sep = data[pos]
+        sep == UInt8('}') && return skipws(data, pos + 1, last) > last
+        sep == UInt8(',') || return false
+        pos = skipws(data, pos + 1, last)
     end
 end
 
-function bufeq(b::Buf, s::String)
-    b.len == sizeof(s) || return false
-    @inbounds for k in 1:b.len
-        b.data[k] == codeunit(s, k) || return false
+function bufeq(buf::Buf, str::String)
+    buf.len == sizeof(str) || return false
+    @inbounds for idx in 1:buf.len
+        buf.data[idx] == codeunit(str, idx) || return false
     end
     true
 end
 
 # Parses a validated JSON number span as Float64 (integers fast; others via Base.parse).
-function number_value(d::Vector{UInt8}, s::Int, e::Int)
-    neg = d[s] == UInt8('-')
-    i = neg ? s + 1 : s
-    v = 0
-    @inbounds while i <= e && isdigitb(d[i]) && v < 1_000_000_000_000_000
-        v = v * 10 + Int(d[i] - 0x30)
-        i += 1
+function number_value(data::Vector{UInt8}, first::Int, last::Int)
+    neg = data[first] == UInt8('-')
+    pos = neg ? first + 1 : first
+    value = 0
+    @inbounds while pos <= last && isdigitb(data[pos]) && value < 1_000_000_000_000_000
+        value = value * 10 + Int(data[pos] - 0x30)
+        pos += 1
     end
-    if i > e
-        return Float64(neg ? -v : v)
+    if pos > last
+        return Float64(neg ? -value : value)
     end
-    parse(Float64, String(d[s:e]))
+    parse(Float64, String(data[first:last]))
 end

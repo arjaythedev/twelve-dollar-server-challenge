@@ -50,17 +50,17 @@ fi
 # from main is kept, nothing is compiled at startup. The JR_* dev switches are constants read from ENV,
 # so they are part of the stamp. If the build fails, start.sh falls back to the JIT.
 if [ "${JR_AOT:-1}" != 0 ]; then
-  J="$JULIA_HOME/bin/julia"
+  JULIA_BIN="$JULIA_HOME/bin/julia"
   BS="$JULIA_HOME/share/julia/test/trimming/juliac-buildscript.jl"
   astamp="$( { echo "$JULIA_VERSION $stamp"; env | grep '^JR_' | grep -v '^JR_DL_CACHE=' | sort; cat src/*.jl; } | sha256sum | cut -c1-16)"
   if [ ! -x build/server ] || [ "$(cat build/server.stamp 2>/dev/null)" != "$astamp" ]; then
     rm -f build/server build/server.stamp
     echo "compiling the server ahead of time (juliac --trim)"
     # native: built on the box it runs on, like the JIT (the default for an object file is generic x86-64)
-    if "$J" -t 1 -O3 --cpu-target="${JR_AOT_CPU:-native}" -J "$JULIA_HOME/lib/julia/sys.so" --startup-file=no --history-file=no \
+    if "$JULIA_BIN" -t 1 -O3 --cpu-target="${JR_AOT_CPU:-native}" -J "$JULIA_HOME/lib/julia/sys.so" --startup-file=no --history-file=no \
          --output-o build/server-o.a --output-incremental=no --strip-ir --strip-metadata --experimental --trim=safe \
          "$BS" "$PWD/src/app.jl" --output-exe true > build/aot.log 2>&1; then
-      jc() { "$J" --startup-file=no -e 'include(joinpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "julia-config.jl"))' -- "$@" | tr '\n' ' '; }
+      jc() { "$JULIA_BIN" --startup-file=no -e 'include(joinpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "julia-config.jl"))' -- "$@" | tr '\n' ' '; }
       # julia-config quotes its paths for a shell: eval
       eval cc -o build/server.tmp -Wl,--whole-archive build/server-o.a -Wl,--no-whole-archive \
         "$(jc --cflags)" -lm "$(jc --ldflags --ldlibs)" -ljulia-internal >> build/aot.log 2>&1 &&

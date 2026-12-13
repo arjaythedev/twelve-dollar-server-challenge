@@ -20,10 +20,11 @@ NODE="${NODE:-/opt/node/bin/node}"
 [ -d /usr/lib/llvm-18/bin ] && export PATH="$PATH:/usr/lib/llvm-18/bin"
 PROFDATA=llvm-profdata
 mkdir -p bin build
+export NISH_SQLITE_CFLAGS="${NISH_SQLITE_CFLAGS:--march=x86-64-v3 -DSQLITE_DEFAULT_LOOKASIDE=512,32 -DSQLITE_TEMP_STORE=3}"
 # --allow-panics: since 0.44.0 the compiler refuses a site it cannot prove
 # never panics (an index, an overflow); with the flag such a site is checked at
 # run time, as every earlier release did.
-build() { "$NISH" --allow-panics src/main.ts -o build/ --link "$@"; }
+build() { "$NISH" --allow-panics src/main.ts -o build/ --cpu x86-64-v3 --link "$@"; }
 
 PORT_TRAIN=39217
 SECRET_TRAIN=pgo-training-secret-not-the-real-one

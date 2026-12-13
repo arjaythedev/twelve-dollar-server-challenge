@@ -52,7 +52,7 @@ const R_CREATE: i32 = 4
 const R_LIKE: i32 = 5
 
 /** The most events one `pollWait` answers (the runtime's chunk). */
-const WAIT_CHUNK: i32 = 64
+const WAIT_CHUNK: i32 = 256
 
 /** `pollWait`'s token for the listener; a connection's is its index in `conns`. */
 const TOKEN_LISTENER: i32 = -1
@@ -129,6 +129,10 @@ export class ServerConfig {
   walHoldFrames: i64 = 0
   /** Safety cap on a single WAL restart write-hold in ms (`WAL_HOLD_MAX_MS`). */
   walHoldMaxMs: i32 = 400
+  /** Batch writes across passes for this many ms before committing (`WRITE_WIN_MS`, 0 disables). */
+  writeWinMs: i32 = 0
+  /** Keep a read transaction open across read-only passes up to this many ms (`KEEP_READ_MS`, 0 disables). */
+  keepReadMs: i32 = 0
   /**
    * Return from the loop this many ms after it starts, so the process exits
    * normally (`EXIT_AFTER_MS`; 0, the default, never). Only build.sh's
@@ -140,23 +144,23 @@ export class ServerConfig {
 
 /** One request, from its head to its answer. */
 class Req {
+  postId: i64 = 0
+  userId: i64 = 0
+  name: u8[]
+  body: u8[]
+  /** A write's response, held until its group commits. */
+  out: Out
   index: i32
   slot: i32 = -1
   gen: i32 = 0
   route: i32 = 0
   /** An error decided before the request's end, as an index in `errors`; -1 for none. */
   error: i32 = -1
-  postId: i64 = 0
+  nameLength: i32 = 0
+  bodyLength: i32 = 0
+  status: i32 = 0
   /** A like's post, found by the pass's read transaction (posts are never deleted). */
   seen: boolean = false
-  userId: i64 = 0
-  name: u8[]
-  nameLength: i32 = 0
-  body: u8[]
-  bodyLength: i32 = 0
-  /** A write's response, held until its group commits. */
-  out: Out
-  status: i32 = 0
 
   constructor(index: i32) {
     this.index = index
@@ -197,10 +201,11 @@ const settle = (st: Statement, _stepped: boolean = true): void => {
 
 /** Whether `b[start, end)` is the ASCII `s`. */
 const bytesAre = (b: u8[], start: i32, end: i32, s: string): boolean => {
-  if (end - start !== toI32(s.length)) {
+  const len: i32 = toI32(s.length)
+  if (end - start !== len || start < 0 || end > toI32(b.length)) {
     return false
   }
-  for (let k: i32 = 0; k < end - start; k++) {
+  for (let k: i32 = 0; k < len; k++) {
     if (toI32(b[start + k]) !== toI32(s.charCodeAt(k))) {
       return false
     }
@@ -210,7 +215,7 @@ const bytesAre = (b: u8[], start: i32, end: i32, s: string): boolean => {
 
 /** `b[start, end)` as a positive decimal id, or -1: SPEC.md's "invalid post id" for anything else. */
 const idOf = (b: u8[], start: i32, end: i32): i64 => {
-  if (end <= start || end - start > 15) {
+  if (start < 0 || end <= start || end - start > 15 || end > toI32(b.length)) {
     return -1
   }
   let v: i64 = 0
@@ -336,6 +341,10 @@ export class FeedServer {
   shmHead: u8[]
   walHoldFrames: i64 = 0
   walHoldMaxMs: i32 = 400
+  writeWinMs: i32 = 0
+  writeWinStartMs: i64 = 0
+  keepReadMs: i32 = 0
+  readStartMs: i64 = 0
   walHolding: boolean = false
   walHoldStartMs: i64 = 0
   walCheckMs: i64 = 0
@@ -428,6 +437,8 @@ export class FeedServer {
     this.shmHead = new Array<u8>(104)
     this.walHoldFrames = cfg.walHoldFrames
     this.walHoldMaxMs = cfg.walHoldMaxMs
+    this.writeWinMs = cfg.writeWinMs
+    this.keepReadMs = cfg.keepReadMs
     this.tailMaxAt = new Array<u8>(64)
     this.stampNow = new Stamp()
     this.ping = db.prepare("SELECT 1").expect("ping")
@@ -526,18 +537,36 @@ export class FeedServer {
     let sMaxPassNs: i64 = 0
     let sBusyNs: i64 = 0
     while (true) {
-      // A held write group retries within 1 ms.
-      const waitMs: i32 = this.held || (this.walHolding && this.writes.length > 0) ? 1 : 1000
+      // A held write group or active write/read window wakes promptly.
+      let waitMs: i32 = 1000
+      if (this.held || (this.walHolding && this.writes.length > 0)) {
+        waitMs = 1
+      } else if (this.writes.length > 0 && this.writeWinMs > 0) {
+        const rem: i64 = toI64(this.writeWinMs) - (this.passMs - this.writeWinStartMs)
+        waitMs = rem <= toI64(1) ? 1 : toI32(rem)
+      } else if (this.reading && this.keepReadMs > 0) {
+        const rem: i64 = toI64(this.keepReadMs) - (this.passMs - this.readStartMs)
+        waitMs = rem <= toI64(1) ? 1 : toI32(rem)
+      }
       const n: i32 = this.batchUs > 0
         ? pollWaitBatchUs(this.loop, ready, waitMs, this.batchMin, this.batchUs)
         : pollWait(this.loop, ready, waitMs)
-      if (n < 0 && n !== -4) {
+      if (n < 0) {
+        if (n === -4 || n === -11 || n === -12 || n === -16) {
+          continue
+        }
+        if (this.reading) {
+          this.endRead()
+        }
         return 1
       }
       // The pass's two clock reads: every activity stamp and the Date header
       // of the pass take them, rather than each request reading both clocks.
       this.passMs = toI64(Date.now())
       if (this.exitAfterMs > 0 && this.passMs - sAt0 >= toI64(this.exitAfterMs)) {
+        if (this.reading) {
+          this.endRead()
+        }
         return 0
       }
       const t0: i64 = this.stats ? monotonicNanos() : toI64(0)
@@ -562,7 +591,12 @@ export class FeedServer {
         }
         rounds++
       }
-      if (this.reading && (!this.oneTx || this.writes.length === 0 || this.walHolding)) {
+      const wantCommitNow: boolean =
+        !this.walHolding &&
+        this.writes.length > 0 &&
+        (this.writeWinMs <= 0 || this.held || this.passMs - this.writeWinStartMs >= toI64(this.writeWinMs) || this.writes.length >= 256)
+      const readExpired: boolean = this.keepReadMs <= 0 || this.passMs - this.readStartMs >= toI64(this.keepReadMs)
+      if (this.reading && (this.walHolding || (wantCommitNow && !this.oneTx) || (!wantCommitNow && readExpired))) {
         this.endRead()
       }
       if (this.walHolding && this.passMs - this.walCheckMs >= toI64(2)) {
@@ -589,21 +623,22 @@ export class FeedServer {
           }
         }
       }
-      // Every pass tries the waiting writes, a group held by the write lock
-      // included (`commitWrites` clears `held` once BEGIN IMMEDIATE takes
-      // it). A group's answers can serve writes pipelined behind them, which
-      // join the next group: it commits now rather than after the next
-      // wait, unless the lock is taken or a WAL restart hold is active.
+      // Try waiting writes once the write window expires (or immediately when
+      // WRITE_WIN_MS=0, held, or batch >= 256).
+      const doCommit: boolean =
+        !this.walHolding &&
+        this.writes.length > 0 &&
+        (this.writeWinMs <= 0 || this.held || this.passMs - this.writeWinStartMs >= toI64(this.writeWinMs) || this.writes.length >= 256)
       let groups: i32 = 0
       const tc: i64 = this.stats ? monotonicNanos() : toI64(0)
-      while (!this.walHolding && this.writes.length > 0 && groups < 8 && (groups === 0 || !this.held)) {
+      while (doCommit && !this.walHolding && this.writes.length > 0 && groups < 8 && (groups === 0 || !this.held)) {
         this.commitWrites()
         if (this.reading && (!this.oneTx || this.writes.length === 0)) {
           this.endRead()
         }
         groups++
       }
-      if (this.reading) {
+      if (this.reading && (this.walHolding || this.keepReadMs <= 0 || this.passMs - this.readStartMs >= toI64(this.keepReadMs))) {
         this.endRead()
       }
       if (!this.walHolding && this.walHoldFrames > toI64(0) && this.passMs >= this.walHoldCooldownUntil && this.passMs - this.walCheckMs >= toI64(50)) {
@@ -619,6 +654,9 @@ export class FeedServer {
             this.walHolding = true
             this.walHoldStartMs = this.passMs
             this.walHolds = this.walHolds + toI64(1)
+            if (this.reading) {
+              this.endRead()
+            }
           }
         }
       }
@@ -1112,6 +1150,9 @@ export class FeedServer {
       }
       r.bodyLength = n
       r.status = 1
+      if (this.writes.length === 0) {
+        this.writeWinStartMs = this.passMs
+      }
       this.writes.push(r.index)
     } else {
       // A like's post, looked up now through the pass's posts cursor: found,
@@ -1126,6 +1167,9 @@ export class FeedServer {
         }
       }
       r.status = 1
+      if (this.writes.length === 0) {
+        this.writeWinStartMs = this.passMs
+      }
       this.writes.push(r.index)
     }
   }
@@ -1140,6 +1184,9 @@ export class FeedServer {
   startRead(): void {
     if (!this.reading) {
       this.reading = this.db.beginRead().isOk()
+      if (this.reading) {
+        this.readStartMs = this.passMs
+      }
     }
   }
 
@@ -1185,7 +1232,7 @@ export class FeedServer {
     const d = this.likeCur
     if (a !== null && b !== null && c !== null && d !== null) {
       this.cursorsOpen =
-        this.db.reopenCursor(a, "posts_created_at_id_idx", "created_at DESC,id DESC,rowid").isOk() &&
+        (this.useTail || this.db.reopenCursor(a, "posts_created_at_id_idx", "created_at DESC,id DESC,rowid").isOk()) &&
         this.db.reopenCursor(b, "posts", "id,user_id,body,created_at").isOk() &&
         this.db.reopenCursor(c, "users", "id,username,created_at").isOk() &&
         this.db.reopenCursor(d, "likes_post_id_idx", "post_id,rowid").isOk()
@@ -1318,15 +1365,15 @@ export class FeedServer {
 
   /** Post `id`'s object from its record and its author's, into `out`, up to and including `"like_count":`. */
   writePostHead(id: i64, pr: Rec, ur: Rec, out: Out): void {
-    out.bytes(this.frag[0], 0, 6)
+    out.putIdOpen()
     out.int(id)
-    out.bytes(this.frag[1], 0, 8)
+    out.putBodyKey()
     out.string(pr.buf, pr.start(2), pr.size(2))
-    out.bytes(this.frag[2], 0, 14)
+    out.putCreatedKey()
     out.string(pr.buf, pr.start(3), pr.size(3))
-    out.bytes(this.frag[3], 0, 10)
+    out.putAuthorKey()
     out.string(ur.buf, ur.start(1), ur.size(1))
-    out.bytes(this.frag[4], 0, 14)
+    out.putLikeKey()
   }
 
   /**
@@ -1544,7 +1591,7 @@ export class FeedServer {
         }
         n = 1
       }
-      while (ok && on && n < 20) {
+      while (ok && on && n < 20 && n < toI32(ids.length) && n < toI32(prs.length)) {
         const p = posts.previousRowid()
         if (p.isOk()) {
           ids[n] = p.value
@@ -1606,20 +1653,24 @@ export class FeedServer {
         }
       }
       const likes = this.likeCur
+      const lk: i64[] = this.likes
       if (likes !== null && hi - lo < toI64(RANGE_MAX)) {
         // One seek and one walk of likes_post_id_idx for all of them.
         const span: i64[] = this.likeSpan
         ok = likes.countRange(lo, hi, span).isOk()
-        for (let k: i32 = 0; k < n && ok; k++) {
-          this.likes[k] = span[toI32(ids[k] - lo)]
+        for (let k: i32 = 0; k < n && k < toI32(ids.length) && k < toI32(lk.length) && ok; k++) {
+          const idx: i32 = toI32(ids[k] - lo)
+          if (idx >= 0 && idx < toI32(span.length)) {
+            lk[k] = span[idx]
+          }
         }
       } else {
-        for (let k: i32 = 0; k < n && ok; k++) {
+        for (let k: i32 = 0; k < n && k < toI32(ids.length) && k < toI32(lk.length) && ok; k++) {
           const c: i64 = this.countLikes(ids[k])
           if (c < 0) {
             ok = false
           } else {
-            this.likes[k] = c
+            lk[k] = c
           }
         }
       }
@@ -1630,7 +1681,7 @@ export class FeedServer {
     }
     this.passFeeds = this.passFeeds + 1
     if (!this.useTail) {
-      for (let k: i32 = 0; k < n; k++) {
+      for (let k: i32 = 0; k < n && k < toI32(ids.length) && k < toI32(prs.length); k++) {
         const w: i32 = this.readPostRecord(ids[k], k > 0 && ids[k] === ids[k - 1] - 1, prs[k], k)
         if (w < 0) {
           this.fail(r, E_INTERNAL)
@@ -1642,7 +1693,7 @@ export class FeedServer {
         }
       }
     }
-    for (let k: i32 = 0; k < n; k++) {
+    for (let k: i32 = 0; k < n && k < toI32(prs.length) && k < toI32(urs.length); k++) {
       const w: i32 = this.readAuthorRecord(prs[k], urs[k], k)
       if (w < 0) {
         this.fail(r, E_INTERNAL)
@@ -1654,14 +1705,15 @@ export class FeedServer {
       }
     }
     const out: Out = this.out
+    const lkOut: i64[] = this.likes
     out.open()
     out.bytes(this.feedOpen, 0, 10)
-    for (let k: i32 = 0; k < n; k++) {
+    for (let k: i32 = 0; k < n && k < toI32(ids.length) && k < toI32(prs.length) && k < toI32(urs.length) && k < toI32(lkOut.length); k++) {
       if (k > 0) {
         out.byte(44)
       }
       this.writePostHead(ids[k], prs[k], urs[k], out)
-      out.int(this.likes[k])
+      out.int(lkOut[k])
       out.byte(125)
     }
     out.byte(93)

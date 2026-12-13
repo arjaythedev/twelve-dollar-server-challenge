@@ -17,6 +17,18 @@ scored 295,000 (#606), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
 
+- **5 ms write window (`WRITE_WIN_MS=5`)** (`src/main.ts`): writes are
+  gathered for up to 5 ms (or 256 of them) and committed as one group,
+  instead of one group a pass (about every 2.6 ms at 300,000 users). The read
+  transaction is still ended every pass (`KEEP_READ_MS=0`), which is what
+  made the earlier 20 ms window slow the checkpointer. On a local rig at
+  300,000 users the time spent committing fell from 4.3% of the core to
+  3.1–3.4%, the log restarted about a third less often (so writes were held
+  for a restart a third less often), and with a real-time-priority process
+  taking 35% of the core p95 went from 49–51 ms to 33–43 ms. The cost is up
+  to 5 ms on a write: with the core otherwise idle, whole-run p95 went from
+  3.8 to 5.3–5.8 ms and p99 from 6 to 9 ms.
+
 - **Checkpointer at `nice` 10 instead of 19** (`src/main.ts`): at `nice` 19
   a server short of CPU starved the checkpointer, so the WAL grew towards the
   65,536-frame inline backstop (about 270 MB of log plus its page-cache copy)
@@ -47,14 +59,14 @@ machine) or in instructions a request:
   cut `pwrite64` syscalls by ~79% and app CPU from `25` to `23 µs/req` on the
   benchmark box.
 
-- **Optional write-window batching (`WRITE_WIN_MS=0`, `KEEP_READ_MS=0`)**
-  (`src/server.ts`, `src/main.ts`): available via env vars, but disabled by
-  default now that Nish 0.66.0's `nish-wal` VFS coalesces WAL frame writes per
-  commit. Committing each pass immediately without holding `TX_READ` open
-  across passes keeps the `PASSIVE` checkpointer unblocked and cut 290K
-  `HOLD p99` by `-60%` (`231 → 92.8 ms`, `max 669 → 390 ms`, `-1.0` CPU pt)
-  and passed 310K (`HOLD p95 171 / p99 660 ms`, `778 MB`, `0` listen
-  overflows) on the 32%-IRQ replica.
+- **Read-transaction carry-over off (`KEEP_READ_MS=0`)** (`src/server.ts`,
+  `src/main.ts`): an earlier version batched writes for 20 ms and kept
+  `TX_READ` open across passes. Ending the read transaction every pass keeps
+  the `PASSIVE` checkpointer unblocked; with the window at 0 as well it cut
+  290K `HOLD p99` by `-60%` (`231 → 92.8 ms`, `max 669 → 390 ms`, `-1.0` CPU
+  pt) and passed 310K (`HOLD p95 171 / p99 660 ms`, `778 MB`, `0` listen
+  overflows) on the 32%-IRQ replica. The window has since gone back up to
+  5 ms (above); the carry-over stays off.
 
 - **Nish 0.65.0 io_uring tuning (`WAIT_CHUNK=256`, `BATCH_US=1000`, `SLOTS=350000`)**
   (amritk/nish#2972, #2998, #3001, #3015; `src/server.ts`, `src/main.ts`):

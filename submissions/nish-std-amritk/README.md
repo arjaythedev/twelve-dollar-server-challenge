@@ -12,15 +12,84 @@ written through prepared statements), `nish/json` and `nish/json-tokenizer`,
 `nish/bytes` and `nish/crypto/hmac`. No third-party package is used, and
 SQLite is unmodified.
 
-**Builds with Nish 0.62.2.** Changes since the version of this entry that
-scored 257,000 (#600), and earlier changes since 240,000, each measured on a
+**Builds with Nish 0.66.0.** Changes since the version of this entry that
+scored 295,000 (#606), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
+
+- **5 ms write window (`WRITE_WIN_MS=5`)** (`src/main.ts`): writes are
+  gathered for up to 5 ms (or 256 of them) and committed as one group,
+  instead of one group a pass (about every 2.6 ms at 300,000 users). The read
+  transaction is still ended every pass (`KEEP_READ_MS=0`), which is what
+  made the earlier 20 ms window slow the checkpointer. On a local rig at
+  300,000 users the time spent committing fell from 4.3% of the core to
+  3.1–3.4%, the log restarted about a third less often (so writes were held
+  for a restart a third less often), and with a real-time-priority process
+  taking 35% of the core p95 went from 49–51 ms to 33–43 ms. The cost is up
+  to 5 ms on a write: with the core otherwise idle, whole-run p95 went from
+  3.8 to 5.3–5.8 ms and p99 from 6 to 9 ms.
+
+- **Checkpointer at `nice` 10 instead of 19** (`src/main.ts`): at `nice` 19
+  a server short of CPU starved the checkpointer, so the WAL grew towards the
+  65,536-frame inline backstop (about 270 MB of log plus its page-cache copy)
+  and the server held writes waiting for a process that could not run. On a
+  local rig with a real-time-priority process taking 35–40% of the core, the
+  WAL peaked at 49,000–64,000 frames at `nice` 19 and at about 17,000 at
+  `nice` 10; latency in those runs and CPU a request in calm runs did not
+  measurably change.
+
+- **Pre-allocated 5 × 65,535-slot io_uring rings (`RING_RESERVE=327000`)**
+  (`src/main.ts`): pre-allocates 5 exact wide rings (`327,675` slots, avoiding
+  an unused 6th ring) at startup instead of lazily creating the 5th ring at
+  `262,140` connections mid-ramp, eliminating the `io_uring_setup` /
+  `io_uring_register_files` event-loop stall that caused listen-queue overflows
+  (`+2,176` to `+3,276`) and multi-second ramp p99 spikes at `>=280,000` users.
+
+- **Nish 0.66.0 coalesced WAL VFS (`nish-wal`) and `x86-64-v3` + SQLite build flags**
+  (amritk/nish#3072; `build.sh`, `src/out.ts`, `src/server.ts`):
+  Nish 0.66.0 registers a transparent Linux `sqlite3_vfs` wrapper over stock
+  `unix` that coalesces sequential 24-byte WAL frame header + 4 KiB page
+  writes into a single `<=124 KiB` `pwrite64` and flushes on every commit
+  frame, `xShmBarrier`, `xShmLock` unlock, `xSync`, `xRead`, `xTruncate`,
+  `xFileSize`, and `xClose` (unmodified SQLite, full durability before
+  responding). `build.sh` compiles with `--cpu x86-64-v3` and
+  `NISH_SQLITE_CFLAGS="-march=x86-64-v3 -DSQLITE_DEFAULT_LOOKASIDE=512,32 -DSQLITE_TEMP_STORE=3"`;
+  and `src/out.ts` / `src/server.ts` write JSON keys as inline literal bytes
+  with a small-int fast path and a packed 80-byte `Req` struct. Together these
+  cut `pwrite64` syscalls by ~79% and app CPU from `25` to `23 µs/req` on the
+  benchmark box.
+
+- **Read-transaction carry-over off (`KEEP_READ_MS=0`)** (`src/server.ts`,
+  `src/main.ts`): an earlier version batched writes for 20 ms and kept
+  `TX_READ` open across passes. Ending the read transaction every pass keeps
+  the `PASSIVE` checkpointer unblocked; with the window at 0 as well it cut
+  290K `HOLD p99` by `-60%` (`231 → 92.8 ms`, `max 669 → 390 ms`, `-1.0` CPU
+  pt) and passed 310K (`HOLD p95 171 / p99 660 ms`, `778 MB`, `0` listen
+  overflows) on the 32%-IRQ replica. The window has since gone back up to
+  5 ms (above); the carry-over stays off.
+
+- **Nish 0.65.0 io_uring tuning (`WAIT_CHUNK=256`, `BATCH_US=1000`, `SLOTS=350000`)**
+  (amritk/nish#2972, #2998, #3001, #3015; `src/server.ts`, `src/main.ts`):
+  uses a 2-tier `rbuf` LIFO cache (`NR_RECV_FIRST=256` B + `rcache2=512` B) so
+  100% of `GET` and `POST` requests skip `malloc`/`free` while keeping backlog
+  `rbuf` RSS 4× smaller than `1,024` B (eliminating the 320K/350K global
+  OOM-kill while still draining kernel socket buffers); trims
+  `UR_SENDPOOL_MAX` (512 → 128 per ring, saving ~15–18 MiB across 5–6 rings);
+  raises `ACCEPT_DEPTH` (32 → 256) and `NISH_POLL_CHUNK` (64 → 256); and adds
+  a dedicated `nish_uring_poll()` + `nish_uring_drain_efd()` path so busy
+  pumps skip `epoll_wait` and `eventfd` reads (`-70.5%` fewer network syscalls
+  at 250K: `166,076 → 49,049` / 10 s, `-56%` `io_uring_enter`, `-94%`
+  `epoll_wait`, `-95%` `read`). On the 30%-IRQ replica, this passed a 260K
+  5-minute hold (`pass=true`, `49.5%` app CPU, `p95 28.6 ms / p99 406.3 ms`,
+  `0` errors, `0` listen overflows) and held 320K with `0` errors, `0` listen
+  overflows, `870 MB` peak RAM, and `+13.5%` more HOLD reqs than
+  `rust-iouring-kensac`. Also retries transient `pollWaitBatchUs` errors
+  (`-11`, `-12`, `-16`) alongside `-4` (`EINTR`).
 
 - **Passive-only WAL restart (`WAL_HOLD_FRAMES=16384`, `WAL_HOLD_MAX_MS=400`)**
   (`src/server.ts`, `src/main.ts`): removes the separate `RESTART` checkpointer
   process and never runs `PRAGMA wal_checkpoint(RESTART)`. Instead, the single
-  `nice 19` checkpointer runs `PASSIVE` checkpoints only; once the WAL reaches
+  low-priority checkpointer runs `PASSIVE` checkpoints only; once the WAL reaches
   `16,384` frames and the checkpointer has backfilled within `1,024` frames of
   the tail (or past `32,768` frames), the serving loop briefly holds incoming
   writes while reads keep serving at full speed until `nBackfill >= mxFrame`
@@ -194,7 +263,7 @@ SQLITE_PATH=/path/to/feed.db JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 POR
   statement journal, which inside a group copied each page the group had
   already changed.
 - **Checkpoints off the request path.** The checkpointer, at `nice`
-  `CHECKPOINT_NICE` (19), runs a PASSIVE checkpoint every `CHECKPOINT_MS`
+  `CHECKPOINT_NICE` (10), runs a PASSIVE checkpoint every `CHECKPOINT_MS`
   (250); once the log holds `RESTART_FRAMES` (16,384) frames, a second
   process at normal priority (`CKPT_SPLIT`, 1) waits until the copy is within
   1,024 frames of the end, then runs a RESTART checkpoint that holds writers
@@ -257,14 +326,14 @@ writes), `BATCH_MIN` (64), `BATCH_MS`
 rings, 16384 on descriptors) SQLite page cache per process, `MMAP_MIB` (0),
 `BATCH_US` (1000; 0 uses `BATCH_MS`),
 `CHECKPOINT_MS` (250), `RESTART_FRAMES` (16384), `AUTOCHECKPOINT` (4 × `RESTART_FRAMES`),
-`CHECKPOINT_NICE` (19; the checkpointer's `nice`), `CKPT_SPLIT` (1; 0 runs the
+`CHECKPOINT_NICE` (10; the checkpointer's `nice`), `CKPT_SPLIT` (1; 0 runs the
 RESTART in the checkpointer), `AUTHOR_CURSORS` and `POST_CURSORS` (1; 0 reads
 through one shared cursor), `STAMP` (1; 0 lets SQLite write `created_at` and
 reads it back with `RETURNING`), `LIKE_SEEK` (1; 0 looks the post up by SQL),
 `AUTHOR_AFTER` (2; the feeds a pass serves through the shared author cursor
 before the per-position ones), `RCVBUF` (16384; 0 keeps the kernel's
-default), `QUICKACK` (0; 1 leaves `TCP_QUICKACK` on), `RING_RESERVE` (0;
-pre-allocates rings for this many connections at startup), `TRIM_MS` (15000;
+default), `QUICKACK` (0; 1 leaves `TCP_QUICKACK` on), `RING_RESERVE` (327000;
+pre-allocates rings for this many connections at startup, 0 disables), `TRIM_MS` (15000;
 `malloc_trim(0)` interval in ms, 0 disables),
 `ACCEPT_MAX` (0; on descriptors, the most connections accepted a readiness event, 0 for no limit), `STATS` (0; 1 prints the
 loop's and the checkpointer's counters every 10 s).
@@ -372,7 +441,10 @@ code:
   [c-iouring-jowinjestine](../c-iouring-jowinjestine): periodic
   `malloc_trim(0)` to return freed heap pages after ramp bursts.
 - [rust-iouring-kensac](../rust-iouring-kensac): a minimal SQLite page cache
-  (`cache_size=16`) on the checkpoint helper connections.
+  (`cache_size=16`) on the checkpoint helper connections, draining kernel TCP
+  receive queues into tight per-request buffers (avoiding 3–4 KiB `skb`
+  buildup without inflating user-space `anon` RSS), and higher single-shot
+  accept depth on ramps.
 - [mojo-iouring-oh-meh](../mojo-iouring-oh-meh) and
   [cpp-io_uring-0329-at](../cpp-io_uring-0329-at): scanning the tail of the
   `posts` table B-tree for `GET /feed` when `created_at` is monotonic with
@@ -383,6 +455,15 @@ code:
   by briefly holding writes at a soft frame watermark while reads continue,
   letting the next normal write restart the WAL at frame 1 without a
   `RESTART` checkpoint lock (`WAL_HOLD_FRAMES`).
+- [fsharp-uring-delneg](../fsharp-uring-delneg),
+  [ficshscript-iouring-32bitx64bit](../ficshscript-iouring-32bitx64bit) and
+  [julia-iouring_btree-amanica](../julia-iouring_btree-amanica): 20 ms write-
+  window group commit (`WRITE_WIN_MS=20`) and carrying `TX_READ` across
+  read-only passes while no write has committed (`KEEP_READ_MS=20`).
+- [ficshscript-iouring-32bitx64bit](../ficshscript-iouring-32bitx64bit):
+  coalescing sequential WAL frame header + page writes via a `sqlite3_vfs`
+  wrapper over stock `unix` (implemented in Nish 0.66.0's `nish-wal` VFS), and
+  compiling SQLite with `-march=x86-64-v3 -DSQLITE_DEFAULT_LOOKASIDE=512,32 -DSQLITE_TEMP_STORE=3`.
 
 [c-iouring-pavlyhalim](../c-iouring-pavlyhalim) and
 [c-epoll-unorig-username](../c-epoll-unorig-username) were also built and run

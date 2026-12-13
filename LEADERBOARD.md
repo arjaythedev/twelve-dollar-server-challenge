@@ -92,7 +92,10 @@ connection-refused errors); its next commit `b95afc8` (rings opened at startup) 
 p99 366.2 ms, 0 err, 68 % CPU, 28 µs/req, 751 MB, 2026-12-10; 240,000 failed the 2-minute probe on p99, 1.04 s), also
 below the merged row, so still not merged; its next commit `76a296c` (optional feed-tail and listener options, off by
 default) held 250,000 (24,106 req/s, p95 65.5 / p99 474.4 ms, 0 err, 76 % CPU, 29 µs/req, 1,095 MB, 2026-12-12; 260,000
-failed the 2-minute probe on p99, 1.35 s). c-epoll-festoinc is scored at
+failed the 2-minute probe on p99, 1.35 s). Its later follow-up #614 (`fb69c08`, buffered WAL-write VFS shim, SQLite
+built `-march=x86-64-v3` with a bigger lookaside; held, not merged: it scored below the merged row) held 230,000
+(22,325 req/s, p95 26.7 / p99 933.2 ms, 0 err, 72 % CPU, 30 µs/req, 806 MB, 2026-12-13; 240,000 failed the 2-minute
+probe on p99, 2.03 s). c-epoll-festoinc is scored at
 its follow-up PR #578 (`3d28dbd`, merged: batched writes, two-phase checkpoint, PGO trained on the box); its merged #577
 code (`e2f113a`) held 147,000 and its merged #542 code 135,000. Its later follow-up #581 (`61b0254`, 4 workers with
 4 SO_REUSEPORT listeners each; held, not merged: it scored below the merged row) held 200,000 (19,621 req/s, p95 151.1 /

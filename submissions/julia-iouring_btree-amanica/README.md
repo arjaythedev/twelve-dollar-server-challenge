@@ -34,7 +34,10 @@ pass 35-59 ms vs 83-143 ms on demand). Entering ring 1-4 only when the kernel fl
 On the box, #573's code with rings on demand failed its 5-minute holds with refused connections (the process
 gone, not slow). The likely cause: a ring opened mid-run needs a 1 MB contiguous kernel allocation, which can fail near the
 2 GB wall, and that error ended the process. Rings now open at startup, and a ring that can't be opened
-mid-run is logged and skipped (the open connections keep being served) instead of ending the process. Also tried: starting the disk's
+mid-run is logged and skipped (the open connections keep being served) instead of ending the process. On the box
+this held 230,000 (`b95afc8`) and then 250,000 (`76a296c`: p99 474 ms at 76% CPU; 260k and 280k failed the
+2-minute probe on p99, 1.35-1.47 s, with 0 errors). `67ad5af` (nish-std-amritk's checkpoint holds, below) held
+270,000 (p99 179 ms at 80% CPU, 28 µs/req; merged as #608). Also tried: starting the disk's
 writeback of the WAL every 8 MB (`WALKICK_MB`): with the disk capped at 20 MB/s it halved the time writes were
 held, but with 300 write IOPS it stalled the checkpoint thread and the WAL grew to 245k pages; left off.
 
@@ -45,6 +48,17 @@ backlog, comes only at 32,768 frames (was 15,000). At 280k for 5 minutes, 3 of 3
 round, no gain: `TCP_DEFER_ACCEPT` with `TCP_QUICKACK=0` on the listener (`DEFACC`/`QUICKACK0`),
 `SO_RCVBUF=16384` on the listener (`RCVBUF`), and the feed read from the end of the posts table
 (`FEED_TAIL=on`: p99 not consistently better, and a 0.6-0.9 s startup check).
+
+Since #608 (270,000 on the box, at 80% CPU and 28 µs/req, where nish-std-amritk runs at 23): two more of
+nish-std-amritk's #607 changes. **Coalesced WAL writes**: SQLite writes each WAL frame as two `pwrite`s
+(a 24-byte header, then the page); a VFS wrapped around `unix-excl` (`jr-walbuf` in `csrc/shim.c`, public VFS
+API only) gathers the writes that follow on from each other and writes them in one, at the end of each commit
+(before any read, sync or shared-memory call on the WAL). At 280k for 5 minutes: 1.87 million WAL writes became
+38,000 `pwrite`s (-98%). And SQLite compiled for **`x86-64-v3`** with `SQLITE_DEFAULT_LOOKASIDE=512,32`. Locally
+(2 rounds, 280k, 5 min) both together: p99 26/28 ms, CPU 67/69%, vs p99 466 (one outlier)/27 ms, CPU 71/67%
+without; either alone was in between. The CPU gain is within this machine's noise; nish measured 25 → 23 µs per
+request on the box from the same pair. Also tried from #607, no gain here: a 5 ms write window instead of 20
+(p99 77/54 vs 30 ms, 5-8% more WAL bytes) and the checkpoint thread at nice 10 instead of 19.
 
 Julia 1.13.3, compiled ahead of time (`juliac --trim`) · no framework · SQLite 3.54.1 (amalgamation compiled from source, called with `ccall`) ·
 JWT HMAC from Ubuntu's OpenSSL 3 (`libssl3t64`) · **direct** (no Nginx: serves `0.0.0.0:80`)
@@ -162,8 +176,9 @@ The code is our own, in Julia, but most of the design follows what other entries
   SQEs, `IORING_SQ_TASKRUN`, `IORING_SQ_CQ_OVERFLOW`). The WAL writeback kick we tried and left off is theirs
   too, after fsharp-uring-delneg and c-iouring-jowinjestine (#486). The listener's `TCP_DEFER_ACCEPT`
   that we tried and left off is also theirs.
-- **[nish-std-amritk](../nish-std-amritk/)** (#606): the checkpoint holds: writes held for the last 1,024
-  frames once the WAL has 16,384, and the full hold only as a cap at 32,768.
+- **[nish-std-amritk](../nish-std-amritk/)** (#606, #607): the checkpoint holds: writes held for the last 1,024
+  frames once the WAL has 16,384, and the full hold only as a cap at 32,768; the coalesced WAL writes (their
+  `nish-wal` VFS); SQLite built for `x86-64-v3` with a 512 x 32 lookaside.
 - **[rust-epoll-scooter1337](../rust-epoll-scooter1337/)**: the feed range scan: find the 20 newest ids,
   fetch rows and like counts with range scans when they are close together, and fall back to the plain
   query otherwise. Ours is a narrower variant (only consecutive ids; the counts come from one scan).
@@ -427,4 +442,12 @@ wrk users (`GEN=users`, think time per connection) are cheap, so they reach the 
 | feedtail A/B: on | – | 280,000 (256 MB) | – |
 | renamed: ours | – | 280,000 (223 MB) | – |
 | rcvbuf A/B 5m: 16384 | – | 280,000 (268 MB) | – |
+| nish ideas A/B: ours | – | 280,000 (227 MB) | – |
+| nish ideas A/B: wwin 5ms | – | 280,000 (232 MB) | – |
+| nish ideas A/B: cknice 10 | – | 280,000 (268 MB) | – |
+| nish ideas A/B: x86-64-v3 lookaside 512;32 | – | 280,000 (222 MB) | – |
+| walbuf A/B: ours | – | 280,000 (221 MB) | – |
+| walbuf A/B: walbuf | – | 280,000 (224 MB) | – |
+| walbuf A/B: v3 | – | 280,000 (226 MB) | – |
+| walbuf A/B: walbuf+v3 | – | 280,000 (231 MB) | – |
 <!-- results:end -->

@@ -7,13 +7,15 @@ cd "$(dirname "$0")"
 DL="${JR_DL_CACHE:-build/dl}"    # download cache (the dev container mounts a volume here)
 mkdir -p "$DL" build
 
-# JR_SQLITE_OPT: optimization flags for SQLite + shim (dev A/B only; dev/ct.sh SQLITE_OPT=).
-OPT="${JR_SQLITE_OPT:--O2}"
+# JR_SQLITE_OPT: optimization flags for SQLite + shim (dev A/B only; dev/ct.sh SQLITE_OPT=). x86-64-v3 (AVX2,
+# BMI2; nish-std-amritk #607 builds SQLite this way on the same box), with SQLITE_DEFAULT_LOOKASIDE below.
+OPT="${JR_SQLITE_OPT:--O2 -march=x86-64-v3}"
 # -fno-semantic-interposition (fsharp-kestrel-delneg): calls between SQLite's exported functions inside
 # libjr.so go direct and can be inlined, not through the PLT. ~6% fewer user cycles per request (PLAN 8.17).
 CFLAGS="$OPT -fPIC -fno-semantic-interposition -DNDEBUG -DSQLITE_DQS=0 -DSQLITE_THREADSAFE=2 -DSQLITE_DEFAULT_MEMSTATUS=0
   -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_OMIT_LOAD_EXTENSION
-  -DSQLITE_LIKE_DOESNT_MATCH_BLOBS -DSQLITE_USE_ALLOCA -DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1"
+  -DSQLITE_LIKE_DOESNT_MATCH_BLOBS -DSQLITE_USE_ALLOCA -DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1
+  -DSQLITE_DEFAULT_LOOKASIDE=512,32"
 # Profile-guided SQLite (PLAN 8.9; idea from fsharp-kestrel-delneg): compile with profiling, run this
 # server's statements on a synthetic database (csrc/sqlite-train.c), compile again with the profile.
 # JR_PGO=0: one plain compile (dev A/B only; dev/ct.sh PGO=0).

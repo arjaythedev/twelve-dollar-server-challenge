@@ -151,7 +151,7 @@ export class ServerConfig {
   /** Every pass goes through the queue, as an overloaded one does (`QUEUE_ALWAYS`, for tests). */
   queueAlways: boolean = false
   /** Once the oldest queued request has waited this long, newest-first passes give it a share (`QUEUE_AGE_MS`, 0 never). */
-  queueAgeMs: i32 = 2000
+  queueAgeMs: i32 = 8000
   /**
    * Return from the loop this many ms after it starts, so the process exits
    * normally (`EXIT_AFTER_MS`; 0, the default, never). Only build.sh's

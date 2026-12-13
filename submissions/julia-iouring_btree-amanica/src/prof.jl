@@ -16,21 +16,21 @@ const PROF_UNTIL = Ref(0.0)
 const PROF_STATE = Ref(0)            # 0 waiting, 1 sampling, 2 done
 
 function prof_init!()
-    a, b = parse.(Float64, split(PROFILE, ','))
-    PROF_AT[] = time() + a
-    PROF_UNTIL[] = PROF_AT[] + b
+    start_s, secs = parse.(Float64, split(PROFILE, ','))
+    PROF_AT[] = time() + start_s
+    PROF_UNTIL[] = PROF_AT[] + secs
     Profile.init(n = 10^7, delay = 0.005)   # 1 ms cost blast ~20% of its req/s
-    println("profile: sampling from +$(a)s for $(b)s")
+    println("profile: sampling from +$(start_s)s for $(secs)s")
 end
 
 function prof_tick!()
     PROF_STATE[] == 2 && return
-    t = time()
+    now = time()
     if PROF_STATE[] == 0
-        t >= PROF_AT[] || return
+        now >= PROF_AT[] || return
         PROF_STATE[] = 1
         Profile.start_timer()
-    elseif t >= PROF_UNTIL[]
+    elseif now >= PROF_UNTIL[]
         Profile.stop_timer()
         PROF_STATE[] = 2
         # Profile's flat table (Count = inclusive samples, Overhead = self), re-sorted here by self samples.
@@ -38,14 +38,14 @@ function prof_tick!()
         # sample per sample: that row's self count is mostly the listener, not the event loop.
         buf = IOBuffer()
         Profile.print(IOContext(buf, :displaysize => (10_000, 250)); format = :flat, C = true, mincount = 10)
-        rows = [l for l in split(String(take!(buf)), '\n') if occursin(r"^\s*\d+\s+\d+\s", l)]
-        self(l) = parse(Int, split(l)[2])
+        rows = [line for line in split(String(take!(buf)), '\n') if occursin(r"^\s*\d+\s+\d+\s", line)]
+        self(line) = parse(Int, split(line)[2])
         sort!(rows; by = self, rev = true)
         println(stderr, "profile: begin (Count = inclusive samples, Overhead = self; sorted by self)")
-        foreach(l -> println(stderr, l), rows[1:min(end, 80)])
-        incl = sort(filter(l -> occursin("julia-iouring-amanica/src/", l), rows); by = l -> parse(Int, split(l)[1]), rev = true)
+        foreach(line -> println(stderr, line), rows[1:min(end, 80)])
+        incl = sort(filter(line -> occursin("julia-iouring-amanica/src/", line), rows); by = line -> parse(Int, split(line)[1]), rev = true)
         println(stderr, "profile: our code by inclusive samples")
-        foreach(l -> println(stderr, l), incl[1:min(end, 40)])
+        foreach(line -> println(stderr, line), incl[1:min(end, 40)])
         println(stderr, "profile: end")
         flush(stderr)
     end

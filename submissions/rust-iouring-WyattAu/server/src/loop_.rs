@@ -41,6 +41,9 @@ const RECV_BUF_SIZE: usize = 2048;
 /// 400k slots ≈ 3MB of kernel memory; the token's 20-bit slot field
 /// addresses up to 1M.
 const SLOT_COUNT: u32 = 400_000;
+/// The SO_REUSEPORT listeners: each owns one registered-table slot
+/// (slots 0..LISTENER_COUNT are the listeners; connections start after)
+const LISTENER_COUNT: usize = 4;
 /// Ring: 32k SQ (kernel max for a plain ring; SQPOLL clamps lower).
 /// The SQ only holds queued-but-unsubmitted SQEs — a burst drain of a
 /// 16k-connection pass re-arms that many recvs in ONE batch, which a
@@ -219,7 +222,8 @@ pub struct Server {
     /// can leave items queued across this clear)
     scratch: Vec<u8>,
     /// Direct-descriptor slot allocator: freed slots (their Fixed-close
-    /// CQE landed) recycle before fresh indices
+    /// CQE landed) recycle before fresh indices. SLOT 0 IS RESERVED for
+    /// the listener (the fixed-listener multishot accept targets it).
     free_slots: Vec<u32>,
     next_slot: u32,
     /// the 2KB recv-buffer pool: churn admits recycle instead of
@@ -279,6 +283,11 @@ impl Server {
             defer_taskrun: !off("URING_DEFER"),
             registered_files: file_ladder[0],
             multishot_accept: true,
+            // allocate_file_index: kernel 6.8 rejects multishot accept +
+            // IORING_FILE_INDEX_ALLOC (EINVAL, verified twice on the rig
+            // and locally) — the combination lands in a later kernel.
+            // URING_ALLOC=1 opts in on boxes that support it.
+            allocate_file_index: on("URING_ALLOC"),
         };
         let engine = {
             // SQPOLL historically caps usable entries lower; keep the
@@ -294,6 +303,7 @@ impl Server {
             let mut no_files = flags;
             no_files.registered_files = None;
             no_files.multishot_accept = false;
+            no_files.allocate_file_index = false;
             let mut attempts: Vec<uring_kit::uring::UringFlags> = Vec::new();
             for files in &file_ladder {
                 let mut f = flags;
@@ -309,26 +319,19 @@ impl Server {
                 for entries in ladder {
                     match uring_kit::uring::UringEngine::new_with_flags(entries, None, attempt_flags) {
                         Ok(e) => {
-                            // A small direct-descriptor table (~64.5k on a
-                            // hard-65k box) is WORSE than no table in
-                            // churn mode: admit would pay register+close
-                            // per connection (a ~1s accept-loop stall at
-                            // the 128k-VU probe storm — 81.8% connection
-                            // refused). Keep-alive needs >= 100k slots;
-                            // below that, rebuild as a plain ring and
-                            // churn with plain fds.
-                            if e.direct_files() && e.file_table_size() < 100_000 {
-                                last_err = format!(
-                                    "table {} too small for keep-alive",
-                                    e.file_table_size()
-                                );
-                                continue;
-                            }
+                            // NOTE: a small direct-descriptor table is
+                            // FINE for churn — kernel-allocated slots
+                            // (allocate_file_index) remove the register/
+                            // close syscalls entirely, so any table size
+                            // beats plain fds. Keep-alive additionally
+                            // requires table >= 100k (the starvation
+                            // gate lives in send_response/idle_close).
                             eprintln!(
-                                "loop: ring entries = {entries} defer={} coop={} direct_files={}",
+                                "loop: ring entries = {entries} defer={} coop={} direct_files={} alloc={}",
                                 attempt_flags.defer_taskrun,
                                 attempt_flags.coop_taskrun,
-                                attempt_flags.registered_files.is_some()
+                                attempt_flags.registered_files.is_some(),
+                                attempt_flags.allocate_file_index
                             );
                             built = Some(e);
                             break 'attempts;
@@ -361,13 +364,16 @@ impl Server {
         // fail the probes (84fdd63's run: 135k failed 584ms/2.0s with
         // 0.015% timeouts — response latency was NOT the cause; the
         // nodelay head's p95/p99 at the held count was 232/366ms).
-        const LISTENER_COUNT: usize = 4;
         let mut listeners = Vec::with_capacity(LISTENER_COUNT);
         for _ in 0..LISTENER_COUNT {
-            listeners.push(
-                net::tcp_listener(addr, true, 65_535)
-                    .map_err(|e| format!("listen: {e}"))?,
-            );
+            let l = net::tcp_listener(addr, true, 65_535)
+                .map_err(|e| format!("listen: {e}"))?;
+            // TCP_NODELAY on the LISTENER: accepted sockets inherit it on
+            // Linux (verified on the rig) — with kernel-allocated direct
+            // descriptors there is no process fd to setsockopt after
+            // accept, so the listener is the only place it can live.
+            let _ = net::set_nodelay(l.as_raw_fd());
+            listeners.push(l);
         }
         Ok(Self {
             cfg,
@@ -951,6 +957,11 @@ impl Server {
     fn alloc_slot(&mut self) -> Option<u32> {
         if let Some(s) = self.free_slots.pop() {
             return Some(s);
+        }
+        // slots 0..LISTENER_COUNT = the listeners (the fixed-listener
+        // multishot accept targets each listener's own slot)
+        if self.next_slot < LISTENER_COUNT as u32 {
+            self.next_slot = LISTENER_COUNT as u32;
         }
         if self.next_slot < SLOT_COUNT {
             let s = self.next_slot;

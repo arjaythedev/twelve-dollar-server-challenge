@@ -145,11 +145,11 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 | 24 | julia-iouring_btree-amanica | #608 | Julia (juliac AOT, io_uring, SQLite B-tree reads, PGO) | **270,000** | 25,868 | 39.4 | 178.9 | 0.00 | 80 | 28 | 1,298 | 2026-12-13 |
 | 36 | rust-epoll-scooter1337 | #82 | Rust (io_uring) | **264,000** ˣ | 25,147 | 259 | 499 | 0.00 | 84 | 30 | 630 | 2026-10-21 |
 | 37 | csharp-kestrel-mbobka | #316 | C# (.NET 10 ReadyToRun, Kestrel host, io_uring) | **260,000** | 24,980 | 134 | 286 | 0.00 | 82 | 30 | 692 | 2026-11-05 |
-| 38 | v-epoll-i098 | #191 | V (io_uring, SQLite B-tree reads) | **257,000** ᵂ | 24,766 | 13.5 | 29 | 0.00 | 74 | 27 | 732 | 2026-10-30 |
-| 38 | c-iouring-oix7 | #296 | C (io_uring, SQLite B-tree reads) | **257,000** | 24,654 | 239 | 796 | 0.00 | 76 | 28 | 905 | 2026-11-04 |
-| 38 | swift-iouring-c2p-cmd | #314 | Swift (io_uring, SQLite B-tree reads) | **257,000** ⁱ | 24,737 | 55.9 | 163.6 | 0.00 | 76 | 28 | 675 | 2026-11-05 |
-| 38 | cider-iouring-pomilon-v6 | #557 | Cider (native x86-64, io_uring, SQLite B-tree reads) | **257,000** | 24,667 | 146.6 | 306.2 | 0.04 | 91 | 34 | 789 | 2026-11-28 |
-| 38 | julia-iouring-amanica | #518 | Julia (juliac AOT, io_uring, SQLite, PGO) | **257,000** ᶰ | 24,728 | 83.2 | 341.6 | 0.00 | 81 | 30 | 1,064 | 2026-12-04 |
+| 37 | julia-iouring-amanica | #609 | Julia (juliac AOT, io_uring, SQLite, PGO) | **260,000** ᶰ | 25,014 | 20.2 | 35.0 | 0.00 | 75 | 27 | 825 | 2026-12-13 |
+| 39 | v-epoll-i098 | #191 | V (io_uring, SQLite B-tree reads) | **257,000** ᵂ | 24,766 | 13.5 | 29 | 0.00 | 74 | 27 | 732 | 2026-10-30 |
+| 39 | c-iouring-oix7 | #296 | C (io_uring, SQLite B-tree reads) | **257,000** | 24,654 | 239 | 796 | 0.00 | 76 | 28 | 905 | 2026-11-04 |
+| 39 | swift-iouring-c2p-cmd | #314 | Swift (io_uring, SQLite B-tree reads) | **257,000** ⁱ | 24,737 | 55.9 | 163.6 | 0.00 | 76 | 28 | 675 | 2026-11-05 |
+| 39 | cider-iouring-pomilon-v6 | #557 | Cider (native x86-64, io_uring, SQLite B-tree reads) | **257,000** | 24,667 | 146.6 | 306.2 | 0.04 | 91 | 34 | 789 | 2026-11-28 |
 | 43 | asm-iouring-unorig-username | #206 | x86-64 asm (io_uring) | **250,000** ᶽ | 24,053 | 141 | 397 | 0.00 | 91 | 34 | 1,486 | 2026-10-30 |
 | 43 | ada-native-visseranalytics | #237 | Ada (GNAT, io_uring) | **250,000** | 24,119 | 84 | 286 | 0.00 | 77 | 29 | 1,169 | 2026-11-01 |
 | 43 | c-rawuring-thehimalayanleo | #269 | C (io_uring, SQLite B-tree reads) | **250,000** | 24,014 | 220 | 359 | 0.00 | 79 | 30 | 970 | 2026-11-02 |
@@ -1707,11 +1707,14 @@ scored below the merged row) held **100,000** (9,826 req/s, p95 54.2 / p99 122.6
 489 MB, 2026-11-15), 42/42 tests. CPU-bound: 105,000 and 110,000 failed the 2-minute probe on p95/p99 (1.66 / 4.32 s
 and 1.80 / 3.05 s at 93 % CPU, 0 errors).
 
-ᶰ **julia-iouring-amanica** is scored at its follow-up PR **#518** at commit **`1040330`** (writes wait while the last
-write commit is under 20 ms old so they share one commit; merged 2026-12-04, above #472's 220,000 row): **257,000**
-(24,728 req/s, p95 83.2 / p99 341.6 ms, 0 err, 81 % CPU, 30 µs/req, 1,064 MB, 2026-12-04), 42/42 tests: 260,000 and
-270,000 passed the 2-minute probe, but 270,000 failed the 5-minute hold on p95/p99 (608 ms / 1.70 s at 88 % CPU, 0 errors)
-and 280,000 the 2-minute probe on p95/p99 (1.13 / 2.01 s at 91 % CPU). Its merged #472 code (`5d66db3`) held **220,000**
+ᶰ **julia-iouring-amanica** is scored at its newer PR **#609** at commit **`a8c89ca`** (WAL checkpoint holds through
+`sqlite3_wal_checkpoint_v2` on its own niced thread, SQLite's built-in `unix-excl` VFS; credits #264/#606; merged
+2026-12-13, above #518's 257,000 row): **260,000** (25,014 req/s, p95 20.2 / p99 35.0 ms, 0 err, 75 % CPU, 27 µs/req,
+825 MB, 2026-12-13), 42/42 tests: 270,000 failed the 2-minute probe on p95/p99 (303 ms / 1.20 s at 78 % CPU, 0 errors),
+280,000 with 49 % connection refused and 320,000 with 74 % connection refused.
+Its merged #518 code (`1040330`, writes wait while the last write commit is under 20 ms old so they share one commit)
+held **257,000** (24,728 req/s, p95 83.2 / p99 341.6 ms, 0 err, 81 % CPU, 30 µs/req, 1,064 MB, 2026-12-04): 270,000
+failed the 5-minute hold on p95/p99 (608 ms / 1.70 s at 88 % CPU, 0 errors). Its merged #472 code (`5d66db3`) held **220,000**
 (21,436 req/s, p95 95.6 / p99 811.9 ms, 91 % CPU, 2026-11-16). Earlier #518 runs (none merged, all below 220,000):
 `a19d62f` (AOT `juliac` build on the box, one read transaction per pass) held **210,000** (20,575 req/s, p95 35.0 /
 p99 189.9 ms, 0 err, 87 % CPU, 39 µs/req, 658 MB, 2026-11-19), 42/42 tests: 220,000 failed the 2-minute probe on p95/p99
@@ -1727,7 +1730,7 @@ Re-run at `70e14b0` (each pass waits for up to 64 completions or 1 ms, SWAR JSON
 merged row): **208,000** (20,390 req/s, p95 11.4 / p99 58.1 ms, 0 err, 71 % CPU, 32 µs/req, 651 MB, 2026-12-03), 42/42
 tests: 230,000 and 219,000 failed the 5-minute hold on p99 (1.95 s at 79 % CPU; 3.40 s at 77 % CPU, 0 errors) and 240,000
 the 2-minute probe on p95/p99 (567 ms / 1.23 s at 80 % CPU).
-Its newer PR **#609** at `40d727f` (five io_uring rings opened at startup, optional skip of idle rings; not merged: it
+An earlier #609 run at `40d727f` (five io_uring rings opened at startup, optional skip of idle rings; not merged: it
 scored below the merged row) held **230,000** (22,364 req/s, p95 24.9 / p99 160.4 ms, 0 err, 73 % CPU, 30 µs/req, 707 MB,
 2026-12-12), 42/42 tests: 240,000 failed the 2-minute probe on p95/p99 (672 ms / 2.26 s at 77 % CPU, 0 errors) and
 320,000 with 70 % connection refused.

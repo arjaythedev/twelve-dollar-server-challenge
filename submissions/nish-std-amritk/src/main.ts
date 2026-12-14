@@ -365,7 +365,7 @@ export const main = (): i32 => {
   cfg.walHoldFrames = workers === 1 && (getenv("WAL_HOLD_FRAMES") ?? "16384") !== "0" ? toI64(envInt("WAL_HOLD_FRAMES", 16384)) : toI64(0)
   cfg.walHoldMaxMs = envInt("WAL_HOLD_MAX_MS", 400)
   cfg.writeWinMs = workers === 1 ? envInt("WRITE_WIN_MS", 5) : 0
-  cfg.keepReadMs = workers === 1 ? envInt("KEEP_READ_MS", 0) : 0
+  cfg.keepReadMs = workers === 1 ? ((getenv("KEEP_READ_MS") ?? "20") === "0" ? 0 : envInt("KEEP_READ_MS", 20)) : 0
   cfg.slots = envInt("SLOTS", rings ? 350000 : 60000)
   // One process on rings keeps a 64 MiB page cache, which measured 2.4% less
   // CPU a request than 16 MiB; five on descriptors keep 16 MiB each.

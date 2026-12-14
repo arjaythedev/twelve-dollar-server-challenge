@@ -17,6 +17,17 @@ scored 295,000 (#606), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
 
+- **Read-transaction carry-over back on (`KEEP_READ_MS=20`, was 0)**
+  (`src/main.ts`): a read-only pass leaves its read transaction, and the
+  cursors opened in it, open for the next pass, for up to 20 ms or until the
+  pass's writes commit, as the two entries at 310,000 do. A pass then skips
+  its `BEGIN`, its `COMMIT` and reopening four cursors. It was turned off
+  when it came with a 20 ms write window and a separate RESTART checkpointer,
+  both since gone. On the replica, in 2-minute probes interleaved with the
+  same build at 0 (4 rounds each): at 300,000 users it passed 4 of 4 against
+  3 of 4 and served an event for a median 7.94 µs against 9.65; at 310,000,
+  in two batches, it passed 7 of 8 against 7 of 8, at 8.25 and 8.79 µs
+  against 8.79 and 9.20.
 - **`SO_RCVBUF` stays at 16 KiB (`RCVBUF=16384`)** (`src/main.ts`): the
   receive buffer decides more on the benchmark box than on the replica,
   where no size between 8 KiB and the kernel's default measured apart. On
@@ -39,9 +50,7 @@ machine) or in instructions a request:
   left off.
 - **5 ms write window (`WRITE_WIN_MS=5`)** (`src/main.ts`): writes are
   gathered for up to 5 ms (or 256 of them) and committed as one group,
-  instead of one group a pass (about every 2.6 ms at 300,000 users). The read
-  transaction is still ended every pass (`KEEP_READ_MS=0`), which is what
-  made the earlier 20 ms window slow the checkpointer. On a local rig at
+  instead of one group a pass (about every 2.6 ms at 300,000 users). On a local rig at
   300,000 users the time spent committing fell from 4.3% of the core to
   3.1–3.4%, the log restarted about a third less often (so writes were held
   for a restart a third less often), and with a real-time-priority process
@@ -79,7 +88,8 @@ machine) or in instructions a request:
   cut `pwrite64` syscalls by ~79% and app CPU from `25` to `23 µs/req` on the
   benchmark box.
 
-- **Read-transaction carry-over off (`KEEP_READ_MS=0`)** (`src/server.ts`,
+- **Read-transaction carry-over off (`KEEP_READ_MS=0`; on again since, see
+  above)** (`src/server.ts`,
   `src/main.ts`): an earlier version batched writes for 20 ms and kept
   `TX_READ` open across passes. Ending the read transaction every pass keeps
   the `PASSIVE` checkpointer unblocked; with the window at 0 as well it cut

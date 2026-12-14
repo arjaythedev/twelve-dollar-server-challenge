@@ -249,30 +249,21 @@ impl Server {
         // keep-alive scales past 65k and the churn governor retires.
         let off = |k: &str| std::env::var(k).as_deref() == Ok("0");
         let on = |k: &str| std::env::var(k).as_deref() == Ok("1");
-        // URING_DIRECT=0: the kill-switch for the direct-descriptor mode
-        // (falls back to normal fds + the churn governor; the conformance
-        // suite and any kernel < 5.19 run through this path).
-        let direct_on = !off("URING_DIRECT");
-        // The sparse-table size: some kernels bound register_files_sparse
-        // by RLIMIT_NOFILE (EMFILE otherwise), others don't. Probe
-        // top-down: the requested size, then 4x rlimit, then rlimit —
-        // the first that registers wins (a table at or above the
-        // connection count is the whole point of the bypass).
-        let rlim = unsafe {
-            let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-            libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl);
-            rl.rlim_cur
-        };
+        // The direct-descriptor mode (the registered-files table + the
+        // fixed-listener accept) is OPT-IN and DEFAULT-OFF: on the $12
+        // box's 6.8 kernel the fixed-file table under sustained churn
+        // CRASHES the kernel (three box resets at the 0e58903 ladder
+        // run — the journal stops with no OOM/panic; the app memory was
+        // only ~640MB). The safe default: the plain ring + multishot
+        // accept with real fds + the lean churn — the measured 122-135k
+        // band. URING_DIRECT=1 opts in on future kernels.
+        let direct_on = on("URING_DIRECT");
         let requested = std::env::var("URING_SLOTS")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(400_000u32);
         let file_ladder: Vec<Option<u32>> = if direct_on {
-            vec![
-                Some(requested),
-                Some(((rlim as u32).saturating_mul(4)).max(4_096)),
-                Some(((rlim as u32).saturating_sub(1_024)).max(4_096)),
-            ]
+            vec![Some(requested)]
         } else {
             vec![None]
         };

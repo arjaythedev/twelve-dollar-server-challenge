@@ -17,16 +17,15 @@ scored 295,000 (#606), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
 
-- **`SO_RCVBUF` of 32 KiB (`RCVBUF=32768`, was 16384)** (`src/main.ts`): the
+- **`SO_RCVBUF` stays at 16 KiB (`RCVBUF=16384`)** (`src/main.ts`): the
   receive buffer decides more on the benchmark box than on the replica,
   where no size between 8 KiB and the kernel's default measured apart. On
-  the box, with the same loop: 8 KiB (`e380e05`) held 195,000 and the
-  kernel's default (`7e76e24`) 230,000, each with the app at 54–60% of the
-  core and p99 over 1 s beyond that, against 290,000–300,000 with 16 KiB.
-  Too small a buffer shrinks the window Linux 6.8 advertises (the buffer
-  times the share of a packet's memory that is payload, a few percent for a
-  request of a hundred-odd bytes); why the default also did worse is not
-  established. 32 KiB is the next size up from the one that did best.
+  the box, with the same loop: 8 KiB (`e380e05`) held 195,000, 32 KiB
+  (`2dca33f`) 280,000 and the kernel's default (`7e76e24`) 230,000, against
+  290,000–300,000 with 16 KiB. Too small a buffer shrinks the window Linux
+  6.8 advertises (the buffer times the share of a packet's memory that is
+  payload, a few percent for a request of a hundred-odd bytes); why larger
+  ones also did worse is not established.
 - **An overload queue, off by default (`LIFO_DEPTH=0`)** (`src/server.ts`):
   with `LIFO_DEPTH` set, a loop that is behind reads arrivals into a queue
   and, past that many queued, serves the newest first, with an eighth of
@@ -352,7 +351,7 @@ RESTART in the checkpointer), `AUTHOR_CURSORS` and `POST_CURSORS` (1; 0 reads
 through one shared cursor), `STAMP` (1; 0 lets SQLite write `created_at` and
 reads it back with `RETURNING`), `LIKE_SEEK` (1; 0 looks the post up by SQL),
 `AUTHOR_AFTER` (2; the feeds a pass serves through the shared author cursor
-before the per-position ones), `RCVBUF` (32768; 0 keeps the kernel's
+before the per-position ones), `RCVBUF` (16384; 0 keeps the kernel's
 default), `QUICKACK` (0; 1 leaves `TCP_QUICKACK` on), `RING_RESERVE` (327000;
 pre-allocates rings for this many connections at startup, 0 disables), `TRIM_MS` (15000;
 `malloc_trim(0)` interval in ms, 0 disables),

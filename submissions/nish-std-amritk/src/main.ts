@@ -426,7 +426,7 @@ export const main = (): i32 => {
   // memory; the size is from runs on the benchmark box (README.md).
   // `QUICKACK=0` lets the kernel carry an ACK on the response rather than
   // send it alone.
-  const rcvbuf: i32 = (getenv("RCVBUF") ?? "32768") === "0" ? 0 : envInt("RCVBUF", 32768)
+  const rcvbuf: i32 = (getenv("RCVBUF") ?? "16384") === "0" ? 0 : envInt("RCVBUF", 16384)
   if (rcvbuf > 0) {
     netSetOption(listener, NET_SO_RCVBUF, rcvbuf)
   }

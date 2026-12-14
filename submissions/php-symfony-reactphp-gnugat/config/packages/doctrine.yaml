@@ -1,0 +1,10 @@
+doctrine:
+    dbal:
+        driver: pdo_sqlite
+        path: '%env(SQLITE_PATH)%'
+        # Keep the SQLite connection open between requests. The server's single process already keeps its
+        # connection; the persistent connection also keeps it if the kernel is ever rebuilt.
+        options:
+            !php/const PDO::ATTR_PERSISTENT: true
+
+        profiling_collect_backtrace: '%kernel.debug%'

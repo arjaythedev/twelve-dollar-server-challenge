@@ -147,7 +147,7 @@ export class ServerConfig {
    * Queued requests past which an overloaded loop serves the newest first
    * (`LIFO_DEPTH`; 0 serves every pass as it is read, with no queue).
    */
-  lifoDepth: i32 = 12288
+  lifoDepth: i32 = 0
   /** Every pass goes through the queue, as an overloaded one does (`QUEUE_ALWAYS`, for tests). */
   queueAlways: boolean = false
   /** Once the oldest queued request has waited this long, newest-first passes give it a share (`QUEUE_AGE_MS`, 0 never). */

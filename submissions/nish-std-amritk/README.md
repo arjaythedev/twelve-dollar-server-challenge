@@ -17,29 +17,23 @@ scored 295,000 (#606), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
 
-- **An overload queue, newest first past a backlog (`LIFO_DEPTH=12288`,
-  `QUEUE_AGE_MS=8000`)** (`src/server.ts`): when a wait comes back full (the
-  loop is behind), what has arrived is read into small buffers and queued
-  rather than served in arrival order. The queue is served oldest first
-  while it is short; once it holds more than `LIFO_DEPTH` requests it is
-  served newest first until it is down to a sixteenth of that, and once the
-  oldest request has waited `QUEUE_AGE_MS`, an eighth of each pass goes to
-  the oldest. `bench/load.js` gives every new user two requests in its first
-  seconds, so the request rate at the end of the ramp is above the steady
-  rate and the core saturates there for a few seconds. Served in arrival
-  order, every request that arrives in that time waits the whole backlog
-  out; newest first, requests are answered as they arrive and only the
-  backlog waits. The idea is
-  [fsharp-uring-delneg](../fsharp-uring-delneg)'s bounded passes. On the
-  replica, interleaved with the same build with the queue off
-  (`LIFO_DEPTH=0`), 2-minute probes: at 320,000 users the queue passed 7 of
-  8 (p95 67–266 ms, p99 434–2,470 ms) and 14 of 18 with 2 s aging, against
-  7 of 10 with it off (p95 126–1,632 ms); at 300,000, p95 was 32–34 ms and
-  p99 236–272 ms against 103–315 ms and 388–544 ms. The cost is the tail of
-  the tail: the slowest request of a run waited 1.6–6.4 s in the runs that
-  passed, against 1.2–1.8 s. Shallower queues (256, 2,048) and 2 s aging each
-  measured worse. At 330,000 neither passes reliably: the
-  kernel's TCP memory limit is reached there.
+- **`SO_RCVBUF` of 8 KiB (`RCVBUF=8192`, was 16384)** (`src/main.ts`): a
+  request is a few hundred bytes, and half the buffer halves the socket
+  memory the kernel may charge a connection. On the replica at 330,000 users
+  the kernel's TCP memory limit is reached (pressure, pruned receive queues
+  and connections aborted for memory in the worst run), so less of it a
+  connection matters before CPU does. 4 KiB measured worse.
+- **An overload queue, off by default (`LIFO_DEPTH=0`)** (`src/server.ts`):
+  with `LIFO_DEPTH` set, a loop that is behind reads arrivals into a queue
+  and, past that many queued, serves the newest first, with an eighth of
+  each pass for the oldest once they have waited `QUEUE_AGE_MS` (the idea is
+  [fsharp-uring-delneg](../fsharp-uring-delneg)'s bounded passes). On the
+  replica at 320,000 users it passed more 2-minute probes than the same
+  build without it (7 of 8 against 7 of 10) and at 300,000 gave p95
+  32–34 ms against 103–315 ms, but on the benchmark box at `f8df080` it held
+  290,000 and failed 300,000 on p99 (3.47 s): once the box stays overloaded
+  the requests it makes wait only wait longer. It is kept as a setting and
+  left off.
 - **5 ms write window (`WRITE_WIN_MS=5`)** (`src/main.ts`): writes are
   gathered for up to 5 ms (or 256 of them) and committed as one group,
   instead of one group a pass (about every 2.6 ms at 300,000 users). The read
@@ -354,12 +348,12 @@ RESTART in the checkpointer), `AUTHOR_CURSORS` and `POST_CURSORS` (1; 0 reads
 through one shared cursor), `STAMP` (1; 0 lets SQLite write `created_at` and
 reads it back with `RETURNING`), `LIKE_SEEK` (1; 0 looks the post up by SQL),
 `AUTHOR_AFTER` (2; the feeds a pass serves through the shared author cursor
-before the per-position ones), `RCVBUF` (16384; 0 keeps the kernel's
+before the per-position ones), `RCVBUF` (8192; 0 keeps the kernel's
 default), `QUICKACK` (0; 1 leaves `TCP_QUICKACK` on), `RING_RESERVE` (327000;
 pre-allocates rings for this many connections at startup, 0 disables), `TRIM_MS` (15000;
 `malloc_trim(0)` interval in ms, 0 disables),
-`LIFO_DEPTH` (12288; queued requests past which an overloaded loop serves the
-newest first, 0 for no queue), `QUEUE_AGE_MS` (8000; the wait after which the
+`LIFO_DEPTH` (0, no queue; queued requests past which an overloaded loop serves the
+newest first), `QUEUE_AGE_MS` (8000; the wait after which the
 oldest queued requests get an eighth of each pass, 0 never), `QUEUE_ALWAYS`
 (0; 1 sends every pass through the queue, for tests),
 `ACCEPT_MAX` (0; on descriptors, the most connections accepted a readiness event, 0 for no limit), `STATS` (0; 1 prints the

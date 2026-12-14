@@ -351,7 +351,7 @@ export const main = (): i32 => {
   cfg.passRounds = envInt("PASS_ROUNDS", 1)
   cfg.acceptMax = (getenv("ACCEPT_MAX") ?? "0") === "0" ? 0 : envInt("ACCEPT_MAX", 0)
   cfg.exitAfterMs = envInt("EXIT_AFTER_MS", 0)
-  cfg.lifoDepth = (getenv("LIFO_DEPTH") ?? "12288") === "0" ? 0 : envInt("LIFO_DEPTH", 12288)
+  cfg.lifoDepth = envInt("LIFO_DEPTH", 0)
   cfg.queueAlways = (getenv("QUEUE_ALWAYS") ?? "0") === "1"
   cfg.queueAgeMs = (getenv("QUEUE_AGE_MS") ?? "8000") === "0" ? 0 : envInt("QUEUE_AGE_MS", 8000)
   cfg.batchUs = (getenv("BATCH_US") ?? "1000") === "0" ? 0 : envInt("BATCH_US", 1000)
@@ -426,7 +426,7 @@ export const main = (): i32 => {
   // memory to what one request needs instead of letting it grow, and
   // `QUICKACK=0` lets the kernel carry an ACK on the response rather than
   // send it alone.
-  const rcvbuf: i32 = (getenv("RCVBUF") ?? "16384") === "0" ? 0 : envInt("RCVBUF", 16384)
+  const rcvbuf: i32 = (getenv("RCVBUF") ?? "8192") === "0" ? 0 : envInt("RCVBUF", 8192)
   if (rcvbuf > 0) {
     netSetOption(listener, NET_SO_RCVBUF, rcvbuf)
   }

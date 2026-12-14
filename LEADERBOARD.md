@@ -223,7 +223,7 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 | 105 | wat-sqlite-ext-delneg | #466 | WebAssembly (hand-written WAT, WasmEdge AOT, loaded as an extension by the stock sqlite3 shell, io_uring) | **155,000** | 15,116 | 384.9 | 652.2 | 0.00 | 76 | 47 | 521 | 2026-11-15 |
 | 105 | brainfuck-iouring-harshitkhandelwal208 | #493 | Brainfuck (self-hosted BF compiler, C io_uring runtime) | **155,000** ᶴ | 15,165 | 250.9 | 567.4 | 0.00 | 77 | 47 | 487 | 2026-11-17 |
 | 110 | c-iouring-ssmurfgg04-gif | #112 | C (io_uring) | **150,000** | 14,611 | 385 | 524 | 0.00 | 78 | 50 | 413 | 2026-10-21 |
-| 111 | rust-iouring-WyattAu | #576 | Rust (io_uring, SQLite B-tree reads) | **143,000** ᶧ | 13,827 | 325.0 | 639.4 | 0.00 | 85 | 57 | 151 | 2026-12-09 |
+| 111 | rust-iouring-WyattAu | #601 | Rust (io_uring, SQLite B-tree reads) | **145,000** ᶧ | 14,104 | 309.2 | 550.7 | 0.00 | 87 | 57 | 208 | 2026-12-14 |
 | 112 | c-ammarserver-AmmarkoV | #54 | C (AmmarServer, io_uring) | **135,000** | 13,239 | 95 | 470 | 0.00 | 76 | 53 | 320 | 2026-10-27 |
 | 112 | go-epoll-brady1408 | #111 | Go (raw epoll, cgo SQLite) | **135,000** | 13,169 | 366 | 962 | 0.00 | 100 | 70 | 296 | 2026-10-27 |
 | 112 | cider-iouring-pomilon | #208 | Cider (native x86-64, io_uring) | **135,000** | 13,168 | 256 | 489 | 0.00 | 88 | 62 | 425 | 2026-10-30 |
@@ -1816,10 +1816,14 @@ hibernated between requests, 2 KiB receive buffers, `wal_autocheckpoint=10000`; 
 row) held **39,000** (3,803 req/s, p95 469.7 / p99 678.7 ms, 0 err, 94 % CPU, 230 µs/req, 470 MB, 2026-11-30), 42/42
 tests: 40,000 failed the 2-minute probe on p95/p99 (1.21 / 4.15 s at 94 % CPU, 0.018 % connection resets).
 
-ᶧ **rust-iouring-WyattAu: the row is now #576 at `c304744`** (per-call row arena on the read path, 2026-12-09): it
-held **143,000** (13,827 req/s, p95 325.0 / p99 639.4 ms, 0 err, 85 % CPU, 57 µs/req, 151 MB), 42/42 tests; 160,000
-and 155,000 failed the 2-minute probe on p95/p99, and 150,000 passed it but failed the 5-minute hold on p99 (1.04 s).
-It beats the merged #570 (`6e658da`, 115,000), so #576 is merged at `c304744`. Its follow-up **#601** (`84fdd63`,
+ᶧ **rust-iouring-WyattAu: the row is now #601 at `2ac2da7`** (direct-descriptor mode off by default: plain ring with
+multishot accept, PGO profile recorded on the box in `build.sh`, 2026-12-14): it held **145,000** (14,104 req/s, p95
+309.2 / p99 550.7 ms, 0 err, 87 % CPU, 57 µs/req, 208 MB), 42/42 tests; 160,000 and 150,000 failed the 2-minute probe
+on p95/p99. It beats the merged #576 (`c304744`, 143,000), so #601 is merged at `2ac2da7`. Before that, the row was
+#576 at `c304744` (per-call row arena on the read path, 2026-12-09): it held **143,000** (13,827 req/s, p95 325.0 /
+p99 639.4 ms, 0 err, 85 % CPU, 57 µs/req, 151 MB), 42/42 tests; 160,000 and 155,000 failed the 2-minute probe on
+p95/p99, and 150,000 passed it but failed the 5-minute hold on p99 (1.04 s). It beat the merged #570 (`6e658da`,
+115,000), so #576 was merged at `c304744`. Its follow-up **#601** (`84fdd63`,
 `TCP_NODELAY` on accepted sockets; not merged: it scored below the merged row) held **130,000** (12,698 req/s, p95
 231.7 / p99 366.2 ms, 0 err, 81 % CPU, 59 µs/req, 159 MB, 2026-12-09), 42/42 tests; 135,000 failed the 2-minute probe
 on p95/p99 (584.6 ms / 2.0 s, 0.015 % timeouts), 140,000 on p95/p99 and 160,000 on p95/p99 and errors. #601 at

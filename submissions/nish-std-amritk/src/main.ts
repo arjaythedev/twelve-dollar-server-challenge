@@ -421,12 +421,12 @@ export const main = (): i32 => {
     console.log(`feed: cannot listen on ${cfg.host}:${cfg.port} (${listener})`)
     return 1
   }
-  // Accepted sockets inherit the listener's options. A fixed receive buffer
-  // (`RCVBUF` bytes; Linux keeps twice that) holds each connection's socket
-  // memory to what one request needs instead of letting it grow, and
-  // `QUICKACK=0` lets the kernel carry an ACK on the response rather than
-  // send it alone.
-  const rcvbuf: i32 = (getenv("RCVBUF") ?? "8192") === "0" ? 0 : envInt("RCVBUF", 8192)
+  // Accepted sockets inherit the listener's options. No receive buffer is
+  // set by default: a small fixed one shrinks the window Linux advertises to
+  // a few hundred bytes (README.md). `RCVBUF` bytes sets one (Linux keeps
+  // twice that). `QUICKACK=0` lets the kernel carry an ACK on the response
+  // rather than send it alone.
+  const rcvbuf: i32 = envInt("RCVBUF", 0)
   if (rcvbuf > 0) {
     netSetOption(listener, NET_SO_RCVBUF, rcvbuf)
   }

@@ -27,7 +27,10 @@ machine) or in instructions a request:
   same build at 0 (4 rounds each): at 300,000 users it passed 4 of 4 against
   3 of 4 and served an event for a median 7.94 µs against 9.65; at 310,000,
   in two batches, it passed 7 of 8 against 7 of 8, at 8.25 and 8.79 µs
-  against 8.79 and 9.20.
+  against 8.79 and 9.20. On the benchmark box (`51de439`) it held 290,000
+  with p95 24.9 ms / p99 345 ms and 810 MB, against p95 27.8 / p99 672 ms
+  and 1,132 MB for the same build at 0 (`4e1b244`); both failed 300,000 on
+  p99 (1.78 s and 1.42 s).
 - **`SO_RCVBUF` stays at 16 KiB (`RCVBUF=16384`)** (`src/main.ts`): the
   receive buffer decides more on the benchmark box than on the replica,
   where no size between 8 KiB and the kernel's default measured apart. On

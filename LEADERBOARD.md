@@ -2005,7 +2005,10 @@ Re-run at #607's head `295f474` (checkpointer nice 19 → 10, 2026-12-12): **290
 tests, still below the merged row, not merged.
 Follow-up PR **#613** (`f8df080`, overload queue served newest first past a backlog, 2026-12-13): **290,000** held 5 min
 (27,546 req/s, p95 136.8 / p99 355.5 ms, 78 % CPU, 25 µs/req, 0 errors, 908 MB; 300,000 failed the 2-minute probe on
-p99 3.47 s, 320,000 on p99 4.97 s), 42/42 tests, so it's below the merged row and isn't merged.
+p99 3.47 s, 320,000 on p99 4.97 s), 42/42 tests, so it's below the merged row and isn't merged. Re-run at #613's head
+`e380e05` (`RCVBUF` 16384 → 8192, overload queue off by default, 2026-12-14): **195,000** held 5 min (19,187 req/s, p95
+7.3 / p99 19.3 ms, 54 % CPU, 26 µs/req, 0 errors, 989 MB; 200,000 failed the 2-minute probe on p99 1.34 s, 240,000 on
+p99 1.66 s), 42/42 tests, still below the merged row, not merged.
 
 ᶷ **c-uring-festoinc** stays on its merged #610 row. Follow-up PR **#611** (`e8d02d5`, multishot recv, direct JSON
 serialization, HMAC ctx reuse, 2026-12-12): **150,000** held 5 min (14,763 req/s, p95 6.9 / p99 87.4 ms, 62 % CPU, 0

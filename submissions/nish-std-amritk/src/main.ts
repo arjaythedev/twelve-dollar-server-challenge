@@ -345,7 +345,8 @@ export const main = (): i32 => {
   cfg.trimMs = (getenv("TRIM_MS") ?? "15000") === "0" ? 0 : envInt("TRIM_MS", 15000)
   cfg.stamp = (getenv("STAMP") ?? "1") !== "0"
   cfg.postCursors = (getenv("POST_CURSORS") ?? "1") !== "0"
-  cfg.authorAfter = (getenv("AUTHOR_AFTER") ?? "2") === "0" ? 0 : envInt("AUTHOR_AFTER", 2)
+  cfg.authorAfter = (getenv("AUTHOR_AFTER") ?? "0") === "0" ? 0 : envInt("AUTHOR_AFTER", 0)
+  cfg.idSlots = (getenv("ID_SLOTS") ?? "1") !== "0"
   cfg.stats = (getenv("STATS") ?? "0") === "1"
   cfg.batchMin = envInt("BATCH_MIN", 64)
   cfg.passRounds = envInt("PASS_ROUNDS", 1)

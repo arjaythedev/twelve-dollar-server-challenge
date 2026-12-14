@@ -121,6 +121,8 @@ export class ServerConfig {
   authorCursors: boolean = false
   /** A read transaction's feeds that use the shared users cursor before the per-position ones (`AUTHOR_AFTER`). */
   authorAfter: i32 = 2
+  /** Key the per-position cursors by post id (`id & 31`) instead of feed position (`ID_SLOTS`). */
+  idSlots: boolean = false
   /** One posts cursor per feed position (`POST_CURSORS`). */
   postCursors: boolean = false
   /** Print the loop's pass counters every 10 s (`STATS`, off by default). */
@@ -341,6 +343,7 @@ export class FeedServer {
    */
   passFeeds: i32 = 0
   authorAfter: i32
+  idSlots: boolean = false
   rollback: Statement
   jwt: Jwt
   bodies: BodyReader
@@ -438,8 +441,9 @@ export class FeedServer {
     this.useCursors = cfg.cursors
     this.authorPerPos = cfg.authorCursors
     this.authorAfter = cfg.authorAfter
-    this.authorOpen = new Array<boolean>(20)
-    this.postCurOpen = new Array<boolean>(20)
+    this.idSlots = cfg.idSlots
+    this.authorOpen = new Array<boolean>(32)
+    this.postCurOpen = new Array<boolean>(32)
     this.postPerPos = cfg.postCursors
     this.batchMin = cfg.batchMin
     this.passRounds = cfg.passRounds
@@ -1523,7 +1527,7 @@ export class FeedServer {
    * on and it can be opened in this read transaction, else the shared one.
    */
   authorCursor(k: i32): Cursor | null {
-    if (!this.authorPerPos || !this.cursorsOpen || k >= 20 || this.passFeeds <= this.authorAfter) {
+    if (!this.authorPerPos || !this.cursorsOpen || k >= 32 || this.passFeeds <= this.authorAfter) {
       return this.userCur
     }
     const c = this.positionCursor(this.authorCurs, this.authorOpen, k, "users", "id,username,created_at")
@@ -1545,14 +1549,17 @@ export class FeedServer {
       if (this.db.reopenCursor(curs[k], table, columns).isErr()) {
         return null
       }
-    } else if (k === have) {
-      const c = this.db.openCursor(table, columns)
-      if (c.isErr()) {
-        return null
-      }
-      curs.push(c.value)
     } else {
-      return null
+      // Slots keyed by post id are first used out of order: make every
+      // slot up to `k`, each opened in this read transaction.
+      while (toI32(curs.length) <= k) {
+        const c = this.db.openCursor(table, columns)
+        if (c.isErr()) {
+          return null
+        }
+        open[toI32(curs.length)] = true
+        curs.push(c.value)
+      }
     }
     open[k] = true
     return curs[k]
@@ -1889,7 +1896,10 @@ export class FeedServer {
       }
     }
     for (let k: i32 = 0; k < n && k < toI32(prs.length) && k < toI32(urs.length); k++) {
-      const w: i32 = this.readAuthorRecord(prs[k], urs[k], k)
+      // With `ID_SLOTS` a post keeps its author's cursor while newer posts
+      // push it down the feed, so a repeat read skips the descent.
+      const slot: i32 = this.idSlots ? toI32(ids[k] & toI64(31)) : k
+      const w: i32 = this.readAuthorRecord(prs[k], urs[k], slot)
       if (w < 0) {
         this.fail(r, E_INTERNAL)
         return true

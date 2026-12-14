@@ -17,6 +17,16 @@ scored 295,000 (#606), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
 
+- **Author cursors kept by post id (`ID_SLOTS=1`, `AUTHOR_AFTER=0`)**
+  (`src/server.ts`): the per-position users cursors are now chosen by
+  `id & 31` instead of the post's place in the feed, and used from a pass's
+  first feed instead of its third. A post keeps its slot while newer posts
+  push it down the feed, so a repeat read of its author finds the cursor
+  already on the row instead of descending the users table, as the
+  ficshscript entry's cursor pools do. On the replica at 310,000 users
+  (4 rounds each, interleaved): 4 of 4 passes at a median 8.75 µs per event
+  without the carry-over below and 3 of 4 at 8.56 with it, against 3 of 4
+  at 9.20 for neither and 4 of 4 at 8.79 for the carry-over alone.
 - **Read-transaction carry-over back on (`KEEP_READ_MS=20`, was 0)**
   (`src/main.ts`): a read-only pass leaves its read transaction, and the
   cursors opened in it, open for the next pass, for up to 20 ms or until the
@@ -363,8 +373,9 @@ rings, 16384 on descriptors) SQLite page cache per process, `MMAP_MIB` (0),
 RESTART in the checkpointer), `AUTHOR_CURSORS` and `POST_CURSORS` (1; 0 reads
 through one shared cursor), `STAMP` (1; 0 lets SQLite write `created_at` and
 reads it back with `RETURNING`), `LIKE_SEEK` (1; 0 looks the post up by SQL),
-`AUTHOR_AFTER` (2; the feeds a pass serves through the shared author cursor
-before the per-position ones), `RCVBUF` (16384; 0 keeps the kernel's
+`AUTHOR_AFTER` (0; the feeds a pass serves through the shared author cursor
+before the per-position ones), `ID_SLOTS` (1; 0 keys those cursors by feed
+position), `RCVBUF` (16384; 0 keeps the kernel's
 default), `QUICKACK` (0; 1 leaves `TCP_QUICKACK` on), `RING_RESERVE` (327000;
 pre-allocates rings for this many connections at startup, 0 disables), `TRIM_MS` (15000;
 `malloc_trim(0)` interval in ms, 0 disables),

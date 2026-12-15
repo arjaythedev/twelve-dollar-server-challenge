@@ -12,7 +12,7 @@
 // gets. Where it does not, five processes on descriptors hold SLOTS (60,000)
 // each. README.md lists the other optional variables.
 import { NET_LISTEN_RING, NET_LISTEN_RING_WIDE, NET_RING_RESERVE, NET_SO_RCVBUF, NET_TCP_QUICKACK, netRingState, netSetOption, pollCreate, pollWait, tcpListenFlags } from "nish:net"
-import { fileOpen, fileReadAt } from "nish:fs"
+import { openFd, readAt } from "./fd"
 import { getenv, monotonicNanos } from "nish:process"
 import { PREFORK_STOPPED, PreforkConfig, preforkWith } from "nish/net/prefork"
 import { Database, OPEN_READWRITE, openDatabase } from "nish/sqlite"
@@ -163,9 +163,9 @@ const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32,
           pollWait(tick, ready, slice)
           slept += slice
           if (shmFd < 0) {
-            shmFd = fileOpen(`${path}-shm`)
+            shmFd = openFd(`${path}-shm`)
           }
-          if (shmFd >= 0 && fileReadAt(shmFd, shmHead, 0, 104, toI64(0)) === 104) {
+          if (shmFd >= 0 && readAt(shmFd, shmHead, 0, 104, toI64(0)) === 104) {
             const mx: i64 = le32(shmHead, 16)
             const fl: i64 = le32(shmHead, 96)
             if (mx >= holdFrames && fl < mx) {
@@ -270,12 +270,12 @@ const restarter = (path: string, everyMs: i32, restartFrames: i64, tailFrames: i
   while (true) {
     pollWait(tick, ready, everyMs)
     if (shm < 0) {
-      shm = fileOpen(`${path}-shm`)
+      shm = openFd(`${path}-shm`)
       if (shm < 0) {
         continue
       }
     }
-    if (fileReadAt(shm, head, 0, 104, toI64(0)) !== 104) {
+    if (readAt(shm, head, 0, 104, toI64(0)) !== 104) {
       continue
     }
     // WalIndexHdr.mxFrame at byte 16; WalCkptInfo.nBackfill at byte 96, after

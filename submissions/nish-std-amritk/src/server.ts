@@ -11,7 +11,7 @@
 // `COMMIT` returns (rule 6); if it fails, every write in the group answers
 // 500 and none is retried, since none committed.
 import { netClose, netRead, netWrite, pollAdd, pollCreate, pollModify, pollWait, pollWaitBatchUs, tcpAccept } from "nish:net"
-import { fileOpen, fileReadAt } from "nish:fs"
+import { openFd, readAt } from "./fd"
 import { monotonicNanos } from "nish:process"
 import { copyBytes } from "nish/bytes"
 import { Cursor, Database, SQLITE_BUSY, SQLITE_DONE, SQLITE_INTEGER, SQLITE_TEXT, Statement } from "nish/sqlite"
@@ -676,7 +676,7 @@ export class FeedServer {
         this.walCheckMs = this.passMs
         const dur: i64 = this.passMs - this.walHoldStartMs
         let done: boolean = false
-        if (this.shmFd >= 0 && fileReadAt(this.shmFd, this.shmHead, 0, 104, toI64(0)) === 104) {
+        if (this.shmFd >= 0 && readAt(this.shmFd, this.shmHead, 0, 104, toI64(0)) === 104) {
           const b: u8[] = this.shmHead
           const mx: i64 = toI64(b[16]) | (toI64(b[17]) << toI64(8)) | (toI64(b[18]) << toI64(16)) | (toI64(b[19]) << toI64(24))
           const fl: i64 = toI64(b[96]) | (toI64(b[97]) << toI64(8)) | (toI64(b[98]) << toI64(16)) | (toI64(b[99]) << toI64(24))
@@ -717,9 +717,9 @@ export class FeedServer {
       if (!this.walHolding && this.walHoldFrames > toI64(0) && this.passMs >= this.walHoldCooldownUntil && this.passMs - this.walCheckMs >= toI64(50)) {
         this.walCheckMs = this.passMs
         if (this.shmFd < 0) {
-          this.shmFd = fileOpen(this.shmPath)
+          this.shmFd = openFd(this.shmPath)
         }
-        if (this.shmFd >= 0 && fileReadAt(this.shmFd, this.shmHead, 0, 104, toI64(0)) === 104) {
+        if (this.shmFd >= 0 && readAt(this.shmFd, this.shmHead, 0, 104, toI64(0)) === 104) {
           const b: u8[] = this.shmHead
           const mx: i64 = toI64(b[16]) | (toI64(b[17]) << toI64(8)) | (toI64(b[18]) << toI64(16)) | (toI64(b[19]) << toI64(24))
           const fl: i64 = toI64(b[96]) | (toI64(b[97]) << toI64(8)) | (toI64(b[98]) << toI64(16)) | (toI64(b[99]) << toI64(24))

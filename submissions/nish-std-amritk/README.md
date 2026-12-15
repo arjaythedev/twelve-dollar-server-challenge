@@ -12,10 +12,19 @@ written through prepared statements), `nish/json` and `nish/json-tokenizer`,
 `nish/bytes` and `nish/crypto/hmac`. No third-party package is used, and
 SQLite is unmodified.
 
-**Builds with Nish 0.66.0.** Changes since the version of this entry that
+**Builds with Nish 0.67.0.** Changes since the version of this entry that
 scored 295,000 (#606), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
+
+- **Nish 0.67.0** (`install.sh`, `src/fd.ts`): the release with a faster
+  SQLite index range count (integer keys compared in place), a faster JSON
+  string writer and array codegen. Its file calls now answer a `Result`, so
+  `src/fd.ts` wraps `fileOpen`/`fileReadAt` back to an fd or -1. On the
+  replica at 300,000 users with a 20% CPU hog (the setting that fails like
+  the benchmark box), 4 interleaved rounds each: 0.66.0 passed 2/4 (p99 760,
+  735, 2,303, 1,079 ms), 0.67.0 passed 2/4 (p99 491, 553, 2,312, 1,780 ms).
+  `test/test.sh` 42/42.
 
 - **Author cursors kept by post id (`ID_SLOTS=1`, `AUTHOR_AFTER=0`)**
   (`src/server.ts`): the per-position users cursors are now chosen by

@@ -1460,10 +1460,10 @@ export class FeedServer {
    * reference query, which compares it as SQL does, answers then), -1 when
    * SQLite failed.
    */
-  readPostRecord(id: i64, step: boolean, pr: Rec, k: i32): i32 {
+  readPostRecord(id: i64, step: boolean, pr: Rec, k: i32, anyPass: boolean): i32 {
     let posts = this.postCur
     let own: boolean = false
-    if (k >= 0 && k < 20 && this.postPerPos && this.cursorsOpen && this.passFeeds > this.authorAfter) {
+    if (k >= 0 && k < 32 && this.postPerPos && this.cursorsOpen && (anyPass || this.passFeeds > this.authorAfter)) {
       const c = this.positionCursor(this.postCurs, this.postCurOpen, k, "posts", "id,user_id,body,created_at")
       if (c !== null) {
         posts = c
@@ -1504,8 +1504,8 @@ export class FeedServer {
    * failed or a column is not the text the schema says. `k` is the post's
    * feed position, whose own cursor `authorCursor` picks; -1 for none.
    */
-  readAuthorRecord(pr: Rec, ur: Rec, k: i32): i32 {
-    const users = k >= 0 ? this.authorCursor(k) : this.userCur
+  readAuthorRecord(pr: Rec, ur: Rec, k: i32, anyPass: boolean): i32 {
+    const users = k >= 0 ? this.authorCursor(k, anyPass) : this.userCur
     if (users === null) {
       return -1
     }
@@ -1526,8 +1526,8 @@ export class FeedServer {
    * The users cursor for feed position `k`: its own when `AUTHOR_CURSORS` is
    * on and it can be opened in this read transaction, else the shared one.
    */
-  authorCursor(k: i32): Cursor | null {
-    if (!this.authorPerPos || !this.cursorsOpen || k >= 32 || this.passFeeds <= this.authorAfter) {
+  authorCursor(k: i32, anyPass: boolean): Cursor | null {
+    if (!this.authorPerPos || !this.cursorsOpen || k >= 32 || (!anyPass && this.passFeeds <= this.authorAfter)) {
       return this.userCur
     }
     const c = this.positionCursor(this.authorCurs, this.authorOpen, k, "users", "id,username,created_at")
@@ -1587,11 +1587,14 @@ export class FeedServer {
   postHeadCursor(id: i64, step: boolean, out: Out): i32 {
     const pr: Rec = this.postRec
     const ur: Rec = this.userRec
-    const a: i32 = this.readPostRecord(id, step, pr, -1)
+    // With `ID_SLOTS` a single post reads through the slot its id picks, the
+    // one a feed in this read transaction left on the same post and author.
+    const slot: i32 = this.idSlots ? toI32(id & toI64(31)) : -1
+    const a: i32 = this.readPostRecord(id, step, pr, slot, true)
     if (a <= 0) {
       return a
     }
-    const b: i32 = this.readAuthorRecord(pr, ur, -1)
+    const b: i32 = this.readAuthorRecord(pr, ur, slot, true)
     if (b <= 0) {
       return b
     }
@@ -1884,7 +1887,7 @@ export class FeedServer {
     this.passFeeds = this.passFeeds + 1
     if (!this.useTail) {
       for (let k: i32 = 0; k < n && k < toI32(ids.length) && k < toI32(prs.length); k++) {
-        const w: i32 = this.readPostRecord(ids[k], k > 0 && ids[k] === ids[k - 1] - 1, prs[k], k)
+        const w: i32 = this.readPostRecord(ids[k], k > 0 && ids[k] === ids[k - 1] - 1, prs[k], k, false)
         if (w < 0) {
           this.fail(r, E_INTERNAL)
           return true
@@ -1899,7 +1902,7 @@ export class FeedServer {
       // With `ID_SLOTS` a post keeps its author's cursor while newer posts
       // push it down the feed, so a repeat read skips the descent.
       const slot: i32 = this.idSlots ? toI32(ids[k] & toI64(31)) : k
-      const w: i32 = this.readAuthorRecord(prs[k], urs[k], slot)
+      const w: i32 = this.readAuthorRecord(prs[k], urs[k], slot, false)
       if (w < 0) {
         this.fail(r, E_INTERNAL)
         return true

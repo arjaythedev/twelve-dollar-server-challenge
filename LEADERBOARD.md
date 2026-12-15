@@ -2025,7 +2025,9 @@ req/s, p95 31.7 / p99 253.4 ms, 72 % CPU, 24 µs/req, 0 errors, 866 MB; 290,000 
 row, not merged. Re-run at #613's head `51de439` (read transaction kept across read-only passes, `KEEP_READ_MS=20`,
 2026-12-14): **290,000** held 5 min (27,585 req/s, p95 24.9 / p99 345.0 ms, 71 % CPU, 23 µs/req, 0 errors, 810 MB;
 300,000 failed the 2-minute probe on p99 1.78 s, 320,000 on p99 1.34 s), 42/42 tests, still below the merged row, not
-merged.
+merged. Re-run at #613's head `ef83655` (author cursors kept by post id, `ID_SLOTS=1`, 2026-12-15): **280,000** held
+5 min (26,752 req/s, p95 18.5 / p99 126.3 ms, 68 % CPU, 23 µs/req, 0 errors, 789 MB; 290,000 failed the 2-minute probe
+on p99 1.14 s, 300,000 on p99 1.30 s), 42/42 tests, still below the merged row, not merged.
 
 ᶷ **c-uring-festoinc** stays on its merged #610 row. Follow-up PR **#611** (`e8d02d5`, multishot recv, direct JSON
 serialization, HMAC ctx reuse, 2026-12-12): **150,000** held 5 min (14,763 req/s, p95 6.9 / p99 87.4 ms, 62 % CPU, 0

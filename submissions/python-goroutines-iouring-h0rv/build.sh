@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 # Pinned library revisions. Change them here only.
-TONIO_REV=84902658bce6a42899ddd9a945ef0e1b4c1a53fe
+TONIO_REV=e301c098f3ceb293b3761e249e0eae1ccba3f718
 GOROUTINES_REV=c367c4812d4b7f0136a75a3a3f7509f60609dc39
 TONIO_GIT=${TONIO_GIT:-https://github.com/h0rv/tonio.git}
 GOROUTINES_GIT=${GOROUTINES_GIT:-https://github.com/h0rv/python-goroutines.git}

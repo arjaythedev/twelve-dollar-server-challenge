@@ -18,6 +18,11 @@ const HOLD_PAGES = parse(Int, let value = get(ENV, "JR_HOLD_PAGES", ""); isempty
 # one CPU its copies wait for the event loop (JR_CKNICE=0: unchanged). Both from rust-iouring-kensac #264.
 const VFS = let value = get(ENV, "JR_VFS", ""); isempty(value) ? "unix-excl" : value == "default" ? "" : value end
 const CKNICE = parse(Int, let value = get(ENV, "JR_CKNICE", ""); isempty(value) ? "19" : value end)
+# WAL-write coalescing (csrc/shim.c jr_walcoal_register; idea: ficshscript-iouring-32bitx64bit, nish-std-amritk
+# #607): the event loop's connection opens with "jr-wal" over VFS, which writes a commit's WAL frames with one
+# pwrite instead of two a frame. Off: same CPU per request at 240k, p99 slightly lower in each of 5 pairs, uncapped
+# and with the disk at 20 MB/s, never by much (PLAN 13.1, 13.11). JR_WALCOAL=on: dev A/B only (dev/ct.sh WALCOAL=on).
+const WALCOAL = get(ENV, "JR_WALCOAL", "") == "on"
 const SQLITE_ROW = Cint(100)
 const SQLITE_DONE = Cint(101)
 
@@ -74,9 +79,16 @@ end
 
 function db_open(path::String)
     isempty(VFS) || ccall((:jr_set_vfs, LIBJR), Cvoid, (Cstring,), VFS)
+    open_vfs = VFS
+    if WALCOAL
+        rc = ccall((:jr_walcoal_register, LIBJR), Cint, (Ptr{UInt8},), isempty(VFS) ? Ptr{UInt8}(C_NULL) : pointer(VFS))
+        rc == 0 || error("jr-wal VFS: cannot register over " * VFS)
+        open_vfs = "jr-wal"
+        logln("sqlite: WAL writes coalesced (jr-wal over " * VFS * ")")
+    end
     db_ref = Ref{Ptr{Cvoid}}(C_NULL)
-    rc = GC.@preserve VFS ccall((:sqlite3_open_v2, LIBJR), Cint, (Cstring, Ref{Ptr{Cvoid}}, Cint, Ptr{UInt8}),
-        path, db_ref, 0x00000002 | 0x00008000, isempty(VFS) ? Ptr{UInt8}(C_NULL) : pointer(VFS))   # READWRITE | NOMUTEX
+    rc = GC.@preserve open_vfs ccall((:sqlite3_open_v2, LIBJR), Cint, (Cstring, Ref{Ptr{Cvoid}}, Cint, Ptr{UInt8}),
+        path, db_ref, 0x00000002 | 0x00008000, isempty(open_vfs) ? Ptr{UInt8}(C_NULL) : pointer(open_vfs))   # READWRITE | NOMUTEX
     DB[] = db_ref[]
     rc == 0 || error("sqlite open $path: $(db_errmsg())")
     db_exec("PRAGMA journal_mode=WAL")

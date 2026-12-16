@@ -317,3 +317,108 @@ long jr_w_batches(void) { return atomic_load(&w_batches); }
 long jr_w_jobs(void) { return atomic_load(&w_jobs_total); }
 long jr_w_hold_waits(void) { return atomic_load(&w_hold_waits); }
 long jr_w_take_max_us(void) { return atomic_exchange(&w_max_us, 0); }
+
+/* WAL-write coalescing (idea: ficshscript-iouring-32bitx64bit, also nish-std-amritk #607's "nish-wal"; this
+ * is our own C over the public sqlite3_vfs API). SQLite writes each WAL frame as two pwrites, its 24-byte
+ * header and then its page. A VFS "jr-wal" over the base VFS gives only the WAL file of the connection that
+ * opens with it (the event loop's) its own write method, which gathers sequential writes into one buffer and
+ * writes them with one pwrite: when the commit frame's page arrives (so a commit is in the file before SQLite
+ * returns, as before), when a write is not sequential or would overflow the buffer, and before any read, sync,
+ * truncate, size query or close of that file. Single-threaded: only one connection uses it. */
+#define WC_CAP (128 * 1024)
+static sqlite3_vfs wc_vfs;
+static sqlite3_vfs *wc_base;
+static sqlite3_io_methods wc_methods;
+static const sqlite3_io_methods *wc_base_methods;
+static unsigned char wc_buf[WC_CAP];
+static sqlite3_file *wc_file;           /* the file whose bytes are in wc_buf */
+static sqlite3_int64 wc_offset;         /* file offset of wc_buf[0] */
+static int wc_len;
+static int wc_commit_next;              /* the last write was a commit frame's header: flush after its page */
+static atomic_long wc_writes, wc_flushes;
+
+static int wc_flush(void) {
+    if (wc_len == 0) return SQLITE_OK;
+    int rc = wc_base_methods->xWrite(wc_file, wc_buf, wc_len, wc_offset);
+    wc_len = 0;
+    atomic_fetch_add(&wc_flushes, 1);
+    return rc;
+}
+static int wc_flush_if(sqlite3_file *file) { return file == wc_file ? wc_flush() : SQLITE_OK; }
+
+static int wc_write(sqlite3_file *file, const void *data, int amount, sqlite3_int64 offset) {
+    atomic_fetch_add(&wc_writes, 1);
+    int commit_page = wc_commit_next;
+    wc_commit_next = 0;
+    if (wc_len > 0 && (file != wc_file || offset != wc_offset + wc_len || wc_len + amount > WC_CAP)) {
+        int rc = wc_flush();
+        if (rc != SQLITE_OK) return rc;
+    }
+    if (amount > WC_CAP) return wc_base_methods->xWrite(file, data, amount, offset);
+    if (wc_len == 0) { wc_file = file; wc_offset = offset; }
+    memcpy(wc_buf + wc_len, data, amount);
+    wc_len += amount;
+    if (commit_page) return wc_flush();
+    /* A frame header: bytes 4..7 are the database size after a commit, 0 on other frames. */
+    if (amount == 24) {
+        const unsigned char *header = data;
+        wc_commit_next = (header[4] | header[5] | header[6] | header[7]) != 0;
+    }
+    return SQLITE_OK;
+}
+static int wc_read(sqlite3_file *file, void *data, int amount, sqlite3_int64 offset) {
+    int rc = wc_flush_if(file);
+    return rc != SQLITE_OK ? rc : wc_base_methods->xRead(file, data, amount, offset);
+}
+static int wc_truncate(sqlite3_file *file, sqlite3_int64 size) {
+    wc_commit_next = 0;
+    int rc = wc_flush_if(file);
+    return rc != SQLITE_OK ? rc : wc_base_methods->xTruncate(file, size);
+}
+static int wc_sync(sqlite3_file *file, int flags) {
+    wc_commit_next = 0;
+    int rc = wc_flush_if(file);
+    return rc != SQLITE_OK ? rc : wc_base_methods->xSync(file, flags);
+}
+static int wc_file_size(sqlite3_file *file, sqlite3_int64 *size) {
+    int rc = wc_flush_if(file);
+    return rc != SQLITE_OK ? rc : wc_base_methods->xFileSize(file, size);
+}
+static int wc_close(sqlite3_file *file) {
+    wc_commit_next = 0;
+    int flush_rc = wc_flush_if(file);
+    if (file == wc_file) wc_file = NULL;
+    int rc = wc_base_methods->xClose(file);
+    return flush_rc != SQLITE_OK ? flush_rc : rc;
+}
+
+static int wc_open(sqlite3_vfs *vfs, sqlite3_filename name, sqlite3_file *file, int flags, int *out_flags) {
+    (void)vfs;
+    int rc = wc_base->xOpen(wc_base, name, file, flags, out_flags);
+    if (rc != SQLITE_OK || !(flags & SQLITE_OPEN_WAL) || !file->pMethods) return rc;
+    if (!wc_base_methods) {
+        wc_base_methods = file->pMethods;
+        wc_methods = *file->pMethods;
+        wc_methods.xWrite = wc_write;
+        wc_methods.xRead = wc_read;
+        wc_methods.xTruncate = wc_truncate;
+        wc_methods.xSync = wc_sync;
+        wc_methods.xFileSize = wc_file_size;
+        wc_methods.xClose = wc_close;
+    }
+    if (file->pMethods == wc_base_methods) file->pMethods = &wc_methods;
+    return rc;
+}
+
+/* Registers "jr-wal" over the named VFS (NULL: SQLite's default). Returns 0, or -1. */
+int jr_walcoal_register(const char *base_name) {
+    wc_base = sqlite3_vfs_find(base_name);
+    if (!wc_base) return -1;
+    wc_vfs = *wc_base;
+    wc_vfs.zName = "jr-wal";
+    wc_vfs.pNext = NULL;
+    wc_vfs.xOpen = wc_open;
+    return sqlite3_vfs_register(&wc_vfs, 0) == SQLITE_OK ? 0 : -1;
+}
+long jr_walcoal_writes(void) { return atomic_load(&wc_writes); }
+long jr_walcoal_flushes(void) { return atomic_load(&wc_flushes); }

@@ -77,7 +77,7 @@ const TAIL_PAGES = let env_value = get(ENV, "JR_TAIL_PAGES", ""); isempty(env_va
 const CKNICE = let env_value = get(ENV, "JR_CKNICE", ""); isempty(env_value) ? 19 : parse(Int, env_value) end
 
 function db_open(path::String)
-    # The VFS comes back wrapped in jr-walbuf (csrc/shim.c: coalesced WAL writes; JR_WALBUF=off: not, dev A/B).
+    # JR_WALBUF=on (dev A/B, csrc/shim.c): the VFS comes back wrapped in jr-walbuf (coalesced WAL writes).
     vfs = unsafe_string(ccall((:jr_set_vfs, LIBJR), Cstring, (Cstring,), VFS))
     pp = Ref{Ptr{Cvoid}}(C_NULL)
     rc = GC.@preserve vfs ccall((:sqlite3_open_v2, LIBJR), Cint, (Cstring, Ref{Ptr{Cvoid}}, Cint, Ptr{UInt8}),

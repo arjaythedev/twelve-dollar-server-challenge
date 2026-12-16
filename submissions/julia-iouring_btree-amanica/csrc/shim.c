@@ -26,7 +26,7 @@ static sqlite3 *ck_db;
  * memory, shared by its connections (no -shm file, no file locks per transaction). NULL: SQLite's default. */
 static char jr_vfs_name[32];
 static const char *jr_vfs(void) { return jr_vfs_name[0] ? jr_vfs_name : NULL; }
-/* Coalesced WAL writes (JR_WALBUF=off to disable; idea: nish-std-amritk #607, its nish-wal VFS). SQLite writes each WAL
+/* Coalesced WAL writes (JR_WALBUF=on, dev A/B; idea: nish-std-amritk #607, its nish-wal VFS). SQLite writes each WAL
  * frame as two pwrites, its 24-byte header and then the page. This VFS wraps the one the connections use
  * (jr_vfs_name) and, for WAL files only, gathers writes that follow on from each other in one buffer
  * (up to WB_CAP) and writes it with one pwrite. The buffer goes to the file when a commit frame's page has
@@ -174,11 +174,11 @@ static const char *wb_register(const char *base) {
 long jr_walbuf_writes(void) { return atomic_load(&wb_writes); }
 long jr_walbuf_flushes(void) { return atomic_load(&wb_flushes); }
 
-/* Sets the VFS for every connection and returns its name ("": SQLite's default), wrapped in jr-walbuf above
- * unless JR_WALBUF=off (dev A/B). */
+/* Sets the VFS for every connection and returns its name ("": SQLite's default). JR_WALBUF=on wraps it in
+ * jr-walbuf above (dev A/B; off by default since fb69c08 on the box, README). */
 const char *jr_set_vfs(const char *name) {
     const char *walbuf = getenv("JR_WALBUF");
-    if (!walbuf || strcmp(walbuf, "off") != 0) name = wb_register(name && *name ? name : NULL);
+    if (walbuf && strcmp(walbuf, "on") == 0) name = wb_register(name && *name ? name : NULL);
     snprintf(jr_vfs_name, sizeof jr_vfs_name, "%s", name ? name : "");
     return jr_vfs_name;
 }
@@ -209,6 +209,23 @@ static int ck_kick_pages, ck_kick_last, ck_kick_wanted;
 static int ck_db_fd = -1, ck_wal_fd = -1;
 static char ck_wal_path[4096];
 static atomic_long ck_kicks;
+/* JR_WALDROP=on (dev A/B; idea: ficshscript-iouring-32bitx64bit #592): after each checkpoint the thread drops
+ * the WAL frames it has copied from the page cache (posix_fadvise DONTNEED; the checkpoint has synced the WAL
+ * first, so those pages are clean). The container's memory counts the page cache, so without it a WAL allowed
+ * to grow large (HOLD_PAGES) fills memory with pages nobody reads again. ck_dropped: frames already dropped. */
+static int ck_waldrop, ck_dropped;
+static atomic_long ck_dropped_mb;
+static void ck_drop_copied(int done) {
+    if (done < ck_dropped) ck_dropped = 0;                          /* the WAL started again */
+    if (done - ck_dropped < 256) return;                            /* 1 MiB at a time */
+    if (ck_wal_fd < 0) ck_wal_fd = open(ck_wal_path, O_RDONLY | O_CLOEXEC);
+    if (ck_wal_fd < 0) return;
+    const long long frame = 24 + 4096;                              /* page_size is checked at start */
+    posix_fadvise(ck_wal_fd, 32 + ck_dropped * frame, (done - ck_dropped) * frame, POSIX_FADV_DONTNEED);
+    atomic_fetch_add(&ck_dropped_mb, (long)((done - ck_dropped) * frame >> 20));
+    ck_dropped = done;
+}
+long jr_ckpt_dropped_mb(void) { return atomic_load(&ck_dropped_mb); }
 static pthread_t ck_thread;
 static pthread_mutex_t ck_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ck_cv = PTHREAD_COND_INITIALIZER;
@@ -257,6 +274,7 @@ static void *ck_main(void *arg) {
             int log = 0, done = 0;
             int rc = sqlite3_wal_checkpoint_v2(ck_db, "main", SQLITE_CHECKPOINT_PASSIVE, &log, &done);
             atomic_fetch_add(&ck_count, 1);
+            if (ck_waldrop && rc == SQLITE_OK) ck_drop_copied(done);
             if (rc != SQLITE_OK && rc != SQLITE_BUSY)
                 fprintf(stderr, "checkpoint failed: %s\n", sqlite3_errmsg(ck_db));
             if (!atomic_load(&ck_hold)) {
@@ -345,6 +363,9 @@ int jr_ckpt_start(sqlite3 *main_db, const char *path, int threshold_pages, int h
     ck_tail_min = tm && *tm ? atoi(tm) : 16384;
     const char *km = getenv("JR_WALKICK_MB");
     ck_kick_pages = km && *km ? atoi(km) * 256 : 0;             /* MiB of 4 KiB frames */
+    const char *wd = getenv("JR_WALDROP");
+    ck_waldrop = wd && strcmp(wd, "on") == 0;
+    if (ck_waldrop) snprintf(ck_wal_path, sizeof ck_wal_path, "%s-wal", path);
     if (ck_kick_pages > 0) {
         snprintf(ck_wal_path, sizeof ck_wal_path, "%s-wal", path);
         ck_db_fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -364,6 +385,10 @@ int jr_ckpt_start(sqlite3 *main_db, const char *path, int threshold_pages, int h
         sqlite3_finalize(st);
     }
     snprintf(ck_restart_sql, sizeof ck_restart_sql, "PRAGMA user_version=%d", uv);
+    if (ck_waldrop && sqlite3_prepare_v2(ck_db, "PRAGMA page_size", -1, &st, NULL) == SQLITE_OK) {
+        if (sqlite3_step(st) != SQLITE_ROW || sqlite3_column_int(st, 0) != 4096) ck_waldrop = 0;   /* frame size */
+        sqlite3_finalize(st);
+    }
     if (pthread_create(&ck_thread, NULL, ck_main, NULL) != 0) return SQLITE_ERROR;
     pthread_detach(ck_thread);
     sqlite3_wal_hook(main_db, ck_hook, NULL);

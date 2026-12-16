@@ -49,16 +49,24 @@ round, no gain: `TCP_DEFER_ACCEPT` with `TCP_QUICKACK=0` on the listener (`DEFAC
 `SO_RCVBUF=16384` on the listener (`RCVBUF`), and the feed read from the end of the posts table
 (`FEED_TAIL=on`: p99 not consistently better, and a 0.6-0.9 s startup check).
 
-Since #608 (270,000 on the box, at 80% CPU and 28 µs/req, where nish-std-amritk runs at 23): two more of
-nish-std-amritk's #607 changes. **Coalesced WAL writes**: SQLite writes each WAL frame as two `pwrite`s
-(a 24-byte header, then the page); a VFS wrapped around `unix-excl` (`jr-walbuf` in `csrc/shim.c`, public VFS
-API only) gathers the writes that follow on from each other and writes them in one, at the end of each commit
-(before any read, sync or shared-memory call on the WAL). At 280k for 5 minutes: 1.87 million WAL writes became
-38,000 `pwrite`s (-98%). And SQLite compiled for **`x86-64-v3`** with `SQLITE_DEFAULT_LOOKASIDE=512,32`. Locally
-(2 rounds, 280k, 5 min) both together: p99 26/28 ms, CPU 67/69%, vs p99 466 (one outlier)/27 ms, CPU 71/67%
-without; either alone was in between. The CPU gain is within this machine's noise; nish measured 25 → 23 µs per
-request on the box from the same pair. Also tried from #607, no gain here: a 5 ms write window instead of 20
-(p99 77/54 vs 30 ms, 5-8% more WAL bytes) and the checkpoint thread at nice 10 instead of 19.
+Since #608 (270,000 on the box, at 80% CPU and 28 µs/req, where nish-std-amritk runs at 23): tried two more of
+nish-std-amritk's #607 changes, now **off by default**. Coalesced WAL writes (`WALBUF=on`): SQLite writes each WAL
+frame as two `pwrite`s (a 24-byte header, then the page); a VFS wrapped around `unix-excl` (`jr-walbuf` in
+`csrc/shim.c`, public VFS API only) gathers the writes that follow on from each other and writes them in one at
+the end of each commit (before any read, sync or shared-memory call on the WAL); at 280k for 5 minutes 1.87 million
+WAL writes became 38,000 `pwrite`s (-98%). And SQLite compiled with `-march=x86-64-v3` and
+`SQLITE_DEFAULT_LOOKASIDE=512,32` (`SQLITE_OPT=`). Locally (2 rounds, 280k, 5 min) both together gave p99 26/28 ms,
+CPU 67/69%, vs 466 (one outlier)/27 ms, 71/67% without. On the box (`fb69c08`, both on) it held only 230,000
+(p99 933 ms, 72% CPU, 30 µs/req vs 28 at #608), so the local gain did not carry over; both were turned off again.
+Also tried from #607, no gain here: a 5 ms write window instead of 20 (p99 77/54 vs 30 ms, 5-8% more WAL bytes)
+and the checkpoint thread at nice 10 instead of 19.
+A 50 ms write window (`WWIN_MS=50`) was no better either: p99 104/192 vs 148/140 ms at 270k with the disk capped at
+20 MB/s (2 runs each), and 56 vs 30 ms (p95 30 vs 17) at 280k uncapped (1 run each).
+Small CPU changes are measured as user instructions per request (`perf stat -p` on the server for 40 s at
+200,000 users, alternating runs A, B, B, A; runs of one arm agree within ~200). Writing an integer's digits without
+`ndigits` first (`putint!`): 41,300/41,550 → 40,470/40,290 (-2.5%); then two digits per division, unsigned:
+40,380/40,320 → 39,970/40,050 (-0.85%). Not kept: a JSON-escape scan of 16 bytes at a
+time with SSE2 in C instead of 8 at a time in Julia (+280: the strings are short, and the `ccall` costs as much).
 
 Julia 1.13.3, compiled ahead of time (`juliac --trim`) · no framework · SQLite 3.54.1 (amalgamation compiled from source, called with `ccall`) ·
 JWT HMAC from Ubuntu's OpenSSL 3 (`libssl3t64`) · **direct** (no Nginx: serves `0.0.0.0:80`)
@@ -178,7 +186,7 @@ The code is our own, in Julia, but most of the design follows what other entries
   that we tried and left off is also theirs.
 - **[nish-std-amritk](../nish-std-amritk/)** (#606, #607): the checkpoint holds: writes held for the last 1,024
   frames once the WAL has 16,384, and the full hold only as a cap at 32,768; the coalesced WAL writes (their
-  `nish-wal` VFS); SQLite built for `x86-64-v3` with a 512 x 32 lookaside.
+  `nish-wal` VFS) and SQLite built for `x86-64-v3` with a 512 x 32 lookaside, which we tried and left off.
 - **[rust-epoll-scooter1337](../rust-epoll-scooter1337/)**: the feed range scan: find the 20 newest ids,
   fetch rows and like counts with range scans when they are close together, and fall back to the plain
   query otherwise. Ours is a narrower variant (only consecutive ids; the counts come from one scan).
@@ -450,4 +458,18 @@ wrk users (`GEN=users`, think time per connection) are cheap, so they reach the 
 | walbuf A/B: walbuf | – | 280,000 (224 MB) | – |
 | walbuf A/B: v3 | – | 280,000 (226 MB) | – |
 | walbuf A/B: walbuf+v3 | – | 280,000 (231 MB) | – |
+| perf profile 280k | – | 280,000 (232 MB) | – |
+| hold A/B 20mb: cap 32768 | – | – | – |
+| hold A/B 20mb: cap 262144 | – | – | – |
+| hold A/B 20mb: cap 262144 + waldrop | – | – | – |
+| wwin50 A/B 20mb: 20 | – | 270,000 (276 MB) | – |
+| wwin50 A/B 20mb: 50 | – | 270,000 (307 MB) | – |
+| wwin50 A/B: 20 | – | 280,000 (239 MB) | – |
+| wwin50 A/B: 50 | – | 280,000 (222 MB) | – |
+| ipr old | – | 200,000 (194 MB) | – |
+| ipr new | – | 200,000 (192 MB) | – |
+| perf instr profile 200k | – | – | – |
+| ipr swar | – | 200,000 (191 MB) | – |
+| ipr sse | – | 200,000 (191 MB) | – |
+| ipr pair | – | 200,000 (191 MB) | – |
 <!-- results:end -->

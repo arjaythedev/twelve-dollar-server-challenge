@@ -16,7 +16,7 @@ One part is specific to this challenge. `btreedb.c` is a read module for this ex
 
 The server runs in one process on one thread. `go.run(main, threads=0)` runs the coroutines on the main thread, which also polls for I/O. `go.serve` accepts connections, and the handler runs once per connection. The handler reads bytes, hands them to `tonio.http`, checks tokens, queries the database and writes replies. I wrote the handlers, the JWT checks and the write queue in Python, in `server.py`. Everything runs on the main thread, so a slow query or commit delays the other requests.
 
-At 50,000 open connections the server replies to new connections with `Connection: close`. At 60,000 the accept loop waits, which leaves room under the file descriptor limit. The parser supports `Content-Length` but not chunked request bodies. A request head over 16 KiB, a body over 16 KiB, a bare CR, an obsolete folded header line and a malformed header line are all refused by closing the connection. A bare LF line end is accepted, as RFC 9112 allows.
+At 50,000 open connections the server replies to new connections with `Connection: close`. At 60,000 the accept loop waits, which leaves room under the file descriptor limit. The parser supports `Content-Length` but not chunked request bodies. A request with a chunked body, a head over 16 KiB, a body over 16 KiB, a bare CR, an obsolete folded header line or a malformed header line gets a 400 reply and the connection is closed. An HTTP/1.0 request is answered and the connection is then closed. Before it closes a connection that still has requests waiting, the server reads the waiting input, so the kernel does not reset the connection and cut off the reply. A bare LF line end is accepted, as RFC 9112 allows.
 
 ## How reads work
 

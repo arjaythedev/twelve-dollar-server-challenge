@@ -12,7 +12,7 @@ from typing import NamedTuple
 import btreedb
 import goroutines as go
 import tonio.colored as t
-from tonio.http import HeadParser
+from tonio.http import HeadError, HeadParser
 
 START = time.monotonic()
 SECRET = os.environ["JWT_SECRET"].encode()
@@ -298,8 +298,8 @@ class Server:
                     del chunk
                     head = HEAD_PARSER.parse(buf)
                 auth, coding = head.headers
-                if head.minor_version != 1 or coding is not None:
-                    return
+                if coding is not None:
+                    return await refuse(conn)
                 start = head.size
                 stop = start + (head.content_length or 0)
                 while len(buf) < stop:
@@ -314,20 +314,39 @@ class Server:
                         result = await self.submit(result)
                 except btreedb.Error, UnicodeError:
                     result = error(INTERNAL, "internal server error")
-                close = not (head.keep_alive and keep_alive)
+                close = not (head.keep_alive and keep_alive and head.minor_version)
                 await conn.send_all(frame(result, close=close))
                 del auth, result, body
                 if close:
+                    if buf:
+                        await drain(conn)
                     return
                 head = HEAD_PARSER.parse(buf) if buf else None
                 requests += 1
                 if requests == 16:
                     requests = 0
                     await t.sleep(0)
+        except HeadError:
+            try:
+                await refuse(conn)
+            except OSError:
+                return
         except OSError, ValueError:
             return
         finally:
             self.connections -= 1
+
+
+async def drain(conn: go.Connection) -> None:
+    #: closing a socket with unread input makes the kernel reset it, and the client can lose the end of the reply.
+    for _ in range(8):
+        if not await conn.recv(8192):
+            return
+
+
+async def refuse(conn: go.Connection) -> None:
+    await conn.send_all(frame(error(BAD, "bad request"), close=True))
+    await drain(conn)
 
 
 async def main() -> None:

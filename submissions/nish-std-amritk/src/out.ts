@@ -14,6 +14,11 @@ export const bytesOf = (s: string): u8[] => {
   return b
 }
 
+/** "00" to "99", two bytes each, for `Out.int`. */
+const PAIRS: readonly u8[] = [
+  48, 48, 48, 49, 48, 50, 48, 51, 48, 52, 48, 53, 48, 54, 48, 55, 48, 56, 48, 57, 49, 48, 49, 49, 49, 50, 49, 51, 49, 52, 49, 53, 49, 54, 49, 55, 49, 56, 49, 57, 50, 48, 50, 49, 50, 50, 50, 51, 50, 52, 50, 53, 50, 54, 50, 55, 50, 56, 50, 57, 51, 48, 51, 49, 51, 50, 51, 51, 51, 52, 51, 53, 51, 54, 51, 55, 51, 56, 51, 57, 52, 48, 52, 49, 52, 50, 52, 51, 52, 52, 52, 53, 52, 54, 52, 55, 52, 56, 52, 57, 53, 48, 53, 49, 53, 50, 53, 51, 53, 52, 53, 53, 53, 54, 53, 55, 53, 56, 53, 57, 54, 48, 54, 49, 54, 50, 54, 51, 54, 52, 54, 53, 54, 54, 54, 55, 54, 56, 54, 57, 55, 48, 55, 49, 55, 50, 55, 51, 55, 52, 55, 53, 55, 54, 55, 55, 55, 56, 55, 57, 56, 48, 56, 49, 56, 50, 56, 51, 56, 52, 56, 53, 56, 54, 56, 55, 56, 56, 56, 57, 57, 48, 57, 49, 57, 50, 57, 51, 57, 52, 57, 53, 57, 54, 57, 55, 57, 56, 57, 57,
+]
+
 /** Appends to `buf` from 0; `end` is where the next byte goes. */
 export class Out {
   buf: u8[]
@@ -99,25 +104,33 @@ export class Out {
     }
     if (v >= 100 && v <= 2147483647) {
       let n32: i32 = toI32(v)
-      let digits: i32 = 3
-      let bound: i32 = 1000
-      while (digits < 10 && n32 >= bound) {
-        digits++
-        if (digits < 10) {
-          bound = bound * 10
-        }
+      const digits: i32 =
+        n32 < 1000 ? 3 : n32 < 10000 ? 4 : n32 < 100000 ? 5 : n32 < 1000000 ? 6 : n32 < 10000000 ? 7 : n32 < 100000000 ? 8 : n32 < 1000000000 ? 9 : 10
+      // Two digits a step, from the last: `PAIRS` holds "00" to "99".
+      let k: i32 = o + digits
+      if (k > toI32(buf.length)) {
+        return
       }
-      let k: i32 = o + digits - 1
-      while (n32 >= 10) {
-        const q: i32 = n32 / 10
-        if (k >= 0 && k < toI32(buf.length)) {
-          buf[k] = toU8(48 + n32 - q * 10)
+      const pairs: readonly u8[] = PAIRS
+      while (n32 >= 100) {
+        const q: i32 = n32 / 100
+        const r: i32 = (n32 - q * 100) * 2
+        k -= 2
+        if (k >= 0 && r >= 0 && r + 1 < 200) {
+          buf[k] = pairs[r]
+          buf[k + 1] = pairs[r + 1]
         }
         n32 = q
-        k--
       }
-      if (k >= 0 && k < toI32(buf.length)) {
-        buf[k] = toU8(48 + n32)
+      if (n32 >= 10) {
+        const r: i32 = n32 * 2
+        k -= 2
+        if (k >= 0 && r + 1 < 200) {
+          buf[k] = pairs[r]
+          buf[k + 1] = pairs[r + 1]
+        }
+      } else if (k - 1 >= 0) {
+        buf[k - 1] = toU8(48 + n32)
       }
       this.end = o + digits
       return
@@ -153,9 +166,6 @@ export class Out {
 
   /** Appends the literal `{"id":` directly without a runtime memcpy call. */
   putIdOpen(): void {
-    if (!this.room(6)) {
-      return
-    }
     const buf: u8[] = this.buf
     const o: i32 = this.end
     if (o >= 0 && o + 6 <= toI32(buf.length)) {
@@ -171,9 +181,6 @@ export class Out {
 
   /** Appends `,"body":` directly. */
   putBodyKey(): void {
-    if (!this.room(8)) {
-      return
-    }
     const buf: u8[] = this.buf
     const o: i32 = this.end
     if (o >= 0 && o + 8 <= toI32(buf.length)) {
@@ -191,9 +198,6 @@ export class Out {
 
   /** Appends `,"created_at":` directly. */
   putCreatedKey(): void {
-    if (!this.room(14)) {
-      return
-    }
     const buf: u8[] = this.buf
     const o: i32 = this.end
     if (o >= 0 && o + 14 <= toI32(buf.length)) {
@@ -217,9 +221,6 @@ export class Out {
 
   /** Appends `,"author":` directly. */
   putAuthorKey(): void {
-    if (!this.room(10)) {
-      return
-    }
     const buf: u8[] = this.buf
     const o: i32 = this.end
     if (o >= 0 && o + 10 <= toI32(buf.length)) {
@@ -239,9 +240,6 @@ export class Out {
 
   /** Appends `,"like_count":` directly. */
   putLikeKey(): void {
-    if (!this.room(14)) {
-      return
-    }
     const buf: u8[] = this.buf
     const o: i32 = this.end
     if (o >= 0 && o + 14 <= toI32(buf.length)) {
@@ -261,6 +259,16 @@ export class Out {
       buf[o + 13] = 58
       this.end = o + 14
     }
+  }
+
+  /**
+   * Room for a post object's head (`writePostHead`): its keys, an id, and
+   * three strings of these lengths at their longest escaped, so its writers
+   * need no check of their own. The fixed-key writers make none; a key that
+   * still found no room writes nothing, and `failed` is already set.
+   */
+  roomForHead(body: i32, created: i32, name: i32): boolean {
+    return this.room(6 + 21 + 8 + 14 + 10 + 14 + 6 * (body + created + name) + 6)
   }
 
   /** `src[off, off + len)`, UTF-8, as a JSON string with its quotes. */

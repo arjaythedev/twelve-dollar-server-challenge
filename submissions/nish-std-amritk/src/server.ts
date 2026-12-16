@@ -15,7 +15,7 @@ import { openFd, readAt } from "./fd"
 import { monotonicNanos } from "nish:process"
 import { copyBytes } from "nish/bytes"
 import { Cursor, Database, SQLITE_BUSY, SQLITE_DONE, SQLITE_INTEGER, SQLITE_TEXT, Statement } from "nish/sqlite"
-import { Rec } from "./rec"
+import { isInt, isText, Rec, textLen } from "./rec"
 import { Stamp } from "./stamp"
 import { BODY_MALFORMED, BODY_OK, BODY_REQUIRED, BodyReader } from "./body"
 import { JWT_BAD_PAYLOAD, JWT_OK, Jwt } from "./jwt"
@@ -1495,7 +1495,7 @@ export class FeedServer {
     if (!pr.read(posts)) {
       return -1
     }
-    return pr.type(1) === SQLITE_INTEGER ? 1 : 0
+    return isInt(pr.t1) ? 1 : 0
   }
 
   /**
@@ -1509,14 +1509,14 @@ export class FeedServer {
     if (users === null) {
       return -1
     }
-    const u = users.seekRowid(pr.int(1))
+    const u = users.seekRowid(pr.int1())
     if (u.isErr()) {
       return -1
     }
     if (!u.value) {
       return 0
     }
-    if (!ur.read(users) || pr.type(2) !== SQLITE_TEXT || pr.type(3) !== SQLITE_TEXT || ur.type(1) !== SQLITE_TEXT) {
+    if (!ur.read(users) || !isText(pr.t2) || !isText(pr.t3) || !isText(ur.t1)) {
       return -1
     }
     return 1
@@ -1567,14 +1567,17 @@ export class FeedServer {
 
   /** Post `id`'s object from its record and its author's, into `out`, up to and including `"like_count":`. */
   writePostHead(id: i64, pr: Rec, ur: Rec, out: Out): void {
+    if (!out.roomForHead(textLen(pr.t2), textLen(pr.t3), textLen(ur.t1))) {
+      return
+    }
     out.putIdOpen()
     out.int(id)
     out.putBodyKey()
-    out.string(pr.buf, pr.start(2), pr.size(2))
+    out.string(pr.buf, pr.o2, textLen(pr.t2))
     out.putCreatedKey()
-    out.string(pr.buf, pr.start(3), pr.size(3))
+    out.string(pr.buf, pr.o3, textLen(pr.t3))
     out.putAuthorKey()
-    out.string(ur.buf, ur.start(1), ur.size(1))
+    out.string(ur.buf, ur.o1, textLen(ur.t1))
     out.putLikeKey()
   }
 
@@ -1790,7 +1793,7 @@ export class FeedServer {
         ids[0] = posts.rowid()
         if (!prs[0].read(posts)) {
           ok = false
-        } else if (prs[0].type(1) !== SQLITE_INTEGER) {
+        } else if (!isInt(prs[0].t1)) {
           this.readFeedReference(r)
           return true
         }
@@ -1802,7 +1805,7 @@ export class FeedServer {
           ids[n] = p.value
           if (!prs[n].read(posts)) {
             ok = false
-          } else if (prs[n].type(1) !== SQLITE_INTEGER) {
+          } else if (!isInt(prs[n].t1)) {
             this.readFeedReference(r)
             return true
           }

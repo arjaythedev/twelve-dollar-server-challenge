@@ -19,7 +19,7 @@ case $(uname -m) in
     *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;;
 esac
 
-prefix=/opt/python-goroutines-iouring-h0rv
+prefix=/opt/python-goroutines-btree-h0rv
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"

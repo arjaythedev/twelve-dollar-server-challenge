@@ -12,10 +12,21 @@ written through prepared statements), `nish/json` and `nish/json-tokenizer`,
 `nish/bytes` and `nish/crypto/hmac`. No third-party package is used, and
 SQLite is unmodified.
 
-**Builds with Nish 0.67.0.** Changes since the version of this entry that
+**Builds with Nish 0.68.0.** Changes since the version of this entry that
 scored 295,000 (#606), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
+
+- **Nish 0.68.0** (`install.sh`): the release whose SQLite index range
+  count searches the leaf its cursor already sits on instead of descending
+  from the root, which is where each post's like count starts. Exact user
+  instructions per load.js-shaped iteration (feed, a post from an older
+  feed, 15% like, 2% create; 60,000 iterations, 2 runs each): 49.3K on
+  0.67.0, 47.0K on 0.68.0. `test/test.sh` 42/42 on the replica.
+- **Single posts read through the id-slot cursors** (`src/server.ts`):
+  `GET /posts/:id` picks its posts and users cursors by `id & 31`, the slots
+  a feed in the same read transaction left on that post and its author.
+  Exact user instructions per load.js-shaped iteration: 50.9K to 49.3K.
 
 - **Nish 0.67.0** (`install.sh`, `src/fd.ts`): the release with a faster
   SQLite index range count (integer keys compared in place), a faster JSON

@@ -1745,6 +1745,10 @@ An earlier #609 run at `40d727f` (five io_uring rings opened at startup, optiona
 scored below the merged row) held **230,000** (22,364 req/s, p95 24.9 / p99 160.4 ms, 0 err, 73 % CPU, 30 µs/req, 707 MB,
 2026-12-12), 42/42 tests: 240,000 failed the 2-minute probe on p95/p99 (672 ms / 2.26 s at 77 % CPU, 0 errors) and
 320,000 with 70 % connection refused.
+Its follow-up **#618** (`4b3e950`, optional "jr-wal" VFS that coalesces a commit's WAL frame writes, off by default; not
+merged: it scored below the merged row) held **230,000** (22,367 req/s, p95 21.7 / p99 71.6 ms, 0 err, 73 % CPU, 30 µs/req,
+742 MB, 2026-12-16), 42/42 tests: 240,000 failed the 2-minute probe on p95/p99 (338 ms / 1.00 s at 82 % CPU, 0 errors) and
+320,000 with 81 % errors (mostly connection refused).
 
 ᵉ **go-iouring-DblD** stays on its merged #498 row. Its follow-up **#523** (`a0a8a72`, profile-guided build recorded by
 `build.sh` on a scratch database, a look ahead at connections, faster JSON writers; not merged: it scored below the merged

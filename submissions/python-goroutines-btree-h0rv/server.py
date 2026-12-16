@@ -12,6 +12,7 @@ from typing import NamedTuple
 import btreedb
 import goroutines as go
 import tonio.colored as t
+from tonio.http import HeadParser
 
 START = time.monotonic()
 SECRET = os.environ["JWT_SECRET"].encode()
@@ -39,6 +40,13 @@ UNAVAILABLE = b"HTTP/1.1 503 Service Unavailable" + HEADER
 END = b"\r\n\r\n"
 # Leave room for new arrivals under the challenge's 65,535 descriptor limit.
 KEEP_ALIVE_LIMIT = 50_000
+MAX_HEAD = 16384
+MAX_BODY = 16384
+HEAD_PARSER = HeadParser(
+    ["authorization", "transfer-encoding"],
+    max_head=MAX_HEAD + len(END),
+    max_content_length=MAX_BODY,
+)
 MAX_WRITES = 512
 
 
@@ -48,7 +56,7 @@ type Reply = tuple[bytes, bytes]
 def frame(reply: Reply, *, close: bool) -> bytes:
     status, body = reply
     end = b"\r\nConnection: close\r\n\r\n" if close else END
-    return b"".join((status, str(len(body)).encode(), end, body))
+    return b"%b%d%b%b" % (status, len(body), end, body)
 
 
 def error(status: bytes, message: str) -> Reply:
@@ -77,21 +85,23 @@ def decode(segment: bytes) -> bytes:
     )
 
 
-def authenticate(auth: bytes) -> User | Reply:
-    if not auth.startswith(b"Bearer "):
+STANDARD_HEADER = b"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"  # {"alg":"HS256","typ":"JWT"}
+
+
+def authenticate(auth: bytes | None) -> User | Reply:
+    if auth is None or not auth.startswith(b"Bearer "):
         return error(UNAUTHORIZED, "missing bearer token")
     try:
         header, claims, signature = auth[7:].split(b".")
         digest = hmac.digest(SECRET, header + b"." + claims, "sha256")
         if not hmac.compare_digest(digest, decode(signature)):
             raise ValueError("signature")
-        meta: object = parse_json(decode(header).decode())
+        if header != STANDARD_HEADER:
+            meta: object = parse_json(decode(header).decode())
+            if not isinstance(meta, dict) or meta.get("alg") != "HS256":
+                raise ValueError("token")
         payload: object = parse_json(decode(claims).decode())
-        if (
-            not isinstance(meta, dict)
-            or meta.get("alg") != "HS256"
-            or not isinstance(payload, dict)
-        ):
+        if not isinstance(payload, dict):
             raise ValueError("token")
         exp: object = payload.get("exp")
         if (
@@ -126,6 +136,9 @@ class Like(NamedTuple):
     post: int
 
 
+WRITES = (NewPost, Like)
+
+
 def parse_post(user: User, data: bytes) -> NewPost | Reply:
     try:
         doc: object = parse_json(data.decode())
@@ -145,7 +158,7 @@ def post_id(raw: bytes) -> int | None:
 
 
 def dispatch(
-    db: btreedb.Connection, method: bytes, path: bytes, auth: bytes, body: bytes
+    db: btreedb.Connection, method: bytes, path: bytes, auth: bytes | None, body: bytes
 ) -> Reply | NewPost | Like:
     if method == b"GET":
         if path == b"/feed":
@@ -166,11 +179,13 @@ def dispatch(
                 b'{"status":"ok","db":"ok","uptime_s":%d}'
                 % int(time.monotonic() - START),
             )
-        if path.startswith(b"/posts/") and (key := path[7:]).find(b"/") < 0:
-            if (post := post_id(key)) is None:
+        if path.startswith(b"/posts/"):
+            key = path[7:]
+            if (post := post_id(key)) is not None:
+                row = db.post(post)
+                return (OK, row) if row else error(NOT_FOUND, "post not found")
+            if key.find(b"/") < 0:
                 return error(BAD, "invalid post id")
-            row = db.post(post)
-            return (OK, row) if row else error(NOT_FOUND, "post not found")
     elif method == b"POST" and (
         path == b"/posts"
         or (
@@ -206,45 +221,6 @@ def write(db: btreedb.Connection, command: NewPost | Like) -> Reply:
         b'{"liked":true,"already_liked":%s,"post_id":%d}'
         % (b"false" if inserted else b"true", command.post),
     )
-
-
-def parse(head: bytes) -> tuple[bytes, bytes, int, bytes, bool]:
-    first, _, headers = head.partition(b"\r\n")
-    method, url, version = first.split(b" ")
-    if version != b"HTTP/1.1":
-        raise ValueError("expected HTTP/1.1")
-    lower = headers.lower()
-    if (
-        method == b"GET"
-        and lower.find(b"transfer-encoding") < 0
-        and lower.find(b"content-length") < 0
-        and lower.find(b"connection:") < 0
-    ):
-        return method, url, 0, b"", False
-    length = 0
-    has_length = close = False
-    auth = b""
-    for line in headers.split(b"\r\n"):
-        key, value = line.split(b":", 1)
-        if key.strip() != key:
-            raise ValueError("invalid header")
-        key = key.lower()
-        if key == b"transfer-encoding":
-            raise ValueError("transfer coding not supported")
-        if key == b"content-length":
-            if has_length or not value.strip().isdigit():
-                raise ValueError("invalid length")
-            length = int(value)
-            has_length = True
-            if length > 16384:
-                raise ValueError("body too large")
-        elif key == b"authorization":
-            auth = value.strip()
-        elif key == b"connection":
-            close = close or any(
-                v.strip() == b"close" for v in value.lower().split(b",")
-            )
-    return method, url, length, auth, close
 
 
 def database() -> btreedb.Connection:
@@ -312,36 +288,38 @@ class Server:
         keep_alive = self.connections <= KEEP_ALIVE_LIMIT
         try:
             buf = b""
+            head = None
             requests = 0
             while True:
-                while (end := buf.find(END)) < 0:
-                    if len(buf) > 16384 or not (chunk := await conn.recv(8192)):
-                        return
-                    buf += chunk
-                    del chunk
-                if end > 16384:
-                    return
-                method, url, length, auth, close = parse(buf[:end])
-                start = end + len(END)
-                while len(buf) < start + length:
+                while head is None:
                     if not (chunk := await conn.recv(8192)):
                         return
                     buf += chunk
                     del chunk
-                body, buf = buf[start : start + length], buf[start + length :]
+                    head = HEAD_PARSER.parse(buf)
+                auth, coding = head.headers
+                if head.minor_version != 1 or coding is not None:
+                    return
+                start = head.size
+                stop = start + (head.content_length or 0)
+                while len(buf) < stop:
+                    if not (chunk := await conn.recv(8192)):
+                        return
+                    buf += chunk
+                    del chunk
+                body, buf = buf[start:stop], buf[stop:]
                 try:
-                    result = dispatch(
-                        self.db, method, url.partition(b"?")[0], auth, body
-                    )
-                    if isinstance(result, (NewPost, Like)):
+                    result = dispatch(self.db, head.method, head.path, auth, body)
+                    if isinstance(result, WRITES):
                         result = await self.submit(result)
                 except btreedb.Error, UnicodeError:
                     result = error(INTERNAL, "internal server error")
-                close = close or not keep_alive
+                close = not (head.keep_alive and keep_alive)
                 await conn.send_all(frame(result, close=close))
                 del auth, result, body
                 if close:
                     return
+                head = HEAD_PARSER.parse(buf) if buf else None
                 requests += 1
                 if requests == 16:
                     requests = 0

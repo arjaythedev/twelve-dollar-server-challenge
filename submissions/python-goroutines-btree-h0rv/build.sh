@@ -3,8 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 # Pinned library revisions. Change them here only.
-TONIO_REV=611fc8ca0cac2ac45d39683bbbcd97a06604028e
-GOROUTINES_REV=2968a8ce2ded123cade725f5ca86abe0d972a05c
+TONIO_REV=29118bc245bc80c8037dbde313587f0ed3c76b8b
+GOROUTINES_REV=4208e1429edccbcd2a8f97cc8e9ad3dd1ed40b94
 TONIO_GIT=${TONIO_GIT:-https://github.com/h0rv/tonio.git}
 GOROUTINES_GIT=${GOROUTINES_GIT:-https://github.com/h0rv/python-goroutines.git}
 
@@ -18,12 +18,15 @@ export UV_PYTHON="$PWD/.venv/bin/python"
 export UV_BUILD_CONSTRAINT="$PWD/.venv/build-constraints.txt"
 printf '%s\n' 'maturin==1.16.0' 'uv_build==0.13.0' > "$UV_BUILD_CONSTRAINT"
 
-# TonIO compiles from source with its Cargo.lock. One job keeps the build inside the memory of a small box.
+# TonIO compiles from source with its Cargo.lock, which also pins the httparse crate used by tonio.http.
+# One job keeps the build inside the memory of a small box.
 export CARGO_BUILD_JOBS=1
 uv pip install --config-setting maturin.build-args=--locked "tonio @ git+$TONIO_GIT@$TONIO_REV"
 uv pip install --no-deps "goroutines @ git+$GOROUTINES_GIT@$GOROUTINES_REV"
 
-# btreedb is SQLite 3.55.0 plus a small read plan, compiled into one extension module.
+# btreedb is SQLite 3.55.0 plus a small read plan, compiled into one extension module. The checks fail the
+# build if the source uses SQLite internals beyond the sqlite3Btree functions or assigns to a SQLite structure.
+bash check_strict_api.sh btreedb.c default
 mkdir -p .build
 if [[ ! -f .build/$SQLITE/sqlite3.c ]]; then
     curl -fsSL --retry 3 "https://www.sqlite.org/2026/$SQLITE.zip" -o ".build/$SQLITE.zip"
@@ -33,7 +36,7 @@ fi
 grep -q '#define SQLITE_VERSION  *"3.55.0"' ".build/$SQLITE/sqlite3.h"
 include=$("$UV_PYTHON" -c 'import sysconfig; print(sysconfig.get_path("include"))')
 suffix=$("$UV_PYTHON" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
-cc -O2 -DNDEBUG -fPIC -shared -fvisibility=hidden \
+cc -O3 -flto -DNDEBUG -fPIC -shared -fvisibility=hidden \
     -DSQLITE_THREADSAFE=2 -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_OMIT_LOAD_EXTENSION \
     -DSQLITE_OMIT_DEPRECATED -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_USE_ALLOCA \
     -I "$include" -I ".build/$SQLITE" -I . btreedb.c -o "btreedb$suffix"

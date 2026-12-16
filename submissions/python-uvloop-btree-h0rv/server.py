@@ -287,7 +287,9 @@ class Server:
         self.connections = 0
         self.queued_writes = 0
 
-    def submit(self, conn: Conn, command: NewPost | Like, close: bool) -> Reply | None:
+    def submit(
+        self, conn: "Conn", command: NewPost | Like, close: bool
+    ) -> Reply | None:
         """Queue a write. Returns a reply only when the write is refused."""
         if self.queued_writes >= MAX_WRITES:
             return error(UNAVAILABLE, "write queue full")

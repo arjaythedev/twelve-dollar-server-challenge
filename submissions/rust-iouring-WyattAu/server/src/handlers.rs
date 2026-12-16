@@ -302,6 +302,43 @@ pub fn fallback_like_count(conn: &Connection, post_id: i64) -> Option<i64> {
 }
 
 /// SPEC reference query (SPEC.md), used by the feed fallback path.
+/// The SQL-side feed: ONE statement builds the whole response body
+/// inside SQLite (json_group_array + json_object) — C-speed row
+/// iteration, SQLite-native escaping, zero Rust-side copies. The
+/// catalog's biggest feed-path lever (~30 leaderboard entries ship
+/// this trick). Byte-shape matches write_post_json exactly (verified
+/// against the shim's output on the seed DB); CAST(body AS TEXT)
+/// because the posts.body column stores BLOBs (rusqlite binds &[u8]).
+pub fn sql_feed(conn: &Connection, max: usize) -> Result<Vec<u8>, String> {
+    let mut st = conn
+        .prepare_cached(
+            "SELECT json_group_array(json_object(\
+               'id', p.id, \
+               'body', CAST(p.body AS TEXT), \
+               'created_at', p.created_at, \
+               'author', u.username, \
+               'like_count', (SELECT COUNT(*) FROM likes l WHERE l.post_id = p.id))) \
+             FROM (SELECT id, user_id, body, created_at FROM posts \
+                   INDEXED BY posts_created_at_id_idx \
+                   ORDER BY created_at DESC, id DESC LIMIT ?1) p \
+             JOIN users u ON u.id = p.user_id",
+        )
+        .map_err(|e| e.to_string())?;
+    // json_group_array returns TEXT (rusqlite's Vec<u8> FromSql only
+    // accepts BLOB — the Text case errored and silently demoted every
+    // feed to the shim; the feed_sql/feed_shim gauges caught it)
+    let feed_json: Option<String> = st
+        .query_row([max as i64], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    // an empty feed: the aggregate over zero rows yields NULL -> []
+    let feed_json = feed_json.unwrap_or_else(|| "[]".to_string()).into_bytes();
+    let mut out = Vec::with_capacity(feed_json.len() + 16);
+    out.extend_from_slice(b"{\"posts\":");
+    out.extend_from_slice(&feed_json);
+    out.push(b'}');
+    Ok(out)
+}
+
 pub fn fallback_feed(conn: &Connection, max: usize) -> Vec<PostFull> {
     let mut st = match conn.prepare(
         "SELECT p.id, p.user_id, p.body, p.created_at, u.username, \

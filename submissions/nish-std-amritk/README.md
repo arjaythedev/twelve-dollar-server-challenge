@@ -12,10 +12,24 @@ written through prepared statements), `nish/json` and `nish/json-tokenizer`,
 `nish/bytes` and `nish/crypto/hmac`. No third-party package is used, and
 SQLite is unmodified.
 
-**Builds with Nish 0.68.0.** Changes since the version of this entry that
+**Builds with Nish 0.69.0.** Changes since the version of this entry that
 scored 295,000 (#606), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
+
+- **Nish 0.69.0** (`install.sh`): the release whose cursors step to and seek
+  a table row without a second call into SQLite, and whose index range count
+  reads each entry where it lies on the page and hands all its counts back in
+  one call. With the cuts below, exact user instructions per load.js-shaped
+  iteration (60,000 iterations, 3 interleaved runs each): 47.3K on 0.68.0
+  before them, 41.7K now. `test/test.sh` 42/42 on the replica; responses
+  byte-identical to the 0.68.0 build.
+- **Cheaper record decoding and post writing** (`src/rec.ts`, `src/out.ts`,
+  `src/server.ts`): the record header decode is unrolled by field; the feed
+  and single-post paths read the fields they use straight from the decoded
+  slots; a post object's head makes one room check for all its keys; integers
+  are written two digits a step. 47.3K to 44.9K instructions per iteration
+  on 0.68.0.
 
 - **Nish 0.68.0** (`install.sh`): the release whose SQLite index range
   count searches the leaf its cursor already sits on instead of descending

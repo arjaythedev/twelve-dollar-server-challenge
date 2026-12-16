@@ -15,6 +15,25 @@
  * What is new here is only the packaging: one connection that also runs the writes, a read
  * plan as data (challenge_plan.h), and a check of the schema cookie on every read.
  *
+ * Instruction count work (see the README): output goes through inline appends of fixed size
+ * pieces; index entries and table rows are read straight from the page instead of through the
+ * cursor's cell cache; the likes walk reads a leaf page in one loop; row seeks use an
+ * interpolation search inside each page; BEGIN and COMMIT are prepared once.
+ *
+ * This is the "strict" source. Every position comes from a sqlite3Btree* function (TableMoveto,
+ * IndexMoveto, First, Last, Next, Previous), and no SQLite structure is assigned to: not a
+ * BtCursor, not a MemPage, not even the KeyInfo (it is used as sqlite3KeyInfoAlloc made it). The
+ * only SQLite-typed memory this file fills in is the key record (Mem, UnpackedRecord) that it
+ * owns and passes to sqlite3BtreeIndexMoveto. No static function of the pager or the b-tree
+ * (getAndInitPage, releasePage, moveToChild, findCell, ...) is called or used as a macro; the
+ * check_strict_api.sh script fails the build on any of them.
+ *   default build: besides the calls, the entry under a positioned cursor is read straight from
+ *     the cursor's page (BtCursor.pPage and .ix, MemPage.aData, .aCellIdx, .nCell, .maskPage,
+ *     .maxLocal, .aDataEnd, .leaf, .childPtrSize; BtCursor.iPage, .aiIdx and .apPage for the test
+ *     that the cursor is on the last leaf). These are reads only.
+ *   -DBT_PURE: nothing of SQLite's structures is read at all. A payload comes from
+ *     sqlite3BtreePayloadSize and sqlite3BtreePayloadFetch, a rowid from sqlite3BtreeIntegerKey.
+ *
  * Nothing is cached across calls except the plan: root pages and the exact schema text, which
  * are revalidated against the database's schema cookie at the start of every read.
  */
@@ -229,6 +248,11 @@ static inline int get_varint(const u8 **p, const u8 *end, u64 *value) {
     return 0;
 }
 
+static inline u32 serial_len(u32 type) {
+    static const u8 fixed[12] = {0, 1, 2, 3, 4, 6, 8, 8, 0, 0, 0, 0};
+    return type < 12 ? fixed[type] : (type - 12) >> 1;
+}
+
 /* Decode the first count columns of a record that lies entirely in start[0..size). Fails
    (so the caller falls back to SQL) on short records and malformed headers. */
 static inline int decode_record(const u8 *start, u32 size, Field *fields, int count) {
@@ -243,21 +267,12 @@ static inline int decode_record(const u8 *start, u32 size, Field *fields, int co
         if (!get_varint(&header, header_end, &type) || type > UINT32_MAX || type == 10 ||
             type == 11)
             return 0;
-        u32 length = sqlite3VdbeSerialTypeLen((u32)type);
+        u32 length = serial_len((u32)type);
         if (length > (u64)(end - data)) return 0;
         fields[i] = (Field){(u32)type, data, length};
         data += length;
     }
     return 1;
-}
-
-/* Decode the first count columns of the table row under the cursor. Fails on overflow pages. */
-static int decode(BtCursor *cursor, Field *fields, int count) {
-    u32 size = sqlite3BtreePayloadSize(cursor);
-    u32 available;
-    const u8 *start = sqlite3BtreePayloadFetch(cursor, &available);
-    if (!start || available != size) return 0;
-    return decode_record(start, size, fields, count);
 }
 
 static int field_int(Field f, i64 *out) {
@@ -274,16 +289,23 @@ static int field_int(Field f, i64 *out) {
 
 static int is_text(Field f) { return f.type >= 13 && (f.type & 1); }
 
+#ifndef BT_PURE
 /* Walking an index reads only a few bytes of each entry, so these helpers read the entry
-   straight from the page instead of parsing the whole cell. They only read the cursor and
-   the page. The cursor is moved only by SQLite's own functions, and nothing in SQLite's
-   structures is ever written from here. */
+   straight from the cursor's page instead of through sqlite3BtreePayloadFetch, which parses
+   the cell for every step. They only read SQLite's structures; the cursor is moved by SQLite's
+   own functions. */
+
+/* Cell i of a page: the page's own layout (a big endian offset array), read without SQLite's
+   macros. */
+static inline const u8 *page_cell(const MemPage *page, u32 i) {
+    const u8 *slot = page->aCellIdx + 2 * i;
+    return page->aData + (page->maskPage & (u32)((slot[0] << 8) | slot[1]));
+}
 
 /* Payload of the entry under a valid index cursor, or NULL when it is not entirely on the
    page (overflow, or a size that is not a one or two byte varint). */
-static inline const u8 *index_entry(BtCursor *cur, u32 *size) {
-    MemPage *page = cur->pPage;
-    const u8 *cell = findCell(page, cur->ix) + page->childPtrSize;
+static inline const u8 *index_entry(MemPage *page, int ix, u32 *size) {
+    const u8 *cell = page_cell(page, (u32)ix) + page->childPtrSize;
     u32 n = cell[0];
     if (n >= 128) {
         if (cell[1] >= 128) return NULL;
@@ -295,31 +317,74 @@ static inline const u8 *index_entry(BtCursor *cur, u32 *size) {
     *size = n;
     return cell;
 }
+#endif
 
-/* The integer in column col of the index entry under the cursor. Column 0 with a one byte
-   header and a plain integer type (the likes index) takes a short path. */
-static int index_int(BtCursor *cur, int col, i64 *value) {
-    Field f[MAX_COLUMNS];
-    u32 size;
-    const u8 *entry = index_entry(cur, &size);
-    if (!entry) return 0;
-    if (col == 0 && size >= 2 && entry[0] >= 2 && entry[0] <= size && entry[1] - 1u < 6) {
+/* The integer in column col of an index entry. Entries whose header is short (one byte
+   serial types, as in both indexes of the plan) are read without decoding the columns before
+   col into Fields; anything else goes through decode_record. */
+static inline int entry_int(const u8 *entry, u32 size, int col, i64 *value) {
+    u32 header = entry[0];
+    if (size >= 2 && header <= size && header < 128 && (u32)col + 1 < header) {
+        static const u8 small[12] = {0, 1, 2, 3, 4, 6, 8, 8, 0, 0, 0, 0};
         static const u8 width[] = {0, 1, 2, 3, 4, 6, 8};
-        u32 n = width[entry[1]], at = entry[0];
-        if (n > size - at) return 0;
+        u32 at = header;
+        int i = 0;
+        for (; i < col; i++) {
+            u32 t = entry[1 + i];
+            if (t >= 128 || t == 10 || t == 11) goto general;
+            at += t < 12 ? small[t] : (t - 12) >> 1;
+        }
+        u32 t = entry[1 + col];
+        if (t - 1u >= 6) goto general;
+        if (width[t] > size - at || at > size) return 0;
         i64 v = (i8)entry[at];
-        for (u32 k = 1; k < n; k++) v = (i64)((u64)v << 8) | entry[at + k];
+        for (u32 k = 1; k < width[t]; k++) v = (i64)((u64)v << 8) | entry[at + k];
         *value = v;
         return 1;
     }
+general:;
+    Field f[MAX_COLUMNS];
     return col < MAX_COLUMNS && decode_record(entry, size, f, col + 1) && field_int(f[col], value);
 }
 
-/* The row under a table cursor that is on a leaf: its rowid and payload, read straight from
-   the page. NULL when the payload is not entirely on the page. */
-static inline const u8 *table_row(BtCursor *cur, u32 *size, i64 *rowid) {
-    MemPage *page = cur->pPage;
-    const u8 *cell = findCell(page, cur->ix), *end = page->aDataEnd;
+#ifndef BT_PURE
+static int index_int(MemPage *page, int ix, int col, i64 *value) {
+    u32 size;
+    const u8 *entry = index_entry(page, ix, &size);
+    return entry && entry_int(entry, size, col, value);
+}
+#else
+/* The payload under a valid cursor, from sqlite3BtreePayloadSize and sqlite3BtreePayloadFetch,
+   or NULL when part of it lies on an overflow page. Valid until the cursor moves. */
+static inline const u8 *cursor_payload(BtCursor *cur, u32 *size) {
+    u32 total = sqlite3BtreePayloadSize(cur), local = 0;
+    const u8 *p = sqlite3BtreePayloadFetch(cur, &local);
+    if (!p || local != total) return NULL;
+    *size = total;
+    return p;
+}
+#endif
+
+/* A varint without bounds checks: the caller has made sure 9 bytes can be read. */
+static inline u64 varint9(const u8 **pp) {
+    const u8 *p = *pp;
+    u64 v = 0;
+    for (int i = 0; i < 8; i++) {
+        u8 b = *p++;
+        v = (v << 7) | (b & 127);
+        if (b < 128) {
+            *pp = p;
+            return v;
+        }
+    }
+    *pp = p + 1;
+    return (v << 8) | *p;
+}
+
+#ifndef BT_PURE
+/* Cell ix of a table leaf: its rowid and payload, read straight from the page. NULL when the payload is not entirely on the page. */
+static inline const u8 *table_row(MemPage *page, int ix, u32 *size, i64 *rowid) {
+    const u8 *cell = page_cell(page, (u32)ix), *end = page->aDataEnd;
     u64 n, key;
     if (!page->leaf || !get_varint(&cell, end, &n) || !get_varint(&cell, end, &key)) return NULL;
     if (n > page->maxLocal || n > (size_t)(end - cell)) return NULL;
@@ -327,6 +392,7 @@ static inline const u8 *table_row(BtCursor *cur, u32 *size, i64 *rowid) {
     *rowid = (i64)key;
     return cell;
 }
+#endif
 
 typedef u8 Bytes16 __attribute__((vector_size(16)));
 
@@ -470,6 +536,18 @@ static int plan_columns(const ReadPlan *p, Source a, Source b, int base) {
     return n;
 }
 
+static int db_is_utf8(sqlite3 *db) {
+    sqlite3_stmt *stmt = NULL;
+    int ok = 0;
+    if (sqlite3_prepare_v2(db, "PRAGMA encoding", -1, &stmt, NULL) != SQLITE_OK) return 0;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        const char *text = (const char *)sqlite3_column_text(stmt, 0);
+        ok = text && strcmp(text, "UTF-8") == 0;
+    }
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
 static u32 schema_cookie(Conn *c) {
     u32 cookie = 0;
     int owned = sqlite3BtreeTxnState(c->tree) == SQLITE_TXN_NONE;
@@ -488,7 +566,7 @@ static int plan_resolve(Conn *c) {
     sqlite3_stmt *stmt = NULL;
     Pgno roots[16] = {0};
     int found[16] = {0};
-    int ok = before != 0 && p->npins <= 16 && ENC(c->db) == SQLITE_UTF8;
+    int ok = before != 0 && p->npins <= 16 && db_is_utf8(c->db);
     if (ok && sqlite3_prepare_v2(c->db, "SELECT name, rootpage, sql FROM sqlite_schema WHERE sql IS NOT NULL",
                                  -1, &stmt, NULL) != SQLITE_OK)
         ok = 0;
@@ -524,8 +602,49 @@ static int plan_resolve(Conn *c) {
 
 /* ---------- the plan interpreter ---------- */
 
-/* Count entries of the likes index with lo <= post_id <= hi into counts[post_id - lo]. */
-static int count_likes(Conn *c, i64 lo, i64 hi, unsigned *counts) {
+enum { RUN_DONE, RUN_MORE, RUN_FAIL };
+
+#ifndef BT_PURE
+/* True when the cursor is on the last leaf of its b-tree, so that no entry follows the
+   leaf's last cell: on every level above, the cursor's path takes the right-most child. */
+static int rightmost_leaf(const BtCursor *cur) {
+    for (int level = 0; level < cur->iPage; level++)
+        if (cur->aiIdx[level] != cur->apPage[level]->nCell) return 0;
+    return 1;
+}
+
+/* count_likes for the entries of the leaf page under the cursor, from the cursor on. The
+   page fields are read once instead of once per entry. The cursor is not moved. On RUN_MORE
+   every cell from the cursor on has been counted and *left is how many there were. */
+static int count_run(BtCursor *cur, i64 lo, i64 hi, unsigned *counts, u32 *left) {
+    MemPage *page = cur->pPage;
+    const u32 ncell = page->nCell, max_local = page->maxLocal;
+    const u8 *const data = page->aData, *const cells = page->aCellIdx, *const data_end = page->aDataEnd;
+    const u32 mask = page->maskPage;
+    for (u32 ix = cur->ix; ix < ncell; ix++) {
+        const u8 *slot = cells + 2 * ix;
+        const u8 *cell = data + (mask & (u32)((slot[0] << 8) | slot[1]));
+        u32 size = cell[0];
+        if (size >= 128) return RUN_FAIL;
+        cell++;
+        i64 id;
+        if (size > max_local || size > (size_t)(data_end - cell) || !entry_int(cell, size, 0, &id))
+            return RUN_FAIL;
+        if (id > hi) return RUN_DONE;
+        if (id < lo) return RUN_FAIL;
+        counts[id - lo]++;
+    }
+    *left = ncell - cur->ix;
+    return RUN_MORE;
+}
+#endif
+
+/* Count entries of the likes index with lo <= post_id <= hi into counts[post_id - lo]. With
+   near_end set, the cursor first goes to the last entry: SQLite then starts the search on that
+   page when the key is on it, which skips the walk from the root. New posts have the highest
+   ids, so this is the usual case for the feed. It costs one more descent when the key is not
+   on the last page, so it is not used for many scattered ids. */
+static int count_likes(Conn *c, i64 lo, i64 hi, unsigned *counts, int near_end) {
     BtCursor *cur = c->cursor[C_LIKES];
     Mem key = {0};
     key.flags = MEM_Int;
@@ -535,37 +654,67 @@ static int count_likes(Conn *c, i64 lo, i64 hi, unsigned *counts) {
     probe.aMem = &key;
     probe.nField = 1;
     probe.default_rc = 1;
-    int cmp, rc;
+    int cmp, rc, empty;
+    if (near_end && sqlite3BtreeLast(cur, &empty) != SQLITE_OK) return 0;
     if (sqlite3BtreeIndexMoveto(cur, &probe, &cmp) != SQLITE_OK) return 0;
     rc = cmp < 0 ? sqlite3BtreeNext(cur, 0) : SQLITE_OK;
+#ifdef BT_PURE
     while (rc == SQLITE_OK && !sqlite3BtreeEof(cur)) {
+        u32 size;
         i64 id;
-        if (!index_int(cur, 0, &id)) return 0;
+        const u8 *entry = cursor_payload(cur, &size);
+        if (!entry || !entry_int(entry, size, 0, &id)) return 0;
         if (id > hi) break;
         if (id < lo) return 0;
         counts[id - lo]++;
         rc = sqlite3BtreeNext(cur, 0);
     }
+#else
+    while (rc == SQLITE_OK && !sqlite3BtreeEof(cur)) {
+        if (cur->pPage->leaf) {
+            u32 left;
+            int run = count_run(cur, lo, hi, counts, &left);
+            if (run == RUN_DONE) break;
+            if (run == RUN_FAIL) return 0;
+            if (rightmost_leaf(cur)) return 1;
+            for (rc = SQLITE_OK; rc == SQLITE_OK && left > 1; left--) rc = sqlite3BtreeNext(cur, 0);
+            if (rc != SQLITE_OK) return 0;
+        } else {
+            i64 id;
+            if (!index_int(cur->pPage, cur->ix, 0, &id)) return 0;
+            if (id > hi) break;
+            if (id < lo) return 0;
+            counts[id - lo]++;
+        }
+        rc = sqlite3BtreeNext(cur, 0);
+    }
+#endif
     return rc == SQLITE_OK || rc == SQLITE_DONE;
 }
 
-/* Decode the first columns of the row under a table cursor, with its rowid. */
+/* Decode the first columns of the row under a table cursor that TableMoveto or Previous has
+   just positioned on a row, with its rowid. */
 static int load_row(BtCursor *cursor, int columns, i64 *rowid, Field *fields) {
     u32 size;
-    const u8 *record = table_row(cursor, &size, rowid);
+#ifdef BT_PURE
+    const u8 *record = cursor_payload(cursor, &size);
+    if (record) *rowid = sqlite3BtreeIntegerKey(cursor);
+#else
+    const u8 *record = table_row(cursor->pPage, cursor->ix, &size, rowid);
+#endif
     return record && decode_record(record, size, fields, columns);
 }
 
-/* Append one post object for a row already decoded from the row cursor. */
-static int append_object(Conn *c, Out *o, i64 rowid, const Field *row, unsigned likes) {
-    const ReadPlan *p = c->plan;
-    Field joined[MAX_COLUMNS];
-    i64 join_key, join_rowid;
+/* Move a table cursor onto the row with this rowid: 1 found, 0 no such row, -1 error.
+   bias is sqlite3BtreeTableMoveto's biasRight. */
+static int seek_row(BtCursor *cursor, i64 rowid, int bias) {
     int cmp;
-    if (!field_int(row[p->join_column], &join_key) ||
-        sqlite3BtreeTableMoveto(c->cursor[C_JOIN], join_key, 0, &cmp) != SQLITE_OK || cmp ||
-        !load_row(c->cursor[C_JOIN], c->join_columns, &join_rowid, joined))
-        return 0;
+    if (sqlite3BtreeTableMoveto(cursor, rowid, bias, &cmp) != SQLITE_OK) return -1;
+    return cmp == 0;
+}
+
+static int write_object(Conn *c, Out *o, i64 rowid, const Field *row, const Field *joined, unsigned likes) {
+    const ReadPlan *p = c->plan;
     for (int i = 0; i < p->nfields; i++) {
         const JsonField *f = &p->fields[i];
         out_lit(o, &f->prefix);
@@ -586,19 +735,50 @@ static int append_object(Conn *c, Out *o, i64 rowid, const Field *row, unsigned 
     return !o->failed;
 }
 
+/* Append one post object for a row already decoded from the row cursor. The author is found
+   with the join cursor; the row cursor is not touched, so row's bytes stay valid. */
+static int append_object(Conn *c, Out *o, i64 rowid, const Field *row, unsigned likes) {
+    Field joined[MAX_COLUMNS];
+    i64 join_key, join_rowid;
+    BtCursor *join = c->cursor[C_JOIN];
+    return field_int(row[c->plan->join_column], &join_key) && seek_row(join, join_key, 0) == 1 &&
+           load_row(join, c->join_columns, &join_rowid, joined) &&
+           write_object(c, o, rowid, row, joined, likes);
+}
+
 static int feed_rows(Conn *c, Out *o) {
     const ReadPlan *p = c->plan;
     BtCursor *newest = c->cursor[C_NEWEST];
     i64 ids[MAX_FEED_ROWS];
     int n = 0, empty;
     if (sqlite3BtreeFirst(newest, &empty) != SQLITE_OK) return 0;
+#ifdef BT_PURE
     while (!empty && n < p->feed_rows) {
-        if (!index_int(newest, p->newest_index_id_column, &ids[n])) return 0;
-        n++;
+        u32 size;
+        const u8 *entry = cursor_payload(newest, &size);
+        if (!entry || !entry_int(entry, size, p->newest_index_id_column, &ids[n])) return 0;
+        if (++n >= p->feed_rows) break;
         int rc = sqlite3BtreeNext(newest, 0);
         if (rc == SQLITE_DONE) break;
         if (rc != SQLITE_OK) return 0;
     }
+#else
+    while (!empty && n < p->feed_rows) {
+        MemPage *page = newest->pPage;
+        int batch = 1, rc = SQLITE_OK;
+        if (page->leaf) {
+            batch = page->nCell - newest->ix;
+            if (batch > p->feed_rows - n) batch = p->feed_rows - n;
+        }
+        for (int k = 0; k < batch; k++)
+            if (!index_int(page, newest->ix + k, p->newest_index_id_column, &ids[n + k])) return 0;
+        n += batch;
+        if (n >= p->feed_rows) break;
+        for (int k = 0; k < batch && rc == SQLITE_OK; k++) rc = sqlite3BtreeNext(newest, 0);
+        if (rc == SQLITE_DONE) break;
+        if (rc != SQLITE_OK) return 0;
+    }
+#endif
     unsigned counts[MAX_SPAN];
     unsigned *count_of[MAX_FEED_ROWS];
     unsigned single[MAX_FEED_ROWS] = {0};
@@ -610,31 +790,30 @@ static int feed_rows(Conn *c, Out *o) {
         }
         if ((u64)(hi - lo) < (u64)p->narrow_span && p->narrow_span <= MAX_SPAN) {
             memset(counts, 0, (size_t)(hi - lo + 1) * sizeof counts[0]);
-            if (!count_likes(c, lo, hi, counts)) return 0;
+            if (!count_likes(c, lo, hi, counts, 1)) return 0;
             for (int i = 0; i < n; i++) count_of[i] = &counts[ids[i] - lo];
         } else {
             for (int i = 0; i < n; i++) {
-                if (!count_likes(c, ids[i], ids[i], &single[i])) return 0;
+                if (!count_likes(c, ids[i], ids[i], &single[i], 0)) return 0;
                 count_of[i] = &single[i];
             }
         }
     }
     out_lit(o, &p->feed_open);
     BtCursor *rows = c->cursor[C_ROW];
+    int on_cursor = 0;
     for (int i = 0; i < n; i++) {
         if (i) out_char(o, ',');
         Field row[MAX_COLUMNS];
         i64 rowid;
-        int found = 0;
-        if (i && ids[i] == ids[i - 1] - 1 && sqlite3BtreePrevious(rows, 0) == SQLITE_OK)
-            found = load_row(rows, c->row_columns, &rowid, row) && rowid == ids[i];
-        if (!found) {
-            int cmp;
-            if (sqlite3BtreeTableMoveto(rows, ids[i], 0, &cmp) != SQLITE_OK || cmp ||
-                !load_row(rows, c->row_columns, &rowid, row) || rowid != ids[i])
-                return 0;
-        }
-        if (!append_object(c, o, rowid, row, *count_of[i])) return 0;
+        int ok = 0;
+        if (on_cursor && ids[i] == ids[i - 1] - 1 && sqlite3BtreePrevious(rows, 0) == SQLITE_OK)
+            ok = load_row(rows, c->row_columns, &rowid, row) && rowid == ids[i];
+        if (!ok)
+            ok = seek_row(rows, ids[i], 1) == 1 && load_row(rows, c->row_columns, &rowid, row) &&
+                 rowid == ids[i];
+        on_cursor = ok;
+        if (!ok || !append_object(c, o, rowid, row, *count_of[i])) return 0;
     }
     out_lit(o, &p->feed_close);
     return !o->failed;
@@ -643,18 +822,17 @@ static int feed_rows(Conn *c, Out *o) {
 /* Returns 1 with a result in o, 2 when the post does not exist, 0 to fall back. */
 static int one_row(Conn *c, i64 id, Out *o) {
     const ReadPlan *p = c->plan;
-    int cmp;
-    if (sqlite3BtreeTableMoveto(c->cursor[C_ROW], id, 0, &cmp) != SQLITE_OK) return 0;
-    if (cmp) return 2;
+    BtCursor *rows = c->cursor[C_ROW];
+    int found = seek_row(rows, id, 1);
+    if (found <= 0) return found == 0 ? 2 : 0;
     unsigned likes = 0;
-    if (!count_likes(c, id, id, &likes)) return 0;
     Field row[MAX_COLUMNS];
     i64 rowid;
-    if (!load_row(c->cursor[C_ROW], c->row_columns, &rowid, row)) return 0;
+    if (!count_likes(c, id, id, &likes, 1) || !load_row(rows, c->row_columns, &rowid, row)) return 0;
     out_lit(o, &p->one_open);
-    if (!append_object(c, o, rowid, row, likes)) return 0;
+    int ok = append_object(c, o, rowid, row, likes);
     out_lit(o, &p->one_close);
-    return !o->failed;
+    return ok && !o->failed;
 }
 
 /* ---------- SQL ---------- */
@@ -1027,11 +1205,10 @@ static int conn_setup(Conn *c) {
         c->cursor[i] = sqlite3_malloc(sqlite3BtreeCursorSize());
         if (!c->cursor[i]) return 0;
         if (fields[i]) {
+            /* Used as allocated (collation NULL, sort flags 0): the only key ever compared is an
+               integer, and the newest index is only walked with First and Next. */
             KeyInfo *k = sqlite3KeyInfoAlloc(c->db, fields[i], 1);
             if (!k) return 0;
-            for (int j = 0; j < k->nAllField; j++) k->aColl[j] = c->db->pDfltColl;
-            if (i == C_NEWEST)
-                for (int j = 0; j < fields[i]; j++) k->aSortFlags[j] = KEYINFO_ORDER_DESC;
             c->key[i] = k;
         }
     }

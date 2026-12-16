@@ -13,7 +13,9 @@ export UV_PYTHON="$PWD/.venv/bin/python"
 # A pinned PyPI wheel, checked against the hashes in requirements.txt (x86_64 and aarch64 builds for 3.15t).
 uv pip install --require-hashes --only-binary :all: -r requirements.txt
 
-# btreedb is SQLite 3.55.0 plus a small read plan, compiled into one extension module.
+# btreedb is SQLite 3.55.0 plus a small read plan, compiled into one extension module. The checks fail the
+# build if the source uses SQLite internals beyond the sqlite3Btree functions or assigns to a SQLite structure.
+bash check_strict_api.sh btreedb.c default
 mkdir -p .build
 if [[ ! -f .build/$SQLITE/sqlite3.c ]]; then
     curl -fsSL --retry 3 "https://www.sqlite.org/2026/$SQLITE.zip" -o ".build/$SQLITE.zip"
@@ -23,7 +25,7 @@ fi
 grep -q '#define SQLITE_VERSION  *"3.55.0"' ".build/$SQLITE/sqlite3.h"
 include=$("$UV_PYTHON" -c 'import sysconfig; print(sysconfig.get_path("include"))')
 suffix=$("$UV_PYTHON" -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
-cc -O2 -DNDEBUG -fPIC -shared -fvisibility=hidden \
+cc -O3 -flto -DNDEBUG -fPIC -shared -fvisibility=hidden \
     -DSQLITE_THREADSAFE=2 -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_OMIT_LOAD_EXTENSION \
     -DSQLITE_OMIT_DEPRECATED -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_USE_ALLOCA \
     -I "$include" -I ".build/$SQLITE" -I . btreedb.c -o "btreedb$suffix"

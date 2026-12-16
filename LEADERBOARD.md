@@ -2041,7 +2041,10 @@ on p99 1.14 s, 300,000 on p99 1.30 s), 42/42 tests, still below the merged row, 
 the 2-minute probe on p99 1.27 s), 42/42 tests, still below the merged row, not merged. Re-run at #613's head `55a3c23`
 (single posts read through the id-slot cursors, built with Nish 0.68.0, 2026-12-16): **290,000** held 5 min (27,577 req/s,
 p95 99.5 / p99 309.2 ms, 76 % CPU, 25 µs/req, 0 errors, 1,045 MB; 300,000 failed the 2-minute probe on p99 1.91 s,
-320,000 on p99 4.11 s), 42/42 tests, still below the merged row, not merged.
+320,000 on p99 4.11 s), 42/42 tests, still below the merged row, not merged. Re-run at #613's head `b38d55a` (cheaper
+record decoding and post writing, built with Nish 0.69.0, 2026-12-16): **300,000** held 5 min (28,390 req/s, p95 203.6 /
+p99 529.2 ms, 78 % CPU, 25 µs/req, 0 errors, 1,666 MB; 310,000 failed the 2-minute probe on p95/p99 (828 ms / 2.09 s),
+320,000 on p95/p99 (1.35 / 2.60 s)), 42/42 tests, equal to the merged row, not above it, so not merged.
 
 ᶷ **c-uring-festoinc** stays on its merged #610 row. Follow-up PR **#611** (`e8d02d5`, multishot recv, direct JSON
 serialization, HMAC ctx reuse, 2026-12-12): **150,000** held 5 min (14,763 req/s, p95 6.9 / p99 87.4 ms, 62 % CPU, 0

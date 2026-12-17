@@ -97,7 +97,9 @@ built `-march=x86-64-v3` with a bigger lookaside; held, not merged: it scored be
 (22,325 req/s, p95 26.7 / p99 933.2 ms, 0 err, 72 % CPU, 30 µs/req, 806 MB, 2026-12-13; 240,000 failed the 2-minute
 probe on p99, 2.03 s); its next commit `89feb6d` (WAL-write shim off by default, SQLite back to `-O2`) held 238,000
 (23,047 req/s, p95 43.6 / p99 438.1 ms, 0 err, 73 % CPU, 29 µs/req, 811 MB, 2026-12-16; 250,000 failed the 5-minute
-hold on p99, 4.72 s), also below the merged row, so still not merged. c-epoll-festoinc is scored at
+hold on p99, 4.72 s), also below the merged row, so still not merged; its next commit `d0e1469` (one-pass header
+parser) held 260,000 (24,941 req/s, p95 214.0 / p99 442.5 ms, 0 err, 85 % CPU, 31 µs/req, 910 MB, 2026-12-17; 270,000
+failed the 2-minute probe on p99, 1.20 s), still below the merged row, so not merged. c-epoll-festoinc is scored at
 its follow-up PR #578 (`3d28dbd`, merged: batched writes, two-phase checkpoint, PGO trained on the box); its merged #577
 code (`e2f113a`) held 147,000 and its merged #542 code 135,000. Its later follow-up #581 (`61b0254`, 4 workers with
 4 SO_REUSEPORT listeners each; held, not merged: it scored below the merged row) held 200,000 (19,621 req/s, p95 151.1 /

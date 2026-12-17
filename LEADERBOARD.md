@@ -2051,7 +2051,11 @@ p99 529.2 ms, 78 % CPU, 25 µs/req, 0 errors, 1,666 MB; 310,000 failed the 2-min
 p95/p99 (465 ms / 1.95 s), 320,000 on p95/p99 (1.11 / 1.61 s)), 42/42 tests, still below the merged row, not merged.
 Re-run at #613's head `ea8a52e` (huge-pages change reverted, built with Nish 0.69.0, 2026-12-17): **280,000** held 5 min
 (26,736 req/s, p95 39.8 / p99 269.0 ms, 72 % CPU, 24 µs/req, 0 errors, 847 MB; 290,000 failed the 2-minute probe on p99
-1.87 s, 300,000 on p95/p99 (924 ms / 1.55 s)), 42/42 tests, still below the merged row, not merged.
+1.87 s, 300,000 on p95/p99 (924 ms / 1.55 s)), 42/42 tests, still below the merged row, not merged. Re-run at
+#613's head `215cbec` (overload queue on by default, `LIFO_DEPTH=1024`, `LIFO_AGE_MS=35`, 2026-12-17): **266,000** held
+5 min (25,466 req/s, p95 19.8 / p99 294.2 ms, 70 % CPU, 25 µs/req, 0 errors, 1,349 MB; 280,000 failed the 5-minute hold
+on p99 3.83 s, 290,000 the 2-minute probe on p99 4.54 s, 300,000 on p99 1.36 s), 42/42 tests, still below the merged
+row, not merged.
 
 ᶷ **c-uring-festoinc** stays on its merged #610 row. Follow-up PR **#611** (`e8d02d5`, multishot recv, direct JSON
 serialization, HMAC ctx reuse, 2026-12-12): **150,000** held 5 min (14,763 req/s, p95 6.9 / p99 87.4 ms, 62 % CPU, 0

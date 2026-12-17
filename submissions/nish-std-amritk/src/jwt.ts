@@ -22,6 +22,8 @@ import {
 export const JWT_OK: i32 = 0
 export const JWT_INVALID: i32 = 1
 export const JWT_BAD_PAYLOAD: i32 = 2
+/** `plainClaims` for a payload outside its shape: the tokenizer reads it. */
+const CLAIMS_NOT_PLAIN: i32 = -2
 
 /** The longest token `verify` reads; a longer one is refused unread. */
 const JWT_MAX_TOKEN: i32 = 4096
@@ -228,6 +230,10 @@ export class Jwt {
 
   /** Reads the payload in `part[0, len)`: `exp` first decides validity, then `sub` and `username` the payload's. */
   claims(len: i32, now: i64): i32 {
+    const fast: i32 = this.plainClaims(len, now)
+    if (fast !== CLAIMS_NOT_PLAIN) {
+      return fast
+    }
     const t: JsonTokenizer = this.tokenizer
     t.reset(this.part, 0, len)
     if (t.next() !== JSON_TOK_OBJECT_BEGIN) {
@@ -273,6 +279,140 @@ export class Jwt {
     }
     this.sub = sub
     return JWT_OK
+  }
+
+  /**
+   * `claims` for a payload in the shape token issuers write: one flat object,
+   * no whitespace, every value a string of printable ASCII without escapes or
+   * a non-negative integer without a leading zero. Such a payload means what
+   * the tokenizer would read in it, so the answer is the same; anything else
+   * (an escape, a nested value, a float, whitespace) answers
+   * `CLAIMS_NOT_PLAIN` and goes to the tokenizer.
+   */
+  plainClaims(len: i32, now: i64): i32 {
+    const b: u8[] = this.part
+    if (len < 2 || len > toI32(b.length) || toI32(b[0]) !== 123) {
+      return CLAIMS_NOT_PLAIN
+    }
+    let sub: i64 = -1
+    let exp: i64 = -1
+    let hasExp: boolean = false
+    let named: boolean = false
+    let i: i32 = 1
+    while (true) {
+      // A key: printable ASCII other than `"` and `\`.
+      if (i >= len || toI32(b[i]) !== 34) {
+        return CLAIMS_NOT_PLAIN
+      }
+      const ks: i32 = i + 1
+      i = ks
+      while (i < len && toI32(b[i]) !== 34) {
+        const c: i32 = toI32(b[i])
+        if (c < 32 || c > 126 || c === 92) {
+          return CLAIMS_NOT_PLAIN
+        }
+        i++
+      }
+      if (i + 1 >= len || toI32(b[i + 1]) !== 58) {
+        return CLAIMS_NOT_PLAIN
+      }
+      const kn: i32 = i - ks
+      const which: i32 =
+        kn === 3 && toI32(b[ks]) === 115 && toI32(b[ks + 1]) === 117 && toI32(b[ks + 2]) === 98
+          ? 1
+          : kn === 8 && this.keyIs(ks, "username")
+            ? 2
+            : kn === 3 && toI32(b[ks]) === 101 && toI32(b[ks + 1]) === 120 && toI32(b[ks + 2]) === 112
+              ? 3
+              : 0
+      i += 2
+      if (i >= len) {
+        return CLAIMS_NOT_PLAIN
+      }
+      if (toI32(b[i]) === 34) {
+        const vs: i32 = i + 1
+        i = vs
+        while (i < len && toI32(b[i]) !== 34) {
+          const c: i32 = toI32(b[i])
+          if (c < 32 || c > 126 || c === 92) {
+            return CLAIMS_NOT_PLAIN
+          }
+          i++
+        }
+        if (i >= len) {
+          return CLAIMS_NOT_PLAIN
+        }
+        const vn: i32 = i - vs
+        i++
+        if (which === 1) {
+          sub = this.decimal(vs, vs + vn)
+        } else if (which === 2) {
+          named = vn <= JWT_MAX_NAME
+          if (named) {
+            for (let k: i32 = 0; k < vn; k++) {
+              this.name[k] = b[vs + k]
+            }
+            this.nameLength = vn
+          }
+        } else if (which === 3) {
+          hasExp = false
+          exp = -1
+        }
+      } else {
+        const ds: i32 = i
+        while (i < len && toI32(b[i]) >= 48 && toI32(b[i]) <= 57) {
+          i++
+        }
+        const dn: i32 = i - ds
+        if (dn === 0 || dn > 18 || (dn > 1 && toI32(b[ds]) === 48)) {
+          return CLAIMS_NOT_PLAIN
+        }
+        if (which === 1) {
+          sub = -1
+        } else if (which === 2) {
+          named = false
+        } else if (which === 3) {
+          let v: i64 = 0
+          for (let k: i32 = ds; k < i; k++) {
+            v = v * 10 + toI64(toI32(b[k]) - 48)
+          }
+          hasExp = true
+          exp = v
+        }
+      }
+      if (i >= len) {
+        return CLAIMS_NOT_PLAIN
+      }
+      const sep: i32 = toI32(b[i])
+      i++
+      if (sep === 125) {
+        break
+      }
+      if (sep !== 44) {
+        return CLAIMS_NOT_PLAIN
+      }
+    }
+    if (i !== len) {
+      return CLAIMS_NOT_PLAIN
+    }
+    if (!hasExp || exp <= now) {
+      return JWT_INVALID
+    }
+    if (sub <= 0 || !named) {
+      return JWT_BAD_PAYLOAD
+    }
+    this.sub = sub
+    return JWT_OK
+  }
+
+  /** Whether `part[at, at + key.length)` is `key`'s ASCII. */
+  keyIs(at: i32, key: string): boolean {
+    for (let k: i32 = 0; k < toI32(key.length); k++) {
+      if (toI32(this.part[at + k]) !== toI32(key.charCodeAt(k))) {
+        return false
+      }
+    }
+    return true
   }
 
   /** `part[start, end)` read as 1 to 15 decimal digits, no leading zero; -1 otherwise. */

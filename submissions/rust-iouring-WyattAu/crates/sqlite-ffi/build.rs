@@ -11,7 +11,13 @@ fn main() {
         .flag_if_supported("-std=gnu11")
         .flag_if_supported("-DSQLITE_THREADSAFE=1")
         .flag_if_supported("-DSQLITE_OMIT_LOAD_EXTENSION")
-        .flag_if_supported("-O2")
+        // -O3: kensac's #1-ranked build compiles the amalgamation with
+        // -O3 (the sqlite hot path is ~12-15% of the profile). NOTE: no
+        // -march=native — the build machine's CPU differs from the
+        // deployment machine's, and the native instruction set produced
+        // a binary that crashes with SIGILL on the VM (the 2026-12-03
+        // deploy: Illegal instruction at startup).
+        .flag_if_supported("-O3")
         .warnings(false);
     build.compile("sqlite3_ffi");
 

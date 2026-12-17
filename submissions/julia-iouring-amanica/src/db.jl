@@ -3,9 +3,21 @@
 const LIBJR = normpath(joinpath(@__DIR__, "..", "build", "libjr.so"))
 
 const CKPT_PAGES = 1000     # WAL size that wakes the checkpoint thread (SQLite's autocheckpoint default)
-# WAL size at which writes wait until the checkpoint has caught up (62 MB, as in fsharp-kestrel-delneg).
-# JR_HOLD_PAGES overrides it for dev A/B (0: never hold).
-const HOLD_PAGES = parse(Int, let v = get(ENV, "JR_HOLD_PAGES", ""); isempty(v) ? "15000" : v end)
+# The WAL checkpoint settings below come as one set (nish-std-amritk #606, via julia-iouring_btree-amanica;
+# PLAN 12.5): at 280k users p99 39/46/56 vs 1361/59/86 ms, at 310k 76 vs 380 ms (interleaved 5-minute pairs).
+# Each env var is for dev A/B only.
+# Tail holds (csrc/shim.c ck_tail): once the WAL has TAIL_MIN pages, the checkpoint thread keeps copying while
+# writes go on until no more than TAIL_PAGES are left, then holds writes while it copies that tail and the WAL
+# restarts: a short hold instead of a long one that waits for the whole backlog. JR_TAIL_PAGES=0: off.
+const TAIL_PAGES = parse(Int, let value = get(ENV, "JR_TAIL_PAGES", ""); isempty(value) ? "1024" : value end)
+const TAIL_MIN = parse(Int, let value = get(ENV, "JR_TAIL_MIN", ""); isempty(value) ? "16384" : value end)
+# The cap: at this WAL size writes wait until the checkpoint has caught up, tail or not (JR_HOLD_PAGES=0: never).
+const HOLD_PAGES = parse(Int, let value = get(ENV, "JR_HOLD_PAGES", ""); isempty(value) ? "32768" : value end)
+# Every connection opens with SQLite's unix-excl VFS: the WAL index in process memory, no -shm file, no file
+# locks per transaction (JR_VFS=default: SQLite's default VFS). The checkpoint thread runs at nice 19, so on
+# one CPU its copies wait for the event loop (JR_CKNICE=0: unchanged). Both from rust-iouring-kensac #264.
+const VFS = let value = get(ENV, "JR_VFS", ""); isempty(value) ? "unix-excl" : value == "default" ? "" : value end
+const CKNICE = parse(Int, let value = get(ENV, "JR_CKNICE", ""); isempty(value) ? "19" : value end)
 const SQLITE_ROW = Cint(100)
 const SQLITE_DONE = Cint(101)
 
@@ -53,18 +65,19 @@ function db_exec(sql::String)
 end
 
 function db_prepare(sql::String)
-    pp = Ref{Ptr{Cvoid}}(C_NULL)
+    stmt_ref = Ref{Ptr{Cvoid}}(C_NULL)
     rc = ccall((:sqlite3_prepare_v3, LIBJR), Cint,
-        (Ptr{Cvoid}, Cstring, Cint, Cuint, Ref{Ptr{Cvoid}}, Ptr{Cvoid}), DB[], sql, -1, 0x01, pp, C_NULL)
+        (Ptr{Cvoid}, Cstring, Cint, Cuint, Ref{Ptr{Cvoid}}, Ptr{Cvoid}), DB[], sql, -1, 0x01, stmt_ref, C_NULL)
     rc == 0 || error("sqlite prepare: $sql: $(db_errmsg())")
-    pp[]
+    stmt_ref[]
 end
 
 function db_open(path::String)
-    pp = Ref{Ptr{Cvoid}}(C_NULL)
-    rc = ccall((:sqlite3_open_v2, LIBJR), Cint, (Cstring, Ref{Ptr{Cvoid}}, Cint, Ptr{Cvoid}),
-        path, pp, 0x00000002 | 0x00008000, C_NULL)        # READWRITE | NOMUTEX
-    DB[] = pp[]
+    isempty(VFS) || ccall((:jr_set_vfs, LIBJR), Cvoid, (Cstring,), VFS)
+    db_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    rc = GC.@preserve VFS ccall((:sqlite3_open_v2, LIBJR), Cint, (Cstring, Ref{Ptr{Cvoid}}, Cint, Ptr{UInt8}),
+        path, db_ref, 0x00000002 | 0x00008000, isempty(VFS) ? Ptr{UInt8}(C_NULL) : pointer(VFS))   # READWRITE | NOMUTEX
+    DB[] = db_ref[]
     rc == 0 || error("sqlite open $path: $(db_errmsg())")
     db_exec("PRAGMA journal_mode=WAL")
     db_exec("PRAGMA synchronous=NORMAL")
@@ -154,6 +167,8 @@ end
 function ckpt_start(path::String)
     get(ENV, "JR_CKPT", "") == "auto" && return false
     restart = get(ENV, "JR_RESTART", "") == "loop" ? 0 : 1   # dev A/B only: who restarts the WAL after a hold
+    TAIL_PAGES > 0 && ccall((:jr_ckpt_set_tail, LIBJR), Cvoid, (Cint, Cint), TAIL_PAGES, TAIL_MIN)
+    CKNICE != 0 && ccall((:jr_ckpt_set_nice, LIBJR), Cvoid, (Cint,), CKNICE)
     rc = ccall((:jr_ckpt_start, LIBJR), Cint, (Ptr{Cvoid}, Cstring, Cint, Cint, Cint), write_db(), path, CKPT_PAGES, HOLD_PAGES, restart)
     rc == 0 || error("checkpoint thread: sqlite error $rc")
     true
@@ -162,38 +177,38 @@ end
 # WWIN_NS old, so the waiting ones share one commit: hot pages reach the WAL once per window, not once per
 # pass. Under a 20 MB/s disk cap at 220k: WAL bytes -10-15%, hold time -30%, p99 614-3596 -> 364-470 ms,
 # CPU 59-80 -> 57% (PLAN 9.8). Reads never wait. JR_WWIN_MS: dev A/B only (dev/ct.sh WWIN_MS=; 0: off).
-const WWIN_NS = let v = get(ENV, "JR_WWIN_MS", ""); isempty(v) ? 20_000_000 : 1_000_000 * parse(Int, v) end
+const WWIN_NS = let value = get(ENV, "JR_WWIN_MS", ""); isempty(value) ? 20_000_000 : 1_000_000 * parse(Int, value) end
 const LAST_WCOMMIT = Ref{UInt64}(0)
 @inline write_hold() = ccall((:jr_ckpt_hold, LIBJR), Cint, ()) != 0 ||
     (WWIN_NS > 0 && time_ns() - LAST_WCOMMIT[] < WWIN_NS)
 
 @inline step(st::Ptr{Cvoid}) = ccall((:sqlite3_step, LIBJR), Cint, (Ptr{Cvoid},), st)
 @inline reset(st::Ptr{Cvoid}) = ccall((:sqlite3_reset, LIBJR), Cint, (Ptr{Cvoid},), st)
-@inline bind_int(st::Ptr{Cvoid}, i::Int, v::Int) =
-    ccall((:sqlite3_bind_int64, LIBJR), Cint, (Ptr{Cvoid}, Cint, Int64), st, i, v)
-@inline bind_text(st::Ptr{Cvoid}, i::Int, p::Ptr{UInt8}, n::Int) =     # SQLITE_STATIC: p outlives the step
-    ccall((:sqlite3_bind_text, LIBJR), Cint, (Ptr{Cvoid}, Cint, Ptr{UInt8}, Cint, Ptr{Cvoid}), st, i, p, n, C_NULL)
-@inline col_int(st::Ptr{Cvoid}, i::Int) = Int(ccall((:sqlite3_column_int64, LIBJR), Int64, (Ptr{Cvoid}, Cint), st, i))
-@inline col_text(st::Ptr{Cvoid}, i::Int) = ccall((:sqlite3_column_text, LIBJR), Ptr{UInt8}, (Ptr{Cvoid}, Cint), st, i)
-@inline col_bytes(st::Ptr{Cvoid}, i::Int) = Int(ccall((:sqlite3_column_bytes, LIBJR), Cint, (Ptr{Cvoid}, Cint), st, i))
+@inline bind_int(st::Ptr{Cvoid}, param::Int, value::Int) =
+    ccall((:sqlite3_bind_int64, LIBJR), Cint, (Ptr{Cvoid}, Cint, Int64), st, param, value)
+@inline bind_text(st::Ptr{Cvoid}, param::Int, text::Ptr{UInt8}, len::Int) =   # SQLITE_STATIC: text outlives the step
+    ccall((:sqlite3_bind_text, LIBJR), Cint, (Ptr{Cvoid}, Cint, Ptr{UInt8}, Cint, Ptr{Cvoid}), st, param, text, len, C_NULL)
+@inline col_int(st::Ptr{Cvoid}, col::Int) = Int(ccall((:sqlite3_column_int64, LIBJR), Int64, (Ptr{Cvoid}, Cint), st, col))
+@inline col_text(st::Ptr{Cvoid}, col::Int) = ccall((:sqlite3_column_text, LIBJR), Ptr{UInt8}, (Ptr{Cvoid}, Cint), st, col)
+@inline col_bytes(st::Ptr{Cvoid}, col::Int) = Int(ccall((:sqlite3_column_bytes, LIBJR), Cint, (Ptr{Cvoid}, Cint), st, col))
 @inline db_changes() = Int(ccall((:sqlite3_changes, LIBJR), Cint, (Ptr{Cvoid},), DB[]))
 
-@inline function put_text_col!(b::Buf, st::Ptr{Cvoid}, i::Int)
-    p = col_text(st, i)             # text before bytes, as the SQLite docs recommend
-    putjsonstr!(b, p, col_bytes(st, i))
+@inline function put_text_col!(buf::Buf, st::Ptr{Cvoid}, col::Int)
+    text = col_text(st, col)        # text before bytes, as the SQLite docs recommend
+    putjsonstr!(buf, text, col_bytes(st, col))
 end
 
 # Post object from a POST_SELECT row.
-function put_post_row!(b::Buf, st::Ptr{Cvoid})
-    putstr!(b, "{\"id\":"); putint!(b, col_int(st, 0))
-    putstr!(b, ",\"body\":"); put_text_col!(b, st, 1)
-    putstr!(b, ",\"created_at\":"); put_text_col!(b, st, 2)
-    putstr!(b, ",\"author\":"); put_text_col!(b, st, 3)
-    putstr!(b, ",\"like_count\":"); putint!(b, col_int(st, 4))
-    pushb!(b, UInt8('}'))
+function put_post_row!(buf::Buf, st::Ptr{Cvoid})
+    putstr!(buf, "{\"id\":"); putint!(buf, col_int(st, 0))
+    putstr!(buf, ",\"body\":"); put_text_col!(buf, st, 1)
+    putstr!(buf, ",\"created_at\":"); put_text_col!(buf, st, 2)
+    putstr!(buf, ",\"author\":"); put_text_col!(buf, st, 3)
+    putstr!(buf, ",\"like_count\":"); putint!(buf, col_int(st, 4))
+    pushb!(buf, UInt8('}'))
 end
 
-# ---- reads, through SQLite's public API only (prepared statements). Each writes response JSON straight into b. ----
+# ---- reads, through SQLite's public API only (prepared statements). Each writes response JSON straight into buf. ----
 
 abstract type ReadBackend end
 struct SqlBackend <: ReadBackend end
@@ -206,20 +221,20 @@ struct SqlBackend <: ReadBackend end
 # 1 descent instead of 20 for the counts. Measured (dev/feedbench.jl, WAL of 7.5k-15k frames): 25-31 ->
 # 18-20 us per feed, same JSON. Otherwise, or if a row is missing, the plain query. All three statements
 # read the same data: only this thread writes, and not in between.
-function feed!(r::SqlBackend, b::Buf)
+function feed!(::SqlBackend, buf::Buf)
     read_begin!()
-    FEED_RANGE || return feed_plain!(b)
+    FEED_RANGE || return feed_plain!(buf)
     ids = ST_FEED_IDS[]
-    hi = -1; k = 0
+    hi = -1; nids = 0
     while true
         rc = step(ids)
         rc == SQLITE_ROW || (reset(ids); rc == SQLITE_DONE || return false; break)
         id = col_int(ids, 0)
-        k == 0 && (hi = id)
-        id == hi - k || (reset(ids); return feed_plain!(b))
-        k += 1
+        nids == 0 && (hi = id)
+        id == hi - nids || (reset(ids); return feed_plain!(buf))
+        nids += 1
     end
-    k == 20 || return feed_plain!(b)
+    nids == 20 || return feed_plain!(buf)
     lo = hi - 19
     fill!(FEED_COUNTS, 0)
     st = ST_FEED_LIKES[]
@@ -231,51 +246,51 @@ function feed!(r::SqlBackend, b::Buf)
     end
     st = ST_FEED_RANGE[]
     bind_int(st, 1, lo); bind_int(st, 2, hi)
-    start = b.len
-    putstr!(b, "{\"posts\":[")
-    n = 0
+    start = buf.len
+    putstr!(buf, "{\"posts\":[")
+    nrows = 0
     while true
         rc = step(st)
         rc == SQLITE_ROW || (reset(st); rc == SQLITE_DONE || return false; break)
-        n > 0 && pushb!(b, UInt8(','))
+        nrows > 0 && pushb!(buf, UInt8(','))
         id = col_int(st, 0)
-        putstr!(b, "{\"id\":"); putint!(b, id)
-        putstr!(b, ",\"body\":"); put_text_col!(b, st, 1)
-        putstr!(b, ",\"created_at\":"); put_text_col!(b, st, 2)
-        putstr!(b, ",\"author\":"); put_text_col!(b, st, 3)
-        putstr!(b, ",\"like_count\":"); @inbounds putint!(b, FEED_COUNTS[id - lo + 1])
-        pushb!(b, UInt8('}'))
-        n += 1
+        putstr!(buf, "{\"id\":"); putint!(buf, id)
+        putstr!(buf, ",\"body\":"); put_text_col!(buf, st, 1)
+        putstr!(buf, ",\"created_at\":"); put_text_col!(buf, st, 2)
+        putstr!(buf, ",\"author\":"); put_text_col!(buf, st, 3)
+        putstr!(buf, ",\"like_count\":"); @inbounds putint!(buf, FEED_COUNTS[id - lo + 1])
+        pushb!(buf, UInt8('}'))
+        nrows += 1
     end
-    n == 20 || (b.len = start; return feed_plain!(b))
-    putstr!(b, "]}")
+    nrows == 20 || (buf.len = start; return feed_plain!(buf))
+    putstr!(buf, "]}")
     true
 end
 
-function feed_plain!(b::Buf)
+function feed_plain!(buf::Buf)
     read_begin!()
     st = ST_FEED[]
-    putstr!(b, "{\"posts\":[")
+    putstr!(buf, "{\"posts\":[")
     first = true
     while true
         rc = step(st)
-        rc == SQLITE_ROW || (reset(st); return rc == SQLITE_DONE && (putstr!(b, "]}"); true))
-        first || pushb!(b, UInt8(','))
+        rc == SQLITE_ROW || (reset(st); return rc == SQLITE_DONE && (putstr!(buf, "]}"); true))
+        first || pushb!(buf, UInt8(','))
         first = false
-        put_post_row!(b, st)
+        put_post_row!(buf, st)
     end
 end
 
 # {"post":{...}} -> 1 found, 0 not found, -1 error.
-function post!(::SqlBackend, b::Buf, id::Int)
+function post!(::SqlBackend, buf::Buf, id::Int)
     read_begin!()
     st = ST_POST[]
     bind_int(st, 1, id)
     rc = step(st)
     if rc == SQLITE_ROW
-        putstr!(b, "{\"post\":")
-        put_post_row!(b, st)
-        pushb!(b, UInt8('}'))
+        putstr!(buf, "{\"post\":")
+        put_post_row!(buf, st)
+        pushb!(buf, UInt8('}'))
         reset(st)
         return 1
     end
@@ -297,29 +312,31 @@ const READ = SqlBackend()
 
 # ---- writes (always SQL) ----
 
-# {"post":{...}} for a new post: created_at tp[1:tn], body p[1:n], author ap[1:an].
-function put_post_created!(b::Buf, id::Int, tp::Ptr{UInt8}, tn::Int, p::Ptr{UInt8}, n::Int, ap::Ptr{UInt8}, an::Int)
-    putstr!(b, "{\"post\":{\"id\":"); putint!(b, id)
-    putstr!(b, ",\"body\":"); putjsonstr!(b, p, n)
-    putstr!(b, ",\"created_at\":"); putjsonstr!(b, tp, tn)
-    putstr!(b, ",\"author\":"); putjsonstr!(b, ap, an)
-    putstr!(b, ",\"like_count\":0}}")
+# {"post":{...}} for a new post: created_at, body and author as (pointer, length).
+function put_post_created!(buf::Buf, id::Int, created::Ptr{UInt8}, created_len::Int, text::Ptr{UInt8}, text_len::Int,
+                           author::Ptr{UInt8}, author_len::Int)
+    putstr!(buf, "{\"post\":{\"id\":"); putint!(buf, id)
+    putstr!(buf, ",\"body\":"); putjsonstr!(buf, text, text_len)
+    putstr!(buf, ",\"created_at\":"); putjsonstr!(buf, created, created_len)
+    putstr!(buf, ",\"author\":"); putjsonstr!(buf, author, author_len)
+    putstr!(buf, ",\"like_count\":0}}")
 end
 
 # Inserts a post and writes {"post":{...}}. Returns false on a database error.
-function create_post!(b::Buf, uid::Int, p::Ptr{UInt8}, n::Int, author::Buf)
+function create_post!(buf::Buf, uid::Int, text::Ptr{UInt8}, text_len::Int, author::Buf)
     @dbg t0 = time_ns()
     txn_begin!() || return false
     st = ST_INSERT_POST[]
     bind_int(st, 1, uid)
-    bind_text(st, 2, p, n)
+    bind_text(st, 2, text, text_len)
     rc = step(st)
     if rc != SQLITE_ROW
         reset(st)
         return false
     end
-    tp = col_text(st, 1)
-    GC.@preserve author put_post_created!(b, col_int(st, 0), tp, col_bytes(st, 1), p, n, pointer(author.data), author.len)
+    created = col_text(st, 1)
+    GC.@preserve author put_post_created!(buf, col_int(st, 0), created, col_bytes(st, 1), text, text_len,
+        pointer(author.data), author.len)
     rc = step(st)                   # run to completion: the autocommit happens here
     reset(st)
     @dbg MAX_WRITE_NS[] = max(MAX_WRITE_NS[], time_ns() - t0)
@@ -367,7 +384,7 @@ const WJOB_TS = 56                  # byte offset of ts
 const WJOB_TS0 = ntuple(_ -> 0x00, 32)
 
 mutable struct WBatch
-    n::Int
+    njobs::Int
     jobs::Vector{WJob}
     bytes::Buf                      # post bodies and their authors
     aoff::Vector{Int}               # author in bytes (0-based)
@@ -396,57 +413,57 @@ end
 # The connection that commits: the checkpoint thread's WAL hook goes on it.
 write_db() = W_ON[] ? ccall((:jr_w_db, LIBJR), Ptr{Cvoid}, ()) : DB[]
 
-function w_grow!(B::WBatch)
-    m = 2 * length(B.jobs)
-    resize!(B.jobs, m); resize!(B.aoff, m); resize!(B.alen, m)
-    resize!(B.ring, m); resize!(B.slot, m); resize!(B.gen, m); resize!(B.ka, m)
+function w_grow!(batch::WBatch)
+    capacity = 2 * length(batch.jobs)
+    resize!(batch.jobs, capacity); resize!(batch.aoff, capacity); resize!(batch.alen, capacity)
+    resize!(batch.ring, capacity); resize!(batch.slot, capacity); resize!(batch.gen, capacity); resize!(batch.ka, capacity)
     nothing
 end
 
 # Queues a job; the transport then fills in the connection (w_conn!).
-function w_add!(kind::Int, uid::Int, pid::Int, p::Ptr{UInt8}, n::Int, author::Buf)
-    B = WB[]
-    B.n == length(B.jobs) && w_grow!(B)
-    k = B.n += 1
-    off = B.bytes.len
-    putraw!(B.bytes, p, n)
-    @inbounds B.aoff[k] = B.bytes.len
-    @inbounds B.alen[k] = author.len
-    putbuf!(B.bytes, author)
-    @inbounds B.jobs[k] = WJob(kind, uid, pid, off, n, 0, Int32(0), Int32(0), WJOB_TS0)
+function w_add!(kind::Int, uid::Int, pid::Int, text::Ptr{UInt8}, text_len::Int, author::Buf)
+    batch = WB[]
+    batch.njobs == length(batch.jobs) && w_grow!(batch)
+    job = batch.njobs += 1
+    off = batch.bytes.len
+    putraw!(batch.bytes, text, text_len)
+    @inbounds batch.aoff[job] = batch.bytes.len
+    @inbounds batch.alen[job] = author.len
+    putbuf!(batch.bytes, author)
+    @inbounds batch.jobs[job] = WJob(kind, uid, pid, off, text_len, 0, Int32(0), Int32(0), WJOB_TS0)
     DEFER
 end
-w_add_post!(uid::Int, p::Ptr{UInt8}, n::Int, author::Buf) = w_add!(1, uid, 0, p, n, author)
+w_add_post!(uid::Int, text::Ptr{UInt8}, text_len::Int, author::Buf) = w_add!(1, uid, 0, text, text_len, author)
 w_add_like!(uid::Int, pid::Int) = w_add!(2, uid, pid, Ptr{UInt8}(C_NULL), 0, EMPTY_BUF)
 const EMPTY_BUF = Buf(0)
 
 @inline function w_conn!(ring::Int, slot::Int, gen::UInt32, ka::Bool)
-    B = WB[]; k = B.n
-    @inbounds (B.ring[k] = ring; B.slot[k] = slot; B.gen[k] = gen; B.ka[k] = ka)
+    batch = WB[]; job = batch.njobs
+    @inbounds (batch.ring[job] = ring; batch.slot[job] = slot; batch.gen[job] = gen; batch.ka[job] = ka)
     nothing
 end
 
 # Hands the filling batch to the writer if it is idle.
 function w_kick!()
-    (W_BUSY[] || WB[].n == 0) && return nothing
-    B = WB[]; WB[] = WB_FLY[]; WB_FLY[] = B
+    (W_BUSY[] || WB[].njobs == 0) && return nothing
+    batch = WB[]; WB[] = WB_FLY[]; WB_FLY[] = batch
     W_BUSY[] = true
-    GC.@preserve B ccall((:jr_w_submit, LIBJR), Cvoid, (Ptr{WJob}, Clong, Ptr{UInt8}), B.jobs, B.n, B.bytes.data)
+    GC.@preserve batch ccall((:jr_w_submit, LIBJR), Cvoid, (Ptr{WJob}, Clong, Ptr{UInt8}), batch.jobs, batch.njobs, batch.bytes.data)
     nothing
 end
 
-# Reply body for job k of a finished batch; returns the status.
-function w_reply!(b::Buf, B::WBatch, k::Int)
-    j = @inbounds B.jobs[k]
-    reset!(b)
-    j.rc < 0 && return err!(b, 500, "internal server error")
-    if j.kind == 1
-        bp = pointer(B.bytes.data)
-        GC.@preserve B put_post_created!(b, Int(j.id), Ptr{UInt8}(pointer(B.jobs, k)) + WJOB_TS, Int(j.tlen),
-            bp + j.off, Int(j.len), bp + B.aoff[k], B.alen[k])
+# Reply body for job `job` of a finished batch; returns the status.
+function w_reply!(body::Buf, batch::WBatch, job::Int)
+    done = @inbounds batch.jobs[job]
+    reset!(body)
+    done.rc < 0 && return err!(body, 500, "internal server error")
+    if done.kind == 1
+        bytes = pointer(batch.bytes.data)
+        GC.@preserve batch put_post_created!(body, Int(done.id), Ptr{UInt8}(pointer(batch.jobs, job)) + WJOB_TS, Int(done.tlen),
+            bytes + done.off, Int(done.len), bytes + batch.aoff[job], batch.alen[job])
         return 201
     end
-    put_like!(b, Int(j.rc), Int(j.pid))
+    put_like!(body, Int(done.rc), Int(done.pid))
 end
 
 function health_ok()

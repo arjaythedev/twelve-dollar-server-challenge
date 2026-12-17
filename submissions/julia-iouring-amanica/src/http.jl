@@ -16,136 +16,136 @@ Req() = Req(0, 0, 0, 0, 0, 0, 0, true, 0)
 
 const MAX_HEADER = 65536
 
-@inline lower(c::UInt8) = (0x41 <= c <= 0x5a) ? c + 0x20 : c
+@inline lower(byte::UInt8) = (0x41 <= byte <= 0x5a) ? byte + 0x20 : byte
 
-# d[s:e] equals the lowercase literal, ignoring ASCII case.
-function ieq(d::Vector{UInt8}, s::Int, e::Int, lit::String)
-    e - s + 1 == sizeof(lit) || return false
-    @inbounds for k in 0:e-s
-        lower(d[s+k]) == codeunit(lit, k + 1) || return false
+# data[first:last] equals the lowercase literal, ignoring ASCII case.
+function ieq(data::Vector{UInt8}, first::Int, last::Int, lit::String)
+    last - first + 1 == sizeof(lit) || return false
+    @inbounds for offset in 0:last-first
+        lower(data[first+offset]) == codeunit(lit, offset + 1) || return false
     end
     true
 end
 
-function icontains(d::Vector{UInt8}, s::Int, e::Int, lit::String)
-    n = sizeof(lit)
-    for i in s:e-n+1
-        ieq(d, i, i + n - 1, lit) && return true
+function icontains(data::Vector{UInt8}, first::Int, last::Int, lit::String)
+    litlen = sizeof(lit)
+    for start in first:last-litlen+1
+        ieq(data, start, start + litlen - 1, lit) && return true
     end
     false
 end
 
-@inline function bytes_eq(d::Vector{UInt8}, s::Int, e::Int, lit::String)
-    e - s + 1 == sizeof(lit) || return false
-    @inbounds for k in 0:e-s
-        d[s+k] == codeunit(lit, k + 1) || return false
+@inline function bytes_eq(data::Vector{UInt8}, first::Int, last::Int, lit::String)
+    last - first + 1 == sizeof(lit) || return false
+    @inbounds for offset in 0:last-first
+        data[first+offset] == codeunit(lit, offset + 1) || return false
     end
     true
 end
 
-@inline function bytes_startswith(d::Vector{UInt8}, s::Int, e::Int, lit::String)
-    e - s + 1 >= sizeof(lit) && bytes_eq(d, s, s + sizeof(lit) - 1, lit)
+@inline function bytes_startswith(data::Vector{UInt8}, first::Int, last::Int, lit::String)
+    last - first + 1 >= sizeof(lit) && bytes_eq(data, first, first + sizeof(lit) - 1, lit)
 end
 
-# Parses one request starting at d[pos], with data up to d[len].
-# Returns 1 (complete, fields in r), 0 (need more bytes) or -1 (malformed).
-function parse_req!(r::Req, d::Vector{UInt8}, pos::Int, len::Int)
+# Parses one request starting at data[pos], with data up to data[len].
+# Returns 1 (complete, fields in req), 0 (need more bytes) or -1 (malformed).
+function parse_req!(req::Req, data::Vector{UInt8}, pos::Int, len::Int)
     hend = 0                 # index of the final '\n' of "\r\n\r\n"
-    i = pos
-    @inbounds while i + 3 <= len
-        if d[i+3] == 0x0a && d[i+2] == 0x0d && d[i+1] == 0x0a && d[i] == 0x0d
-            hend = i + 3
+    idx = pos
+    @inbounds while idx + 3 <= len
+        if data[idx+3] == 0x0a && data[idx+2] == 0x0d && data[idx+1] == 0x0a && data[idx] == 0x0d
+            hend = idx + 3
             break
         end
-        i += 1
+        idx += 1
     end
     if hend == 0
         return len - pos + 1 > MAX_HEADER ? -1 : 0
     end
 
     # request line: METHOD SP target SP HTTP/1.x CRLF
-    i = pos
-    @inbounds while i <= hend && d[i] != UInt8(' ')
-        i += 1
+    idx = pos
+    @inbounds while idx <= hend && data[idx] != UInt8(' ')
+        idx += 1
     end
-    r.method = bytes_eq(d, pos, i - 1, "GET") ? M_GET : bytes_eq(d, pos, i - 1, "POST") ? M_POST : M_OTHER
-    ts = i + 1
-    i = ts
-    @inbounds while i <= hend && d[i] != UInt8(' ') && d[i] != 0x0d
-        i += 1
+    req.method = bytes_eq(data, pos, idx - 1, "GET") ? M_GET : bytes_eq(data, pos, idx - 1, "POST") ? M_POST : M_OTHER
+    target_start = idx + 1
+    idx = target_start
+    @inbounds while idx <= hend && data[idx] != UInt8(' ') && data[idx] != 0x0d
+        idx += 1
     end
-    te = i - 1
-    (i <= hend && @inbounds(d[i]) == UInt8(' ')) || return -1
-    vs = i + 1
-    bytes_eq(d, vs, vs + 7, "HTTP/1.1") || bytes_eq(d, vs, vs + 7, "HTTP/1.0") || return -1
-    http11 = @inbounds d[vs+7] == UInt8('1')
-    r.ps = ts
-    q = ts
-    @inbounds while q <= te && d[q] != UInt8('?')
-        q += 1
+    target_end = idx - 1
+    (idx <= hend && @inbounds(data[idx]) == UInt8(' ')) || return -1
+    version_start = idx + 1
+    bytes_eq(data, version_start, version_start + 7, "HTTP/1.1") || bytes_eq(data, version_start, version_start + 7, "HTTP/1.0") || return -1
+    http11 = @inbounds data[version_start+7] == UInt8('1')
+    req.ps = target_start
+    query = target_start
+    @inbounds while query <= target_end && data[query] != UInt8('?')
+        query += 1
     end
-    r.pe = q - 1
-    i = vs + 8
-    @inbounds (d[i] == 0x0d && d[i+1] == 0x0a) || return -1
-    i += 2
+    req.pe = query - 1
+    idx = version_start + 8
+    @inbounds (data[idx] == 0x0d && data[idx+1] == 0x0a) || return -1
+    idx += 2
 
-    r.as = 0; r.ae = 0
+    req.as = 0; req.ae = 0
     clen = 0
     conn_close = false
     conn_keep = false
-    while i < hend - 1            # one header line per iteration; the last CRLF is the blank line
-        ls = i
-        @inbounds while d[i] != 0x0d
-            i += 1
+    while idx < hend - 1            # one header line per iteration; the last CRLF is the blank line
+        line_start = idx
+        @inbounds while data[idx] != 0x0d
+            idx += 1
         end
-        le = i - 1
-        i += 2
-        c = ls
-        @inbounds while c <= le && d[c] != UInt8(':')
-            c += 1
+        line_end = idx - 1
+        idx += 2
+        colon = line_start
+        @inbounds while colon <= line_end && data[colon] != UInt8(':')
+            colon += 1
         end
-        c <= le || return -1
-        v = c + 1
-        @inbounds while v <= le && (d[v] == UInt8(' ') || d[v] == 0x09)
-            v += 1
+        colon <= line_end || return -1
+        value_start = colon + 1
+        @inbounds while value_start <= line_end && (data[value_start] == UInt8(' ') || data[value_start] == 0x09)
+            value_start += 1
         end
-        ve = le
-        @inbounds while ve >= v && (d[ve] == UInt8(' ') || d[ve] == 0x09)
-            ve -= 1
+        value_end = line_end
+        @inbounds while value_end >= value_start && (data[value_end] == UInt8(' ') || data[value_end] == 0x09)
+            value_end -= 1
         end
-        nlen = c - ls
-        if nlen == 14 && ieq(d, ls, c - 1, "content-length")
-            v <= ve || return -1
+        nlen = colon - line_start
+        if nlen == 14 && ieq(data, line_start, colon - 1, "content-length")
+            value_start <= value_end || return -1
             clen = 0
-            @inbounds for k in v:ve
-                isdigitb(d[k]) || return -1
-                clen = clen * 10 + Int(d[k] - 0x30)
+            @inbounds for digit_at in value_start:value_end
+                isdigitb(data[digit_at]) || return -1
+                clen = clen * 10 + Int(data[digit_at] - 0x30)
                 clen > (1 << 24) && return -1
             end
-        elseif nlen == 13 && ieq(d, ls, c - 1, "authorization")
-            r.as = v; r.ae = ve
-        elseif nlen == 10 && ieq(d, ls, c - 1, "connection")
-            icontains(d, v, ve, "close") && (conn_close = true)
-            icontains(d, v, ve, "keep-alive") && (conn_keep = true)
-        elseif nlen == 17 && ieq(d, ls, c - 1, "transfer-encoding")
+        elseif nlen == 13 && ieq(data, line_start, colon - 1, "authorization")
+            req.as = value_start; req.ae = value_end
+        elseif nlen == 10 && ieq(data, line_start, colon - 1, "connection")
+            icontains(data, value_start, value_end, "close") && (conn_close = true)
+            icontains(data, value_start, value_end, "keep-alive") && (conn_keep = true)
+        elseif nlen == 17 && ieq(data, line_start, colon - 1, "transfer-encoding")
             return -1                 # chunked request bodies are not supported
         end
     end
     hend + clen <= len || return 0
-    r.bs = hend + 1
-    r.bl = clen
-    r.keepalive = http11 ? !conn_close : conn_keep
-    r.next = hend + clen + 1
+    req.bs = hend + 1
+    req.bl = clen
+    req.keepalive = http11 ? !conn_close : conn_keep
+    req.next = hend + clen + 1
     1
 end
 
-status_line(s::Int) =
-    s == 200 ? "HTTP/1.1 200 OK\r\n" :
-    s == 201 ? "HTTP/1.1 201 Created\r\n" :
-    s == 400 ? "HTTP/1.1 400 Bad Request\r\n" :
-    s == 401 ? "HTTP/1.1 401 Unauthorized\r\n" :
-    s == 404 ? "HTTP/1.1 404 Not Found\r\n" :
-    s == 503 ? "HTTP/1.1 503 Service Unavailable\r\n" :
+status_line(status::Int) =
+    status == 200 ? "HTTP/1.1 200 OK\r\n" :
+    status == 201 ? "HTTP/1.1 201 Created\r\n" :
+    status == 400 ? "HTTP/1.1 400 Bad Request\r\n" :
+    status == 401 ? "HTTP/1.1 401 Unauthorized\r\n" :
+    status == 404 ? "HTTP/1.1 404 Not Found\r\n" :
+    status == 503 ? "HTTP/1.1 503 Service Unavailable\r\n" :
     "HTTP/1.1 500 Internal Server Error\r\n"
 
 function write_response!(out::Buf, status::Int, body::Buf, keepalive::Bool)

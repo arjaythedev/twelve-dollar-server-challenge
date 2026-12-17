@@ -65,7 +65,10 @@ A 50 ms write window (`WWIN_MS=50`) was no better either: p99 104/192 vs 148/140
 Small CPU changes are measured as user instructions per request (`perf stat -p` on the server for 40 s at
 200,000 users, alternating runs A, B, B, A; runs of one arm agree within ~200). Writing an integer's digits without
 `ndigits` first (`putint!`): 41,300/41,550 → 40,470/40,290 (-2.5%); then two digits per division, unsigned:
-40,380/40,320 → 39,970/40,050 (-0.85%). Not kept: a JSON-escape scan of 16 bytes at a
+40,380/40,320 → 39,970/40,050 (-0.85%). Parsing the request headers in one pass (`parse_req!`: each line's
+`\r` found 8 bytes at a time, instead of a byte scan for `\r\n\r\n` over the whole header and then another per
+line): 39,880/40,030 → 38,810/38,900 (-2.8%); the same results on ~300,000 well-formed and cut-off requests,
+and a bare `\r` in a header is now rejected (RFC 9112 allows it). Not kept: a JSON-escape scan of 16 bytes at a
 time with SSE2 in C instead of 8 at a time in Julia (+280: the strings are short, and the `ccall` costs as much).
 
 Julia 1.13.3, compiled ahead of time (`juliac --trim`) · no framework · SQLite 3.54.1 (amalgamation compiled from source, called with `ccall`) ·
@@ -466,8 +469,8 @@ wrk users (`GEN=users`, think time per connection) are cheap, so they reach the 
 | wwin50 A/B 20mb: 50 | – | 270,000 (307 MB) | – |
 | wwin50 A/B: 20 | – | 280,000 (239 MB) | – |
 | wwin50 A/B: 50 | – | 280,000 (222 MB) | – |
-| ipr old | – | 200,000 (194 MB) | – |
-| ipr new | – | 200,000 (192 MB) | – |
+| ipr old | – | 200,000 (185 MB) | – |
+| ipr new | – | 200,000 (189 MB) | – |
 | perf instr profile 200k | – | – | – |
 | ipr swar | – | 200,000 (191 MB) | – |
 | ipr sse | – | 200,000 (191 MB) | – |

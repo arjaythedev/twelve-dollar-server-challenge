@@ -47,36 +47,51 @@ end
     to - from + 1 >= sizeof(lit) && bytes_eq(data, from, from + sizeof(lit) - 1, lit)
 end
 
+# Index of the first '\r' in data[from:upto], or 0. 8 bytes at a time (SWAR, little-endian): the lowest flagged
+# byte is always a real '\r' (a borrow only flags bytes above one). One pass per line instead of a scan for
+# "\r\n\r\n" over the whole header and then another per line: the Authorization line is ~170 bytes.
+@inline function find_cr(data::Vector{UInt8}, from::Int, upto::Int)
+    lo = 0x0101010101010101
+    hi = 0x8080808080808080
+    i = from
+    GC.@preserve data begin
+        base = pointer(data)
+        while i + 7 <= upto
+            word = unsafe_load(Ptr{UInt64}(base + i - 1)) ⊻ (0x0d * lo)
+            hits = (word - lo) & ~word & hi
+            hits != 0 && return i + (trailing_zeros(hits) >> 3)
+            i += 8
+        end
+    end
+    @inbounds while i <= upto
+        data[i] == 0x0d && return i
+        i += 1
+    end
+    0
+end
+
 # Parses one request starting at data[pos], with data up to data[len].
 # Returns 1 (complete, fields in req), 0 (need more bytes) or -1 (malformed).
 function parse_req!(req::Req, data::Vector{UInt8}, pos::Int, len::Int)
-    hend = 0                 # index of the final '\n' of "\r\n\r\n"
-    i = pos
-    @inbounds while i + 3 <= len
-        if data[i+3] == 0x0a && data[i+2] == 0x0d && data[i+1] == 0x0a && data[i] == 0x0d
-            hend = i + 3
-            break
-        end
-        i += 1
-    end
-    if hend == 0
-        return len - pos + 1 > MAX_HEADER ? -1 : 0
-    end
-
+    incomplete = len - pos + 1 > MAX_HEADER ? -1 : 0
     # request line: METHOD SP target SP HTTP/1.x CRLF
+    line_cr = find_cr(data, pos, len)
+    (line_cr == 0 || line_cr == len) && return incomplete
+    @inbounds data[line_cr+1] == 0x0a || return -1
     i = pos
-    @inbounds while i <= hend && data[i] != UInt8(' ')
+    @inbounds while i < line_cr && data[i] != UInt8(' ')
         i += 1
     end
     req.method = bytes_eq(data, pos, i - 1, "GET") ? M_GET : bytes_eq(data, pos, i - 1, "POST") ? M_POST : M_OTHER
     target_start = i + 1
     i = target_start
-    @inbounds while i <= hend && data[i] != UInt8(' ') && data[i] != 0x0d
+    @inbounds while i < line_cr && data[i] != UInt8(' ')
         i += 1
     end
     target_end = i - 1
-    (i <= hend && @inbounds(data[i]) == UInt8(' ')) || return -1
+    i < line_cr || return -1
     version_start = i + 1
+    version_start + 8 == line_cr || return -1
     bytes_eq(data, version_start, version_start + 7, "HTTP/1.1") || bytes_eq(data, version_start, version_start + 7, "HTTP/1.0") || return -1
     http11 = @inbounds data[version_start+7] == UInt8('1')
     req.ps = target_start
@@ -85,21 +100,24 @@ function parse_req!(req::Req, data::Vector{UInt8}, pos::Int, len::Int)
         qmark += 1
     end
     req.pe = qmark - 1
-    i = version_start + 8
-    @inbounds (data[i] == 0x0d && data[i+1] == 0x0a) || return -1
-    i += 2
+    i = line_cr + 2
 
     req.as = 0; req.ae = 0
     clen = 0
     conn_close = false
     conn_keep = false
-    while i < hend - 1            # one header line per iteration; the last CRLF is the blank line
+    hend = 0                 # index of the final '\n' of "\r\n\r\n"
+    while true                    # one header line per iteration, until the blank line
         line_start = i
-        @inbounds while data[i] != 0x0d
-            i += 1
+        line_cr = find_cr(data, i, len)
+        (line_cr == 0 || line_cr == len) && return incomplete
+        @inbounds data[line_cr+1] == 0x0a || return -1
+        i = line_cr + 2
+        if line_cr == line_start
+            hend = line_cr + 1
+            break
         end
-        line_end = i - 1
-        i += 2
+        line_end = line_cr - 1
         colon = line_start
         @inbounds while colon <= line_end && data[colon] != UInt8(':')
             colon += 1

@@ -1,0 +1,44 @@
+// main.fsc - Entry point for the FicshScript Twelve Dollar Server Challenge submission
+import sys
+import server
+import std.io
+import std.env
+
+fn parse_port(s: *const u8) -> u16 {
+    if s == null || s[0] == 0u8 { return 3000u16 }
+    var acc: i64 = 0
+    var i: i64 = 0
+    while s[i] >= '0' as u8 && s[i] <= '9' as u8 {
+        acc = acc * 10 + ((s[i] - ('0' as u8)) as i64)
+        if acc > 65535 { return 3000u16 }
+        i += 1
+    }
+    if s[i] != 0u8 || acc <= 0 { return 3000u16 }
+    return acc as u16
+}
+
+fn main() -> i64 {
+    var db_path: [512]u8
+    let path_len = env_get("SQLITE_PATH", db_path[..])
+    if path_len <= 0 || path_len >= 512 {
+        io_eprintln("SQLITE_PATH is required and must fit the database path buffer")
+        return 1
+    }
+    var key: [ENV_VALUE_CAP]u8
+    let key_len = env_get("JWT_SECRET", key[..])
+    if key_len >= ENV_VALUE_CAP { return 1 }
+    var secret: *const u8 = DEFAULT_SECRET
+    if key_len > 0 { secret = &key[0] }
+
+    var addr: [256]u8
+    let addr_len = env_get("HOST", addr[..])
+    if addr_len >= 256 { return 1 }
+    var host: *const u8 = "127.0.0.1"
+    if addr_len > 0 { host = &addr[0] }
+
+    var port_text: [64]u8
+    let n = env_get("PORT", port_text[..])
+    var port = 3000u16
+    if n > 0 && n < 64 { port = parse_port(&port_text[0]) }
+    return srv_start(host, port, &db_path[0], secret)
+}

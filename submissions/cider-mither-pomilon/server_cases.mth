@@ -1,0 +1,6 @@
+import mither.Server
+
+@[export "mither_server_step"]
+@[noalloc]
+def server_step : Nat :=
+  serverStepImpl 0 0 0 0 0

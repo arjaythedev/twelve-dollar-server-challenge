@@ -1,0 +1,714 @@
+// sqlite.fsc - SQLite 3.54.1 FFI (public API + B-tree cursor functions exported via -DSQLITE_PRIVATE=),
+// WAL-write coalescing VFS ("fsc-wal"), streaming checkpoint VFS ("fsc-ck"),
+// and THP-aligned 4416-byte PCACHE1 + PCACHE2 xRekey shim.
+import sys
+import std.mem
+import std.sync
+
+// SQLite result & option constants
+const SQLITE_OK                 = 0i32
+const SQLITE_ROW                = 100i32
+const SQLITE_DONE               = 101i32
+const SQLITE_OPEN_READWRITE     = 0x00000002i32
+const SQLITE_OPEN_MAIN_DB       = 0x00000100i32
+const SQLITE_OPEN_NOMUTEX       = 0x00008000i32
+const SQLITE_OPEN_WAL           = 0x00080000i32
+const SQLITE_PREPARE_PERSISTENT = 0x01u32
+const SQLITE_CHECKPOINT_PASSIVE = 0i32
+const SQLITE_CHECKPOINT_TRUNC   = 3i32
+
+const SQLITE_CONFIG_PAGECACHE   = 7i32
+const SQLITE_CONFIG_PCACHE2     = 18i32
+const SQLITE_CONFIG_GETPCACHE2  = 19i32
+const SQLITE_CONFIG_PCACHE_HDRSZ = 24i32
+const SQLITE_FCNTL_CHUNK_SIZE   = 6i32
+const SQLITE_FCNTL_CKPT_DONE    = 37i32
+const SQLITE_FCNTL_CKPT_START   = 39i32
+
+const BTREE_SCHEMA_VERSION      = 1i32
+const KEYINFO_ORDER_DESC        = 1u8
+const MEM_INT_FLAG              = 0x0004u16
+
+// Verified SQLite 3.54.1 x86-64 struct sizes/offsets (without SQLITE_DEBUG)
+const SQ_MEM_SIZE               = 56
+const SQ_UNPACKED_SIZE          = 40
+const SQ_VFS_SIZE               = 168
+const SQ_IOMETHODS_SIZE         = 152
+const SQ_PCACHE2_SIZE           = 104
+
+// Public SQLite C API
+extern "libsqlite3td.so" fn sqlite3_initialize() -> i32
+@link_name("sqlite3_config")
+extern "libsqlite3td.so" fn sqlite3_config_ptr(op: i32, arg: *void) -> i32
+@link_name("sqlite3_config")
+extern "libsqlite3td.so" fn sqlite3_config_pagecache(op: i32, buf: *void, sz: i32, n: i32) -> i32
+extern "libsqlite3td.so" fn sqlite3_open_v2(filename: *const u8, ppDb: **void, flags: i32, zVfs: *const u8) -> i32
+extern "libsqlite3td.so" fn sqlite3_close_v2(db: *void) -> i32
+extern "libsqlite3td.so" fn sqlite3_exec(db: *void, sql: *const u8, cb: *void, arg: *void, errmsg: **u8) -> i32
+extern "libsqlite3td.so" fn sqlite3_prepare_v3(db: *void, zSql: *const u8, nByte: i32, prepFlags: u32, ppStmt: **void, pzTail: **const u8) -> i32
+extern "libsqlite3td.so" fn sqlite3_step(stmt: *void) -> i32
+extern "libsqlite3td.so" fn sqlite3_reset(stmt: *void) -> i32
+extern "libsqlite3td.so" fn sqlite3_finalize(stmt: *void) -> i32
+extern "libsqlite3td.so" fn sqlite3_bind_int64(stmt: *void, idx: i32, val: i64) -> i32
+extern "libsqlite3td.so" fn sqlite3_bind_text(stmt: *void, idx: i32, val: *const u8, n: i32, dtor: *void) -> i32
+extern "libsqlite3td.so" fn sqlite3_column_int64(stmt: *void, iCol: i32) -> i64
+extern "libsqlite3td.so" fn sqlite3_column_text(stmt: *void, iCol: i32) -> *const u8
+extern "libsqlite3td.so" fn sqlite3_column_bytes(stmt: *void, iCol: i32) -> i32
+extern "libsqlite3td.so" fn sqlite3_changes(db: *void) -> i32
+extern "libsqlite3td.so" fn sqlite3_last_insert_rowid(db: *void) -> i64
+extern "libsqlite3td.so" fn sqlite3_get_autocommit(db: *void) -> i32
+extern "libsqlite3td.so" fn sqlite3_errmsg(db: *void) -> *const u8
+extern "libsqlite3td.so" fn sqlite3_extended_errcode(db: *void) -> i32
+extern "libsqlite3td.so" fn sqlite3_wal_hook(db: *void, hook: fn(*void, *void, *const u8, i32) -> i32, arg: *void) -> *void
+extern "libsqlite3td.so" fn sqlite3_wal_autocheckpoint(db: *void, n: i32) -> i32
+extern "libsqlite3td.so" fn sqlite3_wal_checkpoint_v2(db: *void, zDb: *const u8, eMode: i32, pnLog: *i32, pnCkpt: *i32) -> i32
+extern "libsqlite3td.so" fn sqlite3_file_control(db: *void, zDbName: *const u8, op: i32, pArg: *void) -> i32
+extern "libsqlite3td.so" fn sqlite3_vfs_find(zVfsName: *const u8) -> *u8
+extern "libsqlite3td.so" fn sqlite3_vfs_register(pVfs: *u8, makeDflt: i32) -> i32
+extern "libsqlite3td.so" fn sqlite3_busy_timeout(db: *void, ms: i32) -> i32
+extern "libsqlite3td.so" fn sqlite3_malloc(n: i32) -> *u8
+extern "libsqlite3td.so" fn sqlite3_free(p: *void)
+
+// SQLite B-tree cursor API (exported by unmodified amalgamation via -DSQLITE_PRIVATE=)
+extern "libsqlite3td.so" fn sqlite3DbNameToBtree(db: *void, zDbName: *const u8) -> *void
+extern "libsqlite3td.so" fn sqlite3BtreeBeginTrans(p: *void, wrflag: i32, pSchemaVersion: *i32) -> i32
+extern "libsqlite3td.so" fn sqlite3BtreeGetMeta(p: *void, idx: i32, pMeta: *u32)
+extern "libsqlite3td.so" fn sqlite3BtreeCursorSize() -> i32
+extern "libsqlite3td.so" fn sqlite3BtreeCursorZero(pCur: *void)
+extern "libsqlite3td.so" fn sqlite3BtreeCursor(p: *void, iTable: u32, wrFlag: i32, pKeyInfo: *void, pCur: *void) -> i32
+extern "libsqlite3td.so" fn sqlite3BtreeCloseCursor(pCur: *void) -> i32
+extern "libsqlite3td.so" fn sqlite3BtreeFirst(pCur: *void, pRes: *i32) -> i32
+extern "libsqlite3td.so" fn sqlite3BtreeLast(pCur: *void, pRes: *i32) -> i32
+extern "libsqlite3td.so" fn sqlite3BtreeNext(pCur: *void, flags: i32) -> i32
+extern "libsqlite3td.so" fn sqlite3BtreePrevious(pCur: *void, flags: i32) -> i32
+extern "libsqlite3td.so" fn sqlite3BtreeEof(pCur: *void) -> i32
+extern "libsqlite3td.so" fn sqlite3BtreeTableMoveto(pCur: *void, intKey: i64, biasRight: i32, pRes: *i32) -> i32
+extern "libsqlite3td.so" fn sqlite3BtreeIndexMoveto(pCur: *void, pIdxKey: *void, pRes: *i32) -> i32
+extern "libsqlite3td.so" fn sqlite3BtreePayloadSize(pCur: *void) -> u32
+extern "libsqlite3td.so" fn sqlite3BtreePayloadFetch(pCur: *void, pAmt: *u32) -> *const u8
+extern "libsqlite3td.so" fn sqlite3BtreeIntegerKey(pCur: *void) -> i64
+extern "libsqlite3td.so" fn sqlite3KeyInfoAlloc(db: *void, nKeyField: i32, nExtraField: i32) -> *u8
+
+// =========================================================================
+// PCACHE2 xRekey shim (eliminates full hash-table scan on COMMIT after split)
+// =========================================================================
+var g_pc_methods: [104]u8
+var g_pc_base_rekey: extern fn(*void, *void, u32, u32) = null
+var g_pc_temp_key: u32 = 0u32
+
+@no_bounds_check
+fn pcache_rekey_cb(p: *void, pg: *void, old_key: u32, new_key: u32) {
+    let t = g_pc_temp_key
+    if t != 0u32 && (new_key == t || old_key == t) {
+        var ok = old_key
+        var nk = new_key
+        if ok == t { ok = 0u32 }
+        if nk == t { nk = 0u32 }
+        g_pc_base_rekey(p, pg, ok, nk)
+    } else {
+        g_pc_base_rekey(p, pg, old_key, new_key)
+    }
+}
+
+fn pcache_install(n_slots: i64) -> bool {
+    // 1. Pre-allocate an exact 2 MiB-aligned MADV_COLLAPSE THP page cache arena.
+    //    slot_sz = 4,416 B (69 x 64 B >= 4,096 + PgHdr ~272 B; gcd(69,64)=1 -> 64/64 L1d sets!).
+    //    Default n_slots = 11,872 -> 52,426,752 B -> exact 25 x 2.00 MiB (52,428,800 B, 0 4K tail pages!).
+    if n_slots > 0 {
+        var hdrsz: i32 = 0i32
+        sqlite3_config_ptr(SQLITE_CONFIG_PCACHE_HDRSZ, (&hdrsz) as *void)
+        var slot_sz: i64 = 4416
+        let min_slot = 4096 + (hdrsz as i64)
+        if hdrsz > 0i32 && min_slot > slot_sz {
+            // Round up to next odd multiple of 64 B so L1d cache sets stay coprime!
+            slot_sz = ((min_slot + 63) & (~63)) | 64
+        }
+        let arena_sz = n_slots * slot_sz
+        let map_sz = (arena_sz + 2097151) & (~2097151)
+        let arena = sys_mmap_anon_aligned_2m(map_sz)
+        if arena != null {
+            sqlite3_config_pagecache(SQLITE_CONFIG_PAGECACHE, arena as *void, slot_sz as i32, n_slots as i32)
+        }
+    }
+    // 2. Wrap default pcache1 xRekey
+    if sqlite3_config_ptr(SQLITE_CONFIG_GETPCACHE2, (&g_pc_methods[0]) as *void) != SQLITE_OK {
+        return false
+    }
+    let orig_ptr = ((&g_pc_methods[72]) as *u64)[0]
+    if orig_ptr == 0u64 { return false }
+    g_pc_base_rekey = (orig_ptr as *void) as extern fn(*void, *void, u32, u32)
+    let cb: fn(*void, *void, u32, u32) = pcache_rekey_cb;
+    ((&g_pc_methods[72]) as *u64)[0] = cb as u64
+    return sqlite3_config_ptr(SQLITE_CONFIG_PCACHE2, (&g_pc_methods[0]) as *void) == SQLITE_OK
+}
+
+fn pcache_enable_4k(page_size: i64) {
+    if page_size == 4096 && g_pc_base_rekey != null {
+        g_pc_temp_key = (0x40000000u32 / 4096u32) + 1u32 // 262145
+    }
+}
+
+// =========================================================================
+// WAL-write coalescing VFS shim over "unix-excl" (public sqlite3_vfs API)
+// =========================================================================
+const VFS_BUF_CAP   = 0x1FFFF // 131,071 bytes: SQLite unix VFS single-pwrite ceiling (~31 WAL frames/pwrite)
+const VFS_MAX_WRITE = 0x1FFFF
+
+var g_vfs_struct: [168]u8
+var g_vfs_wal_methods: [152]u8
+var g_vfs_name: [16]u8
+var g_vfs_base: *u8 = null
+var g_vfs_base_methods: *u8 = null
+var g_vfs_lock: SpinLock
+
+var g_vfs_b_open: extern fn(*u8, *const u8, *u8, i32, *i32) -> i32 = null
+var g_vfs_b_close: extern fn(*u8) -> i32 = null
+var g_vfs_b_read: extern fn(*u8, *u8, i32, i64) -> i32 = null
+var g_vfs_b_write: extern fn(*u8, *const u8, i32, i64) -> i32 = null
+var g_vfs_b_truncate: extern fn(*u8, i64) -> i32 = null
+var g_vfs_b_sync: extern fn(*u8, i32) -> i32 = null
+var g_vfs_b_filesize: extern fn(*u8, *i64) -> i32 = null
+
+var g_vfs_buf: *u8 = null
+var g_vfs_file: *u8 = null
+var g_vfs_off: i64 = 0
+var g_vfs_len: i64 = 0
+var g_vfs_commit_pending: bool = false
+var g_vfs_in_commit: bool = false
+var g_vfs_saw_read: bool = false
+
+@no_bounds_check
+fn vfs_flush_buf() -> i32 {
+    if g_vfs_len == 0 { return SQLITE_OK }
+    var rc = SQLITE_OK
+    var done: i64 = 0
+    while rc == SQLITE_OK && done < g_vfs_len {
+        var n = g_vfs_len - done
+        if n > VFS_MAX_WRITE { n = VFS_MAX_WRITE }
+        rc = g_vfs_b_write(g_vfs_file, (g_vfs_buf + done) as *const u8, n as i32, g_vfs_off + done)
+        done += n
+    }
+    g_vfs_len = 0
+    g_vfs_commit_pending = false
+    return rc
+}
+
+@no_bounds_check
+fn vfs_wal_read(f: *u8, p: *u8, amt_i32: i32, off: i64) -> i32 {
+    if g_vfs_len > 0 && f == g_vfs_file {
+        let frc = vfs_flush_buf()
+        if frc != SQLITE_OK { return frc }
+    }
+    // If SQLite reads the WAL mid-commit (e.g. walRewriteChecksums), disable buffering for the rest of this commit
+    if g_vfs_in_commit {
+        g_vfs_saw_read = true
+        g_vfs_commit_pending = false
+    }
+    return g_vfs_b_read(f, p, amt_i32, off)
+}
+
+@no_bounds_check
+fn vfs_wal_filesize(f: *u8, psz: *i64) -> i32 {
+    if g_vfs_len > 0 && f == g_vfs_file {
+        let frc = vfs_flush_buf()
+        if frc != SQLITE_OK { return frc }
+    }
+    return g_vfs_b_filesize(f, psz)
+}
+
+@no_bounds_check
+fn vfs_wal_write(f: *u8, p: *const u8, amt_i32: i32, off: i64) -> i32 {
+    let amt = amt_i32 as i64
+    // Only the event-loop connection uses "fsc-wal" (checkpoint connection opens on "unix-excl").
+    // If SQLite read the WAL during this commit (walRewriteChecksums), pass through directly.
+    if g_vfs_in_commit && !g_vfs_saw_read && amt <= VFS_BUF_CAP {
+        // Never split a 24-byte frame header and its following 4096-byte page across flushes!
+        let need_room = if_frame_room(amt)
+        let non_seq = g_vfs_len > 0 && (f != g_vfs_file || off != g_vfs_off + g_vfs_len)
+        if g_vfs_len > 0 && (non_seq || g_vfs_len + need_room > VFS_BUF_CAP) {
+            if f == g_vfs_file {
+                let frc = vfs_flush_buf()
+                if frc != SQLITE_OK {
+                    g_vfs_commit_pending = false
+                    return frc
+                }
+            }
+        }
+        if g_vfs_len == 0 || f == g_vfs_file {
+            if g_vfs_len == 0 {
+                g_vfs_file = f
+                g_vfs_off = off
+            }
+            mem_copy_bytes(g_vfs_buf + g_vfs_len, p, amt)
+            g_vfs_len += amt
+            if g_vfs_commit_pending {
+                // Commit frame's page just arrived: flush all gathered frames NOW before returning to SQLite!
+                g_vfs_commit_pending = false
+                return vfs_flush_buf()
+            }
+            // Frame header is 24 bytes; bytes 4..7 hold non-zero db_size on the commit frame
+            if amt == 24 {
+                let db_sz = ((p + 4) as *const u32)[0]
+                if db_sz != 0u32 {
+                    g_vfs_commit_pending = true
+                }
+            }
+            return SQLITE_OK
+        }
+        return g_vfs_b_write(f, p, amt_i32, off)
+    }
+    if g_vfs_len > 0 && f == g_vfs_file {
+        let frc = vfs_flush_buf()
+        if frc != SQLITE_OK {
+            g_vfs_commit_pending = false
+            return frc
+        }
+    }
+    g_vfs_commit_pending = false
+    return g_vfs_b_write(f, p, amt_i32, off)
+}
+
+@inline(always)
+fn if_frame_room(amt: i64) -> i64 {
+    if amt == 24 { return 4120 } // reserve space for 24B frame header + 4096B page together
+    return amt
+}
+
+fn vfs_wal_truncate(f: *u8, sz: i64) -> i32 {
+    g_vfs_commit_pending = false
+    if g_vfs_len > 0 && f == g_vfs_file {
+        let frc = vfs_flush_buf()
+        if frc != SQLITE_OK { return frc }
+    }
+    return g_vfs_b_truncate(f, sz)
+}
+
+fn vfs_wal_sync(f: *u8, flags: i32) -> i32 {
+    g_vfs_commit_pending = false
+    if g_vfs_len > 0 && f == g_vfs_file {
+        let frc = vfs_flush_buf()
+        if frc != SQLITE_OK { return frc }
+    }
+    return g_vfs_b_sync(f, flags)
+}
+
+fn vfs_wal_close(f: *u8) -> i32 {
+    g_vfs_commit_pending = false
+    var frc = SQLITE_OK
+    if g_vfs_len > 0 && f == g_vfs_file {
+        frc = vfs_flush_buf()
+    }
+    if g_vfs_file == f { g_vfs_file = null as *u8 }
+    let crc = g_vfs_b_close(f)
+    if frc != SQLITE_OK { return frc }
+    return crc
+}
+
+@no_bounds_check
+fn vfs_open_cb(vfs: *u8, name: *const u8, f: *u8, flags: i32, out_flags: *i32) -> i32 {
+    let rc = g_vfs_b_open(g_vfs_base, name, f, flags, out_flags)
+    if rc == SQLITE_OK && (flags & SQLITE_OPEN_WAL) != 0i32 {
+        let m = ((f as *u64)[0]) as *u8
+        if m != null {
+            spin_lock(&g_vfs_lock)
+            if g_vfs_base_methods == null {
+                let ver = (m as *i32)[0]
+                if ver >= 3i32 {
+                    g_vfs_b_close    = ((((m + 8)  as *u64)[0]) as *void) as extern fn(*u8) -> i32
+                    g_vfs_b_read     = ((((m + 16) as *u64)[0]) as *void) as extern fn(*u8, *u8, i32, i64) -> i32
+                    g_vfs_b_write    = ((((m + 24) as *u64)[0]) as *void) as extern fn(*u8, *const u8, i32, i64) -> i32
+                    g_vfs_b_truncate = ((((m + 32) as *u64)[0]) as *void) as extern fn(*u8, i64) -> i32
+                    g_vfs_b_sync     = ((((m + 40) as *u64)[0]) as *void) as extern fn(*u8, i32) -> i32
+                    g_vfs_b_filesize = ((((m + 48) as *u64)[0]) as *void) as extern fn(*u8, *i64) -> i32
+                    mem_copy_bytes(&g_vfs_wal_methods[0], m as *const u8, SQ_IOMETHODS_SIZE)
+                    let cb_close: fn(*u8) -> i32 = vfs_wal_close
+                    let cb_read:  fn(*u8, *u8, i32, i64) -> i32 = vfs_wal_read
+                    let cb_write: fn(*u8, *const u8, i32, i64) -> i32 = vfs_wal_write
+                    let cb_trunc: fn(*u8, i64) -> i32 = vfs_wal_truncate
+                    let cb_sync:  fn(*u8, i32) -> i32 = vfs_wal_sync
+                    let cb_fsize: fn(*u8, *i64) -> i32 = vfs_wal_filesize;
+                    ((&g_vfs_wal_methods[8])  as *u64)[0] = cb_close as u64
+                    ((&g_vfs_wal_methods[16]) as *u64)[0] = cb_read  as u64
+                    ((&g_vfs_wal_methods[24]) as *u64)[0] = cb_write as u64
+                    ((&g_vfs_wal_methods[32]) as *u64)[0] = cb_trunc as u64
+                    ((&g_vfs_wal_methods[40]) as *u64)[0] = cb_sync  as u64
+                    ((&g_vfs_wal_methods[48]) as *u64)[0] = cb_fsize as u64
+                    g_vfs_base_methods = m
+                }
+            }
+            if m == g_vfs_base_methods && g_vfs_base_methods != null {
+                (f as *u64)[0] = (&g_vfs_wal_methods[0]) as u64
+            }
+            spin_unlock(&g_vfs_lock)
+        }
+    }
+    return rc
+}
+
+@inline(always)
+fn vfs_commit_enter(tid: i64) {
+    g_vfs_in_commit = true
+    g_vfs_saw_read = false
+    g_vfs_commit_pending = false
+}
+
+@inline(always)
+fn vfs_commit_leave() -> i32 {
+    g_vfs_in_commit = false
+    g_vfs_saw_read = false
+    g_vfs_commit_pending = false
+    if g_vfs_len > 0 { return vfs_flush_buf() }
+    return SQLITE_OK
+}
+
+fn vfs_register_walbuf() -> bool {
+    g_vfs_base = sqlite3_vfs_find("unix-excl")
+    if g_vfs_base == null { return false }
+    g_vfs_buf = sys_mmap_anon(VFS_BUF_CAP)
+    if g_vfs_buf == null { return false }
+    sys_prefault(g_vfs_buf, VFS_BUF_CAP)
+
+    let ver = (g_vfs_base as *i32)[0]
+    var sz: i64 = SQ_VFS_SIZE
+    if ver == 1i32 { sz = 136 } else if ver == 2i32 { sz = 144 }
+    mem_copy_bytes(&g_vfs_struct[0], g_vfs_base as *const u8, sz)
+    g_vfs_b_open = ((((g_vfs_base + 40) as *u64)[0]) as *void) as extern fn(*u8, *const u8, *u8, i32, *i32) -> i32
+
+    // Name = "fsc-wal"
+    g_vfs_name[0] = 'f' as u8; g_vfs_name[1] = 's' as u8; g_vfs_name[2] = 'c' as u8; g_vfs_name[3] = '-' as u8
+    g_vfs_name[4] = 'w' as u8; g_vfs_name[5] = 'a' as u8; g_vfs_name[6] = 'l' as u8; g_vfs_name[7] = 0u8
+
+    ((&g_vfs_struct[16]) as *u64)[0] = 0u64 // pNext = null
+    ((&g_vfs_struct[24]) as *u64)[0] = (&g_vfs_name[0]) as u64 // zName
+    let cb_open: fn(*u8, *const u8, *u8, i32, *i32) -> i32 = vfs_open_cb;
+    ((&g_vfs_struct[40]) as *u64)[0] = cb_open as u64 // xOpen
+    return sqlite3_vfs_register(&g_vfs_struct[0], 0i32) == SQLITE_OK
+}
+
+// =========================================================================
+// Streaming Checkpoint VFS ("fsc-ck") over "unix-excl" (public sqlite3_vfs API)
+// Used EXCLUSIVELY by g_ck_db on the nice-19 background checkpoint worker (zero locks!).
+//   - 124 KiB (31 x 4 KiB <= 0x1FFFF) ascending coalescing write buffer (~7.9x fewer DB pwrites)
+//   - 3-stage delayed 1 MiB gap-split (>2 MiB) slice pipeline:
+//       s[0] -> SYNC_FILE_RANGE_WRITE (async writeback)
+//       s[2] -> SYNC_FILE_RANGE_WAIT_BEFORE + POSIX_FADV_DONTNEED (clean eviction, zero PG_writeback skips!)
+//   - Invokes mid-checkpoint WAL-kick callback on every slice roll (zero WALKICK_MB blackout!)
+// =========================================================================
+const CK_VFS_BUF_CAP   = 126976  // 31 x 4096 B (<= 0x1FFFF unixWrite ceiling)
+const CK_SLICE_BYTES   = 1048576 // 1 MiB (256 pages) writeback slice
+const CK_SLICE_GAP_MAX = 2097152 // split slice on offset gap > 2 MiB
+
+var g_ck_vfs_struct: [168]u8
+var g_ck_vfs_methods: [152]u8
+var g_ck_vfs_name: [16]u8
+var g_ck_vfs_base: *u8 = null
+var g_ck_vfs_base_methods: *u8 = null
+
+var g_ck_b_open: extern fn(*u8, *const u8, *u8, i32, *i32) -> i32 = null
+var g_ck_b_close: extern fn(*u8) -> i32 = null
+var g_ck_b_read: extern fn(*u8, *u8, i32, i64) -> i32 = null
+var g_ck_b_write: extern fn(*u8, *const u8, i32, i64) -> i32 = null
+var g_ck_b_truncate: extern fn(*u8, i64) -> i32 = null
+var g_ck_b_sync: extern fn(*u8, i32) -> i32 = null
+var g_ck_b_filesize: extern fn(*u8, *i64) -> i32 = null
+var g_ck_b_fctl: extern fn(*u8, i32, *void) -> i32 = null
+
+var g_ck_vfs_buf: *u8 = null
+var g_ck_vfs_file: *u8 = null
+var g_ck_vfs_off: i64 = 0
+var g_ck_vfs_len: i64 = 0
+var g_ck_vfs_err: i32 = 0i32
+var g_ck_in_ckpt: bool = false
+
+var g_ck_s_lo: [3]i64
+var g_ck_s_hi: [3]i64
+var g_ck_s_cnt: [3]i64
+
+var g_ck_vfs_db_fd: i64 = -1
+var g_ck_on_roll: fn() = null
+
+fn vfs_ck_set_hooks(db_fd: i64, on_roll: fn()) {
+    g_ck_vfs_db_fd = db_fd
+    g_ck_on_roll = on_roll
+}
+
+fn vfs_ck_take_err() -> i32 {
+    let e = g_ck_vfs_err
+    g_ck_vfs_err = SQLITE_OK
+    return e
+}
+
+@no_bounds_check
+fn vfs_ck_clear_slices() {
+    g_ck_s_lo[0] = 0; g_ck_s_hi[0] = 0; g_ck_s_cnt[0] = 0
+    g_ck_s_lo[1] = 0; g_ck_s_hi[1] = 0; g_ck_s_cnt[1] = 0
+    g_ck_s_lo[2] = 0; g_ck_s_hi[2] = 0; g_ck_s_cnt[2] = 0
+}
+
+@no_bounds_check
+fn vfs_ck_evict_range(lo: i64, hi: i64) {
+    let fd = g_ck_vfs_db_fd
+    if fd < 0 || hi <= lo { return }
+    let p_lo = lo & (~4095)
+    let p_hi = (hi + 4095) & (~4095)
+    let span = p_hi - p_lo
+    if span <= 0 { return }
+    sys_sync_file_range(fd, p_lo, span, SYNC_FILE_RANGE_WAIT_BEFORE)
+    sys_fadvise_dontneed(fd, p_lo, span)
+}
+
+@no_bounds_check
+fn vfs_ck_roll_slice() {
+    if g_ck_s_cnt[0] <= 0 { return }
+    // 1. Drain oldest in-flight slice s[2]: wait for async writeback completion, then evict cleanly!
+    if g_ck_s_cnt[2] > 0 {
+        vfs_ck_evict_range(g_ck_s_lo[2], g_ck_s_hi[2])
+    }
+    // 2. Kick non-blocking async writeback on freshly filled s[0]
+    let fd = g_ck_vfs_db_fd
+    if fd >= 0 && g_ck_s_hi[0] > g_ck_s_lo[0] {
+        let p_lo = g_ck_s_lo[0] & (~4095)
+        let p_hi = (g_ck_s_hi[0] + 4095) & (~4095)
+        if p_hi > p_lo {
+            sys_sync_file_range(fd, p_lo, p_hi - p_lo, SYNC_FILE_RANGE_WRITE)
+        }
+    }
+    // 3. Rotate pipeline stages s[2] <- s[1] <- s[0] <- empty
+    g_ck_s_lo[2] = g_ck_s_lo[1]; g_ck_s_hi[2] = g_ck_s_hi[1]; g_ck_s_cnt[2] = g_ck_s_cnt[1]
+    g_ck_s_lo[1] = g_ck_s_lo[0]; g_ck_s_hi[1] = g_ck_s_hi[0]; g_ck_s_cnt[1] = g_ck_s_cnt[0]
+    g_ck_s_lo[0] = 0; g_ck_s_hi[0] = 0; g_ck_s_cnt[0] = 0
+    // 4. Mid-checkpoint async WAL writeback kick (eliminates WALKICK_MB blackout during long checkpoints!)
+    if g_ck_on_roll != null {
+        g_ck_on_roll()
+    }
+}
+
+@no_bounds_check
+fn vfs_ck_record_written(off: i64, len: i64) {
+    if !g_ck_in_ckpt || len <= 0 { return }
+    if g_ck_s_cnt[0] > 0 {
+        if off < g_ck_s_lo[0] || (off - g_ck_s_hi[0]) > CK_SLICE_GAP_MAX {
+            vfs_ck_roll_slice()
+        }
+    }
+    if g_ck_s_cnt[0] == 0 {
+        g_ck_s_lo[0] = off
+        g_ck_s_hi[0] = off + len
+        g_ck_s_cnt[0] = len
+    } else {
+        if off + len > g_ck_s_hi[0] { g_ck_s_hi[0] = off + len }
+        g_ck_s_cnt[0] += len
+    }
+    if g_ck_s_cnt[0] >= CK_SLICE_BYTES {
+        vfs_ck_roll_slice()
+    }
+}
+
+@no_bounds_check
+fn vfs_ck_flush_buf() -> i32 {
+    if g_ck_vfs_len == 0 { return SQLITE_OK }
+    let wfn = g_ck_b_write
+    let f = g_ck_vfs_file
+    let buf = g_ck_vfs_buf
+    let off = g_ck_vfs_off
+    let len = g_ck_vfs_len
+    g_ck_vfs_len = 0
+    if wfn == null || f == null || buf == null { return SQLITE_OK }
+    let rc = wfn(f, buf as *const u8, len as i32, off)
+    if rc == SQLITE_OK {
+        vfs_ck_record_written(off, len)
+    } else if g_ck_vfs_err == SQLITE_OK {
+        g_ck_vfs_err = rc
+    }
+    return rc
+}
+
+@no_bounds_check
+fn vfs_ck_read(f: *u8, p: *u8, amt_i32: i32, off: i64) -> i32 {
+    if g_ck_vfs_len > 0 && f == g_ck_vfs_file {
+        let frc = vfs_ck_flush_buf()
+        if frc != SQLITE_OK { return frc }
+    }
+    return g_ck_b_read(f, p, amt_i32, off)
+}
+
+@no_bounds_check
+fn vfs_ck_write(f: *u8, p: *const u8, amt_i32: i32, off: i64) -> i32 {
+    let amt = amt_i32 as i64
+    if g_ck_in_ckpt && amt > 0 && amt <= CK_VFS_BUF_CAP && g_ck_vfs_buf != null {
+        if g_ck_vfs_len > 0 && (f != g_ck_vfs_file || off != g_ck_vfs_off + g_ck_vfs_len || g_ck_vfs_len + amt > CK_VFS_BUF_CAP) {
+            let frc = vfs_ck_flush_buf()
+            if frc != SQLITE_OK { return frc }
+        }
+        if g_ck_vfs_len == 0 {
+            g_ck_vfs_file = f
+            g_ck_vfs_off = off
+        }
+        mem_copy_bytes(g_ck_vfs_buf + g_ck_vfs_len, p, amt)
+        g_ck_vfs_len += amt
+        if g_ck_vfs_len >= CK_VFS_BUF_CAP {
+            return vfs_ck_flush_buf()
+        }
+        return SQLITE_OK
+    }
+    if g_ck_vfs_len > 0 && f == g_ck_vfs_file {
+        let frc = vfs_ck_flush_buf()
+        if frc != SQLITE_OK { return frc }
+    }
+    let rc = g_ck_b_write(f, p, amt_i32, off)
+    if rc == SQLITE_OK && g_ck_in_ckpt {
+        vfs_ck_record_written(off, amt)
+    } else if rc != SQLITE_OK && g_ck_vfs_err == SQLITE_OK {
+        g_ck_vfs_err = rc
+    }
+    return rc
+}
+
+@no_bounds_check
+fn vfs_ck_truncate(f: *u8, sz: i64) -> i32 {
+    if g_ck_vfs_len > 0 && f == g_ck_vfs_file {
+        let frc = vfs_ck_flush_buf()
+        if frc != SQLITE_OK { return frc }
+    }
+    if g_ck_vfs_err != SQLITE_OK { return g_ck_vfs_err }
+    return g_ck_b_truncate(f, sz)
+}
+
+@no_bounds_check
+fn vfs_ck_sync(f: *u8, flags: i32) -> i32 {
+    if g_ck_vfs_len > 0 && f == g_ck_vfs_file {
+        let frc = vfs_ck_flush_buf()
+        if frc != SQLITE_OK { return frc }
+    }
+    if g_ck_vfs_err != SQLITE_OK { return g_ck_vfs_err }
+    return g_ck_b_sync(f, flags)
+}
+
+@no_bounds_check
+fn vfs_ck_filesize(f: *u8, psz: *i64) -> i32 {
+    if g_ck_vfs_len > 0 && f == g_ck_vfs_file {
+        let frc = vfs_ck_flush_buf()
+        if frc != SQLITE_OK { return frc }
+    }
+    return g_ck_b_filesize(f, psz)
+}
+
+@no_bounds_check
+fn vfs_ck_file_control(f: *u8, op: i32, pArg: *void) -> i32 {
+    if op == SQLITE_FCNTL_CKPT_START {
+        g_ck_vfs_err = SQLITE_OK
+        g_ck_vfs_len = 0
+        vfs_ck_clear_slices()
+        g_ck_in_ckpt = true
+    } else if op == SQLITE_FCNTL_CKPT_DONE {
+        var frc = SQLITE_OK
+        if g_ck_vfs_len > 0 && f == g_ck_vfs_file {
+            frc = vfs_ck_flush_buf()
+        }
+        g_ck_in_ckpt = false
+        if frc == SQLITE_OK && g_ck_vfs_err == SQLITE_OK {
+            // Kick async writeback on trailing s[0], then drain s[2], s[1], s[0] cleanly!
+            let fd = g_ck_vfs_db_fd
+            if g_ck_s_cnt[0] > 0 && fd >= 0 && g_ck_s_hi[0] > g_ck_s_lo[0] {
+                let p_lo = g_ck_s_lo[0] & (~4095)
+                let p_hi = (g_ck_s_hi[0] + 4095) & (~4095)
+                if p_hi > p_lo {
+                    sys_sync_file_range(fd, p_lo, p_hi - p_lo, SYNC_FILE_RANGE_WRITE)
+                }
+            }
+            if g_ck_s_cnt[2] > 0 { vfs_ck_evict_range(g_ck_s_lo[2], g_ck_s_hi[2]) }
+            if g_ck_s_cnt[1] > 0 { vfs_ck_evict_range(g_ck_s_lo[1], g_ck_s_hi[1]) }
+            if g_ck_s_cnt[0] > 0 { vfs_ck_evict_range(g_ck_s_lo[0], g_ck_s_hi[0]) }
+            vfs_ck_clear_slices()
+            if g_ck_on_roll != null {
+                g_ck_on_roll()
+            }
+        } else {
+            vfs_ck_clear_slices()
+        }
+        let brc = g_ck_b_fctl(f, op, pArg)
+        if frc != SQLITE_OK { return frc }
+        return brc
+    }
+    return g_ck_b_fctl(f, op, pArg)
+}
+
+@no_bounds_check
+fn vfs_ck_close(f: *u8) -> i32 {
+    var frc = SQLITE_OK
+    if g_ck_vfs_len > 0 && f == g_ck_vfs_file {
+        frc = vfs_ck_flush_buf()
+    }
+    g_ck_in_ckpt = false
+    vfs_ck_clear_slices()
+    if g_ck_vfs_file == f { g_ck_vfs_file = null as *u8 }
+    let crc = g_ck_b_close(f)
+    if frc != SQLITE_OK { return frc }
+    return crc
+}
+
+@no_bounds_check
+fn vfs_ck_open_cb(vfs: *u8, name: *const u8, f: *u8, flags: i32, out_flags: *i32) -> i32 {
+    let rc = g_ck_b_open(g_ck_vfs_base, name, f, flags, out_flags)
+    if rc == SQLITE_OK && (flags & SQLITE_OPEN_MAIN_DB) != 0i32 {
+        let m = ((f as *u64)[0]) as *u8
+        if m != null {
+            if g_ck_vfs_base_methods == null {
+                let ver = (m as *i32)[0]
+                if ver >= 1i32 {
+                    g_ck_b_close    = ((((m + 8)  as *u64)[0]) as *void) as extern fn(*u8) -> i32
+                    g_ck_b_read     = ((((m + 16) as *u64)[0]) as *void) as extern fn(*u8, *u8, i32, i64) -> i32
+                    g_ck_b_write    = ((((m + 24) as *u64)[0]) as *void) as extern fn(*u8, *const u8, i32, i64) -> i32
+                    g_ck_b_truncate = ((((m + 32) as *u64)[0]) as *void) as extern fn(*u8, i64) -> i32
+                    g_ck_b_sync     = ((((m + 40) as *u64)[0]) as *void) as extern fn(*u8, i32) -> i32
+                    g_ck_b_filesize = ((((m + 48) as *u64)[0]) as *void) as extern fn(*u8, *i64) -> i32
+                    g_ck_b_fctl     = ((((m + 80) as *u64)[0]) as *void) as extern fn(*u8, i32, *void) -> i32
+                    mem_copy_bytes(&g_ck_vfs_methods[0], m as *const u8, SQ_IOMETHODS_SIZE)
+                    let cb_close: fn(*u8) -> i32 = vfs_ck_close
+                    let cb_read:  fn(*u8, *u8, i32, i64) -> i32 = vfs_ck_read
+                    let cb_write: fn(*u8, *const u8, i32, i64) -> i32 = vfs_ck_write
+                    let cb_trunc: fn(*u8, i64) -> i32 = vfs_ck_truncate
+                    let cb_sync:  fn(*u8, i32) -> i32 = vfs_ck_sync
+                    let cb_fsize: fn(*u8, *i64) -> i32 = vfs_ck_filesize
+                    let cb_fctl:  fn(*u8, i32, *void) -> i32 = vfs_ck_file_control;
+                    ((&g_ck_vfs_methods[8])  as *u64)[0] = cb_close as u64
+                    ((&g_ck_vfs_methods[16]) as *u64)[0] = cb_read  as u64
+                    ((&g_ck_vfs_methods[24]) as *u64)[0] = cb_write as u64
+                    ((&g_ck_vfs_methods[32]) as *u64)[0] = cb_trunc as u64
+                    ((&g_ck_vfs_methods[40]) as *u64)[0] = cb_sync  as u64
+                    ((&g_ck_vfs_methods[48]) as *u64)[0] = cb_fsize as u64
+                    ((&g_ck_vfs_methods[80]) as *u64)[0] = cb_fctl  as u64
+                    g_ck_vfs_base_methods = m
+                }
+            }
+            if m == g_ck_vfs_base_methods && g_ck_vfs_base_methods != null {
+                (f as *u64)[0] = (&g_ck_vfs_methods[0]) as u64
+            }
+        }
+    }
+    return rc
+}
+
+fn vfs_register_ck() -> bool {
+    g_ck_vfs_base = sqlite3_vfs_find("unix-excl")
+    if g_ck_vfs_base == null { return false }
+    g_ck_vfs_buf = sys_mmap_anon(131072)
+    if g_ck_vfs_buf == null { return false }
+    sys_prefault(g_ck_vfs_buf, 131072)
+
+    let ver = (g_ck_vfs_base as *i32)[0]
+    var sz: i64 = SQ_VFS_SIZE
+    if ver == 1i32 { sz = 136 } else if ver == 2i32 { sz = 144 }
+    mem_copy_bytes(&g_ck_vfs_struct[0], g_ck_vfs_base as *const u8, sz)
+    g_ck_b_open = ((((g_ck_vfs_base + 40) as *u64)[0]) as *void) as extern fn(*u8, *const u8, *u8, i32, *i32) -> i32
+
+    // Name = "fsc-ck"
+    g_ck_vfs_name[0] = 'f' as u8; g_ck_vfs_name[1] = 's' as u8; g_ck_vfs_name[2] = 'c' as u8; g_ck_vfs_name[3] = '-' as u8
+    g_ck_vfs_name[4] = 'c' as u8; g_ck_vfs_name[5] = 'k' as u8; g_ck_vfs_name[6] = 0u8
+
+    ((&g_ck_vfs_struct[16]) as *u64)[0] = 0u64 // pNext = null
+    ((&g_ck_vfs_struct[24]) as *u64)[0] = (&g_ck_vfs_name[0]) as u64 // zName
+    let cb_open: fn(*u8, *const u8, *u8, i32, *i32) -> i32 = vfs_ck_open_cb;
+    ((&g_ck_vfs_struct[40]) as *u64)[0] = cb_open as u64 // xOpen
+    return sqlite3_vfs_register(&g_ck_vfs_struct[0], 0i32) == SQLITE_OK
+}

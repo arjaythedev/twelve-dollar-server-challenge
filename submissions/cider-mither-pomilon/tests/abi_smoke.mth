@@ -1,0 +1,10 @@
+inductive Nat : Type
+| zero : Nat
+| succ : Nat -> Nat
+
+@[extern "mither_smoke_add"]
+axiom mitherSmokeAdd : Nat -> Nat -> Nat
+
+@[export "mither_smoke_entry"]
+def mitherSmokeEntry : Nat :=
+  mitherSmokeAdd 40 2

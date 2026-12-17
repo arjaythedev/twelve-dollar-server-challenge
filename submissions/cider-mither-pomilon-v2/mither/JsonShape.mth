@@ -1,0 +1,49 @@
+import mither.Core
+
+-- Body validation decisions. Cider supplies raw JSON facts and byte reads;
+-- Mither decides object shape, the body key, ranges, and UTF-8 length.
+
+@[noalloc] def vByte (off : Nat) : Nat := byteAt (add (add word0 word2) off)
+
+@[noalloc] def topFlag : Nat := jsonFact 0 word0 word1
+@[noalloc] def keyFlag : Nat := jsonFact 1 word0 word1
+@[noalloc] def strFlag : Nat := jsonFact 2 word0 word1
+@[noalloc] def rawLen : Nat := jsonFact 3 word0 word1
+@[noalloc] def trimLen : Nat := jsonFact 4 word0 word1
+@[noalloc] def badFlag : Nat := jsonFact 6 word0 word1
+
+-- Count code points by skipping UTF-8 continuation bytes.
+@[noalloc] def countCodepoints (n : Nat) : Nat :=
+  Nat.rec.{1} (fun (_ : Nat) => Nat) 0
+    (fun (i : Nat) (acc : Nat) =>
+      let (b : Nat) := vByte i :
+      add acc (sub 1 (eq01 (band b 192) 128))) n
+
+@[noalloc] def needsEscape (n : Nat) : Nat :=
+  Nat.rec.{1} (fun (_ : Nat) => Nat) 0
+    (fun (i : Nat) (acc : Nat) =>
+      let (b : Nat) := vByte i :
+      or01 acc (or01 (lt01 b 32) (or01 (eq01 b 34) (eq01 b 92)))) n
+
+@[noalloc] def verdict : Nat :=
+  let (bad : Nat) := badFlag :
+  let (top : Nat) := topFlag :
+  let (key : Nat) := keyFlag :
+  let (str : Nat) := strFlag :
+  let (trim : Nat) := trimLen :
+  let (cp : Nat) := countCodepoints word3 :
+  sel (eq01 bad 1) 1
+    (sel (eq01 top 0) 1
+      (sel (eq01 key 0) 2
+        (sel (eq01 str 0) 2
+          (sel (eq01 trim 0) 2
+            (sel (lt01 500 cp) 3 0)))))
+
+@[noalloc] def formatFlag : Nat :=
+  let (n : Nat) := word3 :
+  sel (eq01 n 0) 0 (sel (eq01 (needsEscape n) 1) 1 2)
+
+@[noalloc] def lengthDecision : Nat :=
+  let (cp : Nat) := countCodepoints word3 :
+  let (raw : Nat) := rawLen :
+  sel (lt01 500 cp) 3 (sel (le01 cp raw) 0 1)

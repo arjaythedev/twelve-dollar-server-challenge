@@ -1,0 +1,12 @@
+import mither.Runtime
+
+@[noalloc] def aluAdd (a : Nat) (b : Nat) : Nat := mitherAlu 0 a b 0
+@[noalloc] def aluSub (a : Nat) (b : Nat) : Nat := mitherAlu 1 a b 0
+@[noalloc] def aluMul (a : Nat) (b : Nat) : Nat := mitherAlu 2 a b 0
+@[noalloc] def aluEq01 (a : Nat) (b : Nat) : Nat := mitherAlu 3 a b 0
+
+@[noalloc] def parseMethod (firstByte : Nat) : Nat := aluAdd 1 (aluEq01 firstByte 71)
+@[noalloc] def parsePathLen (ptr : Nat) (len : Nat) : Nat := mitherAlu 4 ptr len 0
+@[noalloc] def parseQueryParam (ptr : Nat) (keyOffset : Nat) (keyLen : Nat) : Nat := mitherAlu 5 ptr keyOffset keyLen
+@[noalloc] def jsonEscapeWord (ptr : Nat) (len : Nat) (outPtr : Nat) : Nat := mitherAlu 6 ptr len outPtr
+@[noalloc] def writeResponse (outPtr : Nat) (status : Nat) (bodyPtr : Nat) (bodyLen : Nat) : Nat := mitherOutputSet outPtr status bodyPtr bodyLen

@@ -1,0 +1,10 @@
+import mither.Runtime
+import mither.Http
+
+@[noalloc] def stmtListAll : Nat := 1
+@[noalloc] def stmtFeed : Nat := 2
+
+@[noalloc] def stmtName (stmt : Nat) : Nat := aluAdd stmtListAll (aluEq01 stmt stmtFeed)
+
+@[noalloc] def renderError (code : Nat) (outPtr : Nat) (outCap : Nat) : Nat :=
+  mitherOutputSet outPtr code outCap 0

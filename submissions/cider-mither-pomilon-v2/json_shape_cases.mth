@@ -1,0 +1,14 @@
+import mither.JsonShape
+
+@[export "mither_json_shape"]
+@[noalloc]
+def jsonShape : Nat :=
+  let (v : Nat) := verdict :
+  let (f : Nat) := formatFlag :
+  let (l : Nat) := lengthDecision :
+  let (cp : Nat) := countCodepoints word3 :
+  let (a : Nat) := put2 0 v 1 trimLen :
+  let (b : Nat) := put2 2 f 3 cp :
+  let (c : Nat) := put2 4 l 5 badFlag :
+  let (d : Nat) := put2 6 f 7 rawLen :
+  d

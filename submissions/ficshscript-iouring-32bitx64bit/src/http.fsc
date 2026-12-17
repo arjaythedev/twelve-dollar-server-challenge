@@ -1,0 +1,416 @@
+// http.fsc - Zero-copy SIMD HTTP/1.1 request parser and constant response formatting
+import json
+import std.mem
+
+const HTTP_INCOMPLETE = 0
+const HTTP_OK         = 1
+const HTTP_BAD        = -1
+
+const HTTP_MAX_HEAD   = 16384
+const HTTP_MAX_BODY   = 1048576
+
+const ROUTE_NOT_FOUND = 0
+const ROUTE_HEALTH    = 1
+const ROUTE_FEED      = 2
+const ROUTE_GET_POST  = 3
+const ROUTE_NEW_POST  = 4
+const ROUTE_LIKE_POST = 5
+
+// RFC 9110 §5.6.2 tchar lookup table for strict HTTP field-name validation
+const HTTP_TCHAR: [256]u8 = [
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8, // 0x00..0x0F
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8, // 0x10..0x1F
+    0u8,1u8,0u8,1u8,1u8,1u8,1u8,1u8,0u8,0u8,1u8,1u8,0u8,1u8,1u8,0u8, // 0x20..0x2F (!#$%&'*+-.)
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,0u8,0u8,0u8,0u8,0u8,0u8, // 0x30..0x3F (0-9)
+    0u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8, // 0x40..0x4F (A-O)
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,0u8,0u8,0u8,1u8,1u8, // 0x50..0x5F (P-Z ^ _)
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8, // 0x60..0x6F (` a-o)
+    1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,1u8,0u8,1u8,0u8,1u8,0u8, // 0x70..0x7F (p-z | ~)
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+    0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,0u8,
+]
+
+struct HttpReq {
+    route: i32,
+    keep_alive: bool,
+    id_valid: bool,
+    has_auth: bool,
+    bearer_ok: bool,
+    post_id: i64,
+    auth_off: i32,
+    auth_len: i32,
+    body_off: i32,
+    body_len: i32,
+    total_len: i32,
+}
+
+// 16-byte '\n' vector constant (1-instruction movups load vs 6-instruction imul+pshufd splat!)
+const HTTP_VEC_LF: [16]u8 = [10u8,10u8,10u8,10u8,10u8,10u8,10u8,10u8,10u8,10u8,10u8,10u8,10u8,10u8,10u8,10u8]
+
+// Find "\r\n\r\n" AND first line end ("\r\n") in a single SIMD u8x16 scan for '\n'.
+// Returns offset of the first byte AFTER "\r\n\r\n", or -1 if not found yet.
+@no_bounds_check
+fn http_find_head_end(buf: *const u8, len: i64, out_line_end: *i64) -> i64 {
+    if buf == null || out_line_end == null || len < 4 { return -1 }
+    let v_lf = u8x16.load((&HTTP_VEC_LF[0]) as *u8)
+    var first_lf: i64 = -1
+    var i: i64 = 0
+    while i + 16 <= len {
+        let v = u8x16.load((buf + i) as *u8)
+        var m = u8x16.eq_mask(v, v_lf)
+        while m != 0u32 {
+            let bit = @tzcnt(m as u64) as i64
+            let pos = i + bit
+            if first_lf < 0 { first_lf = pos }
+            if pos >= 3 && ((buf + pos - 3) as *const u32)[0] == 0x0a0d0a0du32 {
+                out_line_end[0] = first_lf - 1
+                return pos + 1
+            }
+            m = m & (m - 1u32)
+        }
+        i += 16
+    }
+    while i < len {
+        if buf[i] == '\n' as u8 {
+            if first_lf < 0 { first_lf = i }
+            if i >= 3 && ((buf + i - 3) as *const u32)[0] == 0x0a0d0a0du32 {
+                out_line_end[0] = first_lf - 1
+                return i + 1
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+@inline(always)
+fn http_lower(c: u8) -> u8 {
+    if c >= 'A' as u8 && c <= 'Z' as u8 { return c + 32u8 }
+    return c
+}
+
+@no_bounds_check
+fn http_ieq(a: *const u8, b: *const u8, n: i64) -> bool {
+    if a == null || b == null { return false }
+    var i: i64 = 0
+    while i < n {
+        if http_lower(a[i]) != b[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+@no_bounds_check
+fn http_parse_pos_id(s: *const u8, len: i64, out: *i64) -> bool {
+    if s == null || out == null || len <= 0 || len > 16 { return false }
+    if s[0] < '1' as u8 || s[0] > '9' as u8 { return false }
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < len {
+        let c = s[i]
+        if c < '0' as u8 || c > '9' as u8 { return false }
+        acc = acc * 10 + ((c - ('0' as u8)) as i64)
+        if acc > 9007199254740991 { return false }
+        i += 1
+    }
+    if acc <= 0 { return false }
+    out[0] = acc
+    return true
+}
+
+@no_bounds_check
+fn http_parse(buf: *const u8, len: i64, req: *HttpReq) -> i64 {
+    if buf == null || req == null { return HTTP_BAD }
+    var line_end: i64 = 0
+    let head_end = http_find_head_end(buf, len, &line_end)
+    if head_end < 0 {
+        if len > HTTP_MAX_HEAD { return HTTP_BAD }
+        return HTTP_INCOMPLETE
+    }
+    if head_end > HTTP_MAX_HEAD { return HTTP_BAD }
+
+    // Validate first line ended with "\r\n" and is at least "GET / HTTP/1.1" (14 bytes)
+    if line_end < 14 || buf[line_end] != '\r' as u8 { return HTTP_BAD }
+
+    // Check HTTP version at end of request line (" HTTP/1.1" or " HTTP/1.0") in 1 u64 load
+    let ver_off = line_end - 9
+    if ((buf + ver_off) as *const u64)[0] != 0x2e312f5054544820u64 {
+        return HTTP_BAD
+    }
+    let ver_minor = buf[ver_off + 8]
+    if ver_minor != '1' as u8 && ver_minor != '0' as u8 { return HTTP_BAD }
+
+    var keep_alive = ver_minor == '1' as u8
+    var is_get = false
+    var is_post = false
+    var path_off: i64 = 0
+
+    // Parse method
+    let m4 = (buf as *const u32)[0]
+    if m4 == 0x20544547u32 { // "GET "
+        is_get = true
+        path_off = 4
+    } else if m4 == 0x54534f50u32 && buf[4] == ' ' as u8 { // "POST "
+        is_post = true
+        path_off = 5
+    } else {
+        // Other HTTP method: scan to first space
+        var sp: i64 = 0
+        while sp < ver_off && buf[sp] != ' ' as u8 { sp += 1 }
+        if sp == 0 || sp >= ver_off { return HTTP_BAD }
+        path_off = sp + 1
+    }
+
+    let path_len = ver_off - path_off
+    if path_len <= 0 || buf[path_off] != '/' as u8 { return HTTP_BAD }
+
+    // Route matching (index via proven non-null buf + path_off -> 0 NullTraps!)
+    var route: i32 = ROUTE_NOT_FOUND as i32
+    var post_id: i64 = 0
+    var id_valid = false
+    let p1 = path_off + 1
+
+    if is_get {
+        if path_len == 5 && ((buf + p1) as *const u32)[0] == 0x64656566u32 { // "feed"
+            route = ROUTE_FEED as i32
+        } else if path_len > 7 && ((buf + p1) as *const u32)[0] == 0x74736f70u32 &&
+                  buf[path_off + 5] == 's' as u8 && buf[path_off + 6] == '/' as u8 { // "posts/"
+            // Fast single-pass: valid digits cannot contain '/', so only scan for '/' when parse fails!
+            if http_parse_pos_id(buf + path_off + 7, path_len - 7, &post_id) {
+                route = ROUTE_GET_POST as i32
+                id_valid = true
+            } else {
+                var has_slash = false
+                var j: i64 = 7
+                while j < path_len {
+                    if buf[path_off + j] == '/' as u8 { has_slash = true; break }
+                    j += 1
+                }
+                if !has_slash {
+                    route = ROUTE_GET_POST as i32
+                    id_valid = false
+                }
+            }
+        } else if path_len == 7 && ((buf + p1) as *const u32)[0] == 0x6c616568u32 &&
+                  buf[path_off + 5] == 't' as u8 && buf[path_off + 6] == 'h' as u8 { // "health"
+            route = ROUTE_HEALTH as i32
+        }
+    } else if is_post {
+        if path_len == 6 && ((buf + p1) as *const u32)[0] == 0x74736f70u32 && buf[path_off + 5] == 's' as u8 {
+            route = ROUTE_NEW_POST as i32
+        } else if path_len > 12 && ((buf + p1) as *const u32)[0] == 0x74736f70u32 &&
+                  buf[path_off + 5] == 's' as u8 && buf[path_off + 6] == '/' as u8 &&
+                  buf[path_off + path_len - 5] == '/' as u8 && ((buf + path_off + path_len - 4) as *const u32)[0] == 0x656b696cu32 {
+            let seg_len = path_len - 12
+            if http_parse_pos_id(buf + path_off + 7, seg_len, &post_id) {
+                route = ROUTE_LIKE_POST as i32
+                id_valid = true
+            } else {
+                var has_slash = false
+                var j: i64 = 7
+                while j < 7 + seg_len {
+                    if buf[path_off + j] == '/' as u8 { has_slash = true; break }
+                    j += 1
+                }
+                if !has_slash {
+                    route = ROUTE_LIKE_POST as i32
+                    id_valid = false
+                }
+            }
+        }
+    }
+
+    // Parse headers in a single fast pass with strict RFC 9110 field-name token validation
+    // (rejects missing ':', empty names, whitespace before ':' on ANY header, invalid tchars,
+    // duplicate conflicting Content-Length, Transfer-Encoding on ALL methods, and ensures
+    // Connection: close takes precedence over keep-alive).
+    var has_auth = false
+    var bearer_ok = false
+    var auth_off: i64 = 0
+    var auth_len: i64 = 0
+    var content_len: i64 = 0
+    var has_cl = false
+    var conn_close = false
+
+    var pos = line_end + 2
+    let hdr_limit = head_end - 2 // points at final "\r\n"
+    let v_lf = u8x16.load((&HTTP_VEC_LF[0]) as *u8)
+    while pos < hdr_limit {
+        let hs = pos
+        while pos + 16 <= hdr_limit {
+            let m = u8x16.eq_mask(u8x16.load((buf + pos) as *u8), v_lf)
+            if m != 0u32 {
+                pos += @tzcnt(m as u64) as i64
+                break
+            }
+            pos += 16
+        }
+        while pos < hdr_limit && buf[pos] != '\n' as u8 { pos += 1 }
+        if pos >= hdr_limit || pos == hs || buf[pos - 1] != '\r' as u8 { return HTTP_BAD }
+        let he = pos - 1
+        pos += 1
+
+        // Validate field-name (1+ tchars followed immediately by ':')
+        var colon = hs
+        while colon < he && HTTP_TCHAR[buf[colon] as i64] != 0u8 { colon += 1 }
+        if colon == hs || colon >= he || buf[colon] != ':' as u8 { return HTTP_BAD }
+        let nlen = colon - hs
+        let c0 = buf[hs] | 0x20u8
+
+        if nlen == 14 && c0 == 'c' as u8 {
+            // "content-length" -> "content-" = 0x2d746e65746e6f63
+            if (((buf + hs) as *const u64)[0] | 0x2020202020202020u64) == 0x2d746e65746e6f63u64 &&
+               http_ieq(buf + hs + 8, "length", 6) {
+                var vs = hs + 15
+                while vs < he && (buf[vs] == ' ' as u8 || buf[vs] == '\t' as u8) { vs += 1 }
+                var ve = he
+                while ve > vs && (buf[ve - 1] == ' ' as u8 || buf[ve - 1] == '\t' as u8) { ve -= 1 }
+                if vs >= ve { return HTTP_BAD }
+                var cl: i64 = 0
+                var k = vs
+                while k < ve {
+                    let ch = buf[k]
+                    if ch < '0' as u8 || ch > '9' as u8 { return HTTP_BAD }
+                    cl = cl * 10 + ((ch - ('0' as u8)) as i64)
+                    if cl > HTTP_MAX_BODY { return HTTP_BAD }
+                    k += 1
+                }
+                if has_cl && cl != content_len { return HTTP_BAD }
+                has_cl = true
+                content_len = cl
+            }
+        } else if nlen == 10 && c0 == 'c' as u8 {
+            // "connection" -> "connecti" = 0x697463656e6e6f63
+            if (((buf + hs) as *const u64)[0] | 0x2020202020202020u64) == 0x697463656e6e6f63u64 &&
+               (buf[hs + 8] | 0x20u8) == 'o' as u8 && (buf[hs + 9] | 0x20u8) == 'n' as u8 {
+                // Tokenize comma-separated Connection values; "close" always takes precedence over "keep-alive"
+                var cur = hs + 11
+                while cur < he {
+                    while cur < he && (buf[cur] == ' ' as u8 || buf[cur] == '\t' as u8 || buf[cur] == ',' as u8) { cur += 1 }
+                    let ts = cur
+                    while cur < he && buf[cur] != ',' as u8 { cur += 1 }
+                    var te = cur
+                    while te > ts && (buf[te - 1] == ' ' as u8 || buf[te - 1] == '\t' as u8) { te -= 1 }
+                    let tlen = te - ts
+                    if tlen == 5 && http_ieq(buf + ts, "close", 5) {
+                        conn_close = true
+                        keep_alive = false
+                    } else if !conn_close && tlen == 10 && http_ieq(buf + ts, "keep-alive", 10) {
+                        keep_alive = true
+                    }
+                }
+            }
+        } else if !is_get && nlen == 13 && c0 == 'a' as u8 {
+            // "authorization" -> "authoriz" = 0x7a69726f68747561
+            if (((buf + hs) as *const u64)[0] | 0x2020202020202020u64) == 0x7a69726f68747561u64 &&
+               http_ieq(buf + hs + 8, "ation", 5) {
+                var vs = hs + 14
+                while vs < he && (buf[vs] == ' ' as u8 || buf[vs] == '\t' as u8) { vs += 1 }
+                var ve = he
+                while ve > vs && (buf[ve - 1] == ' ' as u8 || buf[ve - 1] == '\t' as u8) { ve -= 1 }
+                has_auth = true
+                if ve - vs >= 7 && ((buf + vs) as *const u32)[0] == 0x72616542u32 && // "Bear"
+                   buf[vs + 4] == 'e' as u8 && buf[vs + 5] == 'r' as u8 && buf[vs + 6] == ' ' as u8 {
+                    bearer_ok = true
+                    auth_off = vs + 7
+                    auth_len = ve - (vs + 7)
+                } else {
+                    bearer_ok = false
+                }
+            }
+        } else if nlen == 17 && c0 == 't' as u8 {
+            // "transfer-encoding" -> "transfer" = 0x726566736e617274
+            if (((buf + hs) as *const u64)[0] | 0x2020202020202020u64) == 0x726566736e617274u64 &&
+               http_ieq(buf + hs + 8, "-encoding", 9) {
+                return HTTP_BAD
+            }
+        }
+    }
+
+    let total = head_end + content_len
+    if len < total { return HTTP_INCOMPLETE }
+
+    req.route = route
+    req.keep_alive = keep_alive
+    req.id_valid = id_valid
+    req.has_auth = has_auth
+    req.bearer_ok = bearer_ok
+    req.post_id = post_id
+    req.auth_off = auth_off as i32
+    req.auth_len = auth_len as i32
+    req.body_off = head_end as i32
+    req.body_len = content_len as i32
+    req.total_len = total as i32
+    return HTTP_OK
+}
+
+// =========================================================================
+// Body-first zero-copy HTTP/1.1 response framing
+// =========================================================================
+// Reserve HTTP_HDR_RESERVE bytes ahead of body; after body is written at buf[base + 128 .. end],
+// write status line + Content-Type + Content-Length (+ optional Connection: close) right before body!
+const HTTP_HDR_RESERVE = 128
+
+@inline(always)
+fn dec_len_pos(n: i64) -> i64 {
+    if n < 10 { return 1 }
+    if n < 100 { return 2 }
+    if n < 1000 { return 3 }
+    if n < 10000 { return 4 }
+    if n < 100000 { return 5 }
+    if n < 1000000 { return 6 }
+    if n < 10000000 { return 7 }
+    return 8
+}
+
+@no_bounds_check
+fn http_prepend_headers(buf: *u8, body_start: i64, body_len: i64, status: i32, keep_alive: bool, out_start: *i64, out_len: *i64) {
+    if buf == null || out_start == null || out_len == null { return }
+    // Zero-copy fast path for 200 OK keep-alive (92%+ of traffic): writes straight into buf before body_start!
+    if status == 200i32 && keep_alive {
+        let dlen = dec_len_pos(body_len)
+        let hlen = 65 + dlen + 4
+        let start = body_start - hlen
+        var ho = JsonOut { buf: buf, pos: start, cap: body_start }
+        jout_bytes(&ho, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ", 65)
+        jout_u64(&ho, body_len as u64)
+        ((buf + ho.pos) as *u32)[0] = 0x0a0d0a0du32 // "\r\n\r\n"
+        out_start[0] = start
+        out_len[0] = hlen + body_len
+        return
+    }
+    // General path (201, errors, Connection: close)
+    var hbuf: [128]u8
+    var ho = JsonOut { buf: &hbuf[0], pos: 0, cap: 128 }
+    if status == 200i32 {
+        jout_bytes(&ho, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ", 65)
+    } else if status == 201i32 {
+        jout_bytes(&ho, "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: ", 70)
+    } else if status == 400i32 {
+        jout_bytes(&ho, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: ", 74)
+    } else if status == 401i32 {
+        jout_bytes(&ho, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: ", 75)
+    } else if status == 404i32 {
+        jout_bytes(&ho, "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: ", 72)
+    } else if status == 503i32 {
+        jout_bytes(&ho, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: ", 82)
+    } else {
+        jout_bytes(&ho, "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: ", 84)
+    }
+    jout_i64(&ho, body_len)
+    if !keep_alive {
+        jout_bytes(&ho, "\r\nConnection: close\r\n\r\n", 23)
+    } else {
+        jout_bytes(&ho, "\r\n\r\n", 4)
+    }
+    let start = body_start - ho.pos
+    mem_copy_bytes(buf + start, (&hbuf[0]) as *const u8, ho.pos)
+    out_start[0] = start
+    out_len[0] = ho.pos + body_len
+}

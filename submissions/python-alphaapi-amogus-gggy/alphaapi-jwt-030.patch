@@ -1,0 +1,53 @@
+--- a/src/jwt.rs
++++ b/src/jwt.rs
+@@ -18,16 +18,24 @@
+     mac: Hmac<Sha256>,
+     issuer: Option<String>,
+     audience: Option<String>,
++    missing_error: Option<String>,
++    invalid_error: Option<String>,
+ }
+ 
+ #[pymethods]
+ impl JwtPolicy {
+     #[new]
+-    #[pyo3(signature = (secret, *, issuer = None, audience = None))]
+-    fn new(secret: &[u8], issuer: Option<String>, audience: Option<String>) -> PyResult<Self> {
+-        if secret.len() < 32 {
++    #[pyo3(signature = (secret, *, issuer = None, audience = None, missing_error = None, invalid_error = None))]
++    fn new(
++        secret: &[u8],
++        issuer: Option<String>,
++        audience: Option<String>,
++        missing_error: Option<String>,
++        invalid_error: Option<String>,
++    ) -> PyResult<Self> {
++        if secret.len() < 16 {
+             return Err(PyValueError::new_err(
+-                "JWT secret must be at least 32 bytes for HS256",
++                "JWT secret must be at least 16 bytes for HS256",
+             ));
+         }
+         let mac =
+@@ -36,11 +44,21 @@
+             mac,
+             issuer,
+             audience,
++            missing_error,
++            invalid_error,
+         })))
+     }
+ }
+ 
+ impl JwtPolicy {
++    pub fn missing_error(&self) -> Option<&str> {
++        self.0.missing_error.as_deref()
++    }
++
++    pub fn invalid_error(&self) -> Option<&str> {
++        self.0.invalid_error.as_deref()
++    }
++
+     pub fn authenticate(&self, headers: &HeaderMap) -> Option<Claims> {
+         let mut values = headers.get_all(AUTHORIZATION).iter();
+         let (scheme, token) = values.next()?.to_str().ok()?.split_once(' ')?;

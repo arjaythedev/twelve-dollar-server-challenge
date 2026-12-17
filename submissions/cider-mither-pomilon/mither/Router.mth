@@ -1,0 +1,12 @@
+import mither.Runtime
+import mither.Http
+
+@[noalloc] def actionSend : Nat := 1
+@[noalloc] def actionSql : Nat := 2
+@[noalloc] def actionClose : Nat := 3
+@[noalloc] def actionContinue : Nat := 4
+
+@[noalloc] def routeFeed : Nat := 11
+@[noalloc] def routeArticles : Nat := 12
+
+@[noalloc] def routeKind (pathLen : Nat) : Nat := aluAdd routeFeed (aluEq01 pathLen 13)

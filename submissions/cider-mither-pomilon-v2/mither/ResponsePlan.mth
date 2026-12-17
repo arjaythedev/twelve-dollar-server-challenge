@@ -1,0 +1,41 @@
+import mither.Core
+
+-- Error status and message selection. Cider supplies an error kind word and
+-- uses the emitted status/message choices when it writes responses.
+
+@[noalloc] def statusOf (k : Nat) : Nat :=
+  sel (eq01 k 1) 404
+    (sel (eq01 k 2) 401
+      (sel (eq01 k 3) 401
+        (sel (eq01 k 4) 401
+          (sel (eq01 k 5) 400
+            (sel (eq01 k 6) 400
+              (sel (eq01 k 7) 400
+                (sel (eq01 k 8) 500
+                  (sel (eq01 k 9) 503
+                    (sel (eq01 k 10) 400
+                      (sel (eq01 k 11) 404
+                        (sel (eq01 k 12) 400 500)))))))))))
+
+@[noalloc] def messageOf (k : Nat) : Nat :=
+  sel (eq01 k 1) 0
+    (sel (eq01 k 2) 1
+      (sel (eq01 k 3) 2
+        (sel (eq01 k 4) 3
+          (sel (eq01 k 5) 4
+            (sel (eq01 k 6) 5
+              (sel (eq01 k 7) 6
+                (sel (eq01 k 8) 7
+                  (sel (eq01 k 9) 8
+                    (sel (eq01 k 10) 9
+                      (sel (eq01 k 11) 10
+                        (sel (eq01 k 12) 11 7)))))))))))
+
+@[noalloc] def formatOf (k : Nat) : Nat :=
+  match k with
+  | Nat.zero => 0
+  | Nat.succ k1 => 1
+
+@[noalloc] def escapeOf (k : Nat) : Nat :=
+  let (m : Nat) := messageOf k :
+  sel (eq01 m 7) 0 1

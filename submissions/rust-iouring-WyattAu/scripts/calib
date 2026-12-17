@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""calib — the $12-server calib-rig operations tool.
+
+Standardizes deploy / measure / A/B / verify / profile / status for the
+calibration VM (calib-vm, 192.168.0.180). Every procedure encodes a
+lesson from the 2026-11-28/29 session:
+
+  - serialized deploy (racing restarts resurrected old binaries)
+  - kill-verify-0 before scp (ETXTBSY on a running executable)
+  - verify-after-write everywhere (the flaps ate unverified writes)
+  - the seed schema gate (PK + DEFAULT on created_at — the like 500s)
+  - the JWT secret from the challenge, not ad-hoc strings
+  - paired-interleave A/Bs (the noise floor exceeds single-run effects)
+  - users-held via arjay's bench/load.js (the metric that matters)
+
+Config via env with these defaults:
+  CALIB_HOST=192.168.0.180  CALIB_USER=wyatt
+  CALIB_KEY=~/.config/opencode/keys/hosting01-deploy-ed25519
+  CALIB_SECRET=twelve-dollar-challenge  CALIB_DIR=/dev/shm/calib
+  CALIB_BIN=$HOME/.cache/cargo-target/release/feed-server
+"""
+import os
+import json
+import time
+import shlex
+import subprocess
+import sys
+import urllib.request
+import urllib.error
+from pathlib import Path
+
+HOME = str(Path.home())
+KEY = os.environ.get("CALIB_KEY", HOME + "/.config/opencode/keys/hosting01-deploy-ed25519")
+HOST = os.environ.get("CALIB_HOST", "192.168.0.180")
+USER = os.environ.get("CALIB_USER", "wyatt")
+SECRET = os.environ.get("CALIB_SECRET", "twelve-dollar-challenge")
+RDIR = os.environ.get("CALIB_DIR", "/dev/shm/calib")
+BIN = os.environ.get("CALIB_BIN", HOME + "/.cache/cargo-target/release/feed-server")
+REPO = os.environ.get("CALIB_REPO", HOME + "/dev/src/github.com/WyattAu/uring-http-kit")
+PORT = "8080"
+SSH = ["ssh", "-o", "ConnectTimeout=10", "-i", KEY, f"{USER}@{HOST}"]
+
+def sh(cmd, timeout=60):
+    """Run a command on the VM; return stdout+stderr."""
+    r = subprocess.run(SSH + [cmd], capture_output=True, text=True, timeout=timeout)
+    return r.stdout + r.stderr
+
+def local(cmd, timeout=600):
+    r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+    return r.returncode, r.stdout + r.stderr
+
+def health():
+    try:
+        with urllib.request.urlopen(f"http://{HOST}:{PORT}/health", timeout=6) as r:
+            return json.loads(r.read())
+    except Exception as e:
+        return {"error": str(e)[:80]}
+
+def die(msg, code=1):
+    print(f"calib: {msg}")
+    sys.exit(code)
+
+# ---- deploy: serialized kill-verify-copy-start-health ----
+def cmd_deploy(args):
+    flags = args.flags
+    bin_path = args.bin or BIN
+    if not Path(bin_path).is_file():
+        die(f"binary not found: {bin_path}")
+    # 1. kill + verify zero (the racing-restart lesson)
+    # the kill -f also reaps the hung ssh/bash wrappers; the LISTENER is
+    # the truth — nothing may listen on the port before we start
+    sh("pkill -9 -f feed-server 2>/dev/null; sleep 2; exit 0")
+    if ":8080" in sh("ss -tln 2>/dev/null | grep 8080; exit 0"):
+        die("port 8080 still listening after kill")
+    # 2. copy via cat-pipe (scp's SFTP open hits ETXTBSY quirks); the
+    #    mkdir -p first: a VM reboot wipes /dev/shm (the tmpfs lesson)
+    dest = f"{USER}@{HOST}"
+    remote = f"mkdir -p {RDIR} && cat > {RDIR}/feed-server && chmod +x {RDIR}/feed-server"
+    r = subprocess.run('cat ' + shlex.quote(bin_path) + ' | ssh -o ConnectTimeout=10 -i ' + shlex.quote(KEY) + ' ' + shlex.quote(dest) + ' ' + shlex.quote(remote), shell=True, capture_output=True, text=True, timeout=180)
+    if r.returncode != 0:
+        die(f"binary copy failed: {r.stderr[-120:]}")
+    # 3. start with flags
+    env_prefix = " ".join(flags) if flags else ""
+    try:
+        # ulimit -n 65535: the SPEC E2 fd budget (the ssh login shell's
+        # 1024 default exhausts at ~1000 keep-alive connections)
+        out = sh(f"cd {RDIR} && ulimit -n 65535 && {env_prefix} SQLITE_PATH={RDIR}/seed.db "
+                 f"JWT_SECRET={SECRET} HOST=0.0.0.0 PORT={PORT} "
+                 f"nohup taskset -c 1 ./feed-server > server.log 2>&1 < /dev/null & "
+                 f"sleep 3; curl -s --max-time 3 http://127.0.0.1:{PORT}/health; exit 0", timeout=25)
+    except subprocess.TimeoutExpired:
+        out = ""  # the nohup'd child holds the ssh pipe; health decides
+    if '"status":"ok"' not in out:
+        die(f"server not healthy after start; log tail: {sh(f'tail -3 {RDIR}/server.log; exit 0')[-200:]}")
+    # 4. shim liveness: a feed request must return rows
+    feed = sh(f"curl -s --max-time 5 http://127.0.0.1:{PORT}/feed | head -c 40; exit 0")
+    print(f"deployed (flags: {flags or 'none'}): {out.strip()} | feed head: {feed.strip()[:40]}")
+
+# ---- status: the full rig state ----
+def cmd_status(args):
+    print("== health ==")
+    print(json.dumps(health()))
+    print("== processes ==")
+    print(sh("pgrep -f feed-server | grep -v pgrep | wc -l; for p in $(pgrep -f feed-server); do "
+             "ls -la /proc/$p/exe 2>/dev/null | grep -o 'calib/feed-server.*'; "
+             "tr '\\0' '\\n' < /proc/$p/environ 2>/dev/null | grep JWT_SECRET; done; exit 0"))
+    print("== seed schema (likes: PK + DEFAULT gate) ==")
+    print(sh(f"python3 -c \"import sqlite3; c=sqlite3.connect('{RDIR}/seed.db'); "
+             f"print(c.execute(\\\"SELECT sql FROM sqlite_master WHERE name='likes'\\\").fetchone()[0][:160])\"; exit 0"))
+    print("== memory ==")
+    print(sh("free -m | head -2; exit 0"))
+    print("== load ==")
+    print(sh("cat /proc/loadavg; exit 0"))
+
+# ---- measure: users-held via arjay's bench/load.js ----
+def cmd_measure(args):
+    vus = args.vus
+    dur = args.dur
+    label = args.label or f"v{vus}"
+    out = f"{args.results_dir}/{label}.json"
+    # the server must be healthy BEFORE spending 7 minutes
+    h = health()
+    if '"ok"' not in json.dumps(h):
+        die(f"server not healthy: {h}")
+    code, outp = local(f"cd {REPO}/../twelve-dollar-server-challenge && "
+                       f"BASE_URL=http://{HOST}:{PORT} VUS={vus} DURATION={dur} "
+                       f"timeout 700 k6 run --quiet --summary-export={out} bench/load.js",
+                       timeout=720)
+    try:
+        d = json.load(open(out))
+        m = d["metrics"]
+        f = m["http_req_failed"]
+        d2 = m["http_req_duration"]
+        passed = (f["value"] < 0.01 and d2["p(95)"] < 500 and d2["p(99)"] < 1000)
+        print(f"{label}: VUS={vus} {'PASS' if passed else 'FAIL'} | "
+              f"p95 {round(d2['p(95)'])}ms p99 {round(d2['p(99)'])}ms | "
+              f"errors {round(f['value']*100,2)}% | req/s {round(m['http_reqs']['rate'],1)}")
+        return 0 if passed else 2
+    except Exception as e:
+        die(f"measure parse failed: {e}")
+
+# ---- ab: paired-interleave flag A/B on the users probe ----
+def cmd_ab(args):
+    variants = [v.strip() for v in args.variants.split(",")]
+    rounds = args.rounds
+    vus = args.vus
+    # serialized interleave: A,B,A,B... (the pairing cancels drift)
+    for rnd in range(1, rounds + 1):
+        for v in variants:
+            flags = {"base": "", "coop": "URING_COOP=1", "defer": "URING_DEFER=1",
+                     "coopdefer": "URING_COOP=1 URING_DEFER=1"}.get(v)
+            if flags is None:
+                die(f"unknown variant {v}")
+            cmd_deploy(type("A", (), {"flags": flags, "bin": None})())
+            code, outp = local(f"cd ~/.cache/calib && BASE_URL=http://{HOST}:{PORT} "
+                               f"VUS={vus} DUR=45s k6 run --quiet "
+                               f"--summary-export={args.results_dir}/probe-{v}-r{rnd}.json users-probe.js",
+                               timeout=180)
+    # medians per variant
+    print("== paired results (800-VU probe) ==")
+    for v in variants:
+        meds = []
+        for rnd in range(1, rounds + 1):
+            try:
+                d = json.load(open(f"{args.results_dir}/probe-{v}-r{rnd}.json"))
+                meds.append(round(d["metrics"]["http_req_duration"]["med"]))
+            except Exception:
+                meds.append(-1)
+        print(f"{v}: medians {meds}")
+
+# ---- pgo: the profile-guided build flow ----
+def cmd_pgo(args):
+    code, out = local(f"cd {REPO} && bash scripts/pgo.sh", timeout=1200)
+    print(out[-600:])
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser(prog="calib", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    d = sub.add_parser("deploy", help="serialized deploy: kill-verify-copy-start-health")
+    d.add_argument("--flags", nargs="*", default=[], help="env flags, e.g. URING_COOP=1")
+    d.add_argument("--bin", default=None, help="binary path (default: the cargo target)")
+    sub.add_parser("status", help="rig state: health, processes, seed schema, memory")
+    m = sub.add_parser("measure", help="users-held via arjay's bench/load.js")
+    m.add_argument("--vus", type=int, required=True)
+    m.add_argument("--dur", default="5m")
+    m.add_argument("--label", default=None)
+    m.add_argument("--results-dir", default=os.environ.get("CALIB_RESULTS", HOME + "/.cache/calib"))
+    a = sub.add_parser("ab", help="paired-interleave flag A/B")
+    a.add_argument("--variants", default="base,coop")
+    a.add_argument("--vus", type=int, default=800)
+    a.add_argument("--rounds", type=int, default=3)
+    a.add_argument("--results-dir", default=HOME + "/.cache/calib")
+    sub.add_parser("pgo", help="PGO build flow (rustup profdata)")
+    sub.add_parser("verify", help="correctness spot-checks (health/feed/like)")
+    args = ap.parse_args()
+    {"deploy": cmd_deploy, "status": cmd_status, "measure": cmd_measure,
+     "ab": cmd_ab, "pgo": cmd_pgo, "verify": lambda a: print("verify: use test/run.sh (the 42-case gate)")}.get(args.cmd)(args)
+
+if __name__ == "__main__":
+    main()

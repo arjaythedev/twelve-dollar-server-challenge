@@ -1,0 +1,7 @@
+import mither.Http
+
+def parseMethodGetCase : Nat := parseMethod 71
+
+def parseMethodPostCase : Nat := parseMethod 80
+
+def parseDecimalCase : Nat := parseDecimal 0 3

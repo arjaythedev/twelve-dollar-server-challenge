@@ -1,0 +1,4 @@
+# Keep source and patch files LF on checkout; CRLF patch input breaks `patch`.
+* text=auto eol=lf
+*.patch text eol=lf
+*.sh text eol=lf

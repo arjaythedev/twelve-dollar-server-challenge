@@ -1,0 +1,11 @@
+bin/
+vendor/
+src/*.o
+src/*.cidm
+build/
+target/
+.cider-cache/
+*.cidm
+
+tests/*.o
+tests/*.cidm

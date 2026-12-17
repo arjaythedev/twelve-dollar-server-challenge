@@ -1,0 +1,11 @@
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -2128,7 +2128,7 @@
+ ) -> BuiltResponse {
+     let value = value.bind(py);
+ 
+-    if let Ok(stream) = value.getattr(pyo3::intern!(py, "__alphaapi_stream__")) {
++    if let Some(stream) = value.getattr_opt(pyo3::intern!(py, "__alphaapi_stream__")).ok().flatten() {
+         if !stream.is_none() {
+             let response = Response::from_instance(value);
+             let (status, headers, media_type) = match response {

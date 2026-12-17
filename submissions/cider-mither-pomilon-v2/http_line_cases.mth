@@ -1,0 +1,15 @@
+import mither.HttpLine
+
+@[export "mither_http_line"]
+@[noalloc]
+def httpLine : Nat :=
+  let (m : Nat) := methodCode :
+  let (p : Nat) := pathCode :
+  let (qc : Nat) := queryParams :
+  let (qb : Nat) := queryBad :
+  let (ac : Nat) := action :
+  let (a : Nat) := put2 0 m 1 p :
+  let (b : Nat) := put2 2 (lt01 0 m) 3 (lt01 0 p) :
+  let (c : Nat) := put2 4 qc 5 qb :
+  let (d : Nat) := put2 6 ac 7 (add m p) :
+  d

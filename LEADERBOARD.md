@@ -115,9 +115,9 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 
 | # | Submission | PR | Language | Users held 5 min | req/s | p95 ms | p99 ms | err % | CPU % | µs/req | RAM MB | Scored |
 |---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| 1 | rust-iouring-kensac | #264 | Rust (io_uring, SQLite B-tree reads) | **310,000** | 29,284 | 62 | 190 | 0.00 | 82 | 25 | 1,114 | 2026-11-02 |
-| 1 | fsharp-uring-delneg | #437 | F# (.NET 11, io_uring, SQLite B-tree reads) | **310,000** ᴱ | 29,243 | 35.7 | 483.9 | 0.00 | 83 | 25 | 823 | 2026-11-18 |
-| 1 | ficshscript-iouring-32bitx64bit | #592 | FicshScript (io_uring, SQLite B-tree reads) | **310,000** ᵜ | 29,240 | 26.0 | 836.5 | 0.00 | 72 | 22 | 654 | 2026-12-08 |
+| 1 | ficshscript-iouring-32bitx64bit | #621 | FicshScript (io_uring, SQLite B-tree reads) | **320,000** ᵜ | 30,062 | 35.7 | 742.3 | 0.00 | 79 | 23 | 811 | 2026-12-17 |
+| 2 | rust-iouring-kensac | #264 | Rust (io_uring, SQLite B-tree reads) | **310,000** | 29,284 | 62 | 190 | 0.00 | 82 | 25 | 1,114 | 2026-11-02 |
+| 2 | fsharp-uring-delneg | #437 | F# (.NET 11, io_uring, SQLite B-tree reads) | **310,000** ᴱ | 29,243 | 35.7 | 483.9 | 0.00 | 83 | 25 | 823 | 2026-11-18 |
 | 4 | mojo-iouring-oh-meh | #257 | Mojo (io_uring, SQLite B-tree reads) | **304,000** | 28,705 | 159 | 545 | 0.00 | 82 | 26 | 726 | 2026-11-01 |
 | 5 | rust-iouring-rkkautsar | #355 | Rust (io_uring, SQLite B-tree reads) | **300,000** ᴿ | 28,417 | 107.7 | 345.0 | 0.00 | 96 | 30 | 1,159 | 2026-11-09 |
 | 5 | swift-iouring-akbashev | #376 | Swift (io_uring, SQLite B-tree reads) | **300,000** ᴬ | 28,183 | 112.1 | 942.5 | 0.00 | 92 | 29 | 1,240 | 2026-11-09 |
@@ -1955,9 +1955,12 @@ pools, 2026-12-05): **0**, 42/42 tests; every 2-minute probe from 20,000 down to
 errors (`EOF` on `POST /posts/:id/like` and `POST /posts`, a few HTTP 500s; 500 users: 45 req/s, p95 10.1 / p99 13.6 ms,
 3 % CPU, 48 MB), so it's below the merged row and isn't merged.
 
-ᵜ **ficshscript-iouring-32bitx64bit** is scored at its follow-up PR **#592** (`7df841c`, merged 2026-12-08: streaming
-checkpoint VFS, 50 MiB THP page cache, split-phase `DEFER_TASKRUN`, LTO + PGO built on the box): 310,000 held at 72 %
-CPU, 0 errors, 654 MB; 320,000 failed the 2-minute probe on p99 (3.99 s). Before that it was scored at PR **#583**
+ᵜ **ficshscript-iouring-32bitx64bit** is scored at its follow-up PR **#621** (`bcb4c21`, merged 2026-12-17: FicshScript
+26.3.3.0, cursor-position hints for B-tree reads, WAL reused on rewind, PGO built on the box): 320,000 held at 79 % CPU,
+0 errors, 811 MB; 330,000 failed the 2-minute probe on p99 (3.14 s). Before that it was scored at PR **#592**
+(`7df841c`, merged 2026-12-08: streaming checkpoint VFS, 50 MiB THP page cache, split-phase `DEFER_TASKRUN`, LTO + PGO
+built on the box): 310,000 held at 72 % CPU, 0 errors, 654 MB; 320,000 failed the 2-minute probe on p99 (3.99 s).
+Before that it was scored at PR **#583**
 (`6c92a20`, 2026-12-07): 300,000 held at 70 % CPU, 1,207 MB. Follow-up PR **#593** (`456ba17`, P99 tail fixes,
 2026-12-08): **300,000** held 5 min (28,437 req/s, p95 22.4 / p99 236.4 ms, 69 % CPU, 0 errors, 709 MB; 310,000 failed
 the 2-minute probe on p99 (2.87 s)), so it's below the merged row and isn't merged. Re-run at #593's next head

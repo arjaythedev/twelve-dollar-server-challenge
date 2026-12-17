@@ -3,15 +3,15 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 # Pinned library revisions. Change them here only.
-TONIO_REV=e301c098f3ceb293b3761e249e0eae1ccba3f718
-GOROUTINES_REV=c367c4812d4b7f0136a75a3a3f7509f60609dc39
+TONIO_REV=8fb7c4e4025e01d6a2b984be0c9fdd0b35a33379
+GOROUTINES_REV=1220e3f2f17859e09f3dfa4c9b6cab89696fe15e
 TONIO_GIT=${TONIO_GIT:-https://github.com/h0rv/tonio.git}
 GOROUTINES_GIT=${GOROUTINES_GIT:-https://github.com/h0rv/python-goroutines.git}
 
 SQLITE=sqlite-amalgamation-3550000
 SQLITE_SHA256=c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782
 
-export PATH="/opt/python-goroutines-btree-h0rv/bin:$PATH"
+export PATH="/opt/python-goroutines-iouring-h0rv/bin:$PATH"
 export UV_PYTHON_INSTALL_DIR="$PWD/.python"
 uv venv --clear --managed-python --python 3.15.3t .venv
 export UV_PYTHON="$PWD/.venv/bin/python"

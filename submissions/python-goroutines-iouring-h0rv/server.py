@@ -48,7 +48,7 @@ _soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
 if _soft < 65535 and _soft != _hard:
     _soft = 65535 if _hard == resource.RLIM_INFINITY else min(_hard, 65535)
     resource.setrlimit(resource.RLIMIT_NOFILE, (_soft, _hard))
-OPEN_LIMIT = min(int(os.environ.get("OPEN_LIMIT", "150000")), 14 * _soft)
+OPEN_LIMIT = min(int(os.environ.get("OPEN_LIMIT", "200000")), 14 * _soft)
 KEEP_ALIVE_LIMIT = OPEN_LIMIT
 MAX_HEAD = 16384
 MAX_BODY = 16384
@@ -369,6 +369,7 @@ async def main() -> None:
             limit=OPEN_LIMIT,
             backend="uring",
             direct=True,
+            listeners=8,
         )
     finally:
         server.db.close()

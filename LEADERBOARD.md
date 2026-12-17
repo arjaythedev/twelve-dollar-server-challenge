@@ -2049,6 +2049,9 @@ p99 529.2 ms, 78 % CPU, 25 µs/req, 0 errors, 1,666 MB; 310,000 failed the 2-min
 #613's head `817ac48` (malloc on transparent huge pages, built with Nish 0.70.0, 2026-12-17): **270,000** held 5 min
 (25,880 req/s, p95 31.7 / p99 177.1 ms, 68 % CPU, 24 µs/req, 0 errors, 821 MB; 280,000 failed the 2-minute probe on
 p95/p99 (465 ms / 1.95 s), 320,000 on p95/p99 (1.11 / 1.61 s)), 42/42 tests, still below the merged row, not merged.
+Re-run at #613's head `ea8a52e` (huge-pages change reverted, built with Nish 0.69.0, 2026-12-17): **280,000** held 5 min
+(26,736 req/s, p95 39.8 / p99 269.0 ms, 72 % CPU, 24 µs/req, 0 errors, 847 MB; 290,000 failed the 2-minute probe on p99
+1.87 s, 300,000 on p95/p99 (924 ms / 1.55 s)), 42/42 tests, still below the merged row, not merged.
 
 ᶷ **c-uring-festoinc** stays on its merged #610 row. Follow-up PR **#611** (`e8d02d5`, multishot recv, direct JSON
 serialization, HMAC ctx reuse, 2026-12-12): **150,000** held 5 min (14,763 req/s, p95 6.9 / p99 87.4 ms, 62 % CPU, 0

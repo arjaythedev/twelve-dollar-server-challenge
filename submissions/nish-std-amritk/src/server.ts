@@ -149,7 +149,7 @@ export class ServerConfig {
    * Queued requests past which an overloaded loop serves the newest first
    * (`LIFO_DEPTH`; 0 serves every pass as it is read, with no queue).
    */
-  lifoDepth: i32 = 1024
+  lifoDepth: i32 = 0
   /** Every pass goes through the queue, as an overloaded one does (`QUEUE_ALWAYS`, for tests). */
   queueAlways: boolean = false
   /** Once the oldest queued request has waited this long, newest-first passes give it a share (`QUEUE_AGE_MS`, 0 never). */
@@ -160,7 +160,7 @@ export class ServerConfig {
    * 0 never): answering most requests inside the 40 ms before the kernel
    * acknowledges them on its own keeps an ACK packet per request off the wire.
    */
-  lifoAgeMs: i32 = 35
+  lifoAgeMs: i32 = 0
   /**
    * Return from the loop this many ms after it starts, so the process exits
    * normally (`EXIT_AFTER_MS`; 0, the default, never). Only build.sh's

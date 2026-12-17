@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # Runs once as root on a clean Ubuntu 24.04 x86_64 box.
-# Installs build-essential, curl, unzip, and the official SHA-256-verified FicshScript 26.2.1.3 compiler.
+# Installs build-essential, curl, unzip, and the official SHA-256-verified FicshScript 26.3.3.0 compiler.
 set -euo pipefail
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends build-essential curl unzip ca-certificates
 
-FICSH_VER="26.2.1.3"
+FICSH_VER="26.3.3.0"
 FICSH_TAR="ficshscript-${FICSH_VER}-linux-x86_64.tar.gz"
 FICSH_URL="https://github.com/FicshScript/FicshScript/releases/download/v${FICSH_VER}/${FICSH_TAR}"
-FICSH_SHA256="b22fb77af3aa3d3f7cd1ee1c382be96311681e7470ea154d8434d43d0fba33f7"
+FICSH_SHA256="4e02bf719888cf81bab45e01bd38f889ab19b58b0f6ef9728c3ad30837c31509"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT

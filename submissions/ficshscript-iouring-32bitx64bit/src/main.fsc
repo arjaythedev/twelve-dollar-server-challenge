@@ -2,6 +2,7 @@
 import sys
 import server
 import std.io
+import std.env
 
 fn parse_port(s: *const u8) -> u16 {
     if s == null || s[0] == 0u8 { return 3000u16 }
@@ -17,21 +18,27 @@ fn parse_port(s: *const u8) -> u16 {
 }
 
 fn main() -> i64 {
-    let db_path = getenv("SQLITE_PATH")
-    if db_path == null || db_path[0] == 0u8 {
-        io_eprintln("SQLITE_PATH is required")
+    var db_path: [512]u8
+    let path_len = env_get("SQLITE_PATH", db_path[..])
+    if path_len <= 0 || path_len >= 512 {
+        io_eprintln("SQLITE_PATH is required and must fit the database path buffer")
         return 1
     }
-    var secret = getenv("JWT_SECRET") as *const u8
-    if secret == null || secret[0] == 0u8 {
-        secret = "twelve-dollar-challenge"
-    }
-    var host = getenv("HOST") as *const u8
-    if host == null || host[0] == 0u8 {
-        host = "127.0.0.1"
-    }
-    let port_env = getenv("PORT") as *const u8
-    let port = parse_port(port_env)
+    var key: [ENV_VALUE_CAP]u8
+    let key_len = env_get("JWT_SECRET", key[..])
+    if key_len >= ENV_VALUE_CAP { return 1 }
+    var secret: *const u8 = DEFAULT_SECRET
+    if key_len > 0 { secret = &key[0] }
 
-    return srv_start(host, port, db_path as *const u8, secret)
+    var addr: [256]u8
+    let addr_len = env_get("HOST", addr[..])
+    if addr_len >= 256 { return 1 }
+    var host: *const u8 = "127.0.0.1"
+    if addr_len > 0 { host = &addr[0] }
+
+    var port_text: [64]u8
+    let n = env_get("PORT", port_text[..])
+    var port = 3000u16
+    if n > 0 && n < 64 { port = parse_port(&port_text[0]) }
+    return srv_start(host, port, &db_path[0], secret)
 }

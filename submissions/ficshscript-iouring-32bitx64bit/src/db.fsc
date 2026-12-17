@@ -74,8 +74,9 @@ var g_likes_dir: [32]i8
 var g_feed_likes_dir: i8 = 0i8
 // Parsed-cell cursor hints for CUR_POST_POOL[0..31] & CUR_POST_USER[0..31] (NOT data caches!):
 // Records only that SQLite's cursor already ran getCellInfo on this local non-overflow row in the current
-// TX_READ, allowing sqlite3BtreePayloadFetch directly after an exact O(1) TableMoveto hit without a redundant
-// sqlite3BtreePayloadSize -> getCellInfo FFI call. Cleared on any key mismatch, write, or cursor close!
+// TX_READ. An exact nonzero key can use sqlite3BtreePayloadFetch on the same cursor without
+// repositioning it. No payload or pointer is retained. All moves update or clear the hint,
+// and writes and cursor close invalidate it. Zero is the invalid marker, even for a real UID 0.
 var g_cur_post_parsed_pid: [32]i64
 var g_cur_user_parsed_uid: [32]i64
 var g_search_mem: [56]u8
@@ -94,7 +95,9 @@ var g_ck_wal_fd: i64 = -1  // worker-exclusive persistent O_RDONLY fd for -wal
 var g_ck_sync_wal_fd: i64 = -1 // fallback-only (main thread) persistent O_RDONLY fd for -wal
 var g_wal_frames: i32 = 0i32
 var g_wal_frames_atomic: AtomicI32
-var g_ck_gate: i32 = 16000i32
+var g_ck_gate: i32 = 8000i32
+var g_ck_min_gate: i32 = 8000i32
+var g_ck_max_gate: i32 = 0i32
 var g_ck_soft_limit: i32 = 1048576i32 // ~4 GiB or half free disk
 var g_ck_hard_limit: i32 = 1310720i32 // 1.25x soft limit: unconditional hold before disk fills
 var g_ck_hold_ms: i64 = 1500
@@ -111,13 +114,22 @@ var g_ck_last_log: AtomicI32
 var g_ck_last_ckpt: AtomicI32
 var g_ck_last_rc: AtomicI32
 var g_ck_running: bool = false
+// Updated only on the event loop. Checkpoint time includes worker scheduling.
+var g_db_metrics: bool = false
+var g_ck_started_ns: i64 = 0
+var g_ck_max_us: i64 = 0
+var g_ck_completed: i64 = 0
+var g_wal_written: i64 = 0
+var g_wal_rewinds: i64 = 0
+var g_db_changes: i64 = 0
+var g_tx_changes: i64 = 0
 var g_ck_writes_held: bool = false
 var g_ck_rewind_pending: bool = false
 var g_ck_hold_t0_ns: i64 = 0
 var g_ck_hold_cooldown_until_ns: i64 = 0
 var g_ck_copied_mark: i32 = 0i32
-var g_ck_walkick_frames: i32 = 2048i32  // ~8 MiB async WAL writeback stride (WALKICK_MB=8)
-var g_ck_walkick_bytes: i64 = 8388608   // 8 MiB stride for mid-checkpoint fsc-ck slice hook
+var g_ck_walkick_frames: i32 = 512i32   // ~2 MiB async WAL writeback stride (WALKICK_MB=2)
+var g_ck_walkick_bytes: i64 = 2097152   // 2 MiB stride for mid-checkpoint fsc-ck slice hook
 var g_ck_wb_frames: AtomicI32           // worker-published WAL frame count already handed to sync_file_range
 var g_ck_wb_off: i64 = 0                // worker-side byte offset already handed to sync_file_range
 var g_ck_wal_dropped_off: i64 = 0       // worker-side 4096-aligned byte offset already evicted via WAIT_BEFORE+DONTNEED
@@ -145,6 +157,14 @@ var g_rec_cols: [8]RecCol
 var g_cur_ptrs: [128]*void
 
 fn db_wal_hook_cb(arg: *void, d: *void, name: *const u8, frames: i32) -> i32 {
+    if g_db_metrics {
+        var added = frames - g_wal_frames
+        if added < 0i32 || g_ck_rewind_pending {
+            added = frames
+            g_wal_rewinds += 1
+        }
+        g_wal_written += added as i64
+    }
     g_wal_frames = frames
     ai32_store_release(&g_wal_frames_atomic, frames)
     return SQLITE_OK
@@ -253,6 +273,7 @@ fn db_ensure_read() -> bool {
         g_tx_state = TX_BROKEN
         return false
     }
+    if g_db_metrics { g_tx_changes = 0 }
     if db_step_reset(g_st_begin) != SQLITE_DONE {
         g_tx_state = TX_BROKEN
         return false
@@ -308,6 +329,7 @@ fn db_end_pass(force_end_read: bool) -> bool {
             }
             return false
         }
+        if g_db_metrics { g_db_changes += g_tx_changes }
         return true
     }
     // TX_READ
@@ -513,44 +535,56 @@ fn db_decode_post_buf_slow(c: *void, p: *const u8, sz: i64, out_uid: *i64, out_b
     return true
 }
 
-// Tiny hot inlineable decoder for 99.9%+ posts rows (zero &h stack spills!)
+// Decode the common five- and six-byte SQLite record headers. The body
+// serial type is an odd varint and the 24-byte timestamp has type 61.
+// A negative result routes the row to the general decoder.
 @inline(always)
-@no_bounds_check
-fn db_decode_post_buf(c: *void, p: *const u8, sz: i64, out_uid: *i64, out_body: **const u8, out_blen: *i64,
+fn db_local_body_len(row: []const u8) -> i64 {
+    let p = row.ptr
+    if p == null || row.len < 30 { return -1 }
+    let hdr = p[0] as i64
+    let width = p[2] as i64
+    if p[1] != 0u8 || width < 1 || width > 3 { return -1 }
+    let first = p[3] as u32
+    let next = p[4] as u32
+    var serial: u32 = 0u32
+    if hdr == 6 && first >= 128u32 && next < 128u32 && p[5] == 61u8 {
+        serial = ((first & 127u32) << 7) | next
+    } else if hdr == 5 && first < 128u32 && next == 61u32 {
+        serial = first
+    }
+    if serial < 13u32 || (serial & 1u32) == 0u32 { return -1 }
+    let len = ((serial - 13u32) >> 1) as i64
+    if hdr + width + len + 24 > row.len { return -1 }
+    return len
+}
+
+// Call only after db_local_body_len succeeds. The following 24-byte
+// timestamp guarantees four local bytes even for the shortest UID.
+@inline(always)
+fn db_local_uid(p: *const u8, hdr: i64, width: i64) -> i64 {
+    let word = @bswap32(((p + hdr) as *const u32)[0]) as i32
+    return (word >> ((4 - width) * 8) as u32) as i64
+}
+
+@inline(always)
+fn db_decode_post_buf(c: *void, row: []const u8, out_uid: *i64, out_body: **const u8, out_blen: *i64,
                       out_ca: **const u8, out_calen: *i64) -> bool {
+    let p = row.ptr
     if p == null || out_uid == null || out_body == null || out_blen == null || out_ca == null || out_calen == null {
         return false
     }
-    if p[0] == 6u8 && p[1] == 0u8 && sz >= 31 {
-        let t1_b = p[2]
-        let b3 = p[3]
-        let b4 = p[4]
-        if t1_b >= 1u8 && t1_b <= 3u8 && b3 >= 0x80u8 && b4 < 0x80u8 && p[5] == 61u8 {
-            let t2 = (((b3 & 0x7Fu8) as u32) << 7) | (b4 as u32)
-            if (t2 & 1u32) == 1u32 && t2 >= 13u32 {
-                let blen = ((t2 - 12u32) >> 1) as i64
-                let d2 = 6 + (t1_b as i64)
-                let d3 = d2 + blen
-                if d3 + 24 <= sz {
-                    var uid: i64 = 0
-                    if t1_b == 2u8 {
-                        uid = (((p[6] as i8) as i64) << 8) | (p[7] as i64)
-                    } else if t1_b == 1u8 {
-                        uid = (p[6] as i8) as i64
-                    } else {
-                        uid = (((p[6] as i8) as i64) << 16) | ((p[7] as i64) << 8) | (p[8] as i64)
-                    }
-                    out_uid[0] = uid
-                    out_body[0] = p + d2
-                    out_blen[0] = blen
-                    out_ca[0] = p + d3
-                    out_calen[0] = 24
-                    return true
-                }
-            }
-        }
-    }
-    return db_decode_post_buf_slow(c, p, sz, out_uid, out_body, out_blen, out_ca, out_calen)
+    let len = db_local_body_len(row)
+    if len < 0 { return db_decode_post_buf_slow(c, p, row.len, out_uid, out_body, out_blen, out_ca, out_calen) }
+    let hdr = p[0] as i64
+    let width = p[2] as i64
+    let body = p + (hdr + width)
+    out_uid[0] = db_local_uid(p, hdr, width)
+    out_body[0] = body
+    out_blen[0] = len
+    out_ca[0] = body + len
+    out_calen[0] = 24
+    return true
 }
 
 // Decode posts row (full: calls sqlite3BtreePayloadSize to parse cell info & verifies amt >= sz non-overflow)
@@ -563,7 +597,7 @@ fn db_decode_post_row_full(c: *void, out_uid: *i64, out_body: **const u8, out_bl
     var amt: u32 = 0u32
     let p = sqlite3BtreePayloadFetch(c, &amt)
     if p == null || amt < sz || sz < 5u32 { return false }
-    if !db_decode_post_buf(c, p, sz as i64, out_uid, out_body, out_blen, out_ca, out_calen) {
+    if !db_decode_post_buf(c, p[0..(sz as i64)], out_uid, out_body, out_blen, out_ca, out_calen) {
         return false
     }
     out_local[0] = true
@@ -571,13 +605,14 @@ fn db_decode_post_row_full(c: *void, out_uid: *i64, out_body: **const u8, out_bl
 }
 
 // Decode posts row on a parked TX_READ cursor whose cell info is already parsed & proven local (amt == sz)!
+@inline(always)
 @no_bounds_check
 fn db_decode_post_row_parsed(c: *void, out_uid: *i64, out_body: **const u8, out_blen: *i64,
                              out_ca: **const u8, out_calen: *i64) -> bool {
     var amt: u32 = 0u32
     let p = sqlite3BtreePayloadFetch(c, &amt)
     if p == null || amt < 5u32 { return false }
-    return db_decode_post_buf(c, p, amt as i64, out_uid, out_body, out_blen, out_ca, out_calen)
+    return db_decode_post_buf(c, p[0..(amt as i64)], out_uid, out_body, out_blen, out_ca, out_calen)
 }
 
 @no_bounds_check
@@ -617,9 +652,11 @@ fn db_decode_user_buf_slow(c: *void, p: *const u8, sz: i64, out_au: **const u8, 
 // Tiny hot inlineable decoder for 99.9%+ users rows (zero &h stack spills!)
 @inline(always)
 @no_bounds_check
-fn db_decode_user_buf(c: *void, p: *const u8, sz: i64, out_au: **const u8, out_alen: *i64) -> bool {
+fn db_decode_user_buf(c: *void, row: []const u8, out_au: **const u8, out_alen: *i64) -> bool {
+    let p = row.ptr
+    let sz = row.len
     if p == null || out_au == null || out_alen == null { return false }
-    if p[0] == 4u8 && p[1] == 0u8 && sz >= 5 {
+    if sz >= 5 && p[0] == 4u8 && p[1] == 0u8 {
         let t1_b = p[2]
         if t1_b >= 13u8 && t1_b < 0x80u8 && (t1_b & 1u8) == 1u8 {
             let alen = ((t1_b - 12u8) >> 1) as i64
@@ -641,19 +678,20 @@ fn db_decode_user_row_full(c: *void, out_au: **const u8, out_alen: *i64, out_loc
     var amt: u32 = 0u32
     let p = sqlite3BtreePayloadFetch(c, &amt)
     if p == null || amt < sz || sz < 3u32 { return false }
-    if !db_decode_user_buf(c, p, sz as i64, out_au, out_alen) {
+    if !db_decode_user_buf(c, p[0..(sz as i64)], out_au, out_alen) {
         return false
     }
     out_local[0] = true
     return true
 }
 
+@inline(always)
 @no_bounds_check
 fn db_decode_user_row_parsed(c: *void, out_au: **const u8, out_alen: *i64) -> bool {
     var amt: u32 = 0u32
     let p = sqlite3BtreePayloadFetch(c, &amt)
     if p == null || amt < 3u32 { return false }
-    return db_decode_user_buf(c, p, amt as i64, out_au, out_alen)
+    return db_decode_user_buf(c, p[0..(amt as i64)], out_au, out_alen)
 }
 
 @no_bounds_check
@@ -1099,7 +1137,7 @@ fn db_bt_feed_tail_walk(o: *JsonOut, pc: *void, lc: *void, lo: i64, hi: i64, sta
         }
         var au: *const u8 = null
         var alen: i64 = 0
-        if g_cur_user_parsed_uid[uslot] == uid {
+        if uid != 0 && g_cur_user_parsed_uid[uslot] == uid {
             if !db_decode_user_row_parsed(uc, &au, &alen) {
                 g_cur_user_parsed_uid[uslot] = 0
                 o.pos = start_pos; return false
@@ -1164,7 +1202,7 @@ fn db_bt_feed_tail(o: *JsonOut) -> bool {
     }
 
     // Fast contiguous-ID tail loop: CUR_POSTS_TAIL stays parked at BTCF_AtLast, and
-    // CUR_POST_POOL[pid & 31] + CUR_POST_USER[pid & 31] hit SQLite's O(1) nKey==intKey fast path
+    // CUR_POST_POOL[pid & 31] + CUR_POST_USER[pid & 31] can stay at their exact keys
     // AND skip 40x sqlite3BtreePayloadSize -> getCellInfo FFI calls on parked local rows!
     jout_bytes(o, "{\"posts\":[", 10)
     var k: i64 = 0
@@ -1180,62 +1218,40 @@ fn db_bt_feed_tail(o: *JsonOut) -> bool {
         if pc == null || uc == null { o.pos = start_pos; return false }
 
         var res: i32 = 0i32
-        if sqlite3BtreeTableMoveto(pc, pid, 0i32, &res) != SQLITE_OK {
-            g_cur_post_parsed_pid[slot] = 0
-            o.pos = start_pos; return false
-        }
-        if res != 0i32 {
-            g_cur_post_parsed_pid[slot] = 0
-            // Non-contiguous ID gap (deleted post): fall back cleanly to tail walk!
-            return db_bt_feed_tail_walk(o, tail, lc, lo, hi, start_pos)
-        }
-
         var uid: i64 = 0
         var bp: *const u8 = null
         var blen: i64 = 0
         var cap: *const u8 = null
         var calen: i64 = 0
-        if g_cur_post_parsed_pid[slot] == pid {
-            // Inline fast path: direct PayloadFetch + 6-byte scalar header decode (0 helper calls, 0 &h spills!)
-            var pamt: u32 = 0u32
-            let pp = sqlite3BtreePayloadFetch(pc, &pamt)
-            if pp == null || pamt < 5u32 {
+        if pid != 0 && g_cur_post_parsed_pid[slot] == pid {
+            // Keep values in local variables through the hot feed loop.
+            var amt: u32 = 0u32
+            let p = sqlite3BtreePayloadFetch(pc, &amt)
+            if p == null || amt < 5u32 {
                 g_cur_post_parsed_pid[slot] = 0
                 o.pos = start_pos; return false
             }
-            var decoded = false
-            if pp[0] == 6u8 && pp[1] == 0u8 && pamt >= 31u32 {
-                let t1_b = pp[2]
-                let b3 = pp[3]
-                let b4 = pp[4]
-                if t1_b >= 1u8 && t1_b <= 3u8 && b3 >= 0x80u8 && b4 < 0x80u8 && pp[5] == 61u8 {
-                    let t2 = (((b3 & 0x7Fu8) as u32) << 7) | (b4 as u32)
-                    if (t2 & 1u32) == 1u32 && t2 >= 13u32 {
-                        let bl = ((t2 - 12u32) >> 1) as i64
-                        let d2 = 6 + (t1_b as i64)
-                        let d3 = d2 + bl
-                        if d3 + 24 <= (pamt as i64) {
-                            if t1_b == 2u8 {
-                                uid = (((pp[6] as i8) as i64) << 8) | (pp[7] as i64)
-                            } else if t1_b == 1u8 {
-                                uid = (pp[6] as i8) as i64
-                            } else {
-                                uid = (((pp[6] as i8) as i64) << 16) | ((pp[7] as i64) << 8) | (pp[8] as i64)
-                            }
-                            bp = pp + d2; blen = bl; cap = pp + d3; calen = 24
-                            decoded = true
-                        }
-                    }
-                }
-            }
-            if !decoded {
-                if !db_decode_post_buf_slow(pc, pp, pamt as i64, &uid, &bp, &blen, &cap, &calen) {
-                    g_cur_post_parsed_pid[slot] = 0
-                    o.pos = start_pos; return false
-                }
+            blen = db_local_body_len(p[0..(amt as i64)])
+            if blen >= 0 {
+                let hdr = p[0] as i64
+                let width = p[2] as i64
+                uid = db_local_uid(p, hdr, width)
+                bp = p + (hdr + width)
+                cap = bp + blen
+                calen = 24
+            } else if !db_decode_post_buf_slow(pc, p, amt as i64, &uid, &bp, &blen, &cap, &calen) {
+                g_cur_post_parsed_pid[slot] = 0
+                o.pos = start_pos; return false
             }
         } else {
             g_cur_post_parsed_pid[slot] = 0
+            if sqlite3BtreeTableMoveto(pc, pid, 0i32, &res) != SQLITE_OK {
+                o.pos = start_pos; return false
+            }
+            if res != 0i32 {
+                // Non-contiguous ID gap (deleted post): fall back cleanly to tail walk!
+                return db_bt_feed_tail_walk(o, tail, lc, lo, hi, start_pos)
+            }
             var ploc = false
             if !db_decode_post_row_full(pc, &uid, &bp, &blen, &cap, &calen, &ploc) {
                 o.pos = start_pos; return false
@@ -1243,37 +1259,18 @@ fn db_bt_feed_tail(o: *JsonOut) -> bool {
             if ploc { g_cur_post_parsed_pid[slot] = pid }
         }
 
-        if sqlite3BtreeTableMoveto(uc, uid, 0i32, &res) != SQLITE_OK || res != 0i32 {
-            g_cur_user_parsed_uid[slot] = 0
-            o.pos = start_pos; return false
-        }
         var au: *const u8 = null
         var alen: i64 = 0
-        if g_cur_user_parsed_uid[slot] == uid {
-            var uamt: u32 = 0u32
-            let up = sqlite3BtreePayloadFetch(uc, &uamt)
-            if up == null || uamt < 3u32 {
+        if uid != 0 && g_cur_user_parsed_uid[slot] == uid {
+            if !db_decode_user_row_parsed(uc, &au, &alen) {
                 g_cur_user_parsed_uid[slot] = 0
                 o.pos = start_pos; return false
             }
-            var udec = false
-            if up[0] == 4u8 && up[1] == 0u8 && uamt >= 5u32 {
-                let ut1 = up[2]
-                if ut1 >= 13u8 && ut1 < 0x80u8 && (ut1 & 1u8) == 1u8 {
-                    let ul = ((ut1 - 12u8) >> 1) as i64
-                    if 4 + ul <= (uamt as i64) {
-                        au = up + 4; alen = ul; udec = true
-                    }
-                }
-            }
-            if !udec {
-                if !db_decode_user_buf_slow(uc, up, uamt as i64, &au, &alen) {
-                    g_cur_user_parsed_uid[slot] = 0
-                    o.pos = start_pos; return false
-                }
-            }
         } else {
             g_cur_user_parsed_uid[slot] = 0
+            if sqlite3BtreeTableMoveto(uc, uid, 0i32, &res) != SQLITE_OK || res != 0i32 {
+                o.pos = start_pos; return false
+            }
             var uloc = false
             if !db_decode_user_row_full(uc, &au, &alen, &uloc) {
                 o.pos = start_pos; return false
@@ -1362,7 +1359,7 @@ fn db_bt_feed_index(o: *JsonOut) -> bool {
             o.pos = start_pos; return false
         }
         var au: *const u8 = null; var alen: i64 = 0
-        if g_cur_user_parsed_uid[uslot] == uid {
+        if uid != 0 && g_cur_user_parsed_uid[uslot] == uid {
             if !db_decode_user_row_parsed(uc, &au, &alen) {
                 g_cur_user_parsed_uid[uslot] = 0
                 o.pos = start_pos; return false
@@ -1447,46 +1444,41 @@ fn db_bt_post(pid: i64, o: *JsonOut) -> i64 {
     if pc == null || uc == null || lc == null { return -1 }
 
     var res: i32 = 0i32
-    if sqlite3BtreeTableMoveto(pc, pid, 0i32, &res) != SQLITE_OK {
-        g_cur_post_parsed_pid[slot] = 0
-        return -1
-    }
-    if res != 0i32 {
-        g_cur_post_parsed_pid[slot] = 0
-        return 0
-    }
-
     var uid: i64 = 0
     var bp: *const u8 = null; var blen: i64 = 0
     var cap: *const u8 = null; var calen: i64 = 0
-    if g_cur_post_parsed_pid[slot] == pid {
+    if pid != 0 && g_cur_post_parsed_pid[slot] == pid {
         if !db_decode_post_row_parsed(pc, &uid, &bp, &blen, &cap, &calen) {
             g_cur_post_parsed_pid[slot] = 0
             return -1
         }
     } else {
         g_cur_post_parsed_pid[slot] = 0
+        if sqlite3BtreeTableMoveto(pc, pid, 0i32, &res) != SQLITE_OK {
+            return -1
+        }
+        if res != 0i32 {
+            return 0
+        }
         var ploc = false
         if !db_decode_post_row_full(pc, &uid, &bp, &blen, &cap, &calen, &ploc) { return -1 }
         if ploc { g_cur_post_parsed_pid[slot] = pid }
     }
 
-    if sqlite3BtreeTableMoveto(uc, uid, 0i32, &res) != SQLITE_OK {
-        g_cur_user_parsed_uid[slot] = 0
-        return -1
-    }
-    if res != 0i32 {
-        g_cur_user_parsed_uid[slot] = 0
-        return 0 // no author => JOIN returns 0 rows
-    }
     var au: *const u8 = null; var alen: i64 = 0
-    if g_cur_user_parsed_uid[slot] == uid {
+    if uid != 0 && g_cur_user_parsed_uid[slot] == uid {
         if !db_decode_user_row_parsed(uc, &au, &alen) {
             g_cur_user_parsed_uid[slot] = 0
             return -1
         }
     } else {
         g_cur_user_parsed_uid[slot] = 0
+        if sqlite3BtreeTableMoveto(uc, uid, 0i32, &res) != SQLITE_OK {
+            return -1
+        }
+        if res != 0i32 {
+            return 0 // no author => JOIN returns 0 rows
+        }
         var uloc = false
         if !db_decode_user_row_full(uc, &au, &alen, &uloc) { return -1 }
         if uloc { g_cur_user_parsed_uid[slot] = uid }
@@ -1583,6 +1575,7 @@ fn db_create_post(uid: i64, body: *const u8, body_len: i64, now_sec: i64, now_ns
         }
         return -1
     }
+    if g_db_metrics { g_tx_changes += 1 }
     return sqlite3_last_insert_rowid(g_db)
 }
 
@@ -1636,6 +1629,7 @@ fn db_like_post(uid: i64, pid: i64, now_sec: i64, now_nsec: i64) -> i64 {
         return -1
     }
     if sqlite3_changes(g_db) == 1i32 {
+        if g_db_metrics { g_tx_changes += 1 }
         // Invalidate ping-pong direction hints so any intra-pass reads re-seek freshly
         let q = (&g_likes_dir[0]) as *u64
         q[0] = 0u64; q[1] = 0u64; q[2] = 0u64; q[3] = 0u64
@@ -1692,9 +1686,7 @@ fn db_ck_midpass_walkick() {
 }
 
 // Incremental O(delta) eviction of strictly already-copied WAL frames (aligned down to 4096 B
-// so uncopied WAL frames are NEVER evicted!). Keeps the tiny first 512 KiB of -wal warm so
-// any WAL rewind never stalls on synchronous disk read-modify-write of evicted head pages.
-// WAIT_BEFORE ensures zero PG_writeback skips!
+// so uncopied WAL frames are NEVER evicted!). WAIT_BEFORE ensures zero PG_writeback skips!
 fn db_ck_drop_copied_wal(nckpt: i32) {
     if nckpt <= 0i32 { return }
     spin_lock(&g_ck_wal_lock)
@@ -1711,8 +1703,6 @@ fn db_ck_drop_copied_wal(nckpt: i32) {
         g_ck_worker_copied = nckpt
         let wal_copied_bytes = 32 + ((nckpt as i64) * 4120)
         let drop_end = wal_copied_bytes & (~4095)
-        let keep_head: i64 = 524288 // keep first 512 KiB warm against rewind RMW stalls
-        if g_ck_wal_dropped_off < keep_head { g_ck_wal_dropped_off = keep_head }
         if drop_end > g_ck_wal_dropped_off {
             if drop_end > g_ck_wb_off {
                 sys_sync_file_range(fd, g_ck_wb_off, drop_end - g_ck_wb_off, SYNC_FILE_RANGE_WRITE)
@@ -1816,6 +1806,7 @@ fn db_ck_worker(dummy: *i64) {
 fn db_ck_kick(kind: i32) {
     g_ck_running = true
     g_ck_cur_req = kind
+    if (g_db_metrics || g_ck_max_gate > 0i32) && kind != 3i32 { g_ck_started_ns = sys_now_ns() }
     ai32_store_relaxed(&g_ck_done_flag, 0i32)
     mutex_lock(&g_ck_mu)
     g_ck_req = kind
@@ -1856,14 +1847,30 @@ fn db_ck_tick(now_ns: i64) {
         g_ck_running = false
         if g_ck_cur_req != 3i32 {
             let rc = ai32_load_relaxed(&g_ck_last_rc)
+            if g_db_metrics || g_ck_max_gate > 0i32 {
+                let us = (sys_now_ns() - g_ck_started_ns) / 1000
+                if us > g_ck_max_us { g_ck_max_us = us }
+                g_ck_completed += 1
+                // Amortize slow PASSIVE passes. Never postpone a rewind or
+                // change the soft/hard disk bounds, syncs or cache eviction.
+                if g_ck_max_gate > 0i32 && g_ck_cur_req == 1i32 && rc == SQLITE_OK {
+                    if us >= 250000 && g_ck_gate < g_ck_max_gate {
+                        g_ck_gate += g_ck_min_gate / 2i32
+                        if g_ck_gate > g_ck_max_gate { g_ck_gate = g_ck_max_gate }
+                    } else if us < 125000 && g_ck_gate > g_ck_min_gate {
+                        g_ck_gate -= g_ck_min_gate / 4i32
+                        if g_ck_gate < g_ck_min_gate { g_ck_gate = g_ck_min_gate }
+                    }
+                }
+            }
             let nlog = ai32_load_relaxed(&g_ck_last_log)
             let nckpt = ai32_load_relaxed(&g_ck_last_ckpt)
             if rc == SQLITE_OK && nckpt >= 0i32 {
                 g_ck_copied_mark = nckpt
                 if nlog == nckpt && nckpt == g_wal_frames && g_wal_frames > 0i32 {
                     // Entire live WAL copied! End any carried-over read tx, release write hold, and arm
-                    // g_ck_rewind_pending so the next write commit rewinds & truncates the WAL (journal_size_limit=0)
-                    // keeping -wal/-shm compact while keep_head (512 KiB) prevents rewind RMW stalls!
+                    // g_ck_rewind_pending so the next write commit rewinds the WAL (preserving g_db's page cache!)
+                    // instead of falling through into the hold trigger while g_wal_frames is still high!
                     db_end_pass(true)
                     g_ck_writes_held = false
                     g_ck_rewind_pending = true
@@ -2161,10 +2168,9 @@ fn db_open(path: *const u8) -> bool {
     g_wal_path[plen + 3] = 'l' as u8
     g_wal_path[plen + 4] = 0u8
 
-    // Exact 32 x 2 MiB (64.00 MiB) THP pcache1: default 15,196 slots x 4,416 B = 63.997 MiB -> PRAGMA cache_size=15,180
-    // (holds 100% of 5-min 320k+ working set: likes PK + posts_user_id_idx + users + hot tails with 0 disk pread misses!)
+    // Exact 25 x 2 MiB THP pcache1: default 11,872 slots x 4,416 B = 49.998 MiB (CACHE_MB override still works!)
     let env_cache_mb = sys_parse_env_i64("CACHE_MB", 0)
-    var cache_pages = sys_parse_env_i64("CACHE_PAGES", 15196)
+    var cache_pages = sys_parse_env_i64("CACHE_PAGES", 11872)
     if env_cache_mb > 0 {
         cache_pages = (env_cache_mb * 1024 * 1024) / 4096
     }
@@ -2173,10 +2179,15 @@ fn db_open(path: *const u8) -> bool {
     let use_ckvfs  = sys_parse_env_i64("CKVFS", 1) != 0
     let want_bt = sys_parse_env_i64("BTREE", 1) != 0
     let want_tail = sys_parse_env_i64("POSTS_TAIL", 1) != 0
-    g_ck_gate = sys_parse_env_i64("CKPASS", 16000) as i32
+    g_ck_gate = sys_parse_env_i64("CKPASS", 8000) as i32
+    g_ck_min_gate = g_ck_gate
+    let ck_max = sys_parse_env_i64("CKPASS_MAX", 0)
+    if g_ck_min_gate >= 4i32 && ck_max > (g_ck_min_gate as i64) && ck_max <= 32768 {
+        g_ck_max_gate = ck_max as i32
+    }
     g_ck_hold_ms = sys_parse_env_i64("HOLDRIDE", 1500)
     g_ck_nice = sys_parse_env_i64("CKNICE", 19)
-    let walkick_mb = sys_parse_env_i64("WALKICK_MB", 8)
+    let walkick_mb = sys_parse_env_i64("WALKICK_MB", 2)
     if walkick_mb > 0 {
         g_ck_walkick_frames = (walkick_mb * 256) as i32
         g_ck_walkick_bytes = walkick_mb * 1048576
@@ -2236,9 +2247,15 @@ fn db_open(path: *const u8) -> bool {
        !db_exec(g_db, "PRAGMA synchronous = NORMAL") ||
        !db_exec(g_db, "PRAGMA temp_store = MEMORY") ||
        !db_exec(g_db, "PRAGMA mmap_size = 0") ||
-       !db_exec(g_db, "PRAGMA journal_size_limit = 0") ||
+       !db_exec(g_db, "PRAGMA journal_size_limit = -1") ||
        !db_exec(g_db, "PRAGMA wal_autocheckpoint = 0") {
         io_eprintln("sqlite pragmas failed")
+        return false
+    }
+    // Reuse the WAL after a rewind. Shrinking a multi-GiB file inside the
+    // first commit can block the event loop. The frame limits above still
+    // force checkpoints. WAL_TRIM restores physical truncation for low disk.
+    if sys_parse_env_i64("WAL_TRIM", 0) != 0 && !db_exec(g_db, "PRAGMA journal_size_limit = 0") {
         return false
     }
     // Positive page count: reserve exact 16 pages for g_ck_db -> 0 dead slots & 0 bUnderPressure!
@@ -2354,7 +2371,7 @@ fn db_open(path: *const u8) -> bool {
         // Set 64 MiB chunk size on g_ck_db (the connection that actually grows the DB file during checkpoints!)
         // Safe and instant because build.sh compiles SQLite with -DHAVE_POSIX_FALLOCATE=1.
         sqlite3_file_control(g_ck_db, "main", SQLITE_FCNTL_CHUNK_SIZE, (&chunk_sz) as *void)
-        db_exec(g_ck_db, "PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 0; PRAGMA journal_size_limit = 0; PRAGMA cache_size = 16")
+        db_exec(g_ck_db, "PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 0; PRAGMA journal_size_limit = -1; PRAGMA cache_size = 16")
         // Blocking eventfd (EFD_CLOEXEC only, NO EFD_NONBLOCK!): io_uring polls eventfd natively via
         // poll_wait without spawning iou-wrk, AND avoids immediate -EAGAIN spin on Ubuntu 6.8 kernels!
         g_ck_efd = sys_eventfd(false)

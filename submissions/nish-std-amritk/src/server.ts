@@ -149,11 +149,18 @@ export class ServerConfig {
    * Queued requests past which an overloaded loop serves the newest first
    * (`LIFO_DEPTH`; 0 serves every pass as it is read, with no queue).
    */
-  lifoDepth: i32 = 0
+  lifoDepth: i32 = 1024
   /** Every pass goes through the queue, as an overloaded one does (`QUEUE_ALWAYS`, for tests). */
   queueAlways: boolean = false
   /** Once the oldest queued request has waited this long, newest-first passes give it a share (`QUEUE_AGE_MS`, 0 never). */
   queueAgeMs: i32 = 8000
+  /**
+   * Once the oldest queued request has waited this many ms, an overloaded
+   * loop serves the newest first as it does past `lifoDepth` (`LIFO_AGE_MS`,
+   * 0 never): answering most requests inside the 40 ms before the kernel
+   * acknowledges them on its own keeps an ACK packet per request off the wire.
+   */
+  lifoAgeMs: i32 = 35
   /**
    * Return from the loop this many ms after it starts, so the process exits
    * normally (`EXIT_AFTER_MS`; 0, the default, never). Only build.sh's
@@ -380,7 +387,8 @@ export class FeedServer {
    * A pass that comes back full, or finds the queue holding any, reads all
    * that has arrived into it and then serves `QUEUE_BUDGET` of them: oldest
    * first while it is short, newest first once it holds more than `lifoDepth`
-   * and until it is nearly empty again. A loop that fell behind (a stall of
+   * or its oldest has waited `lifoAgeMs`, and until it is nearly empty and its
+   * oldest is younger than that again. A loop that fell behind (a stall of
    * the machine, a burst) would otherwise make every later request wait its
    * whole backlog out, for as long as the backlog takes to clear; served
    * newest first, requests that arrive are answered at once and only the
@@ -390,6 +398,7 @@ export class FeedServer {
   qGen: i32[]
   qAt: i64[]
   queueAgeMs: i32
+  lifoAgeMs: i32
   qHead: i32 = 0
   qLen: i32 = 0
   lifo: boolean = false
@@ -458,6 +467,7 @@ export class FeedServer {
     this.qGen = new Array<i32>(cfg.lifoDepth > 0 ? QUEUE_CAP : 1)
     this.qAt = new Array<i64>(cfg.lifoDepth > 0 ? QUEUE_CAP : 1)
     this.queueAgeMs = cfg.queueAgeMs
+    this.lifoAgeMs = cfg.lifoAgeMs
     this.feed = db.prepare(`${POST_SQL} ORDER BY p.created_at DESC, p.id DESC LIMIT 20`).expect("feed")
     this.post = db.prepare(`${POST_SQL} WHERE p.id = ?1`).expect("post")
     this.insertPost = db
@@ -875,16 +885,17 @@ export class FeedServer {
 
   /**
    * Serves up to `QUEUE_BUDGET` queued connections: the oldest first, or,
-   * from when the queue passes `lifoDepth` until it is down to a sixteenth of
-   * that, the newest first (with an eighth of the pass for the oldest once
+   * from when the queue passes `lifoDepth` or its oldest entry has waited
+   * `lifoAgeMs` until it is down to a sixteenth of that depth and its oldest
+   * is younger than that, the newest first (with an eighth of the pass for the oldest once
    * they have waited `queueAgeMs`). An entry whose connection closed since, or was
    * served by a later read, is passed over.
    */
   serveQueued(): void {
-    const conns: Conns = this.conns
-    if (!this.lifo && this.qLen > this.lifoDepth) {
+    const late: boolean = this.lifoAgeMs > 0 && this.qLen > 0 && this.passMs - this.qAt[this.qHead] >= toI64(this.lifoAgeMs)
+    if (!this.lifo && (this.qLen > this.lifoDepth || late)) {
       this.lifo = true
-    } else if (this.lifo && this.qLen <= this.lifoDepth / 16) {
+    } else if (this.lifo && this.qLen <= this.lifoDepth / 16 && !late) {
       this.lifo = false
     }
     if (this.lifo) {
@@ -903,21 +914,31 @@ export class FeedServer {
         this.qHead = (this.qHead + 1) & (QUEUE_CAP - 1)
       }
       this.qLen = this.qLen - 1
-      const c: i32 = this.qConn[at]
-      if (conns.get(c, C_FD) < 0 || conns.get(c, C_GEN) !== this.qGen[at]) {
-        continue
-      }
-      const flags: i32 = conns.get(c, C_FLAGS)
-      if ((flags & F_QUEUED) === 0) {
-        continue
-      }
-      conns.set(c, C_FLAGS, flags & ~F_QUEUED)
-      const len: i32 = conns.get(c, C_PEND)
-      if (len > 0 && conns.get(c, C_REQ) < 0) {
-        this.serve(c, conns.pend[c], len)
-        served++
-      }
+      served += this.serveSlot(at)
     }
+  }
+
+  /**
+   * Serves the connection queued in slot `at` if it is still queued there
+   * (not closed, reused or served since): 1 if it was served, else 0.
+   */
+  serveSlot(at: i32): i32 {
+    const conns: Conns = this.conns
+    const c: i32 = this.qConn[at]
+    if (conns.get(c, C_FD) < 0 || conns.get(c, C_GEN) !== this.qGen[at]) {
+      return 0
+    }
+    const flags: i32 = conns.get(c, C_FLAGS)
+    if ((flags & F_QUEUED) === 0) {
+      return 0
+    }
+    conns.set(c, C_FLAGS, flags & ~F_QUEUED)
+    const len: i32 = conns.get(c, C_PEND)
+    if (len > 0 && conns.get(c, C_REQ) < 0) {
+      this.serve(c, conns.pend[c], len)
+      return 1
+    }
+    return 0
   }
 
   acceptAll(): void {

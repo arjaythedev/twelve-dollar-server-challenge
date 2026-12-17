@@ -95,17 +95,37 @@ machine) or in instructions a request:
   6.8 advertises (the buffer times the share of a packet's memory that is
   payload, a few percent for a request of a hundred-odd bytes); why larger
   ones also did worse is not established.
-- **An overload queue, off by default (`LIFO_DEPTH=0`)** (`src/server.ts`):
-  with `LIFO_DEPTH` set, a loop that is behind reads arrivals into a queue
-  and, past that many queued, serves the newest first, with an eighth of
-  each pass for the oldest once they have waited `QUEUE_AGE_MS` (the idea is
-  [fsharp-uring-delneg](../fsharp-uring-delneg)'s bounded passes). On the
-  replica at 320,000 users it passed more 2-minute probes than the same
-  build without it (7 of 8 against 7 of 10) and at 300,000 gave p95
-  32–34 ms against 103–315 ms, but on the benchmark box at `f8df080` it held
-  290,000 and failed 300,000 on p99 (3.47 s): once the box stays overloaded
-  the requests it makes wait only wait longer. It is kept as a setting and
-  left off.
+- **An overload queue that serves the newest first once a request has
+  waited 35 ms (`LIFO_DEPTH=1024`, `LIFO_AGE_MS=35`)** (`src/server.ts`): a
+  loop that is behind reads arrivals into a queue and serves them oldest
+  first. It switches to newest first once more than `LIFO_DEPTH` are queued or
+  the oldest has waited `LIFO_AGE_MS`. While newest first, an eighth of each
+  pass goes to the oldest once they have waited `QUEUE_AGE_MS` (the idea is
+  [fsharp-uring-delneg](../fsharp-uring-delneg)'s bounded passes; the age
+  switch is [ficshscript-iouring-32bitx64bit](../ficshscript-iouring-32bitx64bit)'s).
+  The age switch targets what makes a bad run spiral: Linux acknowledges
+  a request on its own once its reply is 40 ms late (a delayed ACK), so every
+  late reply costs a packet more, that kernel time makes more replies late,
+  and so on. Below that point the server sends one data packet per request.
+  Serving the newest first answers most requests inside the 40 ms and leaves
+  the backlog to wait. On the replica at 300,000 users with a real-time
+  process taking 30% of the core (the setting that fails the way the
+  benchmark box's bad runs do), 3 interleaved rounds against `ea8a52e` (the
+  same build with the queue off):
+
+  | | Passes | p95 | p99 | Delayed ACKs per segment in | Packets out |
+  | --- | --- | --- | --- | --- | --- |
+  | queue off | 0 of 3 | 643–952 ms | 1,103–1,533 ms | 0.072–0.082 | 8.2–8.6M |
+  | this | 2 of 3 | 11–94 ms | 365–2,118 ms | 0.029–0.038 | 6.6–6.9M |
+
+  Over all 12 runs with these settings so far it passed 4. A depth-only
+  switch (`f8df080`) had held 290,000 on the benchmark box and failed 300,000
+  on p99 (3.47 s). Tried and dropped: serving the oldest queued requests aged
+  400–950 ms with a quarter of each newest-first pass, as FicshScript's head
+  salvage does. It passed 2 of 6 against 1 of 6 without it, but each request
+  it served left a slot in the middle of the queue that only drains with the
+  queue. Under a long overload the queue filled its 262,144 slots once (p99
+  19.7 s) and reached 172,000 in another run (p99 11.5 s).
 - **5 ms write window (`WRITE_WIN_MS=5`)** (`src/main.ts`): writes are
   gathered for up to 5 ms (or 256 of them) and committed as one group,
   instead of one group a pass (about every 2.6 ms at 300,000 users). On a local rig at
@@ -424,8 +444,9 @@ position), `RCVBUF` (16384; 0 keeps the kernel's
 default), `QUICKACK` (0; 1 leaves `TCP_QUICKACK` on), `RING_RESERVE` (327000;
 pre-allocates rings for this many connections at startup, 0 disables), `TRIM_MS` (15000;
 `malloc_trim(0)` interval in ms, 0 disables),
-`LIFO_DEPTH` (0, no queue; queued requests past which an overloaded loop serves the
-newest first), `QUEUE_AGE_MS` (8000; the wait after which the
+`LIFO_DEPTH` (1024; queued requests past which an overloaded loop serves the
+newest first, 0 for no queue), `LIFO_AGE_MS` (35; the oldest queued request's wait
+after which it serves the newest first too, 0 never), `QUEUE_AGE_MS` (8000; the wait after which the
 oldest queued requests get an eighth of each pass, 0 never), `QUEUE_ALWAYS`
 (0; 1 sends every pass through the queue, for tests),
 `ACCEPT_MAX` (0; on descriptors, the most connections accepted a readiness event, 0 for no limit), `STATS` (0; 1 prints the

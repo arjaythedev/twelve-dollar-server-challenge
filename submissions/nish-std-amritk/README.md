@@ -12,19 +12,21 @@ written through prepared statements), `nish/json` and `nish/json-tokenizer`,
 `nish/bytes` and `nish/crypto/hmac`. No third-party package is used, and
 SQLite is unmodified.
 
-**Builds with Nish 0.70.0.** Changes since the version of this entry that
+**Builds with Nish 0.69.0.** Changes since the version of this entry that
 scored 295,000 (#606), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
 
-- **Transparent huge pages for memory** (`start.sh`, Nish 0.70.0):
-  `start.sh` sets `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` unless one is set,
-  so glibc's malloc madvises its heap, where SQLite's page cache lives, for
-  2 MiB pages; Nish 0.70.0 backs its io_uring connection tables and large
-  page caches with 2 MiB pages itself. Both are settings of this process
-  only. On the replica at 280,000 users the server's data-TLB misses per
-  request fell from 10-11 to 6-8 (hardware counters, user space).
-  `test/test.sh` 42/42.
+- **No transparent huge pages** (tried and taken back): with
+  `glibc.malloc.hugetlb=1` in `start.sh` and Nish 0.70.0, which also backs
+  its own tables with huge pages, the box's 4 KiB-page data-TLB misses fell
+  from 10-11 to 6-8 a request at 280,000 users. But at 300,000 users with
+  the box's memory nearly all in socket buffers, each fault in a region
+  advised for huge pages made the kernel compact memory synchronously
+  (THP defrag `madvise`): 200-545 compaction stalls a 5-minute run, about
+  99% of them failing and falling back to 4 KiB pages, against none without
+  them, and the benchmark box scored 270,000 for it. So the entry builds
+  with Nish 0.69.0 again and leaves malloc as it was.
 
 - **Nish 0.69.0** (`install.sh`): the release whose cursors step to and seek
   a table row without a second call into SQLite, and whose index range count

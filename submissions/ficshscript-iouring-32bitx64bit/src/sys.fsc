@@ -1,5 +1,6 @@
 // sys.fsc - Linux x86-64 raw syscalls, libc externs, socket helpers, UTC clock, THP 2M mmap, mlock, fadvise
 import std.os
+import std.env
 import std.mem
 
 // Linux x86-64 syscall numbers
@@ -84,9 +85,6 @@ const ERR_ENOBUFS         = 105
 const ERR_ECANCELED       = 125
 
 // libc externs
-extern "libc.so.6" fn getenv(name: *const u8) -> *u8
-extern "libc.so.6" fn dlopen(filename: *const u8, flags: i32) -> *void
-extern "libc.so.6" fn dlsym(handle: *void, symbol: *const u8) -> *void
 extern "libc.so.6" fn mallopt(param: i32, value: i32) -> i32
 extern "libc.so.6" fn malloc_trim(pad: u64) -> i32
 @link_name("malloc")
@@ -367,9 +365,15 @@ fn sys_format_utc_now(out24: *u8) {
     sys_format_utc_from(sec, nsec, out24)
 }
 
+// Leave room for any single environment entry on x86-64 Linux (32 pages).
+const ENV_VALUE_CAP = 131072
+const DEFAULT_SECRET = "twelve-dollar-challenge"
+
 fn sys_parse_env_i64(name: *const u8, dflt: i64) -> i64 {
-    let v = getenv(name)
-    if v == null || v[0] == 0u8 { return dflt }
+    var value: [64]u8
+    let n = env_get(name, value[..])
+    if n <= 0 || n >= 64 { return dflt }
+    let v = &value[0]
     var neg = false
     var i: i64 = 0
     if v[0] == '-' as u8 { neg = true; i = 1 }

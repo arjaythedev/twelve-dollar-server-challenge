@@ -12,6 +12,7 @@ import db
 import std.mem
 import std.sync
 import std.io
+import std.dynlib
 
 const MAX_RINGS       = 12
 const MAX_LISTENERS   = 8
@@ -19,8 +20,8 @@ const MAX_ARENAS      = 127
 const MAX_FREE_ARENAS = 4
 const ARENA_SIZE      = 1048576 // 1 MiB
 const MAX_STAGED      = 1024    // strictly < sq_entries (2048) so publish never overflows SQ
-const MAX_QUEUE_CAP   = 131072  // power of 2 circular deque (3 MiB VMA, reset to 0 + MADV_DONTNEED when idle!)
-const MAX_QUEUE_MASK  = 131071
+const MAX_QUEUE_CAP   = 524288  // 12 MiB demand-paged, enough for one read per connection on six full rings
+const MAX_QUEUE_MASK  = MAX_QUEUE_CAP - 1
 const HELD_Q_CAP      = 262144  // power of 2 circular FIFO for pre-validated held writes (demand-paged)
 const HELD_Q_MASK     = 262143
 const HELD_ARENA_CAP  = 16777216 // 16 MiB virtual bump arena for held POST /posts body+username (~4-8 KiB RSS)
@@ -182,7 +183,14 @@ var g_answers_cap: i64 = 192
 var g_wait_min: u32 = 192u32
 var g_wait_ns: i64 = 2000000  // active-load batch wait timeout (2.0 ms default, tunable via WAIT_US)
 var g_mr_wait: u32 = 128u32   // aggregate multi-ring pending-CQE wake threshold (tunable via MR_WAIT)
-var g_wwin_ns: i64 = 20000000 // 20 ms default write batching window (~50 commits/s -> ~48 writes/commit!)
+const DEFAULT_WWIN_MS = 12
+var g_wwin_ns: i64 = DEFAULT_WWIN_MS * 1000000
+// Optional pressure controls. The base window remains the idle deadline.
+var g_wwin_max_ns: i64 = 0
+var g_recovery_wait_ns: i64 = 0
+var g_busy_passes: i64 = 0
+var g_stat_wide: i64 = 0
+var g_stat_recovery: i64 = 0
 var g_wwin_batch: u32 = 96u32 // early commit threshold when a full write batch is ready
 var g_lifo_age_ms: u32 = 8000u32       // deep age 50% FIFO threshold
 var g_lifo_failsafe_ms: u32 = 24000u32 // pre-reap 100% FIFO failsafe threshold (prevents <40ms DelACK starvation!)
@@ -243,6 +251,72 @@ var g_stat_reqs: i64 = 0
 var g_stat_passes: i64 = 0
 var g_stat_enobufs: i64 = 0
 var g_stat_commits: i64 = 0
+
+// STATS=2 adds per-interval high water marks and timing. No clocks on
+// individual requests. Histogram buckets have inclusive upper bounds in us.
+var g_ready_full: i64 = 0
+var g_ready_peak: u32 = 0u32
+var g_held_peak: u32 = 0u32
+var g_age_peak: u32 = 0u32
+var g_pass_peak_us: i64 = 0
+var g_wait_total_us: i64 = 0
+var g_commit_peak_us: i64 = 0
+var g_commit_hist: [16]i64
+var g_commit_samples: i64 = 0
+
+fn srv_record_commit(ns: i64) {
+    let us = (ns + 999) / 1000
+    if us > g_commit_peak_us { g_commit_peak_us = us }
+    var i: i64 = 0
+    while i < 15 && (16 << i) < us { i += 1 }
+    g_commit_hist[i] += 1
+    g_commit_samples += 1
+}
+
+fn srv_commit_quantile(pct: i64) -> i64 {
+    if g_commit_samples == 0 { return 0 }
+    var left = (g_commit_samples * pct + 99) / 100
+    var i: i64 = 0
+    while i < 15 {
+        left -= g_commit_hist[i]
+        if left <= 0 {
+            let limit = 16 << i
+            if limit < g_commit_peak_us { return limit }
+            break
+        }
+        i += 1
+    }
+    return g_commit_peak_us
+}
+
+fn srv_print_detail() {
+    io_eprint(" ready_full="); io_eprint_i64(g_ready_full)
+    io_eprint(" ready_max="); io_eprint_i64(g_ready_peak as i64)
+    io_eprint(" held_max="); io_eprint_i64(g_held_peak as i64)
+    io_eprint(" age_ms="); io_eprint_i64(g_age_peak as i64)
+    io_eprint(" work_max_us="); io_eprint_i64(g_pass_peak_us)
+    io_eprint(" wait_total_us="); io_eprint_i64(g_wait_total_us)
+    io_eprint(" commit95_us="); io_eprint_i64(srv_commit_quantile(95))
+    io_eprint(" commit99_us="); io_eprint_i64(srv_commit_quantile(99))
+    io_eprint(" commit_max_us="); io_eprint_i64(g_commit_peak_us)
+    io_eprint(" ck_max_us="); io_eprint_i64(g_ck_max_us)
+    io_eprint(" checkpoints="); io_eprint_i64(g_ck_completed)
+    io_eprint(" frames="); io_eprint_i64(g_wal_written)
+    io_eprint(" changes="); io_eprint_i64(g_db_changes)
+    io_eprint(" wide_passes="); io_eprint_i64(g_stat_wide)
+    io_eprint(" recovery_passes="); io_eprint_i64(g_stat_recovery)
+    io_eprint(" ck_gate="); io_eprint_i64(g_ck_gate as i64)
+    io_eprint(" rewinds="); io_eprint_i64(g_wal_rewinds)
+    g_ready_peak = g_ready_len
+    g_held_peak = g_held_len
+    g_age_peak = 0u32
+    g_pass_peak_us = 0
+    g_wait_total_us = 0
+    g_ck_max_us = 0
+    g_commit_peak_us = 0
+    g_commit_samples = 0
+    mem_set_bytes((&g_commit_hist[0]) as *u8, 0u8, 16 * sizeof(i64))
+}
 
 // =========================================================================
 // user_data helpers
@@ -518,7 +592,10 @@ fn ready_push_req(ridx: i64, slot: u32, gen: u32, now_ms: u32, kind: u8, post_id
     if conns == null || rq == null { return false }
     let c = &conns[slot as i64]
     if (c.flags & (CF_IN_READY | CF_IN_HELD | CF_CLOSING)) != 0u16 { return true }
-    if g_ready_len >= MAX_QUEUE_CAP as u32 { return false }
+    if g_ready_len >= MAX_QUEUE_CAP as u32 {
+        g_ready_full += 1
+        return false
+    }
     c.flags = c.flags | CF_IN_READY
     let idx = (g_ready_tail & (MAX_QUEUE_MASK as u32)) as i64
     var fl: u8 = 0u8
@@ -535,6 +612,7 @@ fn ready_push_req(ridx: i64, slot: u32, gen: u32, now_ms: u32, kind: u8, post_id
     }
     g_ready_tail += 1u32
     g_ready_len += 1u32
+    if g_db_metrics && g_ready_len > g_ready_peak { g_ready_peak = g_ready_len }
     if g_ready_tail > g_ready_hwm { g_ready_hwm = g_ready_tail }
     g_had_backlog = true
     return true
@@ -597,6 +675,7 @@ fn held_push_write(ridx: i64, slot: u32, gen: u32, route: u8, ka: bool, uid: i64
     }
     g_held_tail += 1u32
     g_held_len += 1u32
+    if g_db_metrics && g_held_len > g_held_peak { g_held_peak = g_held_len }
     if g_held_tail > g_held_hwm { g_held_hwm = g_held_tail }
     return true
 }
@@ -747,52 +826,27 @@ fn stage_const_err(ridx: i64, slot: u32, gen: u32, err_idx: i64, keep_alive: boo
 // Five API Endpoint Handlers
 // =========================================================================
 
+// Specialize the database read at compile time. Both direct and queued
+// reads use this path, without reconstructing an HttpReq for queued reads.
 @no_bounds_check
-fn handle_request(ridx: i64, slot: u32, gen: u32, buf: *const u8, req: *HttpReq, now_ns: i64, now_sec: i64) {
-    g_stat_reqs += 1
-    let ka = req.keep_alive
-    let route = req.route
-
-    if route == ROUTE_FEED as i32 {
-        // Reserve 131,072 bytes (covers 20 posts x 500 worst-case \u00XX escaped chars + authors + headers)
-        let aid = arena_ensure(131072)
-        if aid < 0i16 {
-            stage_const_err(ridx, slot, gen, ERR_INTERNAL, ka, false)
-            return
-        }
-        let a = &g_arenas[aid as i64]
-        let base = a.pos
-        let body_start = base + HTTP_HDR_RESERVE
-        var o = JsonOut { buf: a.buf, pos: body_start, cap: ARENA_SIZE }
+fn serve_read[const Feed: bool](ridx: i64, slot: u32, gen: u32, ka: bool, pid: i64) {
+    var reserve: i64 = 16384
+    if Feed { reserve = 131072 }
+    let aid = arena_ensure(reserve)
+    if aid < 0i16 {
+        stage_const_err(ridx, slot, gen, ERR_INTERNAL, ka, false)
+        return
+    }
+    let a = &g_arenas[aid as i64]
+    let body_start = a.pos + HTTP_HDR_RESERVE
+    var o = JsonOut { buf: a.buf, pos: body_start, cap: ARENA_SIZE }
+    if Feed {
         if !db_read_feed(&o) {
             stage_const_err(ridx, slot, gen, ERR_INTERNAL, ka, false)
             return
         }
-        let blen = o.pos - body_start
-        var rstart: i64 = 0; var rlen: i64 = 0
-        http_prepend_headers(a.buf, body_start, blen, 200i32, ka, &rstart, &rlen)
-        a.pos = o.pos
-        a.refs += 1i32
-        // Phase 1 reads always run before any writes in the pass -> already committed data!
-        stage_resp(ridx, slot, gen, (a.buf + rstart) as *const u8, rlen as i32, aid, !ka, false)
-        return
-    }
-
-    if route == ROUTE_GET_POST as i32 {
-        if !req.id_valid {
-            stage_const_err(ridx, slot, gen, ERR_INVALID_ID, ka, false)
-            return
-        }
-        let aid = arena_ensure(16384)
-        if aid < 0i16 {
-            stage_const_err(ridx, slot, gen, ERR_INTERNAL, ka, false)
-            return
-        }
-        let a = &g_arenas[aid as i64]
-        let base = a.pos
-        let body_start = base + HTTP_HDR_RESERVE
-        var o = JsonOut { buf: a.buf, pos: body_start, cap: ARENA_SIZE }
-        let rr = db_read_post(req.post_id, &o)
+    } else {
+        let rr = db_read_post(pid, &o)
         if rr == 0 {
             stage_const_err(ridx, slot, gen, ERR_POST_NOT_FOUND, ka, false)
             return
@@ -801,12 +855,31 @@ fn handle_request(ridx: i64, slot: u32, gen: u32, buf: *const u8, req: *HttpReq,
             stage_const_err(ridx, slot, gen, ERR_INTERNAL, ka, false)
             return
         }
-        let blen = o.pos - body_start
-        var rstart: i64 = 0; var rlen: i64 = 0
-        http_prepend_headers(a.buf, body_start, blen, 200i32, ka, &rstart, &rlen)
-        a.pos = o.pos
-        a.refs += 1i32
-        stage_resp(ridx, slot, gen, (a.buf + rstart) as *const u8, rlen as i32, aid, !ka, false)
+    }
+    var rstart: i64 = 0
+    var rlen: i64 = 0
+    http_prepend_headers(a.buf, body_start, o.pos - body_start, 200i32, ka, &rstart, &rlen)
+    a.pos = o.pos
+    a.refs += 1i32
+    stage_resp(ridx, slot, gen, (a.buf + rstart) as *const u8, rlen as i32, aid, !ka, false)
+}
+
+@no_bounds_check
+fn handle_request(ridx: i64, slot: u32, gen: u32, buf: *const u8, req: *HttpReq, now_ns: i64, now_sec: i64) {
+    g_stat_reqs += 1
+    let ka = req.keep_alive
+    let route = req.route
+
+    if route == ROUTE_FEED as i32 {
+        serve_read[true](ridx, slot, gen, ka, 0)
+        return
+    }
+    if route == ROUTE_GET_POST as i32 {
+        if !req.id_valid {
+            stage_const_err(ridx, slot, gen, ERR_INVALID_ID, ka, false)
+            return
+        }
+        serve_read[false](ridx, slot, gen, ka, req.post_id)
         return
     }
 
@@ -1231,17 +1304,11 @@ fn srv_dispatch_ready_item(item: ReadyReq, now_ns: i64, now_sec: i64, now_ms: u3
 
     let ka = (item.flags & 1u8) != 0u8
     if kind == RREQ_FEED {
-        var req: HttpReq
-        req.route = ROUTE_FEED as i32
-        req.keep_alive = ka
-        handle_request(ridx, slot, c.gen, null as *const u8, &req, now_ns, now_sec)
+        g_stat_reqs += 1
+        serve_read[true](ridx, slot, c.gen, ka, 0)
     } else if kind == RREQ_GET_POST {
-        var req: HttpReq
-        req.route = ROUTE_GET_POST as i32
-        req.keep_alive = ka
-        req.id_valid = true
-        req.post_id = item.post_id
-        handle_request(ridx, slot, c.gen, null as *const u8, &req, now_ns, now_sec)
+        g_stat_reqs += 1
+        serve_read[false](ridx, slot, c.gen, ka, item.post_id)
     } else if kind == RREQ_HEALTH {
         var req: HttpReq
         req.route = ROUTE_HEALTH as i32
@@ -2152,6 +2219,7 @@ fn srv_housekeeping(now_ns: i64) {
         io_eprint(" ready="); io_eprint_i64(g_ready_len as i64)
         io_eprint(" held="); io_eprint_i64(g_held_len as i64)
         io_eprint(" enobufs="); io_eprint_i64(g_stat_enobufs)
+        if g_db_metrics { srv_print_detail() }
         io_eprintln("")
     }
 }
@@ -2203,7 +2271,15 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
     g_wait_min = sys_parse_env_i64("WAIT_MIN", 128) as u32
     g_wait_ns = sys_parse_env_i64("WAIT_US", 2000) * 1000
     g_mr_wait = sys_parse_env_i64("MR_WAIT", 128) as u32
-    g_wwin_ns = sys_parse_env_i64("WWIN", 20) * 1000000
+    g_wwin_ns = sys_parse_env_i64("WWIN", DEFAULT_WWIN_MS) * 1000000
+    let max_ms = sys_parse_env_i64("WWIN_MAX", 0)
+    if max_ms > 0 && max_ms <= 32 && g_wwin_ns > 0 && max_ms * 1000000 > g_wwin_ns {
+        g_wwin_max_ns = max_ms * 1000000
+    }
+    let recovery_us = sys_parse_env_i64("RECOVERY_US", 0)
+    if recovery_us > 0 && recovery_us <= 2000 && recovery_us * 1000 < g_wait_ns {
+        g_recovery_wait_ns = recovery_us * 1000
+    }
     g_wwin_batch = sys_parse_env_i64("WWIN_BATCH", 96) as u32
     g_bufs_per_ring = sys_parse_env_i64("BUFS", 2048) as u32
     g_buf_size = sys_parse_env_i64("BUFSZ", 512) as u32
@@ -2214,7 +2290,9 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
     let quickack = sys_parse_env_i64("QUICKACK", 0) as i32
     let defer_acc = sys_parse_env_i64("DEFACC", 1) as i32
     g_ready_fifo = sys_parse_env_i64("READY_FIFO", 0) != 0
-    g_stats_enabled = sys_parse_env_i64("STATS", 0) != 0
+    let stats = sys_parse_env_i64("STATS", 0)
+    g_stats_enabled = stats != 0
+    g_db_metrics = stats >= 2
 
     // Precompute HS256 key schedule (NOT a token cache)
     sha_hmac_init(jwt_secret, str_len(jwt_secret))
@@ -2299,6 +2377,8 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
     let hq_base = g_held_q
     while ai32_load_relaxed(&g_stop) == 0i32 {
         g_stat_passes += 1
+        var pass_start: i64 = 0
+        if g_db_metrics { pass_start = sys_now_ns() }
 
         // Phase 0 (RX Harvest): flush deferred DEFER_TASKRUN RX task_work on r0..rN BEFORE reap!
         // Zero syscalls when neither IORING_SQ_TASKRUN nor IORING_SQ_CQ_OVERFLOW is set -> 0 orphaned CQEs!
@@ -2316,6 +2396,10 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
         let now_sec = g_pass_sec
         let now_ms = (now_ns / 1000000) as u32
 
+        if g_db_metrics && g_ready_len > 0u32 {
+            let age = now_ms - g_ready_q[(g_ready_head & (MAX_QUEUE_MASK as u32)) as i64].queued_at_ms
+            if age > g_age_peak { g_age_peak = age }
+        }
         g_answers_left = g_answers_cap
         g_pass_had_writes = false
         g_pass_write_vals = 0
@@ -2398,6 +2482,23 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
             srv_drain_ready(now_ns, now_sec, now_ms, head_salvaged)
         }
 
+        // A backlog has to survive multiple passes to widen the window.
+        // Decay after draining so one isolated burst does not keep it wide.
+        var window_ns = g_wwin_ns
+        if g_wwin_max_ns > 0 || g_recovery_wait_ns > 0 {
+            if g_ready_len > 0u32 || rq_left || hit_cq_cap {
+                if g_busy_passes < 8 { g_busy_passes += 2 }
+                if g_busy_passes > 8 { g_busy_passes = 8 }
+            } else if g_busy_passes > 0 {
+                g_busy_passes -= 1
+            }
+            if g_wwin_max_ns > 0 && g_busy_passes >= 4 {
+                window_ns = g_wwin_max_ns
+                if g_busy_passes < 8 { window_ns = (g_wwin_ns + window_ns) / 2 }
+                if g_db_metrics { g_stat_wide += 1 }
+            }
+        }
+
         // Phase 2 (Writes only): trigger on batch full, last-commit window, OR oldest held write age (fixes partial-drain double-wait!)
         var cur_ns = now_ns
         if !db_writes_held() && g_held_len > 0u32 {
@@ -2408,8 +2509,8 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
                 let hidx = (g_held_head & (HELD_Q_MASK as u32)) as i64
                 oldest_held_ns = ((cur_ms - hq_base[hidx].queued_at_ms) as i64) * 1000000
             }
-            if g_wwin_ns == 0 || g_held_len >= g_wwin_batch ||
-               (cur_ns - g_last_commit_ns) >= g_wwin_ns || oldest_held_ns >= g_wwin_ns {
+            if window_ns == 0 || g_held_len >= g_wwin_batch ||
+               (cur_ns - g_last_commit_ns) >= window_ns || oldest_held_ns >= window_ns {
                 sys_realtime(&g_pass_sec, &g_pass_nsec)
                 g_last_rt_ns = cur_ns
                 db_close_cursors()
@@ -2419,11 +2520,14 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
         }
 
         // Phase 3: Commit pass transaction (group commit barrier!) & publish staged write responses
+        var commit_start: i64 = 0
+        if g_db_metrics && g_pass_had_writes { commit_start = sys_now_ns() }
         let commit_ok = db_end_pass(false)
         if g_pass_had_writes {
             cur_ns = sys_now_ns()
             g_last_commit_ns = cur_ns
             g_stat_commits += 1
+            if g_db_metrics { srv_record_commit(cur_ns - commit_start) }
         }
         if g_staged_len > 0 {
             srv_publish_staged(commit_ok)
@@ -2483,7 +2587,7 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
         let r0_pend = r0.sq_local - r0.sq_pushed
         if r0_sync > r0_pend { r0_sync = r0_pend }
 
-        let end_now_ns = cur_ns
+        let end_now_ns = sys_now_ns()
         if tot_cqes >= 16u32 {
             quiet_streak = 0u32
         } else if prev_waited && quiet_streak < 2u32 {
@@ -2491,21 +2595,32 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
         }
         let active_load = quiet_streak < 2u32
 
-        var oldest_held_rem = g_wwin_ns
+        var oldest_held_rem = window_ns
         if g_held_len > 0u32 && hq_base != null {
             let end_ms = (end_now_ns / 1000000) as u32
             let hidx2 = (g_held_head & (HELD_Q_MASK as u32)) as i64
             let age_ns = ((end_ms - hq_base[hidx2].queued_at_ms) as i64) * 1000000
-            oldest_held_rem = g_wwin_ns - age_ns
+            oldest_held_rem = window_ns - age_ns
         }
         let next_write_ready = !db_writes_held() &&
-                               (g_wwin_ns == 0 || g_held_len >= g_wwin_batch ||
-                                (end_now_ns - g_last_commit_ns) >= g_wwin_ns || oldest_held_rem <= 0)
+                               (window_ns == 0 || g_held_len >= g_wwin_batch ||
+                                (end_now_ns - g_last_commit_ns) >= window_ns || oldest_held_rem <= 0)
         let pending_real = other_real_cq + r0_cq_now
         // Zero-syscall !active_load TASKRUN guard guarantees 0 us low-load sleep on r1..rN!
-        let cq_wake = (!active_load && (pending_real > 0u32 || other_taskrun)) || pending_real >= g_mr_wait
+        var wait_ns = g_wait_ns
+        var wake_count = g_mr_wait
+        // A short recovery wait catches deferred completions without spinning
+        // on a taskrun flag. Existing work always bypasses the wait entirely.
+        if g_recovery_wait_ns > 0 && g_busy_passes > 0 && (other_taskrun || pending_real > 0u32) {
+            wait_ns = g_recovery_wait_ns
+            if wake_count > 32u32 { wake_count = 32u32 }
+            if g_db_metrics { g_stat_recovery += 1 }
+        }
+        let cq_wake = (!active_load && (pending_real > 0u32 || other_taskrun)) || pending_real >= wake_count
         let more_work = g_ready_len > 0u32 || (next_write_ready && g_held_len > 0u32) ||
                         rq_left || hit_cq_cap || cq_wake
+        var enter_start: i64 = 0
+        if g_db_metrics { enter_start = sys_now_ns() }
         if more_work {
             ring_submit_and_flush(r0)
             prev_waited = false
@@ -2514,11 +2629,11 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
             }
         } else if g_held_len > 0u32 && !db_writes_held() {
             // Writes waiting for write window -> sleep up to min(remaining window, oldest_held_rem, batch wait)
-            var rem = g_wwin_ns - (end_now_ns - g_last_commit_ns)
+            var rem = window_ns - (end_now_ns - g_last_commit_ns)
             if oldest_held_rem < rem { rem = oldest_held_rem }
             if rem < 100000 { rem = 100000 }
-            if rem > g_wwin_ns { rem = g_wwin_ns }
-            if (sec_active || active_load) && rem > g_wait_ns { rem = g_wait_ns }
+            if rem > window_ns { rem = window_ns }
+            if (sec_active || active_load) && rem > wait_ns { rem = wait_ns }
             var min_c: u32 = r0_cq_now + 1u32
             if active_load {
                 var scaled_min = g_wait_min / active_rings
@@ -2537,7 +2652,7 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
             var mc = r0_cq_now + r0_sync + scaled_min
             let mc_cap = r0.cq_entries >> 2
             if mc > mc_cap { mc = mc_cap }
-            ring_enter(r0, mc, g_wait_ns)
+            ring_enter(r0, mc, wait_ns)
             prev_waited = true
         } else if sec_active {
             // Secondary rings active while quiet: wake on 1 event or 1 ms
@@ -2548,17 +2663,27 @@ fn srv_start(host: *const u8, port: u16, db_path: *const u8, jwt_secret: *const 
             ring_enter(r0, r0_cq_now + 1u32, 50000000)
             prev_waited = true
         }
+        if g_db_metrics {
+            let done = sys_now_ns()
+            var work = done - pass_start
+            if prev_waited {
+                g_wait_total_us += (done - enter_start) / 1000
+                work = enter_start - pass_start
+            }
+            if work / 1000 > g_pass_peak_us { g_pass_peak_us = work / 1000 }
+        }
         g_ring_sync_sub[0] = 0u32
     }
     db_close()
     // If built with an instrumented PGO libsqlite3td.so during build.sh, flush gcov data cleanly
-    let lh = dlopen("libsqlite3td.so", 1i32)
+    let lh = dynlib_open("libsqlite3td.so", DYNLIB_LAZY)
     if lh != null {
-        let gd = dlsym(lh, "__gcov_dump")
+        let gd = dynlib_sym(lh, "__gcov_dump")
         if gd != null {
             let dump_fn = gd as extern fn()
             dump_fn()
         }
+        dynlib_close(lh)
     }
     c_exit(0i32)
     return 0

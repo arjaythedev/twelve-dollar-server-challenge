@@ -107,7 +107,7 @@ if [ "$PGO" = "1" ]; then
       # Discard seeding profile counts so GCC PGO reflects 100% live server workload (reads, writes, fsc-ck checkpoints)!
       rm -f "$PGO_DIR"/*.gcda
       LD_LIBRARY_PATH="$PWD/bin" SQLITE_PATH="$TRAIN_DB" JWT_SECRET="pgo-train-secret" \
-        HOST="127.0.0.1" PORT="$TRAIN_PORT" PRE_RINGS=1 WWIN=20 WWIN_BATCH=96 CKPASS=2000 WALKICK_MB=2 OSSL_SHA=0 \
+        HOST="127.0.0.1" PORT="$TRAIN_PORT" PRE_RINGS=1 WWIN=12 WWIN_BATCH=96 CKPASS=2000 WALKICK_MB=2 OSSL_SHA=0 \
         ./bin/server > "$PGO_DIR/srv.log" 2>&1 &
       SRV_PID=$!
       ready=0

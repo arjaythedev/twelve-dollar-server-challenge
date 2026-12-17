@@ -5,6 +5,7 @@ import hmac
 import json
 import math
 import os
+import resource
 import time
 from dataclasses import dataclass, field
 from typing import NamedTuple
@@ -41,7 +42,13 @@ END = b"\r\n\r\n"
 # Direct descriptors live in the rings' tables, not in the process table, so the 65,535 descriptor limit does not apply.
 # Memory is the cap: at most 4.2 KB per open connection, so 150,000 connections take about 0.63 GB, plus the 64 MB page cache
 # and the interpreter. That fits a 2 GB box with room left. Each ring holds 65,535 slots, so this uses three rings.
-OPEN_LIMIT = int(os.environ.get("OPEN_LIMIT", "150000"))
+#: the kernel sizes each ring's table by the soft descriptor limit, and the transport allows 16 rings.
+#  A small soft limit is raised to the hard limit, and the connection limit shrinks to what the rings hold.
+_soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+if _soft < 65535 and _soft != _hard:
+    _soft = 65535 if _hard == resource.RLIM_INFINITY else min(_hard, 65535)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (_soft, _hard))
+OPEN_LIMIT = min(int(os.environ.get("OPEN_LIMIT", "150000")), 14 * _soft)
 KEEP_ALIVE_LIMIT = OPEN_LIMIT
 MAX_HEAD = 16384
 MAX_BODY = 16384

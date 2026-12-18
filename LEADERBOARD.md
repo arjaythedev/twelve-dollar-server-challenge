@@ -2067,7 +2067,10 @@ on p99 3.83 s, 290,000 the 2-minute probe on p99 4.54 s, 300,000 on p99 1.36 s),
 row, not merged. Re-run at #613's head `b23bf4e` (built with Nish 0.71.0, overload queue off by default again,
 2026-12-17): **290,000** held 5 min (27,557 req/s, p95 119.0 / p99 460.4 ms, 75 % CPU, 24 µs/req, 0 errors, 874 MB;
 300,000 failed the 2-minute probe on p95/p99 (1.00 / 3.72 s), 320,000 on p95/p99 (991 ms / 1.55 s)), 42/42 tests, still
-below the merged row, not merged.
+below the merged row, not merged. Re-run at #613's head `9ed8049` (built with Nish 0.72.0, 2026-12-18): **285,000** held
+5 min (27,153 req/s, p95 31.1 / p99 214.0 ms, 70 % CPU, 23 µs/req, 0 errors, 1,612 MB; 300,000 passed the 2-minute probe
+but failed the 5-minute hold on p95/p99 (223 ms / 1.03 s), 310,000 the 2-minute probe on p95/p99 (780 ms / 1.65 s)),
+42/42 tests, still below the merged row, not merged.
 
 ᶷ **c-uring-festoinc** stays on its merged #610 row. Follow-up PR **#611** (`e8d02d5`, multishot recv, direct JSON
 serialization, HMAC ctx reuse, 2026-12-12): **150,000** held 5 min (14,763 req/s, p95 6.9 / p99 87.4 ms, 62 % CPU, 0

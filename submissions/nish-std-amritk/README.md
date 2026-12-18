@@ -12,12 +12,23 @@ written through prepared statements), `nish/json` and `nish/json-tokenizer`,
 `nish/bytes` and `nish/crypto/hmac`. No third-party package is used, and
 SQLite is unmodified.
 
-**Builds with Nish 0.71.0.** Changes since the version of this entry that
+**Builds with Nish 0.72.0.** Changes since the version of this entry that
 scored 295,000 (#606), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
 
-- **Nish 0.71.0** (`install.sh`): a cursor call on a handle other than the
+- **Nish 0.72.0** (`install.sh`): small io_uring receives are held as
+  views of the ring's buffer instead of copied out; small responses are
+  sent from per-ring arena pages instead of 8 KiB pool chunks, so steady
+  traffic no longer allocates send buffers (on the replica at 300,000 users
+  the old pool allocated about one new chunk every 30 sends, and the arena
+  build allocated none after the ramp); and the index range count counts
+  back from where its cursor stands. Exact user instructions per
+  load.js-shaped iteration (60,000 iterations, 2 runs each): 40.47K-40.51K
+  on 0.71.0, 38.96K-39.04K on 0.72.0; user cycles 10.34K-10.60K against
+  9.35K-9.44K. `test/test.sh` 42/42 on the replica.
+
+- **Nish 0.71.0**: a cursor call on a handle other than the
   last one checks its slot inline instead of making two more calls; a
   request's io_uring and socket crossings cost fewer instructions; and the
   runtime's ring tables and SQLite's 64 MiB page cache sit on transparent

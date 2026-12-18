@@ -1,7 +1,7 @@
 {
 	"fileVersion": 1,
 	"versions": {
-		"during": "0.6.0",
+		"during": "0.8.0",
 		"silly": "1.1.1"
 	}
 }

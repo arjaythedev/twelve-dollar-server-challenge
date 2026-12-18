@@ -298,16 +298,25 @@ bool parseJsonString(const(ubyte)[] data, ref size_t pos, ref Buf dest)
                 return false;
             if (cp >= 0xD800 && cp <= 0xDBFF)
             {
-                if (pos + 6 > data.length || data[pos] != '\\' || data[pos + 1] != 'u')
-                    return false;
-                pos += 2;
-                uint low;
-                if (!readHex4(data, pos, low) || low < 0xDC00 || low > 0xDFFF)
-                    return false;
-                cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                bool combined;
+                if (pos + 6 <= data.length && data[pos] == '\\' && data[pos + 1] == 'u')
+                {
+                    size_t save = pos;
+                    pos += 2;
+                    uint low;
+                    if (readHex4(data, pos, low) && low >= 0xDC00 && low <= 0xDFFF)
+                    {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                        combined = true;
+                    }
+                    else
+                        pos = save;
+                }
+                if (!combined)
+                    cp = 0xFFFD;
             }
             else if (cp >= 0xDC00 && cp <= 0xDFFF)
-                return false;
+                cp = 0xFFFD;
             break;
         default:
             return false;
@@ -353,17 +362,6 @@ private bool skipJsonString(const(ubyte)[] data, ref size_t pos)
         {
             uint cp;
             if (!readHex4(data, pos, cp))
-                return false;
-            if (cp >= 0xD800 && cp <= 0xDBFF)
-            {
-                if (pos + 6 > data.length || data[pos] != '\\' || data[pos + 1] != 'u')
-                    return false;
-                pos += 2;
-                uint low;
-                if (!readHex4(data, pos, low) || low < 0xDC00 || low > 0xDFFF)
-                    return false;
-            }
-            else if (cp >= 0xDC00 && cp <= 0xDFFF)
                 return false;
             break;
         }
@@ -463,7 +461,7 @@ bool parseJsonNumber(const(ubyte)[] data, ref size_t pos, out double value)
 
 private bool skipJsonValue(const(ubyte)[] data, ref size_t pos, int depth)
 {
-    if (depth > 32)
+    if (depth > 64)
         return false;
 
     skipWs(data, pos);
@@ -577,6 +575,63 @@ private bool sameKey(const(ubyte)[] key, const(char)[] expected)
     return true;
 }
 
+bool isValidUtf8(const(ubyte)[] data)
+{
+    size_t i;
+    while (i < data.length)
+    {
+        ubyte b = data[i];
+        if (b < 0x80)
+        {
+            ++i;
+            continue;
+        }
+        if (b >= 0xC2 && b <= 0xDF)
+        {
+            if (i + 1 >= data.length)
+                return false;
+            ubyte b1 = data[i + 1];
+            if ((b1 & 0xC0) != 0x80)
+                return false;
+            i += 2;
+            continue;
+        }
+        if (b >= 0xE0 && b <= 0xEF)
+        {
+            if (i + 2 >= data.length)
+                return false;
+            ubyte b1 = data[i + 1];
+            ubyte b2 = data[i + 2];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80)
+                return false;
+            if (b == 0xE0 && b1 < 0xA0)
+                return false;
+            if (b == 0xED && b1 >= 0xA0)
+                return false;
+            i += 3;
+            continue;
+        }
+        if (b >= 0xF0 && b <= 0xF4)
+        {
+            if (i + 3 >= data.length)
+                return false;
+            ubyte b1 = data[i + 1];
+            ubyte b2 = data[i + 2];
+            ubyte b3 = data[i + 3];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80)
+                return false;
+            if (b == 0xF0 && b1 < 0x90)
+                return false;
+            if (b == 0xF4 && b1 >= 0x90)
+                return false;
+            i += 4;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
 enum CreateBodyResult
 {
     ok,
@@ -587,11 +642,22 @@ enum CreateBodyResult
 
 CreateBodyResult parseCreateBody(const(ubyte)[] data, ref Buf body)
 {
+    if (!isValidUtf8(data))
+        return CreateBodyResult.malformed;
     size_t pos;
     skipWs(data, pos);
 
-    if (pos >= data.length || data[pos] != '{')
+    if (pos >= data.length)
         return CreateBodyResult.malformed;
+    if (data[pos] != '{')
+    {
+        if (!skipJsonValue(data, pos, 0))
+            return CreateBodyResult.malformed;
+        skipWs(data, pos);
+        if (pos != data.length)
+            return CreateBodyResult.malformed;
+        return CreateBodyResult.missing;
+    }
     ++pos;
     skipWs(data, pos);
 
@@ -606,7 +672,7 @@ CreateBodyResult parseCreateBody(const(ubyte)[] data, ref Buf body)
     {
         while (true)
         {
-            ubyte[128] keyStorage;
+            ubyte[1024] keyStorage;
             Buf key;
             key.init(keyStorage[]);
 
@@ -634,11 +700,11 @@ CreateBodyResult parseCreateBody(const(ubyte)[] data, ref Buf body)
                 else
                 {
                     isString = false;
-                    if (!skipJsonValue(data, pos, 0))
+                    if (!skipJsonValue(data, pos, 1))
                         malformed = true;
                 }
             }
-            else if (!skipJsonValue(data, pos, 0))
+            else if (!skipJsonValue(data, pos, 1))
                 return CreateBodyResult.malformed;
 
             if (malformed)
@@ -686,6 +752,8 @@ JwtPayloadResult parseJwtPayload(
     out double expires
 )
 {
+    if (!isValidUtf8(data))
+        return JwtPayloadResult.malformed;
     size_t pos;
     skipWs(data, pos);
 
@@ -697,8 +765,6 @@ JwtPayloadResult parseJwtPayload(
     bool hasSub;
     bool hasUsername;
     bool hasExp;
-    bool badPayload;
-    bool badExpiry;
 
     if (pos < data.length && data[pos] == '}')
         ++pos;
@@ -706,7 +772,7 @@ JwtPayloadResult parseJwtPayload(
     {
         while (true)
         {
-            ubyte[128] keyStorage;
+            ubyte[1024] keyStorage;
             Buf key;
             key.init(keyStorage[]);
 
@@ -730,8 +796,8 @@ JwtPayloadResult parseJwtPayload(
                 }
                 else
                 {
-                    badPayload = true;
-                    if (!skipJsonValue(data, pos, 0))
+                    hasSub = false;
+                    if (!skipJsonValue(data, pos, 1))
                         return JwtPayloadResult.malformed;
                 }
             }
@@ -746,8 +812,8 @@ JwtPayloadResult parseJwtPayload(
                 }
                 else
                 {
-                    badPayload = true;
-                    if (!skipJsonValue(data, pos, 0))
+                    hasUsername = false;
+                    if (!skipJsonValue(data, pos, 1))
                         return JwtPayloadResult.malformed;
                 }
             }
@@ -762,12 +828,12 @@ JwtPayloadResult parseJwtPayload(
                 }
                 else
                 {
-                    badExpiry = true;
-                    if (!skipJsonValue(data, pos, 0))
+                    hasExp = false;
+                    if (!skipJsonValue(data, pos, 1))
                         return JwtPayloadResult.malformed;
                 }
             }
-            else if (!skipJsonValue(data, pos, 0))
+            else if (!skipJsonValue(data, pos, 1))
                 return JwtPayloadResult.malformed;
 
             skipWs(data, pos);
@@ -789,36 +855,158 @@ JwtPayloadResult parseJwtPayload(
     if (pos != data.length)
         return JwtPayloadResult.malformed;
 
-    if (badPayload)
-        return JwtPayloadResult.badPayload;
+    if (!hasExp)
+        return JwtPayloadResult.badExpiry;
     if (!hasSub || !hasUsername)
         return JwtPayloadResult.badPayload;
-    if (!hasExp || badExpiry)
-        return JwtPayloadResult.badExpiry;
     return JwtPayloadResult.ok;
+}
+
+bool parseJwtHeaderHS256(const(ubyte)[] data)
+{
+    if (!isValidUtf8(data))
+        return false;
+    size_t pos;
+    skipWs(data, pos);
+    if (pos >= data.length || data[pos] != '{')
+        return false;
+    ++pos;
+    skipWs(data, pos);
+
+    bool algOk;
+    if (pos < data.length && data[pos] == '}')
+        ++pos;
+    else
+    {
+        while (true)
+        {
+            ubyte[1024] keyStorage;
+            Buf key;
+            key.init(keyStorage[]);
+            if (!parseJsonString(data, pos, key))
+                return false;
+            skipWs(data, pos);
+            if (pos >= data.length || data[pos] != ':')
+                return false;
+            ++pos;
+            skipWs(data, pos);
+            if (sameKey(key.data[0 .. key.len], "alg"))
+            {
+                if (pos < data.length && data[pos] == '"')
+                {
+                    ubyte[64] valStorage;
+                    Buf val;
+                    val.init(valStorage[]);
+                    if (!parseJsonString(data, pos, val))
+                        return false;
+                    algOk = sameKey(val.data[0 .. val.len], "HS256");
+                }
+                else
+                {
+                    algOk = false;
+                    if (!skipJsonValue(data, pos, 1))
+                        return false;
+                }
+            }
+            else if (!skipJsonValue(data, pos, 1))
+                return false;
+            skipWs(data, pos);
+            if (pos >= data.length)
+                return false;
+            if (data[pos] == '}')
+            {
+                ++pos;
+                break;
+            }
+            if (data[pos] != ',')
+                return false;
+            ++pos;
+            skipWs(data, pos);
+        }
+    }
+    skipWs(data, pos);
+    return pos == data.length && algOk;
 }
 
 bool parsePositiveId(const(char)[] text, out long id)
 {
-    if (!text.length)
+    if (!text.length || text.length > 18 || text[0] == '0')
         return false;
 
-    ulong parsed;
+    long parsed;
     foreach (char c; text)
     {
         if (c < '0' || c > '9')
             return false;
-        auto digit = cast(ulong) (c - '0');
-        if (parsed > (cast(ulong) maxPostID - digit) / 10)
-            return false;
-        parsed = parsed * 10 + digit;
+        parsed = parsed * 10 + (c - '0');
     }
-
-    if (parsed == 0)
-        return false;
-
-    id = cast(long) parsed;
+    id = parsed;
     return true;
+}
+
+private bool isJsSpace(uint cp)
+{
+    return (cp >= 0x09 && cp <= 0x0D) ||
+        cp == 0x20 || cp == 0xA0 || cp == 0x1680 ||
+        (cp >= 0x2000 && cp <= 0x200A) ||
+        cp == 0x2028 || cp == 0x2029 || cp == 0x202F ||
+        cp == 0x205F || cp == 0x3000 || cp == 0xFEFF;
+}
+
+private uint decodeCpAt(const(char)[] text, size_t pos, out size_t next)
+{
+    ubyte b = cast(ubyte) text[pos];
+    if (b < 0x80)
+    {
+        next = pos + 1;
+        return b;
+    }
+    if ((b & 0xE0) == 0xC0)
+    {
+        next = pos + 2;
+        return ((b & 0x1F) << 6) | (cast(ubyte) text[pos + 1] & 0x3F);
+    }
+    if ((b & 0xF0) == 0xE0)
+    {
+        next = pos + 3;
+        return ((b & 0x0F) << 12) |
+            ((cast(ubyte) text[pos + 1] & 0x3F) << 6) |
+            (cast(ubyte) text[pos + 2] & 0x3F);
+    }
+    next = pos + 4;
+    return ((b & 0x07) << 18) |
+        ((cast(ubyte) text[pos + 1] & 0x3F) << 12) |
+        ((cast(ubyte) text[pos + 2] & 0x3F) << 6) |
+        (cast(ubyte) text[pos + 3] & 0x3F);
+}
+
+const(char)[] trimJs(const(char)[] text)
+{
+    size_t start;
+    while (start < text.length)
+    {
+        size_t next;
+        uint cp = decodeCpAt(text, start, next);
+        if (!isJsSpace(cp))
+            break;
+        start = next;
+    }
+    if (start >= text.length)
+        return text[0 .. 0];
+
+    size_t end = text.length;
+    while (end > start)
+    {
+        size_t last = end - 1;
+        while (last > start && (cast(ubyte) text[last] & 0xC0) == 0x80)
+            --last;
+        size_t next;
+        uint cp = decodeCpAt(text, last, next);
+        if (next != end || !isJsSpace(cp))
+            break;
+        end = last;
+    }
+    return text[start .. end];
 }
 
 size_t codepointCount(const(char)[] text)
@@ -1024,8 +1212,8 @@ struct Sha256
 struct HmacSha256
 {
     nothrow @nogc:
-    ubyte[64] innerPad;
-    ubyte[64] outerPad;
+    Sha256 innerBase;
+    Sha256 outerBase;
 
     void init(const(char)[] secret)
     {
@@ -1043,26 +1231,27 @@ struct HmacSha256
         else if (secret.length)
             memcpy(key.ptr, secret.ptr, secret.length);
 
+        ubyte[64] pad;
         foreach (i; 0 .. 64)
-        {
-            innerPad[i] = key[i] ^ 0x36;
-            outerPad[i] = key[i] ^ 0x5C;
-        }
+            pad[i] = key[i] ^ 0x36;
+        innerBase.init();
+        innerBase.update(pad[]);
+
+        foreach (i; 0 .. 64)
+            pad[i] = key[i] ^ 0x5C;
+        outerBase.init();
+        outerBase.update(pad[]);
     }
 
     void sign(const(ubyte)[] part1, const(ubyte)[] part2, ubyte[32]* digest)
     {
         ubyte[32] inner;
-        Sha256 hash;
-
-        hash.init();
-        hash.update(innerPad[]);
+        Sha256 hash = innerBase;
         hash.update(part1);
         hash.update(part2);
         hash.finish(&inner);
 
-        hash.init();
-        hash.update(outerPad[]);
+        hash = outerBase;
         hash.update(inner[]);
         hash.finish(digest);
     }
@@ -1100,25 +1289,17 @@ private bool b64Value(char c, out ubyte value)
 
 bool base64UrlDecode(const(char)[] input, ubyte[] output, out size_t outputLen)
 {
+    if (input.length % 4 == 1)
+        return false;
+
     size_t pos;
     size_t outPos;
     uint accumulator;
     int bits;
-    bool sawPadding;
 
     while (pos < input.length)
     {
         char c = input[pos++];
-
-        if (c == '=')
-        {
-            sawPadding = true;
-            continue;
-        }
-
-        if (sawPadding)
-            return false;
-
         ubyte v;
         if (!b64Value(c, v))
             return false;

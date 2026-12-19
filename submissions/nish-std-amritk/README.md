@@ -12,11 +12,21 @@ written through prepared statements), `nish/json` and `nish/json-tokenizer`,
 `nish/bytes` and `nish/crypto/hmac`. No third-party package is used, and
 SQLite is unmodified.
 
-**Builds with Nish 0.72.0.** Changes since the version of this entry that
+**Builds with Nish 0.73.0.** Changes since the version of this entry that
 scored 295,000 (#606), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
 
+- **Nish 0.73.0** (`install.sh`): the cursors are reopened with
+  `reopenCursorCode`, whose answer packs into a word. `reopenCursor` left
+  32 bytes in the serving loop's arena on every call, about 17,000 a second
+  at 285,000 users, so the process's memory grew for as long as it served
+  (on the replica 134 MB to 245 MB over a 5-minute hold); now it levels off
+  once SQLite's page cache is full (135 MB on the replica). The ring
+  listeners also prefetch each completion's connection state. On the
+  replica at 285,000 users, run back to back with 0.72.0 and the change
+  below: app CPU 51.9% against 57.3%, p95 37 ms against 106 ms, memory
+  peak 651 MB against 655 MB.
 - **Less memory held for the file system** (`src/main.ts`): the
   checkpointer drops the database file's pages from the kernel's page cache
   after each checkpoint that copied the whole log (`PAGE_DROP`, clean pages

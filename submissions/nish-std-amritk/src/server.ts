@@ -1452,10 +1452,10 @@ export class FeedServer {
     const d = this.likeCur
     if (a !== null && b !== null && c !== null && d !== null) {
       this.cursorsOpen =
-        (this.useTail || this.db.reopenCursor(a, "posts_created_at_id_idx", "created_at DESC,id DESC,rowid").isOk()) &&
-        this.db.reopenCursor(b, "posts", "id,user_id,body,created_at").isOk() &&
-        this.db.reopenCursor(c, "users", "id,username,created_at").isOk() &&
-        this.db.reopenCursor(d, "likes_post_id_idx", "post_id,rowid").isOk()
+        (this.useTail || this.db.reopenCursorCode(a, "posts_created_at_id_idx", "created_at DESC,id DESC,rowid").isOk()) &&
+        this.db.reopenCursorCode(b, "posts", "id,user_id,body,created_at").isOk() &&
+        this.db.reopenCursorCode(c, "users", "id,username,created_at").isOk() &&
+        this.db.reopenCursorCode(d, "likes_post_id_idx", "post_id,rowid").isOk()
       return this.cursorsOpen
     }
     const na = this.db.openCursor("posts_created_at_id_idx", "created_at DESC,id DESC,rowid")
@@ -1567,7 +1567,7 @@ export class FeedServer {
       return curs[k]
     }
     if (k < have) {
-      if (this.db.reopenCursor(curs[k], table, columns).isErr()) {
+      if (this.db.reopenCursorCode(curs[k], table, columns).isErr()) {
         return null
       }
     } else {

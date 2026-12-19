@@ -9,7 +9,9 @@
 #include <liburing.h>
 #include <memory>
 #include <netinet/tcp.h>
-#include <openssl/hmac.h>
+#include <openssl/core_names.h>
+#include <openssl/evp.h>
+#include <openssl/params.h>
 #include <signal.h>
 #include <sqlite3.h>
 #include <stdexcept>
@@ -26,7 +28,20 @@ void release_reads();
 int lookup(int64_t, void *, void (*)(void *, Row *));
 }
 static sqlite3 *db;
-static string secret;
+static EVP_MAC_CTX *signer;
+static void initSigner() {
+  auto mac = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
+  signer = EVP_MAC_CTX_new(mac);
+  EVP_MAC_free(mac);
+  char digest[] = "SHA256";
+  OSSL_PARAM params[] = {
+      OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, digest, 0),
+      OSSL_PARAM_construct_end()};
+  auto key = getenv("JWT_SECRET");
+  if (!signer || !key ||
+      !EVP_MAC_init(signer, (const unsigned char *)key, strlen(key), params))
+    throw runtime_error("HMAC setup");
+}
 static time_t started;
 static sqlite3_stmt *singlePost, *timeline, *createPost, *addLike, *health;
 static void sql(const char *s) {
@@ -114,6 +129,8 @@ static void quote(string &s, View x) {
 }
 static void emit(void *out, Row *r) {
   auto &s = *static_cast<string *>(out);
+  // Reserve once for ordinary strings. Escaping may grow the buffer further.
+  s.reserve(s.size() + 112 + r->nb + r->nd + r->na);
   if (s.back() == '}')
     s += ',';
   s += "{\"id\":";
@@ -138,7 +155,7 @@ static const char *col(sqlite3_stmt *q, int i) {
   return (const char *)sqlite3_column_text(q, i);
 }
 static int readPosts(string &s, int64_t id) {
-  s = id ? "{\"post\":" : "{\"posts\":[";
+  s += id ? "{\"post\":" : "{\"posts\":[";
   auto initial = s.size();
   if (!lookup(id, &s, emit)) {
     s.resize(initial);
@@ -161,7 +178,7 @@ static int readPosts(string &s, int64_t id) {
     if (rc != SQLITE_DONE)
       throw runtime_error("read");
     if (id && s.size() == initial)
-      return errorBody(s, 404, "post not found");
+      return 404;
   }
   s += id ? "}" : "]}";
   return 200;
@@ -205,8 +222,12 @@ static int writeRequest(string &s, View path, View auth, View payload) {
   if (first == last || auth.size() - last != 44)
     return invalid();
   unsigned char mac[32], encoded[45];
-  HMAC(EVP_sha256(), secret.data(), secret.size(),
-       (const unsigned char *)auth.data(), last, mac, nullptr);
+  // Retain the key schedule only. Authenticate the full message every time.
+  size_t len = 0;
+  if (!EVP_MAC_init(signer, nullptr, 0, nullptr) ||
+      !EVP_MAC_update(signer, (const unsigned char *)auth.data(), last) ||
+      !EVP_MAC_final(signer, mac, &len, sizeof mac) || len != sizeof mac)
+    return invalid();
   EVP_EncodeBlock(encoded, mac, 32);
   for (int i = 0; i < 43; i++) {
     if (encoded[i] == '+')
@@ -322,7 +343,11 @@ static int route(string &s, View method, View path, View auth, View payload) {
       return readPosts(s, 0);
     if (path.starts_with("/posts/") && path.find('/', 7) == View::npos) {
       auto id = number(path.substr(7));
-      return id ? readPosts(s, id) : errorBody(s, 400, "invalid post id");
+      if (!id)
+        return errorBody(s, 400, "invalid post id");
+      if (readPosts(s, id) == 404)
+        return errorBody(s, 404, "post not found");
+      return 200;
     }
     if (path == "/health") {
       int rc = sqlite3_step(health);
@@ -344,7 +369,7 @@ static int route(string &s, View method, View path, View auth, View payload) {
   return errorBody(s, 404, "not found");
 }
 struct Stream {
-  string input, output;
+  string input, output, queued;
   size_t sent = 0;
   bool finish = false;
 };
@@ -415,9 +440,28 @@ static void process(Stream &c, View data) {
     if (data.size() < end + 4 + length)
       break;
     body.clear();
-    int code = route(body, line.substr(0, a), line.substr(a + 1, b - a - 1),
-                     auth, data.substr(end + 4, length));
-    respond(c, code);
+    auto method = line.substr(0, a), path = line.substr(a + 1, b - a - 1);
+    auto id = path.starts_with("/posts/") ? number(path.substr(7)) : 0;
+    if (method == "GET" && !c.finish && (path == "/feed" || id)) {
+      // Reserve the length field so SQLite rows go directly into the send
+      // buffer. Fill the field right-aligned with HTTP optional whitespace.
+      auto offset = c.output.size();
+      c.output += "HTTP/1.1 200 OK\r\nContent-Type: "
+                  "application/json\r\nContent-Length:           \r\n\r\n";
+      auto start = c.output.size();
+      if (readPosts(c.output, id) == 200) {
+        char digits[16];
+        auto size =
+            to_chars(digits, digits + 16, c.output.size() - start).ptr - digits;
+        memcpy(c.output.data() + start - 4 - size, digits, size);
+      } else {
+        c.output.resize(offset);
+        respond(c, errorBody(body, 404, "post not found"));
+      }
+    } else {
+      int code = route(body, method, path, auth, data.substr(end + 4, length));
+      respond(c, code);
+    }
     data.remove_prefix(end + 4 + length);
     if (c.finish || c.output.size() > 1048576) {
       c.finish = true;
@@ -433,26 +477,30 @@ bad:
   c.finish = true;
   respond(c, errorBody(body, 400, "bad request"));
 }
-// One operation owns a socket at a time. Only fragmented requests and
-// outstanding sends occupy Stream objects. Each ring recycles its own pool.
+// A multishot receive owns the read side until its terminal CQE. Output
+// referenced by an in-flight SEND never moves, even with pipelined input.
 constexpr unsigned N = 1024, CHUNK = 2048, WIDTH = 6;
-enum Op : unsigned { Accept, Read, Write, Close };
+enum Op : unsigned { Accept, Read, Write, Close, Cancel };
 struct Lane {
   io_uring ring{};
   io_uring_buf_ring *pool = nullptr;
   char *bytes = nullptr;
   vector<Stream *> slots, spare;
+  enum State : unsigned char { Idle, Receiving, Stopping };
+  vector<State> state;
   unsigned live = 0, pending = 0;
   int listener;
   bool setup(int fd, unsigned capacity) {
     listener = fd;
     slots.resize(capacity);
+    state.resize(capacity);
     io_uring_params p{};
     p.flags = IORING_SETUP_TASKRUN_FLAG | IORING_SETUP_SINGLE_ISSUER |
               IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_CQSIZE;
     p.cq_entries = 8192;
     if (io_uring_queue_init_params(4096, &ring, &p) < 0)
       return false;
+    io_uring_register_ring_fd(&ring);
     if (io_uring_register_files_sparse(&ring, capacity) < 0)
       return false;
     pool = (io_uring_buf_ring *)aligned_alloc(4096, N * sizeof(io_uring_buf));
@@ -490,9 +538,13 @@ struct Lane {
     } else if (op == Close) {
       io_uring_prep_close_direct(q, fd);
     } else if (op == Read) {
-      io_uring_prep_recv(q, fd, nullptr, CHUNK, 0);
+      io_uring_prep_recv_multishot(q, fd, nullptr, 0, 0);
+      state[fd] = Receiving;
       q->flags = IOSQE_FIXED_FILE | IOSQE_BUFFER_SELECT;
       q->buf_group = 1;
+    } else if (op == Cancel) {
+      state[fd] = Stopping;
+      io_uring_prep_cancel64(q, (uint64_t(Read) << 32) | fd, 0);
     } else {
       auto &c = *slots[fd];
       io_uring_prep_send(q, fd, c.output.data() + c.sent,
@@ -507,7 +559,8 @@ struct Lane {
     if (!c)
       return;
     if (spare.size() < 512 && c->output.capacity() < 32768 &&
-        c->input.capacity() < 4096) {
+        c->queued.capacity() < 32768 && c->input.capacity() < 4096) {
+      c->queued.clear();
       c->output.clear();
       c->input.clear();
       c->sent = 0;
@@ -532,20 +585,33 @@ struct Lane {
       --live;
       return;
     }
-    if (op == Read && (n == -ENOBUFS || n == -EAGAIN)) {
-      queue(Read, fd);
+    if (op == Cancel)
       return;
-    }
-    unsigned bid = e.flags >> IORING_CQE_BUFFER_SHIFT;
-    if (n <= 0) {
-      if (e.flags & IORING_CQE_F_BUFFER)
-        recycle(bid);
-      release(fd);
-      queue(Close, fd);
-      return;
-    }
     Stream *&c = slots[fd];
     if (op == Read) {
+      unsigned bid = e.flags >> IORING_CQE_BUFFER_SHIFT;
+      bool stopping = state[fd] == Stopping;
+      if (!(e.flags & IORING_CQE_F_MORE))
+        state[fd] = Idle;
+      if (stopping) {
+        if (e.flags & IORING_CQE_F_BUFFER)
+          recycle(bid);
+        if (state[fd] == Idle)
+          queue(Close, fd);
+        return;
+      }
+      if (n <= 0) {
+        if (e.flags & IORING_CQE_F_BUFFER)
+          recycle(bid);
+        if (n == -ENOBUFS || n == -EAGAIN) {
+          if (state[fd] == Idle)
+            queue(Read, fd);
+        } else if (c && !c->output.empty())
+          c->finish = true;
+        else
+          stop(fd);
+        return;
+      }
       if (!c) {
         if (spare.empty())
           c = new Stream;
@@ -554,22 +620,44 @@ struct Lane {
           spare.pop_back();
         }
       }
-      process(*c, View(bytes + bid * CHUNK, n));
+      bool sending = !c->output.empty();
+      if (!c->finish) {
+        // Swapping the two heap buffers keeps the submitted pointer stable.
+        if (sending)
+          c->output.swap(c->queued);
+        process(*c, View(bytes + bid * CHUNK, n));
+        if (sending)
+          c->output.swap(c->queued);
+      }
       recycle(bid);
-    } else
-      c->sent += n;
+      if (!sending && !c->output.empty())
+        queue(Write, fd);
+      if (state[fd] == Idle && !c->finish)
+        queue(Read, fd);
+      return;
+    }
+    if (n <= 0) {
+      stop(fd);
+      return;
+    }
+    c->sent += n;
     if (c->sent < c->output.size()) {
       queue(Write, fd);
       return;
     }
-    bool done = c->finish;
-    if (done || c->input.empty())
+    c->sent = 0;
+    c->output.clear();
+    if (!c->queued.empty()) {
+      c->output.swap(c->queued);
+      queue(Write, fd);
+    } else if (c->finish)
+      stop(fd);
+    else if (c->input.empty())
       release(fd);
-    else {
-      c->sent = 0;
-      c->output.clear();
-    }
-    queue(done ? Close : Read, fd);
+  }
+  void stop(unsigned fd) {
+    release(fd);
+    queue(state[fd] == Idle ? Close : Cancel, fd);
   }
   void arm() {
     while (pending < 96 && pending + live < slots.size())
@@ -581,6 +669,7 @@ static int listenOn() {
   int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
   setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
   setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+  setsockopt(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, &one, sizeof(one));
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
   sockaddr_in a{};
   a.sin_family = AF_INET;
@@ -619,24 +708,36 @@ static void checkpoint() {
   close(ready[0]);
   sqlite3_busy_timeout(db, 3000);
   sql("PRAGMA synchronous=NORMAL");
+  sql("SELECT 1 FROM sqlite_schema LIMIT 1");
+  int frames = 0, written = 0;
   for (;;) {
-    usleep(300000);
-    sqlite3_exec(db, "SELECT 1 FROM sqlite_schema LIMIT 1", nullptr, nullptr,
-                 nullptr);
-    sqlite3_wal_checkpoint_v2(db, "main", SQLITE_CHECKPOINT_PASSIVE, nullptr,
-                              nullptr);
+    usleep(frames > written ? 20000 : 180000);
+    // Bound WAL growth when repeated passive passes cannot catch the writer.
+    int mode = frames > 8192 && frames > written ? SQLITE_CHECKPOINT_FULL
+                                                 : SQLITE_CHECKPOINT_PASSIVE;
+    sqlite3_wal_checkpoint_v2(db, "main", mode, &frames, &written);
   }
 }
 static void loop() {
   unsigned turn = 0;
+  bool busy = false;
+  auto begin = prepare("BEGIN IMMEDIATE");
+  auto commit = prepare("COMMIT");
+  auto run = [](sqlite3_stmt *stmt) {
+    int rc = sqlite3_step(stmt);
+    sqlite3_reset(stmt);
+    if (rc != SQLITE_DONE)
+      throw runtime_error(sqlite3_errmsg(db));
+  };
   for (;;) {
     bool active = false;
+    unsigned total = 0;
     for (unsigned i = 0; i < WIDTH; i++) {
       auto &l = lanes[(i + turn) % WIDTH];
       l.arm();
       io_uring_cqe *events[384];
       int rc = 0;
-      if (i == 0) {
+      if (i == 0 && !busy) {
         __kernel_timespec ts{0, 900000};
         io_uring_cqe *event;
         rc =
@@ -648,10 +749,11 @@ static void loop() {
       if (rc < 0 && rc != -EINTR)
         throw runtime_error(strerror(-rc));
       unsigned count = io_uring_peek_batch_cqe(&l.ring, events, 384);
+      total += count;
       for (unsigned j = 0; j < count; j++) {
         if (!active && events[j]->user_data >> 32 == Read &&
             events[j]->res > 0) {
-          sql("BEGIN IMMEDIATE");
+          run(begin);
           active = true;
         }
         l.complete(*events[j]);
@@ -661,16 +763,18 @@ static void loop() {
     // No queued SEND is submitted until this transaction is durable.
     if (active) {
       release_reads();
-      sql("COMMIT");
+      run(commit);
     }
+    // Skip the timed wait while batches are full enough to amortize a pass.
+    busy = total >= 64;
     turn = (turn + 1) % WIDTH;
   }
 }
 int main() {
   signal(SIGPIPE, SIG_IGN);
   started = time(nullptr);
-  secret = getenv("JWT_SECRET");
   checkpoint();
+  initSigner();
   rlimit lim{};
   getrlimit(RLIMIT_NOFILE, &lim);
   lim.rlim_cur = lim.rlim_max;

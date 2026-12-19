@@ -52,6 +52,10 @@ for mode in 0 1; do
   rm -f "bin/test-sha256-$mode"
 done
 
+$CC $CFLAGS -O0 -o bin/test-cq-turns tests/cq_turns.c $LDFLAGS
+bin/test-cq-turns
+rm -f bin/test-cq-turns
+
 $CC -std=gnu11 -O2 -I src -o bin/train src/train.c
 # Both passes compile to the same object name: the profile's file name is derived from it.
 if [ "${PGO:-1}" = 1 ]; then

@@ -29,6 +29,9 @@ static unsigned answers_per_pass = 2048, wait_min = 256;
 static int poll_idle = 0; /* IDLE_POLL=1: idle sockets wait on a multishot poll instead of a multishot receive */
 static int eventfd_wake = 0; /* EVENTFD_WAKE=1: other rings wake ring 0 through an eventfd (more, smaller batches: more CPU) */
 static unsigned recv_buf_size = RECV_BUF_SIZE_DEFAULT;
+static int fair_cq_reap = 1;
+static unsigned next_cq_ring;
+static uint64_t split_cq_passes;
 /* Optional soft wall-clock budget for processing a pre-existing ready backlog.
  * Experimental: 0 disables it. Does not interrupt a SQLite transaction or send. */
 static unsigned backlog_slice_us = 0;
@@ -540,10 +543,9 @@ static void on_eventfd(struct io_uring_cqe *cqe) {
                      UD(UD_EVENTFD, notified_ring, 0, 0));
 }
 
-static unsigned reap(unsigned ri) {
+static unsigned reap_to(unsigned ri, unsigned tail) {
   struct ring *r = &R[ri].r;
-  if (LOAD_RLX(r->sq_flags) & IORING_SQ_CQ_OVERFLOW) S.cq_overflow++;
-  unsigned head = *r->cq_head, tail = LOAD_ACQ(r->cq_tail), n = 0;
+  unsigned head = *r->cq_head, n = 0;
   while (head != tail) {
     struct io_uring_cqe *cqe = &r->cqes[head & r->cq_mask];
     switch (UD_OP(cqe->user_data)) {
@@ -582,10 +584,52 @@ static void rearm_ended_polls(void) {
   n_poll_rearms = 0;
 }
 
+static inline void count_cq_overflow(struct ring *r) {
+  if (LOAD_RLX(r->sq_flags) & IORING_SQ_CQ_OVERFLOW) S.cq_overflow++;
+}
+
+static unsigned reap(unsigned ri) {
+  struct ring *r = &R[ri].r;
+  count_cq_overflow(r);
+  return reap_to(ri, LOAD_ACQ(r->cq_tail));
+}
+
 static unsigned reap_all(void) {
   unsigned n = 0;
   for (unsigned i = 0; i < NR; i++) n += reap(i);
   return n;
+}
+
+/* A burst on a low-numbered ring can spend the pass's answer budget before a
+ * later ring gets its first turn. Drain the observed burst in 64-CQE turns.
+ * CQEs include sends and accepts, so this apportions dispatch opportunities,
+ * not requests. New arrivals stay eligible for the next ordinary sweep. */
+static unsigned reap_main(void) {
+  if (!fair_cq_reap || NR < 2) return reap_all();
+  unsigned left[MAX_RINGS], active = 0, total = 0;
+  for (unsigned i = 0; i < NR; i++) {
+    struct ring *r = &R[i].r;
+    left[i] = LOAD_ACQ(r->cq_tail) - *r->cq_head;
+    active += left[i] != 0;
+    total += left[i];
+  }
+  if (active < 2 || total <= answers_left) return reap_all();
+
+  for (unsigned i = 0; i < NR; i++) count_cq_overflow(&R[i].r);
+  unsigned ri = next_cq_ring;
+  while (!left[ri]) ri = ri + 1 == NR ? 0 : ri + 1;
+  next_cq_ring = ri + 1 == NR ? 0 : ri + 1;
+  split_cq_passes++;
+  while (active) {
+    if (left[ri]) {
+      unsigned take = left[ri] < 64 ? left[ri] : 64;
+      reap_to(ri, *R[ri].r.cq_head + take);
+      left[ri] -= take;
+      if (!left[ri]) active--;
+    }
+    ri = ri + 1 == NR ? 0 : ri + 1;
+  }
+  return total;
 }
 
 /* One read per queued connection, never more on a ring than it has receive buffers; the rest
@@ -750,7 +794,7 @@ static void stats(uint64_t dt_ns) {
           "fallback=%llu errors=%llu cache_miss=%d maxrss=%ldMB cpu=%.2fs max_turn=%.1fms max_commit=%.1fms wal_pwrites=%llu "
           "bulk_max=%.0fms hold_max=%.1fms hold_total=%.1fms hold_timeouts=%llu tail_frames_max=%llu tail_short=%llu passes_max=%llu "
           "wait_max=%.1fms majflt=%ld tail_restarts=%llu begin_busy=%llu heap=%zuMB heap_free=%zuMB arenas=%u trims=%llu slices=%llu "
-          "poll_events=%llu poll_ends=%llu poll_rearms=%llu eventfd_events=%llu\n",
+          "poll_events=%llu poll_ends=%llu poll_rearms=%llu eventfd_events=%llu split_cq_passes=%llu\n",
           (unsigned long long)T_reqs, (double)S.reqs / dt, (double)S.batches / dt, S.batches ? (double)S.cqes / (double)S.batches : 0.0,
           (unsigned long long)S.max_batch, (unsigned long long)S.accepts, (unsigned long long)S.closes, (unsigned long long)S.enobufs,
           (unsigned long long)S.reads, (unsigned long long)S.deferred, (unsigned long long)S.rq_max, (unsigned long long)S.ready_max,
@@ -763,7 +807,7 @@ static void stats(uint64_t dt_ns) {
           (unsigned long long)A.db.n_tail_restart, (unsigned long long)A.db.n_begin_busy, mi.arena >> 20, mi.fordblks >> 20, arenas_mapped, n_trims,
           (unsigned long long)sliced_ready_passes, (unsigned long long)S.poll_events,
           (unsigned long long)S.poll_ends, (unsigned long long)S.poll_rearmed,
-          (unsigned long long)S.eventfd_events);
+          (unsigned long long)S.eventfd_events, (unsigned long long)split_cq_passes);
   if (MG.enabled) fprintf(stderr,
       " tcp_memgov rcvbuf=%d pressure=%d psi_some10=%.2f psi_full10=%.2f cg_mem=%lluMB cg_max=%lluMB cg_sock=%lluMB tcp_mem_pages=%lu changes=%llu samples=%llu\n",
       MG.current_rcvbuf, MG.current_rcvbuf == MG.pressure_rcvbuf, MG.psi_some10, MG.psi_full10,
@@ -1074,6 +1118,7 @@ int main(int argc, char **argv) {
   recv_bufs = (unsigned)env_long("RECV_BUFS", 8192);
   answers_per_pass = (unsigned)env_long("ANSWERS_PER_PASS", 2048);
   reap_every = (unsigned)env_long("REAP_EVERY", 512);
+  fair_cq_reap = env_long("FAIR_CQ_REAP", 1) != 0;
   poll_idle = env_long("IDLE_POLL", 0) != 0;
   eventfd_wake = env_long("EVENTFD_WAKE", 0) != 0;
   recv_buf_size = (unsigned)env_long("RECV_SIZE", RECV_BUF_SIZE_DEFAULT);
@@ -1146,7 +1191,7 @@ int main(int argc, char **argv) {
     if (writes_ok && db_begin_write(&A.db) < 0) writes_ok = 0; /* the tail thread is restarting the log: this batch reads only */
     answers_left = answers_per_pass;
     run_ready(); /* oldest first: what earlier batches read, before this batch's arrivals can take the answer slots */
-    unsigned ncq = reap_all();
+    unsigned ncq = reap_main();
     ncq += read_rounds();
     if (writes_ok && nheld) release_held();
     uint64_t tc = now_ns();

@@ -127,6 +127,10 @@ actual class Poller actual constructor(val host: String, val port: Int) {
         writes.addLast(w)
     }
 
+    actual fun view(h: Handle, out: IntArray): ByteArray? = null
+
+    actual fun consumed(h: Handle, n: Int) {}
+
     actual fun read(h: Handle, dst: ByteArray, off: Int, len: Int): Int {
         if (h.closed) return -1
         val n = Wasi.recv(h.fd, dst, off, len)

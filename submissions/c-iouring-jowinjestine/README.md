@@ -407,3 +407,12 @@ seed and PGO binary, preferably from a separate k6 host, and collect
 p95/p99, errors, CPU/request, RAM, `enobufs`, retransmissions and TCP
 memory. A smaller receive window may hurt throughput, so **do not enable
 without an A/B win**. No performance claim until the official benchmark.
+
+## Submission retries
+
+This follow-up counts every SQE between the kernel's submission head and the
+loop's local tail on each enter. After a short or interrupted submission, a
+later enter requests the outstanding suffix, including when no new SQEs were
+added. The ten-second stats report cumulative `sq_retry_enters` across all
+rings. A value of zero throughout a hold means this retry path was never
+needed during that run. Compare the five-minute hold against merged #486.

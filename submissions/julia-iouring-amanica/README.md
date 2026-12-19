@@ -410,4 +410,56 @@ wrk users (`GEN=users`, think time per connection) are cheap, so they reach the 
 | 12.5 btree tail holds (CKNICE=19 VFS=unix-excl both) 310k off 1 | – | 310,000 (312 MB) | – |
 | 12.5 btree tail holds (CKNICE=19 VFS=unix-excl both) 310k on 1 | – | 310,000 (247 MB) | – |
 | 12.6 defaults 330k new | – | – | – |
+| 12.6 defaults 330k old | – | – | – |
+| 12.6 defaults 310k new | – | 310,000 (258 MB) | – |
+| 12.6 capped 20mb old 1 | – | 250,000 (269 MB) | – |
+| 12.6 capped 20mb new 1 | – | 250,000 (237 MB) | – |
+| 12.6 capped 20mb old 2 | – | 250,000 (229 MB) | – |
+| 12.6 capped 20mb new 2 | – | 250,000 (293 MB) | – |
+| perf walcoalold1 | – | 240,000 (197 MB) | – |
+| perf walcoalnew1 | – | 240,000 (450 MB) | – |
+| perf walcoalold2 | – | 240,000 (187 MB) | – |
+| perf walcoalnew2 | – | 240,000 (450 MB) | – |
+| perf walcoalold3 | – | – | – |
+| perf walcoalnew3 | – | 240,000 (457 MB) | – |
+| perf wc2old1 | – | 240,000 (193 MB) | – |
+| perf wc2new1 | – | 240,000 (195 MB) | – |
+| perf wc2old2 | – | 240,000 (190 MB) | – |
+| perf wc2new2 | – | 240,000 (198 MB) | – |
+| perf wc2old3 | – | 240,000 (197 MB) | – |
+| perf wc2new3 | – | 240,000 (213 MB) | – |
+| perf v3old1 | – | 240,000 (192 MB) | – |
+| perf v3new1 | – | 240,000 (234 MB) | – |
+| perf v3old2 | – | 240,000 (199 MB) | – |
+| perf v3new2 | – | 240,000 (192 MB) | – |
+| perf v3old3 | – | 240,000 (191 MB) | – |
+| perf v3new3 | – | 240,000 (198 MB) | – |
+| stall hunt 1 | – | 270,000 (271 MB) | – |
+| stall hunt 2 | – | 270,000 (263 MB) | – |
+| hold65k off 1 | – | 270,000 (255 MB) | – |
+| hold65k HOLD_PAGES=65536 1 | – | 270,000 (256 MB) | – |
+| hold65k off 2 | – | 270,000 (253 MB) | – |
+| hold65k HOLD_PAGES=65536 2 | – | – | – |
+| cksync off 1 | – | 270,000 (295 MB) | – |
+| cksync CKSYNC=on 1 | – | 270,000 (284 MB) | – |
+| cksync off 2 | – | 270,000 (270 MB) | – |
+| cksync CKSYNC=on 2 | – | – | – |
+| holdmax off 1 | – | 270,000 (293 MB) | – |
+| holdmax HOLD_MAX_MS=200 1 | – | 270,000 (239 MB) | – |
+| holdmax off 2 | – | 270,000 (262 MB) | – |
+| holdmax HOLD_MAX_MS=200 2 | – | 270,000 (282 MB) | – |
+| wwin50 off 1 | – | 270,000 (266 MB) | – |
+| wwin50 WWIN_MS=50 1 | – | 270,000 (291 MB) | – |
+| wwin 50 pair 2 | – | – | – |
+| wwin 20 pair 2 | – | – | – |
+| wwin 20 pair 3 | – | 270,000 (253 MB) | – |
+| wwin 50 pair 3 | – | 270,000 (244 MB) | – |
+| walcoal capped off 1 | – | 270,000 (241 MB) | – |
+| walcoal capped on 1 | – | 270,000 (249 MB) | – |
+| walcoal capped on 2 | – | 270,000 (246 MB) | – |
+| walcoal capped off 2 | – | 270,000 (247 MB) | – |
+| writer capped off 1 | – | 270,000 (285 MB) | – |
+| writer capped on 1 | – | 270,000 (198 MB) | – |
+| writer capped on 2 | – | 270,000 (197 MB) | – |
+| writer capped off 2 | – | 270,000 (295 MB) | – |
 <!-- results:end -->

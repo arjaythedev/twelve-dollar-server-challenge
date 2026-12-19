@@ -12,7 +12,7 @@
 // gets. Where it does not, five processes on descriptors hold SLOTS (60,000)
 // each. README.md lists the other optional variables.
 import { NET_LISTEN_RING, NET_LISTEN_RING_WIDE, NET_RING_RESERVE, NET_SO_RCVBUF, NET_TCP_QUICKACK, netRingState, netSetOption, pollCreate, pollWait, tcpListenFlags } from "nish:net"
-import { fileOpen, fileReadAt } from "nish:fs"
+import { openFd, readAt } from "./fd"
 import { getenv, monotonicNanos } from "nish:process"
 import { PREFORK_STOPPED, PreforkConfig, preforkWith } from "nish/net/prefork"
 import { Database, OPEN_READWRITE, openDatabase } from "nish/sqlite"
@@ -163,9 +163,9 @@ const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32,
           pollWait(tick, ready, slice)
           slept += slice
           if (shmFd < 0) {
-            shmFd = fileOpen(`${path}-shm`)
+            shmFd = openFd(`${path}-shm`)
           }
-          if (shmFd >= 0 && fileReadAt(shmFd, shmHead, 0, 104, toI64(0)) === 104) {
+          if (shmFd >= 0 && readAt(shmFd, shmHead, 0, 104, toI64(0)) === 104) {
             const mx: i64 = le32(shmHead, 16)
             const fl: i64 = le32(shmHead, 96)
             if (mx >= holdFrames && fl < mx) {
@@ -270,12 +270,12 @@ const restarter = (path: string, everyMs: i32, restartFrames: i64, tailFrames: i
   while (true) {
     pollWait(tick, ready, everyMs)
     if (shm < 0) {
-      shm = fileOpen(`${path}-shm`)
+      shm = openFd(`${path}-shm`)
       if (shm < 0) {
         continue
       }
     }
-    if (fileReadAt(shm, head, 0, 104, toI64(0)) !== 104) {
+    if (readAt(shm, head, 0, 104, toI64(0)) !== 104) {
       continue
     }
     // WalIndexHdr.mxFrame at byte 16; WalCkptInfo.nBackfill at byte 96, after
@@ -345,12 +345,17 @@ export const main = (): i32 => {
   cfg.trimMs = (getenv("TRIM_MS") ?? "15000") === "0" ? 0 : envInt("TRIM_MS", 15000)
   cfg.stamp = (getenv("STAMP") ?? "1") !== "0"
   cfg.postCursors = (getenv("POST_CURSORS") ?? "1") !== "0"
-  cfg.authorAfter = (getenv("AUTHOR_AFTER") ?? "2") === "0" ? 0 : envInt("AUTHOR_AFTER", 2)
+  cfg.authorAfter = (getenv("AUTHOR_AFTER") ?? "0") === "0" ? 0 : envInt("AUTHOR_AFTER", 0)
+  cfg.idSlots = (getenv("ID_SLOTS") ?? "1") !== "0"
   cfg.stats = (getenv("STATS") ?? "0") === "1"
   cfg.batchMin = envInt("BATCH_MIN", 64)
   cfg.passRounds = envInt("PASS_ROUNDS", 1)
   cfg.acceptMax = (getenv("ACCEPT_MAX") ?? "0") === "0" ? 0 : envInt("ACCEPT_MAX", 0)
   cfg.exitAfterMs = envInt("EXIT_AFTER_MS", 0)
+  cfg.lifoDepth = envInt("LIFO_DEPTH", 0)
+  cfg.queueAlways = (getenv("QUEUE_ALWAYS") ?? "0") === "1"
+  cfg.lifoAgeMs = envInt("LIFO_AGE_MS", 0)
+  cfg.queueAgeMs = (getenv("QUEUE_AGE_MS") ?? "8000") === "0" ? 0 : envInt("QUEUE_AGE_MS", 8000)
   cfg.batchUs = (getenv("BATCH_US") ?? "1000") === "0" ? 0 : envInt("BATCH_US", 1000)
   cfg.batchMs = (getenv("BATCH_MS") ?? "1") === "0" ? 0 : envInt("BATCH_MS", 1)
   const mmapMib: i32 = envInt("MMAP_MIB", 0)
@@ -362,7 +367,7 @@ export const main = (): i32 => {
   cfg.walHoldFrames = workers === 1 && (getenv("WAL_HOLD_FRAMES") ?? "16384") !== "0" ? toI64(envInt("WAL_HOLD_FRAMES", 16384)) : toI64(0)
   cfg.walHoldMaxMs = envInt("WAL_HOLD_MAX_MS", 400)
   cfg.writeWinMs = workers === 1 ? envInt("WRITE_WIN_MS", 5) : 0
-  cfg.keepReadMs = workers === 1 ? envInt("KEEP_READ_MS", 0) : 0
+  cfg.keepReadMs = workers === 1 ? ((getenv("KEEP_READ_MS") ?? "20") === "0" ? 0 : envInt("KEEP_READ_MS", 20)) : 0
   cfg.slots = envInt("SLOTS", rings ? 350000 : 60000)
   // One process on rings keeps a 64 MiB page cache, which measured 2.4% less
   // CPU a request than 16 MiB; five on descriptors keep 16 MiB each.
@@ -419,8 +424,8 @@ export const main = (): i32 => {
     return 1
   }
   // Accepted sockets inherit the listener's options. A fixed receive buffer
-  // (`RCVBUF` bytes; Linux keeps twice that) holds each connection's socket
-  // memory to what one request needs instead of letting it grow, and
+  // (`RCVBUF` bytes; Linux keeps twice that) bounds each connection's socket
+  // memory; the size is from runs on the benchmark box (README.md).
   // `QUICKACK=0` lets the kernel carry an ACK on the response rather than
   // send it alone.
   const rcvbuf: i32 = (getenv("RCVBUF") ?? "16384") === "0" ? 0 : envInt("RCVBUF", 16384)

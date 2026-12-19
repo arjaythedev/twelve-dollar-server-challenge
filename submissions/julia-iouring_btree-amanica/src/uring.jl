@@ -851,7 +851,7 @@ function serve_uring(uring::Uring)
                     " loop_wait_pct=$(round(Int, uring.wait_ns / 1e7 / (now - stats.at)))" *
                     " ckpts=$(ccall((:jr_ckpt_count, LIBJR), Clong, ())) holds=$(ccall((:jr_ckpt_holds, LIBJR), Clong, ())) tail_holds=$(ccall((:jr_ckpt_tail_holds, LIBJR), Clong, ())) kicks=$(ccall((:jr_ckpt_kicks, LIBJR), Clong, ())) majflt=$(ccall((:jr_majflt, LIBJR), Clong, ()))" *
                     " hold_timeouts=$(ccall((:jr_ckpt_hold_timeouts, LIBJR), Clong, ()))" *
-                    " hold_ms=$(ccall((:jr_ckpt_hold_ms, LIBJR), Clong, ()))" *
+                    " hold_ms=$(ccall((:jr_ckpt_hold_ms, LIBJR), Clong, ())) walbuf_writes=$(ccall((:jr_walbuf_writes, LIBJR), Clong, ())) walbuf_pwrites=$(ccall((:jr_walbuf_flushes, LIBJR), Clong, ())) waldrop_mb=$(ccall((:jr_ckpt_dropped_mb, LIBJR), Clong, ()))" *
                     " wal_max_pages=$(ccall((:jr_ckpt_max_pages, LIBJR), Clong, ()))" *
                     " restarts=$(ccall((:jr_ckpt_restarts, LIBJR), Clong, ())) max_write_ms=$(MAX_WRITE_NS[] ÷ 1_000_000)" *
                     " wbatches=$(ccall((:jr_w_batches, LIBJR), Clong, ())) wjobs=$(ccall((:jr_w_jobs, LIBJR), Clong, ()))" *

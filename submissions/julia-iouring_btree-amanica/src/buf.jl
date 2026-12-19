@@ -35,20 +35,46 @@ end
 @inline putstr!(buf::Buf, str::String) = GC.@preserve str putraw!(buf, pointer(str), sizeof(str))
 @inline putbuf!(buf::Buf, src::Buf) = putraw!(buf, src.data, 1, src.len)
 
+# "00" "01" ... "99": two digits per division in putint!.
+const DIGIT_PAIRS = let pairs = Vector{UInt8}(undef, 200)
+    for n in 0:99
+        pairs[2n + 1] = UInt8('0') + UInt8(n ÷ 10)
+        pairs[2n + 2] = UInt8('0') + UInt8(n % 10)
+    end
+    pairs
+end
+
 function putint!(buf::Buf, value::Int)
     if value < 0
         pushb!(buf, UInt8('-'))
         value = -value
     end
-    width = ndigits(value)
-    reserve!(buf, width)
-    pos = buf.len + width
-    @inbounds while true
-        buf.data[pos] = UInt8('0') + (value % 10) % UInt8
-        value ÷= 10
-        pos -= 1
-        value == 0 && break
+    # Digits written backwards into the 20 bytes past the end, two at a time (DIGIT_PAIRS), then moved down:
+    # no ndigits (its loop was ~1% of the server's cycles at 280k, perf 2026-12-13). Unsigned: no sign fix-up
+    # after each division. typemin(Int) can't occur (ids and counts).
+    reserve!(buf, 20)
+    data = buf.data
+    stop = buf.len + 20
+    pos = stop
+    rest = UInt(value)
+    @inbounds while rest >= 100
+        quotient = rest ÷ 100
+        pair = 2 * (rest - 100 * quotient)
+        data[pos - 1] = DIGIT_PAIRS[pair + 1]
+        data[pos] = DIGIT_PAIRS[pair + 2]
+        pos -= 2
+        rest = quotient
     end
+    @inbounds if rest >= 10
+        data[pos - 1] = DIGIT_PAIRS[2 * rest + 1]
+        data[pos] = DIGIT_PAIRS[2 * rest + 2]
+        pos -= 2
+    else
+        data[pos] = UInt8('0') + rest % UInt8
+        pos -= 1
+    end
+    width = stop - pos
+    GC.@preserve data unsafe_copyto!(pointer(data, buf.len + 1), pointer(data, pos + 1), width)
     buf.len += width
     nothing
 end

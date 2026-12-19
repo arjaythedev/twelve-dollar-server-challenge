@@ -7,7 +7,8 @@ cd "$(dirname "$0")"
 DL="${JR_DL_CACHE:-build/dl}"    # download cache (the dev container mounts a volume here)
 mkdir -p "$DL" build
 
-# JR_SQLITE_OPT: optimization flags for SQLite + shim (dev A/B only; dev/ct.sh SQLITE_OPT=).
+# JR_SQLITE_OPT: optimization flags for SQLite + shim (dev A/B only; dev/ct.sh SQLITE_OPT=). Tried and left off:
+# "-O2 -march=x86-64-v3 -DSQLITE_DEFAULT_LOOKASIDE=512,32" (nish-std-amritk #607; README, fb69c08).
 OPT="${JR_SQLITE_OPT:--O2}"
 # -fno-semantic-interposition (fsharp-kestrel-delneg): calls between SQLite's exported functions inside
 # libjr.so go direct and can be inlined, not through the PLT. ~6% fewer user cycles per request (PLAN 8.17).

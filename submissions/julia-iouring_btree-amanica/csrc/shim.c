@@ -12,6 +12,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/resource.h>
@@ -25,7 +26,162 @@ static sqlite3 *ck_db;
  * memory, shared by its connections (no -shm file, no file locks per transaction). NULL: SQLite's default. */
 static char jr_vfs_name[32];
 static const char *jr_vfs(void) { return jr_vfs_name[0] ? jr_vfs_name : NULL; }
-void jr_set_vfs(const char *name) { snprintf(jr_vfs_name, sizeof jr_vfs_name, "%s", name ? name : ""); }
+/* Coalesced WAL writes (JR_WALBUF=on, dev A/B; idea: nish-std-amritk #607, its nish-wal VFS). SQLite writes each WAL
+ * frame as two pwrites, its 24-byte header and then the page. This VFS wraps the one the connections use
+ * (jr_vfs_name) and, for WAL files only, gathers writes that follow on from each other in one buffer
+ * (up to WB_CAP) and writes it with one pwrite. The buffer goes to the file when a commit frame's page has
+ * been added (frame header bytes 4..7, the database size after the commit, are not 0), before any read,
+ * sync, truncate, size query, file control, shared-memory call or close of that file, and before a write
+ * that doesn't follow on. So a commit is in the file before SQLite publishes it in the WAL index, as
+ * without the buffer (synchronous=NORMAL: no fsync on commit either way). Public VFS API only: SQLite is
+ * unchanged. */
+#define WB_CAP (124 * 1024)
+
+typedef struct WbFile {
+    sqlite3_file base;          /* pMethods: wb_io */
+    sqlite3_file *real;         /* the wrapped VFS's file, allocated right after this struct */
+    int is_wal;
+    sqlite3_int64 buf_off;      /* file offset of buf[0] */
+    int buf_len;
+    int commit_next;            /* the last write was a commit frame's header: flush after its page */
+    unsigned char *buf;
+} WbFile;
+
+static sqlite3_vfs wb_vfs;
+static sqlite3_vfs *wb_base;
+static sqlite3_io_methods wb_io;
+static atomic_long wb_writes, wb_flushes;     /* JR_DEBUG stats: writes asked of us, pwrites done */
+
+static int wb_flush(WbFile *f) {
+    if (f->buf_len == 0) return SQLITE_OK;
+    int rc = f->real->pMethods->xWrite(f->real, f->buf, f->buf_len, f->buf_off);
+    atomic_fetch_add(&wb_flushes, 1);
+    f->buf_len = 0;
+    return rc;
+}
+
+static int wb_close(sqlite3_file *p) {
+    WbFile *f = (WbFile *)p;
+    int rc = wb_flush(f);
+    int rc2 = f->real->pMethods->xClose(f->real);
+    sqlite3_free(f->buf);
+    f->buf = NULL;
+    return rc != SQLITE_OK ? rc : rc2;
+}
+
+static int wb_read(sqlite3_file *p, void *out, int amt, sqlite3_int64 off) {
+    WbFile *f = (WbFile *)p;
+    int rc = wb_flush(f);
+    return rc != SQLITE_OK ? rc : f->real->pMethods->xRead(f->real, out, amt, off);
+}
+
+static int wb_write(sqlite3_file *p, const void *data, int amt, sqlite3_int64 off) {
+    WbFile *f = (WbFile *)p;
+    if (!f->is_wal || !f->buf) return f->real->pMethods->xWrite(f->real, data, amt, off);
+    atomic_fetch_add(&wb_writes, 1);
+    int rc;
+    if (f->buf_len > 0 && (off != f->buf_off + f->buf_len || f->buf_len + amt > WB_CAP))
+        if ((rc = wb_flush(f)) != SQLITE_OK) return rc;
+    if (amt > WB_CAP) return f->real->pMethods->xWrite(f->real, data, amt, off);
+    if (f->buf_len == 0) f->buf_off = off;
+    memcpy(f->buf + f->buf_len, data, amt);
+    f->buf_len += amt;
+    if (f->commit_next) {                       /* the commit frame's page: the transaction is complete */
+        f->commit_next = 0;
+        return wb_flush(f);
+    }
+    if (amt == 24 && off >= 32) {               /* a frame header (the WAL header is the 32 bytes at 0) */
+        const unsigned char *h = data;
+        f->commit_next = (h[4] | h[5] | h[6] | h[7]) != 0;
+    }
+    return SQLITE_OK;
+}
+
+#define WB_FLUSH_THEN(call) do { int rc_ = wb_flush((WbFile *)p); if (rc_ != SQLITE_OK) return rc_; \
+                                 return call; } while (0)
+#define WB_REAL(p) (((WbFile *)(p))->real)
+
+static int wb_truncate(sqlite3_file *p, sqlite3_int64 size) { WB_FLUSH_THEN(WB_REAL(p)->pMethods->xTruncate(WB_REAL(p), size)); }
+static int wb_sync(sqlite3_file *p, int flags) { WB_FLUSH_THEN(WB_REAL(p)->pMethods->xSync(WB_REAL(p), flags)); }
+static int wb_file_size(sqlite3_file *p, sqlite3_int64 *size) { WB_FLUSH_THEN(WB_REAL(p)->pMethods->xFileSize(WB_REAL(p), size)); }
+static int wb_lock(sqlite3_file *p, int lock) { return WB_REAL(p)->pMethods->xLock(WB_REAL(p), lock); }
+static int wb_unlock(sqlite3_file *p, int lock) { WB_FLUSH_THEN(WB_REAL(p)->pMethods->xUnlock(WB_REAL(p), lock)); }
+static int wb_check_lock(sqlite3_file *p, int *out) { return WB_REAL(p)->pMethods->xCheckReservedLock(WB_REAL(p), out); }
+static int wb_file_control(sqlite3_file *p, int op, void *arg) { WB_FLUSH_THEN(WB_REAL(p)->pMethods->xFileControl(WB_REAL(p), op, arg)); }
+static int wb_sector_size(sqlite3_file *p) { return WB_REAL(p)->pMethods->xSectorSize(WB_REAL(p)); }
+static int wb_device_chars(sqlite3_file *p) { return WB_REAL(p)->pMethods->xDeviceCharacteristics(WB_REAL(p)); }
+static int wb_shm_map(sqlite3_file *p, int pg, int pgsz, int extend, void volatile **out) {
+    WB_FLUSH_THEN(WB_REAL(p)->pMethods->xShmMap(WB_REAL(p), pg, pgsz, extend, out));
+}
+static int wb_shm_lock(sqlite3_file *p, int off, int n, int flags) {
+    WB_FLUSH_THEN(WB_REAL(p)->pMethods->xShmLock(WB_REAL(p), off, n, flags));
+}
+static void wb_shm_barrier(sqlite3_file *p) { wb_flush((WbFile *)p); WB_REAL(p)->pMethods->xShmBarrier(WB_REAL(p)); }
+static int wb_shm_unmap(sqlite3_file *p, int del) { WB_FLUSH_THEN(WB_REAL(p)->pMethods->xShmUnmap(WB_REAL(p), del)); }
+static int wb_fetch(sqlite3_file *p, sqlite3_int64 off, int amt, void **out) {
+    WB_FLUSH_THEN(WB_REAL(p)->pMethods->xFetch(WB_REAL(p), off, amt, out));
+}
+static int wb_unfetch(sqlite3_file *p, sqlite3_int64 off, void *ptr) { return WB_REAL(p)->pMethods->xUnfetch(WB_REAL(p), off, ptr); }
+
+static int wb_open(sqlite3_vfs *vfs, sqlite3_filename name, sqlite3_file *p, int flags, int *out_flags) {
+    (void)vfs;
+    WbFile *f = (WbFile *)p;
+    memset(f, 0, sizeof *f);
+    f->real = (sqlite3_file *)(f + 1);
+    int rc = wb_base->xOpen(wb_base, name, f->real, flags, out_flags);
+    if (rc != SQLITE_OK) {
+        /* xOpen failed: pMethods stays NULL, so SQLite won't call xClose on us; the base cleans up itself. */
+        return rc;
+    }
+    /* iVersion: what the real file supports, so SQLite never calls a method it lacks. */
+    wb_io.iVersion = f->real->pMethods->iVersion;
+    f->is_wal = (flags & SQLITE_OPEN_WAL) != 0;
+    if (f->is_wal) f->buf = sqlite3_malloc(WB_CAP);   /* no buffer: writes go straight through */
+    p->pMethods = &wb_io;
+    return SQLITE_OK;
+}
+
+static int wb_delete(sqlite3_vfs *v, const char *z, int sync) { (void)v; return wb_base->xDelete(wb_base, z, sync); }
+static int wb_access(sqlite3_vfs *v, const char *z, int flags, int *out) { (void)v; return wb_base->xAccess(wb_base, z, flags, out); }
+static int wb_full_path(sqlite3_vfs *v, const char *z, int n, char *out) { (void)v; return wb_base->xFullPathname(wb_base, z, n, out); }
+static void *wb_dl_open(sqlite3_vfs *v, const char *z) { (void)v; return wb_base->xDlOpen(wb_base, z); }
+static void wb_dl_error(sqlite3_vfs *v, int n, char *z) { (void)v; wb_base->xDlError(wb_base, n, z); }
+static void (*wb_dl_sym(sqlite3_vfs *v, void *h, const char *z))(void) { (void)v; return wb_base->xDlSym(wb_base, h, z); }
+static void wb_dl_close(sqlite3_vfs *v, void *h) { (void)v; wb_base->xDlClose(wb_base, h); }
+static int wb_randomness(sqlite3_vfs *v, int n, char *z) { (void)v; return wb_base->xRandomness(wb_base, n, z); }
+static int wb_sleep(sqlite3_vfs *v, int us) { (void)v; return wb_base->xSleep(wb_base, us); }
+static int wb_current_time(sqlite3_vfs *v, double *t) { (void)v; return wb_base->xCurrentTime(wb_base, t); }
+static int wb_last_error(sqlite3_vfs *v, int n, char *z) { (void)v; return wb_base->xGetLastError(wb_base, n, z); }
+static int wb_current_time64(sqlite3_vfs *v, sqlite3_int64 *t) { (void)v; return wb_base->xCurrentTimeInt64(wb_base, t); }
+
+/* Registers "jr-walbuf" over the VFS named by base (NULL: SQLite's default) and returns its name. */
+static const char *wb_register(const char *base) {
+    wb_base = sqlite3_vfs_find(base);
+    if (!wb_base) return base;
+    wb_io = (sqlite3_io_methods){
+        3, wb_close, wb_read, wb_write, wb_truncate, wb_sync, wb_file_size, wb_lock, wb_unlock, wb_check_lock,
+        wb_file_control, wb_sector_size, wb_device_chars, wb_shm_map, wb_shm_lock, wb_shm_barrier, wb_shm_unmap,
+        wb_fetch, wb_unfetch,
+    };
+    wb_vfs = (sqlite3_vfs){
+        2, (int)sizeof(WbFile) + wb_base->szOsFile, wb_base->mxPathname, NULL, "jr-walbuf", NULL,
+        wb_open, wb_delete, wb_access, wb_full_path, wb_dl_open, wb_dl_error, wb_dl_sym, wb_dl_close,
+        wb_randomness, wb_sleep, wb_current_time, wb_last_error, wb_current_time64, NULL, NULL, NULL,
+    };
+    return sqlite3_vfs_register(&wb_vfs, 0) == SQLITE_OK ? "jr-walbuf" : base;
+}
+
+long jr_walbuf_writes(void) { return atomic_load(&wb_writes); }
+long jr_walbuf_flushes(void) { return atomic_load(&wb_flushes); }
+
+/* Sets the VFS for every connection and returns its name ("": SQLite's default). JR_WALBUF=on wraps it in
+ * jr-walbuf above (dev A/B; off by default since fb69c08 on the box, README). */
+const char *jr_set_vfs(const char *name) {
+    const char *walbuf = getenv("JR_WALBUF");
+    if (walbuf && strcmp(walbuf, "on") == 0) name = wb_register(name && *name ? name : NULL);
+    snprintf(jr_vfs_name, sizeof jr_vfs_name, "%s", name ? name : "");
+    return jr_vfs_name;
+}
 /* The checkpoint thread's nice value (JR_CKNICE; 19 by default, as rust-iouring-kensac and fsharp-uring-delneg):
  * on one CPU its page copies and syscalls then wait for the event loop, not the other way round. */
 static int ck_nice;
@@ -53,6 +209,23 @@ static int ck_kick_pages, ck_kick_last, ck_kick_wanted;
 static int ck_db_fd = -1, ck_wal_fd = -1;
 static char ck_wal_path[4096];
 static atomic_long ck_kicks;
+/* JR_WALDROP=on (dev A/B; idea: ficshscript-iouring-32bitx64bit #592): after each checkpoint the thread drops
+ * the WAL frames it has copied from the page cache (posix_fadvise DONTNEED; the checkpoint has synced the WAL
+ * first, so those pages are clean). The container's memory counts the page cache, so without it a WAL allowed
+ * to grow large (HOLD_PAGES) fills memory with pages nobody reads again. ck_dropped: frames already dropped. */
+static int ck_waldrop, ck_dropped;
+static atomic_long ck_dropped_mb;
+static void ck_drop_copied(int done) {
+    if (done < ck_dropped) ck_dropped = 0;                          /* the WAL started again */
+    if (done - ck_dropped < 256) return;                            /* 1 MiB at a time */
+    if (ck_wal_fd < 0) ck_wal_fd = open(ck_wal_path, O_RDONLY | O_CLOEXEC);
+    if (ck_wal_fd < 0) return;
+    const long long frame = 24 + 4096;                              /* page_size is checked at start */
+    posix_fadvise(ck_wal_fd, 32 + ck_dropped * frame, (done - ck_dropped) * frame, POSIX_FADV_DONTNEED);
+    atomic_fetch_add(&ck_dropped_mb, (long)((done - ck_dropped) * frame >> 20));
+    ck_dropped = done;
+}
+long jr_ckpt_dropped_mb(void) { return atomic_load(&ck_dropped_mb); }
 static pthread_t ck_thread;
 static pthread_mutex_t ck_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ck_cv = PTHREAD_COND_INITIALIZER;
@@ -101,6 +274,7 @@ static void *ck_main(void *arg) {
             int log = 0, done = 0;
             int rc = sqlite3_wal_checkpoint_v2(ck_db, "main", SQLITE_CHECKPOINT_PASSIVE, &log, &done);
             atomic_fetch_add(&ck_count, 1);
+            if (ck_waldrop && rc == SQLITE_OK) ck_drop_copied(done);
             if (rc != SQLITE_OK && rc != SQLITE_BUSY)
                 fprintf(stderr, "checkpoint failed: %s\n", sqlite3_errmsg(ck_db));
             if (!atomic_load(&ck_hold)) {
@@ -189,6 +363,9 @@ int jr_ckpt_start(sqlite3 *main_db, const char *path, int threshold_pages, int h
     ck_tail_min = tm && *tm ? atoi(tm) : 16384;
     const char *km = getenv("JR_WALKICK_MB");
     ck_kick_pages = km && *km ? atoi(km) * 256 : 0;             /* MiB of 4 KiB frames */
+    const char *wd = getenv("JR_WALDROP");
+    ck_waldrop = wd && strcmp(wd, "on") == 0;
+    if (ck_waldrop) snprintf(ck_wal_path, sizeof ck_wal_path, "%s-wal", path);
     if (ck_kick_pages > 0) {
         snprintf(ck_wal_path, sizeof ck_wal_path, "%s-wal", path);
         ck_db_fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -208,6 +385,10 @@ int jr_ckpt_start(sqlite3 *main_db, const char *path, int threshold_pages, int h
         sqlite3_finalize(st);
     }
     snprintf(ck_restart_sql, sizeof ck_restart_sql, "PRAGMA user_version=%d", uv);
+    if (ck_waldrop && sqlite3_prepare_v2(ck_db, "PRAGMA page_size", -1, &st, NULL) == SQLITE_OK) {
+        if (sqlite3_step(st) != SQLITE_ROW || sqlite3_column_int(st, 0) != 4096) ck_waldrop = 0;   /* frame size */
+        sqlite3_finalize(st);
+    }
     if (pthread_create(&ck_thread, NULL, ck_main, NULL) != 0) return SQLITE_ERROR;
     pthread_detach(ck_thread);
     sqlite3_wal_hook(main_db, ck_hook, NULL);

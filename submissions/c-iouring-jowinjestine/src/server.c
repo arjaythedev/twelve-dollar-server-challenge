@@ -112,6 +112,7 @@ static uint64_t *ready, *held, *rq, *poll_rearms;
 static unsigned n_poll_rearms, poll_rearms_cap;
 static unsigned nready, ready_cap, nheld, held_cap, nrq, rq_head, rq_cap;
 static unsigned answers_left;
+static unsigned held_answer_limit = 1024; /* 0: original unbounded release after arrivals */
 
 static struct {
   uint64_t batches, cqes, reqs, accepts, closes, enobufs, reads, deferred, rq_max, ready_max, max_batch, cq_overflow, cancels;
@@ -670,17 +671,20 @@ static void run_ready(void) {
 }
 
 static void release_held(void) {
-  unsigned n = nheld;
-  nheld = 0;
-  for (unsigned i = 0; i < n; i++) {
+  unsigned n = nheld, i = 0, used = 0;
+  for (; i < n; i++) {
+    if (held_answer_limit && (used >= held_answer_limit || !answers_left)) break;
     uint64_t ref = held[i];
     struct conn *c = ref_conn(ref);
     if (c->gen != UD_GEN(ref)) continue;
     c->flags &= (uint16_t)~CF_HELD;
     if (!(c->flags & CF_OPEN) || (c->flags & CF_CLOSING)) continue;
+    if (held_answer_limit) { answers_left--; used++; }
     conn_feed(UD_RING(ref), UD_SLOT(ref), c, NULL, 0);
     if ((c->flags & CF_CLOSE_AFTER) && !(c->flags & (CF_REPLIED | CF_SENDING))) conn_close(UD_RING(ref), UD_SLOT(ref), c);
   }
+  memmove(held, held + i, (nheld - i) * sizeof *held);
+  nheld -= i;
 }
 
 static const char R_500[] = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 33\r\n\r\n{\"error\":\"internal server error\"}";
@@ -1074,6 +1078,8 @@ int main(int argc, char **argv) {
   recv_bufs = (unsigned)env_long("RECV_BUFS", 8192);
   answers_per_pass = (unsigned)env_long("ANSWERS_PER_PASS", 2048);
   reap_every = (unsigned)env_long("REAP_EVERY", 512);
+  held_answer_limit = (unsigned)env_long("HELD_ANSWERS", 1024);
+  fprintf(stderr, "held_answers=%u (0 restores #486 release order)\n", held_answer_limit);
   poll_idle = env_long("IDLE_POLL", 0) != 0;
   eventfd_wake = env_long("EVENTFD_WAKE", 0) != 0;
   recv_buf_size = (unsigned)env_long("RECV_SIZE", RECV_BUF_SIZE_DEFAULT);
@@ -1145,10 +1151,11 @@ int main(int argc, char **argv) {
     writes_ok = !A.db.writes_held;
     if (writes_ok && db_begin_write(&A.db) < 0) writes_ok = 0; /* the tail thread is restarting the log: this batch reads only */
     answers_left = answers_per_pass;
+    if (held_answer_limit && writes_ok && nheld) release_held();
     run_ready(); /* oldest first: what earlier batches read, before this batch's arrivals can take the answer slots */
     unsigned ncq = reap_all();
     ncq += read_rounds();
-    if (writes_ok && nheld) release_held();
+    if (!held_answer_limit && writes_ok && nheld) release_held();
     uint64_t tc = now_ns();
     int failed = db_commit(&A.db) < 0;
     uint64_t tc2 = now_ns();

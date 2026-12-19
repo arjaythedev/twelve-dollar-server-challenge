@@ -407,3 +407,37 @@ seed and PGO binary, preferably from a separate k6 host, and collect
 p95/p99, errors, CPU/request, RAM, `enobufs`, retransmissions and TCP
 memory. A smaller receive window may hurt throughput, so **do not enable
 without an A/B win**. No performance claim until the official benchmark.
+
+
+## December 8 experiment: stream checkpoint writes and evict clean slices
+
+Coalesce sequential database writes made by checkpoint threads into at most 124 KiB. Pipeline 1 MiB writeback slices and advise away completed clean ranges, while continuing WAL writeback during long passes. Preserve SQLite sync ordering, commit-before-response and all baseline checkpoint thresholds. This replaces blind rate limiting with bounded writeback/cache handling.
+
+Default: `CHECKPOINT_STREAM=1`. Control: `CHECKPOINT_STREAM=0` restores the original behavior.
+This branch starts independently from merged #486 (official 300K); it does not
+stack the previous #585–#591 experiments, which failed to improve sustained capacity.
+No score improvement is claimed before official benchmarking.
+
+Rationale and credit: #592's public design demonstrates checkpoint-cache handling
+and explicit deferred-ring harvesting in a submission that officially reached 310K.
+The C implementation here is new and isolates one mechanism from that bundled change.
+Kernel task-work budgets vary by release/backport: this does not assume every 6.8
+kernel has the same 20-item budget. See the upstream budget change:
+https://git.zx2c4.com/linux-rng/commit/?id=f46b9cdb22f7a167c36b6bcddaef7e8aee2598fa
+
+Verify 42/42 correctness, mixed traffic during forced checkpoint cycles, recovery
+after a process pause, and acknowledged-write durability after SIGKILL. Compare
+the default and control on fresh database copies. For capacity, use the official
+workload on the same server, a separate load generator, 60-second ramps and full
+five-minute holds at 300K, 310K and 320K. Record p95/p99, errors, memory, CPU/request
+and checkpoint/recovery counters. Repeat close comparisons. Local tests establish
+correctness only; they cannot establish an official #1 score.
+
+Additional boundary/error checks after `build.sh` has fetched the pinned SQLite source:
+
+```bash
+gcc -std=gnu11 -O1 -DSQLITE_THREADSAFE=2 -DSQLITE_OMIT_SHARED_CACHE \
+  -Ivendor/sqlite-amalgamation-3540100 -Isrc tests/checkpoint_vfs.c \
+  -o bin/checkpoint_vfs -lpthread -lm
+bin/checkpoint_vfs
+```

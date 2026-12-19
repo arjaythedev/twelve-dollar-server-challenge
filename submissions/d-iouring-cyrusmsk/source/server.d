@@ -1,63 +1,57 @@
 module server;
 
 import during;
-import sqlite;
+import db;
 import jsonx;
+import outbuf;
 
+import core.atomic : atomicStore, MemoryOrder;
 import core.stdc.stdlib : calloc, free, getenv, malloc, realloc;
 import core.stdc.string : memcmp, memcpy, memmove, memset, strlen;
 import core.stdc.stdio : fprintf, stderr;
-import core.sys.posix.arpa.inet : inet_addr;
-import core.sys.posix.netinet.in_ : htonl, htons, sockaddr_in;
-import core.sys.posix.signal : SIGINT, SIGTERM, signal;
+import core.stdc.signal : SIG_IGN;
+import core.sys.linux.errno : EAGAIN, EINTR, EINVAL, EOPNOTSUPP, ENFILE, EBUSY, ETIME, errno;
+private enum int ENOBUFS = 105;
+import core.sys.posix.arpa.inet : inet_addr, htons;
+import core.sys.posix.netinet.in_ : sockaddr_in;
+import core.sys.posix.netinet.tcp : TCP_NODELAY;
+import core.sys.posix.signal : SIGINT, SIGTERM, SIGPIPE, signal, sigset_t;
+import core.sys.posix.sys.mman : mmap, munmap, PROT_READ, PROT_WRITE, MAP_PRIVATE, MAP_FAILED;
 import core.sys.posix.sys.resource : RLIMIT_NOFILE, getrlimit, rlimit, setrlimit;
-import core.sys.posix.sys.socket : AF_INET, SOCK_STREAM;
-import core.sys.posix.sys.socket : SO_REUSEADDR, SOL_SOCKET, bind, listen, setsockopt, sockaddr, socklen_t, socket;
-import core.sys.posix.sys.time : time, time_t;
-import core.sys.posix.unistd : close;
-import core.sys.linux.errno : EAGAIN, EINTR, EINVAL, EOPNOTSUPP;
-
+import core.sys.posix.sys.socket : AF_INET, SOCK_STREAM, SO_REUSEADDR, SO_REUSEPORT, SOL_SOCKET, bind, listen, setsockopt, sockaddr, socklen_t, socket;
+import core.sys.posix.sys.time : clock_gettime, timespec, CLOCK_REALTIME, CLOCK_MONOTONIC;
 
 nothrow @nogc:
 
-private enum int MAX_FD = 65536;
-private enum int SOCK_NONBLOCK = 0x800;
-private enum int SOCK_CLOEXEC = 0x80000;
 private enum int IPPROTO_TCP = 6;
-private enum int TCP_NODELAY = 1;
-private enum size_t IN_CAP = 4096;
-private enum size_t OUT_CAP = 32768;
-private enum uint RING_ENTRIES = 32768;
-private enum size_t PENDING_CAP = 2048;
-private enum size_t HEADER_MAX = 3072;
-private enum size_t BODY_MAX = 65536;
-private enum ulong ACCEPT_TAG = ulong.max;
+private enum int SOCK_CLOEXEC = 0x80000;
+private enum int MAP_ANONYMOUS = 0x20;
+private enum int SHUT_RDWR = 2;
 
-private enum int OP_RECV = 1;
-private enum int OP_SEND = 2;
+private enum uint SQ_ENTRIES = 4096;
+private enum uint CQ_ENTRIES = 65536;
+private enum uint BUF_SIZE = 2048;
+private enum uint BUF_COUNT = 1024;
+private enum uint READS_PER_PASS = 16384;
+private enum uint ANSWERS_PER_PASS = 2048;
+private enum uint MAX_RINGS = 16;
+private enum uint LISTENERS = 8;
+private enum uint ACCEPT_DEPTH = 512;
+private enum uint WAIT_MIN = 256;
+private enum long WAIT_NS = 1_000_000;
 
-private enum string errorMissingToken = `{"error":"missing bearer token"}`;
-private enum string errorInvalidPayload = `{"error":"invalid token payload"}`;
-private enum string errorInvalidToken = `{"error":"invalid or expired token"}`;
-private enum string errorNotFound = `{"error":"not found"}`;
-private enum string errorInvalidPostId = `{"error":"invalid post id"}`;
-private enum string errorPostNotFound = `{"error":"post not found"}`;
-private enum string errorMalformedJson = `{"error":"malformed JSON body"}`;
-private enum string errorBodyRequired = `{"error":"body is required"}`;
-private enum string errorBodyTooLong = `{"error":"body must be at most 500 characters"}`;
-private enum string errorInternal = `{"error":"internal server error"}`;
+private enum uint OP_ACCEPT = 1;
+private enum uint OP_RECV = 2;
+private enum uint OP_SEND = 3;
+private enum uint OP_SHUTDOWN = 4;
+private enum uint OP_CLOSE = 5;
+private enum uint OP_READ = 6;
 
-private enum string feedSql =
-    `SELECT p.id, p.body, p.created_at, u.username,
-     (SELECT count(*) FROM likes l WHERE l.post_id = p.id)
-     FROM posts p JOIN users u ON u.id = p.user_id
-     ORDER BY p.created_at DESC, p.id DESC LIMIT 20`;
+private enum size_t MAX_HEAD = 16 * 1024;
+private enum size_t MAX_BODY = 1024 * 1024;
+private enum size_t MAX_BODY_CHARS = 500;
 
-private enum string postSql =
-    `SELECT p.id, p.body, p.created_at, u.username,
-     (SELECT count(*) FROM likes l WHERE l.post_id = p.id)
-     FROM posts p JOIN users u ON u.id = p.user_id
-     WHERE p.id = ?`;
+private enum int MAX_FDS = 1 << 20;
 
 private __gshared bool running = true;
 
@@ -69,8 +63,7 @@ private extern (C) void stopSignal(int)
 private struct AuthClaims
 {
     long uid;
-    ubyte[128] username;
-    size_t usernameLen;
+    const(ubyte)[] username;
 }
 
 private enum AuthStatus
@@ -81,19 +74,565 @@ private enum AuthStatus
     invalidPayload
 }
 
+private struct App
+{
+    Db db;
+    HmacSha256 hmac;
+    timespec started;
+    ubyte[16384] jwtHeader;
+    ubyte[16384] jwtPayload;
+    ubyte[16384] jwtSig;
+    ubyte[16384] jwtSub;
+    ubyte[16384] jwtUser;
+    ubyte[16384] authUsername;
+    ubyte[MAX_BODY] createBody;
+}
+
+private __gshared App app;
+
 private struct Conn
 {
-    int fd;
+    ushort gen;
     bool open;
+    bool closeAfter;
+    bool held;
+    bool eof;
+    bool closing;
     bool sending;
-    bool pendingSend;
-    bool wantClose;
-    ubyte* inbuf;
-    size_t inLen;
-    size_t inCap;
-    ubyte* outbuf;
-    size_t outLen;
-    size_t outOff;
+    bool queued;
+    bool recving;
+    bool ready;
+    bool inBatch;
+    bool answered;
+    uint batchMark;
+    uint sent;
+    Out resp;
+    Out wire;
+    Out partial;
+}
+
+private struct BufRing
+{
+    ubyte* ring;
+    ushort tail;
+    ubyte* mem;
+}
+
+private struct Ring
+{
+    Uring uring;
+    BufRing bufs;
+    Conn* conns;
+    bool accepting;
+    uint[LISTENERS] accepts;
+    uint depth;
+    bool full;
+    uint open;
+    uint margin;
+    uint reads;
+    uint sqEntries;
+}
+
+private struct QEntry
+{
+    uint slot;
+    ushort gen;
+    ubyte ring;
+}
+
+private struct Vec(T)
+{
+    T* data;
+    size_t len;
+    size_t cap;
+
+    void push(T v)
+    {
+        if (len == cap)
+        {
+            size_t nc = cap ? cap * 2 : 64;
+            auto p = cast(T*) realloc(data, nc * T.sizeof);
+            if (p is null)
+                return;
+            data = p;
+            cap = nc;
+        }
+        data[len++] = v;
+    }
+
+    void clear()
+    {
+        len = 0;
+    }
+}
+
+private struct Deque(T)
+{
+    T* data;
+    size_t head;
+    size_t len;
+    size_t cap;
+
+    void pushBack(T v)
+    {
+        if (head + len == cap)
+        {
+            if (head > 0)
+            {
+                if (len)
+                    memmove(data, data + head, len * T.sizeof);
+                head = 0;
+            }
+            if (len == cap)
+            {
+                size_t nc = cap ? cap * 2 : 64;
+                auto p = cast(T*) realloc(data, nc * T.sizeof);
+                if (p is null)
+                    return;
+                data = p;
+                cap = nc;
+            }
+        }
+        data[head + len] = v;
+        ++len;
+    }
+
+    bool popFront(out T v)
+    {
+        if (len == 0)
+            return false;
+        v = data[head++];
+        --len;
+        if (len == 0)
+            head = 0;
+        return true;
+    }
+}
+
+private struct OutPool
+{
+    Out[POOL_MAX] items;
+    size_t len;
+}
+
+private struct Server
+{
+    Ring*[MAX_RINGS] rings;
+    int ringCount;
+    uint slots;
+    int[LISTENERS] listen;
+    OutPool pool;
+    Vec!QEntry touched;
+    Vec!QEntry held;
+    Deque!QEntry rq;
+    Deque!QEntry ready;
+    uint answersLeft;
+    bool needRing;
+    long spillAfterNs;
+}
+
+private __gshared Server srv;
+
+private Out poolTake(OutPool* p)
+{
+    if (p.len > 0)
+    {
+        Out o = p.items[--p.len];
+        p.items[p.len] = Out.init;
+        return o;
+    }
+    Out o;
+    return o;
+}
+
+private void giveOut(OutPool* p, ref Out o)
+{
+    if (o.data is null)
+    {
+        o = Out.init;
+        return;
+    }
+    if (p.len < POOL_MAX && o.cap <= 4 * OUT_CAP)
+    {
+        o.len = 0;
+        o.failed = false;
+        p.items[p.len++] = o;
+    }
+    else
+        free(o.data);
+    o = Out.init;
+}
+
+private void ensureOutPool(ref Out o, OutPool* p)
+{
+    if (o.data is null)
+        o = poolTake(p);
+}
+
+private ulong makeUd(uint op, int ri, ushort gen, uint slot)
+{
+    return (cast(ulong) op << 56) |
+        (cast(ulong) cast(ubyte) ri << 48) |
+        (cast(ulong) gen << 32) |
+        cast(ulong) slot;
+}
+
+private void bufsAdd(BufRing* b, ushort bid)
+{
+    auto e = cast(io_uring_buf*) (b.ring + cast(size_t) (b.tail & (BUF_COUNT - 1)) * 16);
+    e.addr = cast(ulong) (b.mem + cast(size_t) bid * BUF_SIZE);
+    e.len = BUF_SIZE;
+    e.bid = bid;
+    b.tail = cast(ushort) (b.tail + 1);
+}
+
+private void bufsPublish(BufRing* b)
+{
+    atomicStore!(MemoryOrder.rel)(*cast(ushort*) (b.ring + 14), b.tail);
+}
+
+private const(ubyte)[] bufsGet(BufRing* b, ushort bid, int len)
+{
+    if (bid >= BUF_COUNT || len <= 0)
+        return null;
+    size_t l = cast(size_t) len;
+    if (l > BUF_SIZE)
+        l = BUF_SIZE;
+    size_t off = cast(size_t) bid * BUF_SIZE;
+    return b.mem[off .. off + l];
+}
+
+private bool initBufRing(BufRing* b, Uring* u)
+{
+    size_t bytes = cast(size_t) BUF_COUNT * 16;
+    auto ring = mmap(null, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ring == MAP_FAILED)
+        return false;
+    auto mem = cast(ubyte*) malloc(cast(size_t) BUF_COUNT * BUF_SIZE);
+    if (mem is null)
+    {
+        munmap(ring, bytes);
+        return false;
+    }
+    b.ring = cast(ubyte*) ring;
+    b.mem = mem;
+    b.tail = 0;
+
+    io_uring_buf_reg reg;
+    reg.ring_addr = cast(ulong) b.ring;
+    reg.ring_entries = BUF_COUNT;
+    reg.bgid = 0;
+    reg.flags = 0;
+    reg.min_left = 0;
+    reg.resv[] = 0;
+
+    int rc = u.registerBufRing(reg);
+    if (rc < 0)
+    {
+        reg.resv[0] = 1;
+        rc = u.registerBufRing(reg);
+    }
+    if (rc < 0)
+    {
+        munmap(ring, bytes);
+        free(mem);
+        b.ring = null;
+        b.mem = null;
+        return false;
+    }
+
+    foreach (i; 0 .. BUF_COUNT)
+        bufsAdd(b, cast(ushort) i);
+    bufsPublish(b);
+    return true;
+}
+
+private uint queuedCount(Ring* r)
+{
+    size_t cap = r.uring.capacity();
+    if (cap >= r.sqEntries)
+        return 0;
+    return cast(uint) (cast(size_t) r.sqEntries - cap);
+}
+
+private int enterNoWait(Ring* r, uint toSubmit)
+{
+    r.uring.flush();
+    return io_uring_enter(r.uring.fd(), toSubmit, 0, EnterFlags.GETEVENTS,
+        cast(const(sigset_t)*) null);
+}
+
+private int enterWait(Ring* r, uint toSubmit, uint minComplete, long timeoutNs)
+{
+    r.uring.flush();
+    KernelTimespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = timeoutNs;
+    io_uring_getevents_arg args;
+    args.sigmask = 0;
+    args.sigmask_sz = 0;
+    args.min_wait_usec = 0;
+    args.ts = cast(ulong) &ts;
+    return io_uring_enter(r.uring.fd(), toSubmit, minComplete, EnterFlags.GETEVENTS, &args);
+}
+
+private bool ensureRoom(Ring* r, size_t room)
+{
+    int tries;
+    while (r.uring.capacity() < room)
+    {
+        r.uring.flush();
+        uint queued = queuedCount(r);
+        int rc = io_uring_enter(r.uring.fd(), queued, 0, EnterFlags.GETEVENTS,
+            cast(const(sigset_t)*) null);
+        if (rc < 0)
+        {
+            int e = errno;
+            if (e == EINTR || e == EBUSY || e == EAGAIN)
+            {
+                io_uring_enter(r.uring.fd(), 0, 0, EnterFlags.GETEVENTS,
+                    cast(const(sigset_t)*) null);
+            }
+        }
+        ++tries;
+        if (tries >= 1000)
+            return false;
+    }
+    return true;
+}
+
+private SubmissionEntry* newEntry(Ring* r)
+{
+    SubmissionEntry* e = &r.uring.next();
+    (*e).clear();
+    return e;
+}
+
+private void armRecv(Server* s, Ring* r, int ri, uint slot, ushort gen)
+{
+    if (!ensureRoom(r, 1))
+        return;
+    auto e = newEntry(r);
+    (*e).prepRecvMultishot(cast(int) slot, cast(ushort) 0, BUF_SIZE, MsgFlags.NONE);
+    (*e).flags = cast(SubmissionEntryFlags) (cast(ubyte) (*e).flags |
+        cast(ubyte) SubmissionEntryFlags.FIXED_FILE);
+    (*e).user_data = makeUd(OP_RECV, ri, gen, slot);
+}
+
+private void armRead(Server* s, Ring* r, int ri, uint slot, ushort gen)
+{
+    if (!ensureRoom(r, 1))
+        return;
+    auto e = newEntry(r);
+    (*e).prepRecv(cast(int) slot, cast(ushort) 0, 0, MsgFlags.DONTWAIT);
+    (*e).flags = cast(SubmissionEntryFlags) (cast(ubyte) (*e).flags |
+        cast(ubyte) SubmissionEntryFlags.FIXED_FILE);
+    (*e).user_data = makeUd(OP_READ, ri, gen, slot);
+}
+
+private void armSend(Server* s, Ring* r, int ri, uint slot, Conn* c)
+{
+    if (c.sent >= c.wire.len)
+        return;
+    if (!ensureRoom(r, 1))
+        return;
+    auto e = newEntry(r);
+    (*e).prepSend(cast(int) slot, c.wire.data[c.sent .. c.wire.len], MsgFlags.NOSIGNAL);
+    (*e).flags = cast(SubmissionEntryFlags) (cast(ubyte) (*e).flags |
+        cast(ubyte) SubmissionEntryFlags.FIXED_FILE);
+    (*e).user_data = makeUd(OP_SEND, ri, c.gen, slot);
+}
+
+private void armClose(Server* s, Ring* r, int ri, uint slot, Conn* c)
+{
+    c.closing = true;
+    if (!ensureRoom(r, 2))
+        return;
+    auto e = newEntry(r);
+    (*e).prepShutdown(cast(int) slot, SHUT_RDWR);
+    (*e).flags = cast(SubmissionEntryFlags) (cast(ubyte) SubmissionEntryFlags.FIXED_FILE |
+        cast(ubyte) SubmissionEntryFlags.IO_HARDLINK);
+    (*e).user_data = makeUd(OP_SHUTDOWN, ri, c.gen, slot);
+    auto e2 = newEntry(r);
+    (*e2).prepCloseDirect(0, slot);
+    (*e2).user_data = makeUd(OP_CLOSE, ri, c.gen, slot);
+}
+
+private void fillAccepts(Server* s, Ring* r, int ri)
+{
+    uint per = r.depth / LISTENERS;
+    foreach (li; 0 .. LISTENERS)
+    {
+        while (r.accepts[li] < per)
+        {
+            if (!ensureRoom(r, 1))
+                return;
+            auto e = newEntry(r);
+            (*e).prepRW(Operation.ACCEPT, s.listen[li], null, 0, 0);
+            (*e).file_index = IORING_FILE_INDEX_ALLOC;
+            (*e).user_data = makeUd(OP_ACCEPT, ri, 0, cast(uint) li);
+            r.accepts[li]++;
+        }
+    }
+}
+
+private void armAccept(Server* s, Ring* r, int ri)
+{
+    r.accepting = true;
+    fillAccepts(s, r, ri);
+}
+
+private Ring* createRing(Server* s)
+{
+    Ring* r = cast(Ring*) calloc(1, Ring.sizeof);
+    if (r is null)
+        return null;
+
+    SetupParameters params;
+    params.flags = cast(SetupFlags) (cast(uint) SetupFlags.SINGLE_ISSUER |
+        cast(uint) SetupFlags.DEFER_TASKRUN |
+        cast(uint) SetupFlags.SUBMIT_ALL |
+        cast(uint) SetupFlags.CQSIZE);
+    params.cq_entries = CQ_ENTRIES;
+    int rc = setup(r.uring, SQ_ENTRIES, params);
+    if (rc < 0)
+    {
+        Ring* r2 = cast(Ring*) calloc(1, Ring.sizeof);
+        if (r2 is null)
+            return null;
+        rc = setup(r2.uring, SQ_ENTRIES, SetupFlags.NONE);
+        if (rc < 0)
+            return null;
+        r = r2;
+    }
+
+    r.sqEntries = r.uring.params().sq_entries;
+
+    int* fds = cast(int*) malloc(cast(size_t) s.slots * int.sizeof);
+    if (fds is null)
+        return null;
+    memset(fds, 0xFF, cast(size_t) s.slots * int.sizeof);
+    rc = r.uring.registerFiles(fds[0 .. s.slots]);
+    free(fds);
+    if (rc < 0)
+        return null;
+
+    if (!initBufRing(&r.bufs, &r.uring))
+        return null;
+
+    r.conns = cast(Conn*) calloc(s.slots, Conn.sizeof);
+    if (r.conns is null)
+        return null;
+
+    uint depth = s.slots / 16;
+    if (depth < LISTENERS)
+        depth = LISTENERS;
+    if (depth > ACCEPT_DEPTH)
+        depth = ACCEPT_DEPTH;
+    depth = (depth / LISTENERS) * LISTENERS;
+    r.depth = depth;
+
+    uint margin = s.slots / 8;
+    uint lo = depth + 1;
+    uint hi = 2 * ACCEPT_DEPTH;
+    if (margin < lo)
+        margin = lo;
+    if (margin > hi)
+        margin = hi;
+    uint q = s.slots / 4;
+    if (margin > q)
+        margin = q;
+    r.margin = margin;
+    return r;
+}
+
+private void mark(Server* s, int ri, uint slot, Conn* c)
+{
+    if (!c.inBatch)
+    {
+        c.inBatch = true;
+        c.batchMark = cast(uint) c.resp.len;
+        QEntry e;
+        e.slot = slot;
+        e.gen = c.gen;
+        e.ring = cast(ubyte) ri;
+        s.touched.push(e);
+    }
+}
+
+private size_t startResponse(ref Out resp, int status)
+{
+    switch (status)
+    {
+    case 200:
+        resp.put("HTTP/1.1 200 OK\r\n");
+        break;
+    case 201:
+        resp.put("HTTP/1.1 201 Created\r\n");
+        break;
+    case 400:
+        resp.put("HTTP/1.1 400 Bad Request\r\n");
+        break;
+    case 401:
+        resp.put("HTTP/1.1 401 Unauthorized\r\n");
+        break;
+    case 404:
+        resp.put("HTTP/1.1 404 Not Found\r\n");
+        break;
+    case 503:
+        resp.put("HTTP/1.1 503 Service Unavailable\r\n");
+        break;
+    default:
+        resp.put("HTTP/1.1 500 Internal Server Error\r\n");
+        break;
+    }
+    resp.put("Content-Type: application/json\r\nContent-Length: 0000\r\n\r\n");
+    return resp.len;
+}
+
+private void finishResponse(ref Out resp, size_t bodyStart)
+{
+    size_t n = resp.len - bodyStart;
+    size_t slot = bodyStart - 8;
+    char[20] digits;
+    size_t d = digits.length;
+    size_t v = n;
+    while (true)
+    {
+        --d;
+        digits[d] = cast(char) ('0' + v % 10);
+        v /= 10;
+        if (v == 0)
+            break;
+    }
+    size_t digitsLen = digits.length - d;
+    if (digitsLen == 4)
+    {
+        memcpy(resp.data + slot, digits.ptr + d, 4);
+        return;
+    }
+
+    ptrdiff_t delta = cast(ptrdiff_t) digitsLen - 4;
+    size_t newStart = cast(size_t) (cast(ptrdiff_t) bodyStart + delta);
+    if (delta > 0)
+    {
+        if (!resp.ensure(cast(size_t) delta))
+            return;
+        resp.len += cast(size_t) delta;
+    }
+    memmove(resp.data + newStart, resp.data + bodyStart, n);
+    resp.len = newStart + n;
+    memcpy(resp.data + slot, digits.ptr + d, digitsLen);
+    memcpy(resp.data + slot + digitsLen, "\r\n\r\n".ptr, 4);
+}
+
+private void appendError(ref Out resp, int status, const(char)[] msg)
+{
+    auto b = startResponse(resp, status);
+    resp.put(`{"error":"`);
+    resp.put(msg);
+    resp.put(`"}`);
+    finishResponse(resp, b);
 }
 
 private struct Request
@@ -101,104 +640,24 @@ private struct Request
     const(ubyte)[] method;
     const(ubyte)[] path;
     const(ubyte)[] auth;
-    size_t bodyStart;
-    size_t totalLen;
-    bool close;
+    const(ubyte)[] body;
+    size_t used;
 }
 
-private enum ParseRequestResult
+private enum ParseResult
 {
-    ok,
-    incomplete,
-    bad
+    done,
+    partial,
+    bad,
 }
 
-private struct App
+private bool eqIgnoreCase(const(ubyte)[] a, const(char)[] lower)
 {
-    Db db;
-    sqlite3_stmt* healthStmt;
-    sqlite3_stmt* feedStmt;
-    sqlite3_stmt* postStmt;
-    sqlite3_stmt* insertStmt;
-    sqlite3_stmt* likeStmt;
-    sqlite3_stmt* existsStmt;
-
-    HmacSha256 hmac;
-    time_t started;
-    int listenFd;
-    size_t openConns;
-    size_t fdSoftLimit;
-    size_t fdCloseAt;
-
-    Uring ring;
-    sockaddr_in acceptAddr;
-    socklen_t acceptAddrLen;
-
-    Conn*[MAX_FD] conns;
-    Conn*[PENDING_CAP] pending;
-    size_t pendingCount;
-
-    bool inTransaction;
-    bool acceptActive;
-    int acceptMode;
-}
-
-private __gshared App app;
-
-private ulong tagFor(int fd, int op)
-{
-    return (cast(ulong) cast(uint) fd << 8) | cast(ulong) cast(uint) op;
-}
-
-private int tagFd(ulong tag)
-{
-    return cast(int) (tag >> 8);
-}
-
-private int tagOp(ulong tag)
-{
-    return cast(int) (tag & 0xFF);
-}
-
-private const(char)[] envOr(const(char)* name, const(char)[] fallback)
-{
-    auto value = getenv(name);
-    if (value is null || value[0] == '\0')
-        return fallback;
-    return cast(const(char)[]) value[0 .. strlen(value)];
-}
-
-private bool pathEq(const(ubyte)[] path, const(char)[] text)
-{
-    if (path.length != text.length)
+    if (a.length != lower.length)
         return false;
-    foreach (i; 0 .. path.length)
+    foreach (i; 0 .. a.length)
     {
-        if (path[i] != cast(ubyte) text[i])
-            return false;
-    }
-    return true;
-}
-
-private bool startsWithPath(const(ubyte)[] path, const(char)[] prefix)
-{
-    if (path.length < prefix.length)
-        return false;
-    foreach (i; 0 .. prefix.length)
-    {
-        if (path[i] != cast(ubyte) prefix[i])
-            return false;
-    }
-    return true;
-}
-
-private bool headerEq(const(ubyte)[] name, const(char)[] lower)
-{
-    if (name.length != lower.length)
-        return false;
-    foreach (i; 0 .. name.length)
-    {
-        ubyte c = name[i];
+        ubyte c = a[i];
         if (c >= 'A' && c <= 'Z')
             c = cast(ubyte) (c + ('a' - 'A'));
         if (c != cast(ubyte) lower[i])
@@ -207,268 +666,236 @@ private bool headerEq(const(ubyte)[] name, const(char)[] lower)
     return true;
 }
 
-private bool containsAsciiCI(const(ubyte)[] value, const(char)[] needle)
-{
-    if (value.length < needle.length)
-        return false;
-
-    foreach (i; 0 .. value.length - needle.length + 1)
-    {
-        bool match = true;
-        foreach (j; 0 .. needle.length)
-        {
-            ubyte c = value[i + j];
-            if (c >= 'A' && c <= 'Z')
-                c = cast(ubyte) (c + ('a' - 'A'));
-            if (c != cast(ubyte) needle[j])
-            {
-                match = false;
-                break;
-            }
-        }
-        if (match)
-            return true;
-    }
-    return false;
-}
-
-private const(ubyte)[] trimBytes(const(ubyte)[] value)
+private const(ubyte)[] trimHeader(const(ubyte)[] s)
 {
     size_t start;
-    size_t end = value.length;
-
-    while (start < end && (value[start] == ' ' || value[start] == '\t'))
+    size_t end = s.length;
+    while (start < end && (s[start] == ' ' || s[start] == '\t'))
         ++start;
-    while (end > start && (value[end - 1] == ' ' || value[end - 1] == '\t' ||
-                           value[end - 1] == '\r' || value[end - 1] == '\n'))
+    while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t'))
         --end;
-
-    return value[start .. end];
+    return s[start .. end];
 }
 
-private size_t findCrlf(const(ubyte)[] data, size_t start, size_t end)
+private ParseResult parseHttp(const(ubyte)[] buf, out Request req)
 {
-    for (size_t i = start; i + 1 < end; ++i)
+    ParseResult partialResult()
     {
-        if (data[i] == '\r' && data[i + 1] == '\n')
-            return i;
+        return buf.length > MAX_HEAD ? ParseResult.bad : ParseResult.partial;
     }
-    return size_t.max;
-}
 
-private ParseRequestResult parseRequest(const(ubyte)[] data, out Request req)
-{
-    size_t lineEnd = findCrlf(data, 0, data.length);
-    if (lineEnd == size_t.max)
-        return data.length >= HEADER_MAX ? ParseRequestResult.bad : ParseRequestResult.incomplete;
-
-    size_t firstSpace = size_t.max;
-    size_t secondSpace = size_t.max;
-
-    foreach (i; 0 .. lineEnd)
+    size_t nl = size_t.max;
+    foreach (i; 0 .. buf.length)
     {
-        if (data[i] == ' ')
+        if (buf[i] == '\n')
         {
-            if (firstSpace == size_t.max)
-                firstSpace = i;
-            else
+            nl = i;
+            break;
+        }
+    }
+    if (nl == size_t.max)
+        return partialResult();
+    auto line = buf[0 .. nl];
+    if (line.length && line[line.length - 1] == '\r')
+        line = line[0 .. line.length - 1];
+
+    size_t sp1 = size_t.max;
+    foreach (i; 0 .. line.length)
+    {
+        if (line[i] == ' ')
+        {
+            sp1 = i;
+            break;
+        }
+    }
+    if (sp1 == size_t.max)
+        return ParseResult.bad;
+    auto method = line[0 .. sp1];
+    auto rest = line[sp1 + 1 .. $];
+    size_t sp2 = size_t.max;
+    foreach (i; 0 .. rest.length)
+    {
+        if (rest[i] == ' ')
+        {
+            sp2 = i;
+            break;
+        }
+    }
+    if (sp2 == size_t.max)
+        return ParseResult.bad;
+    auto target = rest[0 .. sp2];
+    auto proto = rest[sp2 + 1 .. $];
+    static immutable char[7] httpPrefix = "HTTP/1.";
+    if (proto.length < httpPrefix.length || method.length == 0 || target.length == 0)
+        return ParseResult.bad;
+    foreach (i; 0 .. httpPrefix.length)
+    {
+        if (proto[i] != cast(ubyte) httpPrefix[i])
+            return ParseResult.bad;
+    }
+    auto path = target;
+    foreach (i; 0 .. target.length)
+    {
+        if (target[i] == '?')
+        {
+            path = target[0 .. i];
+            break;
+        }
+    }
+
+    const(ubyte)[] auth;
+    size_t contentLength;
+    size_t pos = nl + 1;
+    while (true)
+    {
+        size_t hn = size_t.max;
+        foreach (i; pos .. buf.length)
+        {
+            if (buf[i] == '\n')
             {
-                secondSpace = i;
+                hn = i;
                 break;
             }
         }
-    }
-
-    if (firstSpace == size_t.max || secondSpace == size_t.max)
-        return ParseRequestResult.bad;
-
-    req.method = data[0 .. firstSpace];
-    auto rawPath = data[firstSpace + 1 .. secondSpace];
-    auto proto = data[secondSpace + 1 .. lineEnd];
-
-    if (proto.length < 5 ||
-        proto[0] != 'H' || proto[1] != 'T' || proto[2] != 'T' ||
-        proto[3] != 'P' || proto[4] != '/')
-        return ParseRequestResult.bad;
-
-    bool http10 = proto.length >= 8 && proto[5] == '1' && proto[6] == '.' && proto[7] == '0';
-
-    foreach (i; 0 .. rawPath.length)
-    {
-        if (rawPath[i] == '?')
-        {
-            rawPath = rawPath[0 .. i];
+        if (hn == size_t.max)
+            return partialResult();
+        auto l = buf[pos .. hn];
+        pos = hn + 1;
+        if (l.length && l[l.length - 1] == '\r')
+            l = l[0 .. l.length - 1];
+        if (l.length == 0)
             break;
-        }
-    }
-
-    req.path = rawPath;
-
-    size_t pos = lineEnd + 2;
-    size_t headerEnd = size_t.max;
-    ulong contentLength;
-    bool sawContentLength;
-    bool closeConnection;
-    bool keepAlive;
-
-    while (pos < data.length)
-    {
-        size_t end = findCrlf(data, pos, data.length);
-        if (end == size_t.max)
-            return data.length >= HEADER_MAX ? ParseRequestResult.bad : ParseRequestResult.incomplete;
-
-        if (end == pos)
-        {
-            headerEnd = end + 2;
-            break;
-        }
-
         size_t colon = size_t.max;
-        foreach (i; pos .. end)
+        foreach (i; 0 .. l.length)
         {
-            if (data[i] == ':')
+            if (l[i] == ':')
             {
                 colon = i;
                 break;
             }
         }
-
         if (colon == size_t.max)
-            return ParseRequestResult.bad;
-
-        auto name = data[pos .. colon];
-        auto value = trimBytes(data[colon + 1 .. end]);
-
-        if (headerEq(name, "content-length"))
+            continue;
+        auto name = l[0 .. colon];
+        auto valueRaw = l[colon + 1 .. $];
+        if (name.length == 13 && eqIgnoreCase(name, "authorization"))
+            auth = trimHeader(valueRaw);
+        else if (name.length == 14 && eqIgnoreCase(name, "content-length"))
         {
-            if (!value.length)
-                return ParseRequestResult.bad;
-            ulong parsed;
+            auto value = trimHeader(valueRaw);
+            if (value.length == 0 || value.length > 9)
+                return ParseResult.bad;
+            size_t parsed;
             foreach (ubyte c; value)
             {
                 if (c < '0' || c > '9')
-                    return ParseRequestResult.bad;
+                    return ParseResult.bad;
                 parsed = parsed * 10 + (c - '0');
-                if (parsed > BODY_MAX)
-                    return ParseRequestResult.bad;
             }
+            if (parsed > MAX_BODY)
+                return ParseResult.bad;
             contentLength = parsed;
-            sawContentLength = true;
         }
-        else if (headerEq(name, "authorization"))
-            req.auth = value;
-        else if (headerEq(name, "connection"))
-        {
-            if (containsAsciiCI(value, "close"))
-                closeConnection = true;
-            if (containsAsciiCI(value, "keep-alive"))
-                keepAlive = true;
-        }
-
-        pos = end + 2;
+        else if (name.length == 17 && eqIgnoreCase(name, "transfer-encoding"))
+            return ParseResult.bad;
     }
+    if (buf.length < pos + contentLength)
+        return ParseResult.partial;
 
-    if (headerEnd == size_t.max)
-        return data.length >= HEADER_MAX ? ParseRequestResult.bad : ParseRequestResult.incomplete;
-
-    if (!sawContentLength)
-        contentLength = 0;
-
-    if (contentLength > BODY_MAX)
-        return ParseRequestResult.bad;
-
-    if (headerEnd + contentLength > data.length)
-        return ParseRequestResult.incomplete;
-
-    req.bodyStart = headerEnd;
-    req.totalLen = headerEnd + cast(size_t) contentLength;
-    req.close = closeConnection || (http10 && !keepAlive);
-    return ParseRequestResult.ok;
+    req.method = method;
+    req.path = path;
+    req.auth = auth;
+    req.body = buf[pos .. pos + contentLength];
+    req.used = pos + contentLength;
+    return ParseResult.done;
 }
 
-private bool headerAlgIsHS256(const(ubyte)[] header)
+private bool bytesEq(const(ubyte)[] s, const(char)[] text)
 {
-    if (header.length < 2 || header[0] != '{' || header[header.length - 1] != '}')
+    if (s.length != text.length)
         return false;
-
-    size_t pos;
-    size_t end = header.length;
-    int depth;
-    bool sawAlg;
-
-    while (pos < end)
+    foreach (i; 0 .. s.length)
     {
-        if (header[pos] != '"')
-        {
-            ++pos;
-            continue;
-        }
-
-        size_t keyStart = ++pos;
-        while (pos < end && header[pos] != '"')
-        {
-            if (header[pos] == '\\')
-                return false;
-            ++pos;
-        }
-        if (pos >= end)
+        if (s[i] != cast(ubyte) text[i])
             return false;
-        auto key = header[keyStart .. pos];
-        ++pos;
-
-        while (pos < end && (header[pos] == ' ' || header[pos] == '\t'))
-            ++pos;
-        if (pos >= end || header[pos] != ':')
-            continue;
-        ++pos;
-        while (pos < end && (header[pos] == ' ' || header[pos] == '\t'))
-            ++pos;
-        if (pos >= end || header[pos] != '"')
-            continue;
-
-        size_t valueStart = ++pos;
-        while (pos < end && header[pos] != '"')
-        {
-            if (header[pos] == '\\')
-                return false;
-            ++pos;
-        }
-        if (pos >= end)
-            return false;
-        auto value = header[valueStart .. pos];
-        ++pos;
-
-        if (key.length == 3 && key[0] == 'a' && key[1] == 'l' && key[2] == 'g')
-        {
-            if (value.length != 5 || value[0] != 'H' || value[1] != 'S' ||
-                value[2] != '2' || value[3] != '5' || value[4] != '6')
-                return false;
-            sawAlg = true;
-        }
     }
-
-    return sawAlg;
+    return true;
 }
 
-private AuthStatus authenticate(const(ubyte)[] header, time_t now, out AuthClaims claims)
+private bool hasPrefix(const(ubyte)[] s, const(char)[] prefix)
 {
-    if (header.length < 7)
-        return AuthStatus.missing;
+    if (s.length < prefix.length)
+        return false;
+    foreach (i; 0 .. prefix.length)
+    {
+        if (s[i] != cast(ubyte) prefix[i])
+            return false;
+    }
+    return true;
+}
 
+private bool stripSuffix(const(ubyte)[] s, const(char)[] suffix, out const(ubyte)[] rest)
+{
+    if (s.length < suffix.length)
+        return false;
+    size_t off = s.length - suffix.length;
+    foreach (i; 0 .. suffix.length)
+    {
+        if (s[off + i] != cast(ubyte) suffix[i])
+            return false;
+    }
+    rest = s[0 .. off];
+    return true;
+}
+
+private bool containsSlash(const(ubyte)[] s)
+{
+    foreach (ubyte c; s)
+    {
+        if (c == '/')
+            return true;
+    }
+    return false;
+}
+
+private double nowSecs()
+{
+    timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0)
+        return 0;
+    return cast(double) ts.tv_sec + cast(double) ts.tv_nsec / 1_000_000_000.0;
+}
+
+private long uptimeSecs()
+{
+    timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    long d = cast(long) ts.tv_sec - cast(long) app.started.tv_sec;
+    return d < 0 ? 0 : d;
+}
+
+private long monoNs()
+{
+    timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return cast(long) ts.tv_sec * 1_000_000_000L + cast(long) ts.tv_nsec;
+}
+
+private AuthStatus authenticate(const(ubyte)[] header, double now, out AuthClaims claims)
+{
     static immutable char[7] bearer = "Bearer ";
-    foreach (i; 0 .. 7)
+    if (header.length < bearer.length)
+        return AuthStatus.missing;
+    foreach (i; 0 .. bearer.length)
     {
         if (header[i] != cast(ubyte) bearer[i])
             return AuthStatus.missing;
     }
-
-    auto token = header[7 .. $];
-    if (!token.length)
-        return AuthStatus.invalidToken;
-
+    auto token = header[bearer.length .. $];
     size_t dot1 = size_t.max;
     size_t dot2 = size_t.max;
-
     foreach (i; 0 .. token.length)
     {
         if (token[i] == '.')
@@ -481,1144 +908,983 @@ private AuthStatus authenticate(const(ubyte)[] header, time_t now, out AuthClaim
                 return AuthStatus.invalidToken;
         }
     }
-
     if (dot1 == size_t.max || dot2 == size_t.max)
         return AuthStatus.invalidToken;
 
-    ubyte[512] headerStorage;
-    ubyte[4096] payloadStorage;
-    ubyte[64] signatureStorage;
-    size_t headerLen;
-    size_t payloadLen;
-    size_t signatureLen;
-
-    if (!base64UrlDecode(cast(const(char)[]) token[0 .. dot1], headerStorage[], headerLen))
+    size_t sigLen;
+    if (!base64UrlDecode(cast(const(char)[]) token[dot2 + 1 .. $], app.jwtSig[], sigLen) || sigLen != 32)
         return AuthStatus.invalidToken;
-    if (!base64UrlDecode(cast(const(char)[]) token[dot1 + 1 .. dot2], payloadStorage[], payloadLen))
-        return AuthStatus.invalidToken;
-    if (!base64UrlDecode(cast(const(char)[]) token[dot2 + 1 .. $], signatureStorage[], signatureLen))
-        return AuthStatus.invalidToken;
-
-    if (signatureLen != 32 || headerLen == 0 || payloadLen == 0)
-        return AuthStatus.invalidToken;
-
-    if (!headerAlgIsHS256(headerStorage[0 .. headerLen]))
-        return AuthStatus.invalidToken;
-
     ubyte[32] expected;
     app.hmac.sign(token[0 .. dot2], null, &expected);
-
-    if (!constantTimeEqual(expected[], signatureStorage[0 .. 32]))
+    if (!constantTimeEqual(expected[], app.jwtSig[0 .. 32]))
         return AuthStatus.invalidToken;
 
-    ubyte[128] subStorage;
-    ubyte[256] usernameStorage;
+    size_t headerLen;
+    if (!base64UrlDecode(cast(const(char)[]) token[0 .. dot1], app.jwtHeader[], headerLen))
+        return AuthStatus.invalidToken;
+    if (!parseJwtHeaderHS256(app.jwtHeader[0 .. headerLen]))
+        return AuthStatus.invalidToken;
+
+    size_t payloadLen;
+    if (!base64UrlDecode(cast(const(char)[]) token[dot1 + 1 .. dot2], app.jwtPayload[], payloadLen))
+        return AuthStatus.invalidToken;
+
     Buf sub;
+    sub.init(app.jwtSub[]);
     Buf username;
-    sub.init(subStorage[]);
-    username.init(usernameStorage[]);
-
+    username.init(app.jwtUser[]);
     double expires;
-    auto result = parseJwtPayload(payloadStorage[0 .. payloadLen], sub, username, expires);
-
-    if (result == JwtPayloadResult.malformed)
+    auto pr = parseJwtPayload(app.jwtPayload[0 .. payloadLen], sub, username, expires);
+    if (pr == JwtPayloadResult.malformed)
         return AuthStatus.invalidToken;
-    if (result == JwtPayloadResult.badPayload)
+    if (pr == JwtPayloadResult.badExpiry)
+        return AuthStatus.invalidToken;
+    if (pr == JwtPayloadResult.badPayload)
         return AuthStatus.invalidPayload;
-    if (result == JwtPayloadResult.badExpiry)
-        return AuthStatus.invalidToken;
-    if (expires <= cast(double) now)
+    if (!(now < expires))
         return AuthStatus.invalidToken;
 
     long uid;
     if (!parsePositiveId(cast(const(char)[]) sub.data[0 .. sub.len], uid))
         return AuthStatus.invalidPayload;
-    if (username.len == 0 || username.len > claims.username.length)
+    if (username.len > app.authUsername.length)
         return AuthStatus.invalidPayload;
-
+    if (username.len)
+        memcpy(app.authUsername.ptr, username.data, username.len);
     claims.uid = uid;
-    memcpy(claims.username.ptr, username.data, username.len);
-    claims.usernameLen = username.len;
+    claims.username = app.authUsername[0 .. username.len];
     return AuthStatus.ok;
 }
 
-private void closeConn(Conn* c)
-{
-    if (c is null)
-        return;
-
-    if (c.open)
-    {
-        close(c.fd);
-        app.openConns--;
-        app.conns[c.fd] = null;
-        c.open = false;
-    }
-
-    if (c.inbuf !is null)
-        free(c.inbuf);
-    if (c.outbuf !is null)
-        free(c.outbuf);
-
-    free(c);
-}
-
-private void submitAccept()
-{
-    if (app.acceptActive)
-        return;
-
-    app.acceptAddrLen = sockaddr_in.sizeof;
-    app.acceptActive = true;
-
-    if (app.acceptMode == 2)
-    {
-        app.ring.putWith!((ref SubmissionEntry e, int fd, ref sockaddr_in addr, ref socklen_t len) {
-            e.prepAccept(fd, addr, len, AcceptFlags.NONBLOCK | AcceptFlags.CLOEXEC);
-            e.user_data = ACCEPT_TAG;
-        })(app.listenFd, app.acceptAddr, app.acceptAddrLen);
-        return;
-    }
-
-    app.acceptMode = 1;
-    app.ring.putWith!((ref SubmissionEntry e, int fd, ref sockaddr_in addr, ref socklen_t len) {
-        e.prepMultishotAccept(fd, addr, len, AcceptFlags.NONBLOCK | AcceptFlags.CLOEXEC);
-        e.user_data = ACCEPT_TAG;
-    })(app.listenFd, app.acceptAddr, app.acceptAddrLen);
-}
-
-private void submitRecv(Conn* c)
-{
-    if (!c.open || c.sending || c.pendingSend)
-        return;
-
-    if (c.inLen >= c.inCap)
-    {
-        closeConn(c);
-        return;
-    }
-
-    app.ring.putWith!((ref SubmissionEntry e, int fd, ubyte[] buf, ulong ud) {
-        e.prepRecv(fd, buf);
-        e.user_data = ud;
-    })(c.fd, c.inbuf[c.inLen .. c.inCap], tagFor(c.fd, OP_RECV));
-}
-
-private void submitSend(Conn* c)
-{
-    if (!c.open || c.outbuf is null || c.outOff >= c.outLen)
-    {
-        closeConn(c);
-        return;
-    }
-
-    app.ring.putWith!((ref SubmissionEntry e, int fd, ubyte[] buf, ulong ud) {
-        e.prepSend(fd, buf);
-        e.user_data = ud;
-    })(c.fd, c.outbuf[c.outOff .. c.outLen], tagFor(c.fd, OP_SEND));
-}
-
-private void flushPending()
-{
-    foreach (i; 0 .. app.pendingCount)
-    {
-        auto c = app.pending[i];
-        if (c is null || !c.open)
-            continue;
-        c.pendingSend = false;
-        c.sending = true;
-        submitSend(c);
-    }
-    app.pendingCount = 0;
-}
-
-private void commitBatch()
-{
-    if (!app.inTransaction)
-    {
-        if (app.pendingCount)
-            flushPending();
-        return;
-    }
-
-    int rc = app.db.exec("COMMIT");
-    app.inTransaction = false;
-
-    if (rc != SQLITE_OK)
-    {
-        app.db.exec("ROLLBACK");
-        foreach (i; 0 .. app.pendingCount)
-        {
-            auto c = app.pending[i];
-            if (c is null || !c.open)
-                continue;
-            if (c.outbuf !is null)
-            {
-                free(c.outbuf);
-                c.outbuf = null;
-                c.outLen = 0;
-                c.outOff = 0;
-            }
-            c.pendingSend = false;
-            c.wantClose = true;
-            prepareResponse(c, 500, cast(const(ubyte)[]) errorInternal, true);
-            c.pendingSend = true;
-        }
-    }
-
-    flushPending();
-}
-
-private void queueResponse(Conn* c)
-{
-    if (!app.inTransaction)
-    {
-        c.sending = true;
-        submitSend(c);
-        return;
-    }
-
-    if (app.pendingCount >= PENDING_CAP)
-        commitBatch();
-
-    if (app.inTransaction)
-    {
-        c.pendingSend = true;
-        app.pending[app.pendingCount++] = c;
-    }
-    else
-    {
-        c.sending = true;
-        submitSend(c);
-    }
-}
-
-private const(char)[] statusText(int status)
+private void appendAuthError(ref Out resp, AuthStatus status)
 {
     switch (status)
     {
-    case 200:
-        return "OK";
-    case 201:
-        return "Created";
-    case 400:
-        return "Bad Request";
-    case 401:
-        return "Unauthorized";
-    case 404:
-        return "Not Found";
-    case 500:
-        return "Internal Server Error";
-    case 503:
-        return "Service Unavailable";
+    case AuthStatus.missing:
+        appendError(resp, 401, "missing bearer token");
+        break;
+    case AuthStatus.invalidToken:
+        appendError(resp, 401, "invalid or expired token");
+        break;
     default:
-        return "Error";
+        appendError(resp, 401, "invalid token payload");
+        break;
     }
 }
 
-private bool prepareResponse(Conn* c, int status, const(ubyte)[] body, bool closeAfter)
+private void handleHealth(ref Out resp)
 {
-    ubyte[256] headerStorage;
-    Buf header;
-    header.init(headerStorage[]);
-
-    header.put("HTTP/1.1 ");
-    putLong(header, status);
-    header.put(" ");
-    header.put(statusText(status));
-    header.put("\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ");
-    putLong(header, cast(long) body.length);
-    header.put("\r\n");
-
-    bool closeIt = closeAfter || c.wantClose || app.openConns >= app.fdCloseAt;
-    if (closeIt)
+    if (app.db.health())
     {
-        c.wantClose = true;
-        header.put("Connection: close\r\n");
+        auto b = startResponse(resp, 200);
+        resp.put(`{"status":"ok","db":"ok","uptime_s":`);
+        resp.putLong(uptimeSecs());
+        resp.putByte('}');
+        finishResponse(resp, b);
     }
     else
-        header.put("Connection: keep-alive\r\n");
-    header.put("\r\n");
-
-    if (header.overflow)
-        return false;
-
-    size_t total = header.len + body.length;
-    auto mem = cast(ubyte*) malloc(total);
-    if (mem is null)
-        return false;
-
-    memcpy(mem, header.data, header.len);
-    if (body.length)
-        memcpy(mem + header.len, body.ptr, body.length);
-
-    if (c.outbuf !is null)
-        free(c.outbuf);
-    c.outbuf = mem;
-    c.outLen = total;
-    c.outOff = 0;
-    return true;
-}
-
-private void sendJson(Conn* c, int status, const(char)[] body, bool closeAfter = false)
-{
-    if (!prepareResponse(c, status, cast(const(ubyte)[]) body, closeAfter))
     {
-        c.wantClose = true;
-        return;
+        auto b = startResponse(resp, 503);
+        resp.put(`{"status":"degraded","db":"unreachable","error":`);
+        putJsonString(resp, cast(const(ubyte)[]) app.db.healthError());
+        resp.putByte('}');
+        finishResponse(resp, b);
     }
-    queueResponse(c);
 }
 
-private void sendError(Conn* c, int status, const(char)[] body, bool closeAfter = false)
+private void handleCreate(ref const Request req, ref Out resp)
 {
-    sendJson(c, status, body, closeAfter);
-}
-
-private void writePostJson(ref Buf dest, sqlite3_stmt* stmt)
-{
-    dest.put(`{"id":`);
-    putLong(dest, columnLong(stmt, 0));
-    dest.put(`,"body":`);
-    putJsonString(dest, columnText(stmt, 1));
-    dest.put(`,"created_at":`);
-    putJsonString(dest, columnText(stmt, 2));
-    dest.put(`,"author":`);
-    putJsonString(dest, columnText(stmt, 3));
-    dest.put(`,"like_count":`);
-    putLong(dest, columnLong(stmt, 4));
-    dest.putByte('}');
-}
-
-private void handleHealth(Conn* c)
-{
-    int rc = sqlite3_step(app.healthStmt);
-    bool ok = rc == SQLITE_ROW;
-    sqlite3_reset(app.healthStmt);
-
-    ubyte[128] storage;
-    Buf dest;
-    dest.init(storage[]);
-
-    if (!ok)
+    AuthClaims claims;
+    auto ast = authenticate(req.auth, nowSecs(), claims);
+    if (ast != AuthStatus.ok)
     {
-        dest.put(`{"status":"degraded","db":"unreachable","error":`);
-        putJsonString(dest, "database error");
-        dest.putByte('}');
-        sendJson(c, 503, cast(const(char)[]) dest.data[0 .. dest.len], true);
+        appendAuthError(resp, ast);
         return;
     }
 
-    dest.put(`{"status":"ok","db":"ok","uptime_s":`);
-    putLong(dest, cast(long) (time(null) - app.started));
-    dest.putByte('}');
-    sendJson(c, 200, cast(const(char)[]) dest.data[0 .. dest.len]);
-}
-
-private void handleFeed(Conn* c)
-{
-    ubyte[32768] storage;
-    Buf dest;
-    dest.init(storage[]);
-    dest.put(`{"posts":[`);
-
-    int rc = sqlite3_step(app.feedStmt);
-    bool first = true;
-    while (rc == SQLITE_ROW)
+    Buf bodyBuf;
+    bodyBuf.init(app.createBody[]);
+    auto parsed = parseCreateBody(req.body, bodyBuf);
+    if (parsed == CreateBodyResult.malformed)
     {
-        if (!first)
-            dest.putByte(',');
-        first = false;
-        writePostJson(dest, app.feedStmt);
-        rc = sqlite3_step(app.feedStmt);
+        appendError(resp, 400, "malformed JSON body");
+        return;
     }
-    sqlite3_reset(app.feedStmt);
-
-    if (rc != SQLITE_DONE || dest.overflow)
+    if (parsed == CreateBodyResult.missing || parsed == CreateBodyResult.notString)
     {
-        sendError(c, 500, errorInternal);
+        appendError(resp, 400, "body is required");
         return;
     }
 
-    dest.put(`]}`);
-    sendJson(c, 200, cast(const(char)[]) dest.data[0 .. dest.len]);
+    const(char)[] text = cast(const(char)[]) bodyBuf.data[0 .. bodyBuf.len];
+    text = trimJs(text);
+    if (text.length == 0)
+    {
+        appendError(resp, 400, "body is required");
+        return;
+    }
+    if (text.length > MAX_BODY_CHARS && codepointCount(text) > MAX_BODY_CHARS)
+    {
+        appendError(resp, 400, "body must be at most 500 characters");
+        return;
+    }
+
+    long id;
+    char[64] created;
+    int createdLen;
+    if (!app.db.insertPost(claims.uid, cast(const(ubyte)[]) text, id,
+        cast(ubyte*) created.ptr, createdLen))
+    {
+        appendError(resp, 500, "internal server error");
+        return;
+    }
+
+    auto b = startResponse(resp, 201);
+    resp.put(`{"post":{"id":`);
+    resp.putLong(id);
+    resp.put(`,"body":`);
+    putJsonString(resp, cast(const(ubyte)[]) text);
+    resp.put(`,"created_at":`);
+    putJsonString(resp, cast(const(ubyte)[]) created[0 .. createdLen]);
+    resp.put(`,"author":`);
+    putJsonString(resp, claims.username);
+    resp.put(`,"like_count":0}}`);
+    finishResponse(resp, b);
 }
 
-private void handleGetPost(Conn* c, const(ubyte)[] idText)
+private void handleLike(ref const Request req, const(ubyte)[] idText, ref Out resp)
 {
+    AuthClaims claims;
+    auto ast = authenticate(req.auth, nowSecs(), claims);
+    if (ast != AuthStatus.ok)
+    {
+        appendAuthError(resp, ast);
+        return;
+    }
+
     long id;
     if (!parsePositiveId(cast(const(char)[]) idText, id))
     {
-        sendError(c, 400, errorInvalidPostId);
+        appendError(resp, 400, "invalid post id");
         return;
     }
-
-    bindLong(app.postStmt, 1, id);
-    int rc = sqlite3_step(app.postStmt);
-
-    if (rc == SQLITE_ROW)
+    int ex = app.db.postExists(id);
+    if (ex == 0)
     {
-        ubyte[2048] storage;
-        Buf dest;
-        dest.init(storage[]);
-        dest.put(`{"post":`);
-        writePostJson(dest, app.postStmt);
-        dest.putByte('}');
-        sqlite3_reset(app.postStmt);
-
-        if (dest.overflow)
-        {
-            sendError(c, 500, errorInternal);
-            return;
-        }
-        sendJson(c, 200, cast(const(char)[]) dest.data[0 .. dest.len]);
+        appendError(resp, 404, "post not found");
         return;
     }
-
-    sqlite3_reset(app.postStmt);
-    if (rc == SQLITE_DONE)
-        sendError(c, 404, errorPostNotFound);
+    if (ex < 0)
+    {
+        appendError(resp, 500, "internal server error");
+        return;
+    }
+    int created = app.db.insertLike(claims.uid, id);
+    if (created < 0)
+    {
+        appendError(resp, 500, "internal server error");
+        return;
+    }
+    auto b = startResponse(resp, created != 0 ? 201 : 200);
+    if (created != 0)
+        resp.put(`{"liked":true,"already_liked":false,"post_id":`);
     else
-        sendError(c, 500, errorInternal);
+        resp.put(`{"liked":true,"already_liked":true,"post_id":`);
+    resp.putLong(id);
+    resp.putByte('}');
+    finishResponse(resp, b);
 }
 
-private void handleCreate(Conn* c, const(ubyte)[] requestBody, ref AuthClaims auth)
+private void handleRequest(ref const Request req, ref Out resp)
 {
-    ubyte[4096] bodyStorage;
-    Buf body;
-    body.init(bodyStorage[]);
-
-    auto result = parseCreateBody(requestBody, body);
-    if (result == CreateBodyResult.malformed)
+    auto p = req.path;
+    if (bytesEq(req.method, "GET"))
     {
-        sendError(c, 400, errorMalformedJson);
-        return;
-    }
-    if (result == CreateBodyResult.missing || result == CreateBodyResult.notString)
-    {
-        sendError(c, 400, errorBodyRequired);
-        return;
-    }
-
-    auto trimmed = trimAscii(cast(const(char)[]) body.data[0 .. body.len]);
-    if (!trimmed.length)
-    {
-        sendError(c, 400, errorBodyRequired);
-        return;
-    }
-    if (codepointCount(trimmed) > 500)
-    {
-        sendError(c, 400, errorBodyTooLong);
-        return;
-    }
-
-    if (!app.inTransaction)
-    {
-        if (app.db.exec("BEGIN IMMEDIATE") != SQLITE_OK)
+        if (bytesEq(p, "/feed"))
         {
-            sendError(c, 500, errorInternal);
-            return;
+            size_t markPos = resp.len;
+            auto b = startResponse(resp, 200);
+            if (!app.db.feed(resp))
+            {
+                resp.truncate(markPos);
+                appendError(resp, 500, "internal server error");
+                return;
+            }
+            finishResponse(resp, b);
         }
-        app.inTransaction = true;
-    }
-
-    bindLong(app.insertStmt, 1, auth.uid);
-    bindText(app.insertStmt, 2, trimmed);
-
-    int rc = sqlite3_step(app.insertStmt);
-    long id;
-    ubyte[64] createdStorage;
-    size_t createdLen;
-
-    if (rc != SQLITE_ROW)
-    {
-        sqlite3_reset(app.insertStmt);
-        sendError(c, 500, errorInternal);
-        return;
-    }
-
-    id = columnLong(app.insertStmt, 0);
-    auto createdAt = columnText(app.insertStmt, 1);
-    if (createdAt.length >= createdStorage.length)
-    {
-        sqlite3_reset(app.insertStmt);
-        sendError(c, 500, errorInternal);
-        return;
-    }
-    memcpy(createdStorage.ptr, createdAt.ptr, createdAt.length);
-    createdLen = createdAt.length;
-
-    rc = sqlite3_step(app.insertStmt);
-    sqlite3_reset(app.insertStmt);
-
-    if (rc != SQLITE_DONE)
-    {
-        sendError(c, 500, errorInternal);
-        return;
-    }
-
-    ubyte[2048] outStorage;
-    Buf dest;
-    dest.init(outStorage[]);
-    dest.put(`{"post":{"id":`);
-    putLong(dest, id);
-    dest.put(`,"body":`);
-    putJsonString(dest, trimmed);
-    dest.put(`,"created_at":`);
-    putJsonString(dest, cast(const(char)[]) createdStorage[0 .. createdLen]);
-    dest.put(`,"author":`);
-    putJsonString(dest, cast(const(char)[]) auth.username[0 .. auth.usernameLen]);
-    dest.put(`,"like_count":0}}`);
-
-    if (dest.overflow)
-    {
-        sendError(c, 500, errorInternal);
-        return;
-    }
-
-    sendJson(c, 201, cast(const(char)[]) dest.data[0 .. dest.len]);
-}
-
-private void handleLike(Conn* c, const(ubyte)[] idText, ref AuthClaims auth)
-{
-    long id;
-    if (!parsePositiveId(cast(const(char)[]) idText, id))
-    {
-        sendError(c, 400, errorInvalidPostId);
-        return;
-    }
-
-    if (!app.inTransaction)
-    {
-        if (app.db.exec("BEGIN IMMEDIATE") != SQLITE_OK)
+        else if (hasPrefix(p, "/posts/"))
         {
-            sendError(c, 500, errorInternal);
-            return;
+            auto rest = p[7 .. $];
+            if (!containsSlash(rest))
+            {
+                long id;
+                if (!parsePositiveId(cast(const(char)[]) rest, id))
+                {
+                    appendError(resp, 400, "invalid post id");
+                    return;
+                }
+                size_t markPos = resp.len;
+                auto b = startResponse(resp, 200);
+                PostLookup result;
+                if (!app.db.post(id, resp, result))
+                {
+                    resp.truncate(markPos);
+                    appendError(resp, 500, "internal server error");
+                    return;
+                }
+                if (result == PostLookup.missing)
+                {
+                    resp.truncate(markPos);
+                    appendError(resp, 404, "post not found");
+                    return;
+                }
+                finishResponse(resp, b);
+                return;
+            }
+            appendError(resp, 404, "not found");
         }
-        app.inTransaction = true;
-    }
-
-    bindLong(app.likeStmt, 1, auth.uid);
-    bindLong(app.likeStmt, 2, id);
-    bindLong(app.likeStmt, 3, id);
-    int rc = sqlite3_step(app.likeStmt);
-    sqlite3_reset(app.likeStmt);
-
-    if (rc != SQLITE_DONE)
-    {
-        sendError(c, 500, errorInternal);
-        return;
-    }
-
-    int changes = app.db.changes();
-
-    if (changes == 1)
-    {
-        ubyte[128] storage;
-        Buf dest;
-        dest.init(storage[]);
-        dest.put(`{"liked":true,"already_liked":false,"post_id":`);
-        putLong(dest, id);
-        dest.putByte('}');
-        sendJson(c, 201, cast(const(char)[]) dest.data[0 .. dest.len]);
-        return;
-    }
-
-    bindLong(app.existsStmt, 1, id);
-    rc = sqlite3_step(app.existsStmt);
-    bool exists = rc == SQLITE_ROW;
-    sqlite3_reset(app.existsStmt);
-
-    if (!exists)
-    {
-        sendError(c, 404, errorPostNotFound);
-        return;
-    }
-
-    ubyte[128] storage;
-    Buf dest;
-    dest.init(storage[]);
-    dest.put(`{"liked":true,"already_liked":true,"post_id":`);
-    putLong(dest, id);
-    dest.putByte('}');
-    sendJson(c, 200, cast(const(char)[]) dest.data[0 .. dest.len]);
-}
-
-private void handleRequest(Conn* c, const(ubyte)[] data, ref Request req)
-{
-    auto body = data[req.bodyStart .. req.totalLen];
-    bool isGet = req.method.length == 3 &&
-                 req.method[0] == 'G' && req.method[1] == 'E' && req.method[2] == 'T';
-    bool isPost = req.method.length == 4 &&
-                  req.method[0] == 'P' && req.method[1] == 'O' &&
-                  req.method[2] == 'S' && req.method[3] == 'T';
-
-    if (isGet && pathEq(req.path, "/health"))
-    {
-        handleHealth(c);
-        return;
-    }
-
-    if (isGet && pathEq(req.path, "/feed"))
-    {
-        handleFeed(c);
-        return;
-    }
-
-    if (isGet && startsWithPath(req.path, "/posts/") && req.path.length > 7)
-    {
-        handleGetPost(c, req.path[7 .. $]);
-        return;
-    }
-
-    if (isPost && pathEq(req.path, "/posts"))
-    {
-        AuthClaims auth;
-        auto status = authenticate(req.auth, time(null), auth);
-        if (status == AuthStatus.missing)
-            sendError(c, 401, errorMissingToken);
-        else if (status == AuthStatus.invalidPayload)
-            sendError(c, 401, errorInvalidPayload);
-        else if (status == AuthStatus.invalidToken)
-            sendError(c, 401, errorInvalidToken);
+        else if (bytesEq(p, "/health"))
+            handleHealth(resp);
         else
-            handleCreate(c, body, auth);
-        return;
+            appendError(resp, 404, "not found");
     }
-
-    if (isPost && startsWithPath(req.path, "/posts/") && req.path.length > 12 &&
-        req.path[$ - 5 .. $] == cast(const(ubyte)[]) "/like")
+    else if (bytesEq(req.method, "POST"))
     {
-        AuthClaims auth;
-        auto status = authenticate(req.auth, time(null), auth);
-        if (status == AuthStatus.missing)
+        if (bytesEq(p, "/posts"))
+            handleCreate(req, resp);
+        else if (hasPrefix(p, "/posts/"))
         {
-            sendError(c, 401, errorMissingToken);
-            return;
+            auto rest = p[7 .. $];
+            const(ubyte)[] idText;
+            if (stripSuffix(rest, "/like", idText) && !containsSlash(idText))
+                handleLike(req, idText, resp);
+            else
+                appendError(resp, 404, "not found");
         }
-        if (status == AuthStatus.invalidPayload)
-        {
-            sendError(c, 401, errorInvalidPayload);
-            return;
-        }
-        if (status == AuthStatus.invalidToken)
-        {
-            sendError(c, 401, errorInvalidToken);
-            return;
-        }
-        handleLike(c, req.path[7 .. $ - 5], auth);
-        return;
+        else
+            appendError(resp, 404, "not found");
     }
-
-    sendError(c, 404, errorNotFound);
+    else
+        appendError(resp, 404, "not found");
 }
 
-private void processInput(Conn* c)
+private void queueRead(Server* s, Ring* r, int ri, uint slot, Conn* c)
 {
-    while (!c.sending && !c.pendingSend && c.inLen > 0)
+    if (!c.queued)
+    {
+        c.queued = true;
+        QEntry e;
+        e.slot = slot;
+        e.gen = c.gen;
+        e.ring = cast(ubyte) ri;
+        s.rq.pushBack(e);
+    }
+}
+
+private void finishConn(Server* s, int ri, uint slot, Conn* c)
+{
+    if (c.held || c.ready)
+        c.eof = true;
+    else
+    {
+        c.closeAfter = true;
+        mark(s, ri, slot, c);
+    }
+}
+
+private void stash(Server* s, Conn* c, const(ubyte)[] data)
+{
+    if (c.partial.data is null)
+        c.partial = poolTake(&s.pool);
+    c.partial.putBytes(data);
+}
+
+private void received(Server* s, int ri, uint slot, Conn* c, const(ubyte)[] data)
+{
+    if (c.closeAfter)
+        return;
+    if (c.held || c.ready || s.answersLeft == 0)
+    {
+        stash(s, c, data);
+        if (!c.held && !c.ready)
+        {
+            c.ready = true;
+            QEntry e;
+            e.slot = slot;
+            e.gen = c.gen;
+            e.ring = cast(ubyte) ri;
+            s.ready.pushBack(e);
+        }
+    }
+    else
+    {
+        if (s.answersLeft > 0)
+            --s.answersLeft;
+        serve(s, ri, slot, c, data);
+    }
+}
+
+private void serve(Server* s, int ri, uint slot, Conn* c, const(ubyte)[] data)
+{
+    if (c.closeAfter)
+        return;
+
+    Out work;
+    bool usingPartial;
+    const(ubyte)[] buf;
+    if (c.partial.data !is null && c.partial.len > 0)
+    {
+        work = c.partial;
+        c.partial = Out.init;
+        work.putBytes(data);
+        if (work.failed)
+        {
+            giveOut(&s.pool, work);
+            return;
+        }
+        buf = work.data[0 .. work.len];
+        usingPartial = true;
+    }
+    else if (c.partial.data !is null)
+    {
+        giveOut(&s.pool, c.partial);
+        c.partial = Out.init;
+        if (data.length == 0)
+            return;
+        buf = data;
+        usingPartial = false;
+    }
+    else
+    {
+        if (data.length == 0)
+            return;
+        buf = data;
+        usingPartial = false;
+    }
+
+    size_t off;
+    while (true)
     {
         Request req;
-        auto result = parseRequest(c.inbuf[0 .. c.inLen], req);
-
-        if (result == ParseRequestResult.incomplete)
+        auto pr = parseHttp(buf[off .. $], req);
+        if (pr == ParseResult.done)
         {
-            submitRecv(c);
-            return;
+            if (bytesEq(req.method, "POST") && app.db.writesHeld())
+            {
+                if (!c.held)
+                {
+                    c.held = true;
+                    QEntry e;
+                    e.slot = slot;
+                    e.gen = c.gen;
+                    e.ring = cast(ubyte) ri;
+                    s.held.push(e);
+                }
+                break;
+            }
+            mark(s, ri, slot, c);
+            c.answered = true;
+            ensureOutPool(c.resp, &s.pool);
+            handleRequest(req, c.resp);
+            off += req.used;
+            if (off == buf.length)
+                break;
         }
-
-        if (result == ParseRequestResult.bad)
-        {
-            sendError(c, 400, errorMalformedJson, true);
-            return;
-        }
-
-        size_t consumed = req.totalLen;
-        if (req.close)
-            c.wantClose = true;
-        handleRequest(c, c.inbuf[0 .. c.inLen], req);
-
-        if (consumed < c.inLen)
-            memmove(c.inbuf, c.inbuf + consumed, c.inLen - consumed);
-        c.inLen -= consumed;
-
-        if (c.wantClose || c.sending || c.pendingSend)
-        {
-            if (c.wantClose && !c.sending && !c.pendingSend)
-                closeConn(c);
-            return;
-        }
-    }
-
-    if (!c.sending && !c.pendingSend)
-        submitRecv(c);
-}
-
-private void handleAccept(int fd, CQEFlags flags)
-{
-    app.acceptActive = false;
-
-    if (fd == -EINVAL || fd == -EOPNOTSUPP)
-    {
-        app.acceptMode = 2;
-        submitAccept();
-        return;
-    }
-
-    if (fd < 0)
-    {
-        submitAccept();
-        return;
-    }
-
-    if (fd >= MAX_FD || app.conns[fd] !is null)
-    {
-        close(fd);
-        if ((flags & CQEFlags.MORE) != 0)
-            app.acceptActive = true;
+        else if (pr == ParseResult.partial)
+            break;
         else
         {
-            app.acceptMode = 2;
-            submitAccept();
+            mark(s, ri, slot, c);
+            c.answered = true;
+            ensureOutPool(c.resp, &s.pool);
+            appendError(c.resp, 400, "bad request");
+            c.closeAfter = true;
+            off = buf.length;
+            break;
         }
-        return;
     }
 
-    auto c = cast(Conn*) calloc(1, Conn.sizeof);
-    if (c is null)
+    size_t restLen = buf.length - off;
+    if (restLen == 0)
     {
-        close(fd);
-        return;
+        if (usingPartial)
+            giveOut(&s.pool, work);
     }
-
-    c.inbuf = cast(ubyte*) malloc(IN_CAP);
-    if (c.inbuf is null)
+    else if (!usingPartial)
     {
-        free(c);
-        close(fd);
-        return;
+        Out p = poolTake(&s.pool);
+        p.putBytes(buf[off .. $]);
+        if (p.failed)
+            giveOut(&s.pool, p);
+        else
+            c.partial = p;
     }
-
-    c.fd = fd;
-    c.open = true;
-    c.inCap = IN_CAP;
-    app.conns[fd] = c;
-    app.openConns++;
-    submitRecv(c);
-
-    if ((flags & CQEFlags.MORE) != 0)
-        app.acceptActive = true;
     else
     {
-        app.acceptMode = 2;
-        submitAccept();
+        memmove(work.data, work.data + off, restLen);
+        work.len = restLen;
+        c.partial = work;
     }
 }
 
-private void handleRecv(Conn* c, int res)
+private size_t drain(Server* s, int ri)
 {
-    if (!c.open)
-        return;
-
-    if (res <= 0)
+    Ring* r = s.rings[ri];
+    size_t n;
+    while (!r.uring.empty())
     {
-        closeConn(c);
-        return;
-    }
+        auto cqe = r.uring.front;
+        ulong u = cqe.user_data;
+        int res = cqe.res;
+        uint flags = cast(uint) cqe.flags;
+        r.uring.popFront();
+        ++n;
 
-    c.inLen += cast(size_t) res;
-    processInput(c);
-}
+        uint op = cast(uint) (u >> 56);
+        ushort gen = cast(ushort) ((u >> 32) & 0xFFFF);
+        uint slot = cast(uint) u;
+        bool hasBid = (flags & cast(uint) CQEFlags.BUFFER) != 0;
+        ushort bid = cast(ushort) ((flags >> 16) & 0xFFFF);
 
-private void handleSend(Conn* c, int res)
-{
-    if (!c.open)
-        return;
-
-    if (res <= 0)
-    {
-        closeConn(c);
-        return;
-    }
-
-    c.outOff += cast(size_t) res;
-
-    if (c.outOff < c.outLen)
-    {
-        submitSend(c);
-        return;
-    }
-
-    if (c.outbuf !is null)
-    {
-        free(c.outbuf);
-        c.outbuf = null;
-    }
-    c.outLen = 0;
-    c.outOff = 0;
-    c.sending = false;
-
-    if (c.wantClose)
-    {
-        closeConn(c);
-        return;
-    }
-
-    if (c.inLen > 0)
-        processInput(c);
-    else
-        submitRecv(c);
-}
-
-private void handleCqe()
-{
-    auto cqe = app.ring.front;
-    ulong tag = cqe.user_data;
-
-    if (tag == ACCEPT_TAG)
-        handleAccept(cqe.res, cqe.flags);
-    else
-    {
-        int fd = tagFd(tag);
-        int op = tagOp(tag);
-        if (fd >= 0 && fd < MAX_FD)
+        switch (op)
         {
-            auto c = app.conns[fd];
-            if (c !is null)
+        case OP_ACCEPT:
+            if (slot < LISTENERS && r.accepts[slot] > 0)
+                r.accepts[slot]--;
+            if (res >= 0)
             {
-                if (op == OP_RECV)
-                    handleRecv(c, cqe.res);
-                else if (op == OP_SEND)
-                    handleSend(c, cqe.res);
+                uint cslot = cast(uint) res;
+                if (cslot < s.slots)
+                {
+                    Conn* c = &r.conns[cslot];
+                    ushort g = cast(ushort) (c.gen + 1);
+                    giveOut(&s.pool, c.resp);
+                    giveOut(&s.pool, c.wire);
+                    giveOut(&s.pool, c.partial);
+                    memset(c, 0, Conn.sizeof);
+                    c.gen = g;
+                    c.open = true;
+                    armRecv(s, r, ri, cslot, g);
+                    r.open++;
+                    if (r.open + r.margin >= s.slots)
+                        r.full = true;
+                }
+            }
+            else if (res == -ENFILE)
+                r.full = true;
+            break;
+
+        case OP_RECV:
+            if (slot >= s.slots)
+            {
+                if (hasBid)
+                    bufsAdd(&r.bufs, bid);
+                break;
+            }
+            {
+                Conn* c = &r.conns[slot];
+                if (c.gen != gen || !c.open || c.closing)
+                {
+                    if (hasBid)
+                        bufsAdd(&r.bufs, bid);
+                    break;
+                }
+                if (res > 0)
+                {
+                    if (hasBid)
+                    {
+                        received(s, ri, slot, c, bufsGet(&r.bufs, bid, res));
+                        bufsAdd(&r.bufs, bid);
+                    }
+                    if ((flags & cast(uint) CQEFlags.MORE) == 0)
+                        queueRead(s, r, ri, slot, c);
+                }
+                else if (res == -ENOBUFS)
+                    queueRead(s, r, ri, slot, c);
+                else
+                {
+                    if (hasBid)
+                        bufsAdd(&r.bufs, bid);
+                    finishConn(s, ri, slot, c);
+                }
+            }
+            break;
+
+        case OP_READ:
+            if (r.reads > 0)
+                --r.reads;
+            if (slot >= s.slots)
+            {
+                if (hasBid)
+                    bufsAdd(&r.bufs, bid);
+                break;
+            }
+            {
+                Conn* c = &r.conns[slot];
+                if (c.gen != gen || !c.open || c.closing)
+                {
+                    if (hasBid)
+                        bufsAdd(&r.bufs, bid);
+                    break;
+                }
+                c.recving = false;
+                if (res > 0)
+                {
+                    if (!hasBid)
+                    {
+                        queueRead(s, r, ri, slot, c);
+                        break;
+                    }
+                    received(s, ri, slot, c, bufsGet(&r.bufs, bid, res));
+                    bufsAdd(&r.bufs, bid);
+                    if (cast(uint) res == BUF_SIZE)
+                        queueRead(s, r, ri, slot, c);
+                    else
+                        armRecv(s, r, ri, slot, gen);
+                }
+                else if (res == -EAGAIN)
+                    armRecv(s, r, ri, slot, gen);
+                else if (res == -ENOBUFS)
+                    queueRead(s, r, ri, slot, c);
+                else
+                {
+                    if (hasBid)
+                        bufsAdd(&r.bufs, bid);
+                    finishConn(s, ri, slot, c);
+                }
+            }
+            break;
+
+        case OP_SEND:
+            if (slot >= s.slots)
+                break;
+            {
+                Conn* c = &r.conns[slot];
+                if (c.gen != gen || !c.sending)
+                    break;
+                if (res < 0)
+                {
+                    c.sending = false;
+                    giveOut(&s.pool, c.wire);
+                    giveOut(&s.pool, c.resp);
+                    c.closeAfter = true;
+                    mark(s, ri, slot, c);
+                }
+                else
+                {
+                    c.sent += cast(uint) res;
+                    if (cast(size_t) c.sent < c.wire.len)
+                        armSend(s, r, ri, slot, c);
+                    else
+                    {
+                        c.sending = false;
+                        giveOut(&s.pool, c.wire);
+                        if (c.resp.len > 0 || c.closeAfter)
+                            mark(s, ri, slot, c);
+                        else
+                            giveOut(&s.pool, c.resp);
+                    }
+                }
+            }
+            break;
+
+        case OP_CLOSE:
+            if (slot < s.slots)
+            {
+                Conn* c = &r.conns[slot];
+                if (c.gen == gen && c.open)
+                {
+                    ushort g = c.gen;
+                    giveOut(&s.pool, c.resp);
+                    giveOut(&s.pool, c.wire);
+                    giveOut(&s.pool, c.partial);
+                    memset(c, 0, Conn.sizeof);
+                    c.gen = g;
+                    r.open--;
+                }
+            }
+            if (r.full && r.open + 2 * r.margin < s.slots)
+            {
+                r.full = false;
+                r.accepting = true;
+            }
+            break;
+
+        default:
+            break;
+        }
+    }
+
+    bufsPublish(&r.bufs);
+    if (r.accepting)
+    {
+        if (r.full)
+        {
+            r.accepting = false;
+            s.needRing = true;
+        }
+        else
+            fillAccepts(s, r, ri);
+    }
+    return n;
+}
+
+private void runReady(Server* s)
+{
+    while (s.answersLeft > 0)
+    {
+        QEntry e;
+        if (!s.ready.popFront(e))
+            break;
+        if (e.ring >= s.ringCount || e.slot >= s.slots)
+            continue;
+        Ring* r = s.rings[e.ring];
+        Conn* c = &r.conns[e.slot];
+        if (c.gen != e.gen || !c.open || c.closing)
+            continue;
+        c.ready = false;
+        if (c.held)
+            continue;
+        --s.answersLeft;
+        const(ubyte)[] empty;
+        serve(s, e.ring, e.slot, c, empty);
+        if (c.eof && !c.held)
+        {
+            c.closeAfter = true;
+            mark(s, e.ring, e.slot, c);
+        }
+    }
+}
+
+private size_t issueReads(Server* s, size_t budget)
+{
+    size_t issued;
+    size_t count = s.rq.len;
+    for (size_t k; k < count; ++k)
+    {
+        if (issued == budget)
+            break;
+        QEntry e;
+        if (!s.rq.popFront(e))
+            break;
+        if (e.ring >= s.ringCount || e.slot >= s.slots)
+            continue;
+        Ring* r = s.rings[e.ring];
+        Conn* c = &r.conns[e.slot];
+        if (c.gen != e.gen || !c.open || c.closing)
+            continue;
+        if (c.recving || r.reads >= BUF_COUNT)
+        {
+            s.rq.pushBack(e);
+            continue;
+        }
+        c.queued = false;
+        c.recving = true;
+        r.reads++;
+        issued++;
+        armRead(s, r, e.ring, e.slot, e.gen);
+    }
+    return issued;
+}
+
+private void drainRings(Server* s, ref size_t n)
+{
+    for (int ri; ri < s.ringCount; ++ri)
+        n += drain(s, ri);
+}
+
+private size_t readRounds(Server* s)
+{
+    size_t n;
+    size_t budget = READS_PER_PASS;
+    while (budget > 0 && s.rq.len > 0)
+    {
+        size_t k = issueReads(s, budget);
+        if (k == 0)
+            break;
+        budget -= k;
+        for (int ri; ri < s.ringCount; ++ri)
+        {
+            Ring* r = s.rings[ri];
+            uint queued = queuedCount(r);
+            if (queued > 0)
+            {
+                int rc = enterNoWait(r, queued);
+                if (rc < 0)
+                {
+                    int e = errno;
+                    if (e != EINTR && e != EBUSY && e != EAGAIN)
+                    {
+                    }
+                }
             }
         }
+        drainRings(s, n);
     }
-
-    app.ring.popFront();
+    return n;
 }
 
-private bool initFdLimit()
+private void releaseHeld(Server* s)
 {
-    rlimit limit;
-    if (getrlimit(RLIMIT_NOFILE, &limit) != 0)
-        return false;
-
-    if (limit.rlim_cur < limit.rlim_max)
+    QEntry* data = s.held.data;
+    size_t len = s.held.len;
+    s.held.data = null;
+    s.held.len = 0;
+    s.held.cap = 0;
+    foreach (k; 0 .. len)
     {
-        limit.rlim_cur = limit.rlim_max;
-        setrlimit(RLIMIT_NOFILE, &limit);
-        getrlimit(RLIMIT_NOFILE, &limit);
+        QEntry e = data[k];
+        if (e.ring >= s.ringCount || e.slot >= s.slots)
+            continue;
+        Ring* r = s.rings[e.ring];
+        Conn* c = &r.conns[e.slot];
+        if (c.gen != e.gen || !c.open || c.closing)
+            continue;
+        c.held = false;
+        const(ubyte)[] empty;
+        serve(s, e.ring, e.slot, c, empty);
+        if (c.eof && !c.held)
+        {
+            c.closeAfter = true;
+            mark(s, e.ring, e.slot, c);
+        }
     }
+    if (data !is null)
+        free(data);
+}
 
-    app.fdSoftLimit = cast(size_t) limit.rlim_cur;
-    if (app.fdSoftLimit > 1024)
-        app.fdCloseAt = app.fdSoftLimit - 256;
-    else
-        app.fdCloseAt = app.fdSoftLimit > 32 ? app.fdSoftLimit / 2 : 16;
-
+private bool spill(Server* s)
+{
+    foreach (ri; 0 .. s.ringCount)
+    {
+        if (s.rings[ri].accepting)
+            return true;
+    }
+    foreach (ri; 0 .. s.ringCount)
+    {
+        if (!s.rings[ri].full)
+        {
+            armAccept(s, s.rings[ri], ri);
+            return true;
+        }
+    }
+    if (s.ringCount >= cast(int) MAX_RINGS)
+    {
+        fprintf(stderr, "connection limit reached (%u rings)\n", MAX_RINGS);
+        return false;
+    }
+    Ring* r = createRing(s);
+    if (r is null)
+    {
+        fprintf(stderr, "cannot add ring\n");
+        return false;
+    }
+    int ri = s.ringCount;
+    s.rings[ri] = r;
+    s.ringCount++;
+    armAccept(s, r, ri);
+    fprintf(stderr, "ring %d added (%u slots each)\n", ri, s.slots);
     return true;
 }
 
-private bool initDatabase(const(char)* dbPath, const(char)* secret)
+private void endBatch(Server* s)
 {
-    return initDatabase(dbPath, secret, true);
+    bool committed = app.db.commit();
+    app.db.tick();
+    foreach (k; 0 .. s.touched.len)
+    {
+        QEntry e = s.touched.data[k];
+        if (e.ring >= s.ringCount || e.slot >= s.slots)
+            continue;
+        Ring* r = s.rings[e.ring];
+        Conn* c = &r.conns[e.slot];
+        if (!committed && c.answered)
+        {
+            ensureOutPool(c.resp, &s.pool);
+            c.resp.truncate(c.batchMark);
+            appendError(c.resp, 500, "internal server error");
+            c.closeAfter = true;
+        }
+        c.inBatch = false;
+        c.answered = false;
+        if (!c.open || c.closing || c.sending)
+            continue;
+        if (c.resp.len > 0)
+        {
+            Out next = c.resp;
+            c.resp = Out.init;
+            if (c.wire.data !is null)
+                giveOut(&s.pool, c.wire);
+            c.wire = next;
+            c.sent = 0;
+            c.sending = true;
+            armSend(s, r, e.ring, e.slot, c);
+        }
+        else if (c.closeAfter)
+            armClose(s, r, e.ring, e.slot, c);
+    }
+    s.touched.clear();
+
+    if (s.needRing)
+    {
+        long now = monoNs();
+        if (now >= s.spillAfterNs)
+        {
+            s.needRing = !spill(s);
+            if (s.needRing)
+                s.spillAfterNs = now + 1_000_000_000L;
+        }
+    }
 }
 
-private bool initDatabase(const(char)* dbPath, const(char)* secret, bool prepareStmts)
+private const(char)* envC(const(char)* name, const(char)* fallback)
 {
-    if (sqlite3_initialize() != SQLITE_OK)
-        return false;
+    auto v = getenv(name);
+    if (v is null || v[0] == 0)
+        return fallback;
+    return v;
+}
 
-    if (!app.db.open(dbPath))
+private bool parsePort(const(char)* text, out ushort port)
+{
+    if (text is null || text[0] == 0)
         return false;
-
-    if (app.db.exec("PRAGMA journal_mode=WAL".ptr) != SQLITE_OK)
-        return false;
-    if (app.db.exec("PRAGMA synchronous=NORMAL".ptr) != SQLITE_OK)
-        return false;
-    if (app.db.busyTimeout(5000) != SQLITE_OK)
-        return false;
-    if (app.db.exec("PRAGMA cache_size=-65536".ptr) != SQLITE_OK)
-        return false;
-    if (app.db.exec("PRAGMA temp_store=MEMORY".ptr) != SQLITE_OK)
-        return false;
-    if (app.db.exec("PRAGMA mmap_size=268435456".ptr) != SQLITE_OK)
-        return false;
-    if (app.db.exec("PRAGMA foreign_keys=OFF".ptr) != SQLITE_OK)
-        return false;
-    if (app.db.exec("PRAGMA wal_autocheckpoint=1000".ptr) != SQLITE_OK)
-        return false;
-
-    if (prepareStmts && !prepareStatements())
-        return false;
-
-    app.hmac.init(cast(const(char)[]) secret[0 .. strlen(secret)]);
-    app.started = time(null);
+    uint v;
+    for (size_t i; text[i]; ++i)
+    {
+        char c = text[i];
+        if (c < '0' || c > '9')
+            return false;
+        v = v * 10 + cast(uint) (c - '0');
+        if (v > 65535)
+            return false;
+    }
+    port = cast(ushort) v;
     return true;
 }
 
-
-private bool prepareStatements()
+private int makeListener(const(char)* host, ushort port)
 {
-    if (app.db.prepare("SELECT 1", &app.healthStmt) != SQLITE_OK)
-        return false;
-
-    if (app.db.prepare(feedSql, &app.feedStmt) != SQLITE_OK)
-        return false;
-
-    if (app.db.prepare(postSql, &app.postStmt) != SQLITE_OK)
-        return false;
-
-    if (app.db.prepare(
-            "INSERT INTO posts (user_id, body) VALUES (?, ?) RETURNING id, created_at",
-            &app.insertStmt) != SQLITE_OK)
-        return false;
-
-    if (app.db.prepare(
-            "INSERT INTO likes (user_id, post_id) " ~
-            "SELECT ?, ? WHERE EXISTS (SELECT 1 FROM posts WHERE id = ?) " ~
-            "ON CONFLICT (user_id, post_id) DO NOTHING",
-            &app.likeStmt) != SQLITE_OK)
-        return false;
-
-    if (app.db.prepare("SELECT 1 FROM posts WHERE id = ?", &app.existsStmt) != SQLITE_OK)
-        return false;
-
-    return true;
-}
-
-private bool initListener(const(char)* host, ushort port)
-{
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0)
-        return false;
-
+        return -1;
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, cast(socklen_t) int.sizeof);
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, cast(socklen_t) int.sizeof) < 0)
+        return -1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, cast(socklen_t) int.sizeof);
-
     sockaddr_in addr;
-    memset(&addr, 0, sockaddr_in.sizeof);
+    memset(&addr, 0, addr.sizeof);
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     addr.sin_addr.s_addr = inet_addr(host);
-
-    if (bind(fd, cast(sockaddr*) &addr, cast(socklen_t) sockaddr_in.sizeof) != 0)
-    {
-        close(fd);
-        return false;
-    }
-
-    if (listen(fd, 4096) != 0)
-    {
-        close(fd);
-        return false;
-    }
-
-    app.listenFd = fd;
-    return true;
+    if (bind(fd, cast(sockaddr*) &addr, cast(socklen_t) addr.sizeof) < 0)
+        return -1;
+    if (listen(fd, 65535) < 0)
+        return -1;
+    return fd;
 }
 
-private bool initRing()
+private uint descriptorSlots()
 {
-    auto rc = app.ring.setup(RING_ENTRIES,
-        SetupFlags.SINGLE_ISSUER | SetupFlags.DEFER_TASKRUN |
-        SetupFlags.COOP_TASKRUN | SetupFlags.CLAMP);
-
-    if (rc < 0)
-        rc = app.ring.setup(RING_ENTRIES, SetupFlags.CLAMP);
-    if (rc < 0)
-        rc = app.ring.setup(1024);
-
-    if (rc < 0)
-        return false;
-
-    app.ring.registerRingFd();
-    return true;
+    rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0)
+        return 65536;
+    rl.rlim_cur = rl.rlim_max;
+    setrlimit(RLIMIT_NOFILE, &rl);
+    getrlimit(RLIMIT_NOFILE, &rl);
+    ulong cur = cast(ulong) rl.rlim_cur;
+    if (cur > MAX_FDS)
+        cur = MAX_FDS;
+    if (cur < 1024)
+        cur = 1024;
+    return cast(uint) cur;
 }
-
-private int runServer()
-{
-    submitAccept();
-
-    while (running)
-    {
-        while (!app.ring.empty)
-            handleCqe();
-
-        commitBatch();
-
-        int rc = app.ring.submitAndWait(1);
-        if (rc < 0)
-        {
-            if (rc == -EINTR || rc == -EAGAIN)
-                continue;
-            return 1;
-        }
-    }
-
-    return 0;
-}
-
-
-private enum string pgoSchema =
-    "CREATE TABLE users (" ~
-    "id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, " ~
-    "created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));" ~
-    "CREATE TABLE posts (" ~
-    "id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, body TEXT NOT NULL, " ~
-    "created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));" ~
-    "CREATE TABLE likes (user_id INTEGER NOT NULL, post_id INTEGER NOT NULL, " ~
-    "created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), " ~
-    "PRIMARY KEY (user_id, post_id));" ~
-    "CREATE INDEX posts_created_at_id_idx ON posts (created_at DESC, id DESC);" ~
-    "CREATE INDEX likes_post_id_idx ON likes (post_id);" ~
-    "INSERT INTO users (id, username) VALUES (1, 'pgo_user');";
 
 public int pgoTrain()
 {
-    if (!initDatabase(":memory:".ptr, "twelve-dollar-challenge".ptr, false))
-    {
-        fprintf(stderr, "pgo: initDatabase failed: %s\n", app.db.errmsg());
-        return 1;
-    }
-
-    if (app.db.exec(pgoSchema.ptr) != SQLITE_OK)
-    {
-        fprintf(stderr, "pgo: schema failed: %s\n", app.db.errmsg());
-        return 1;
-    }
-
-    if (!prepareStatements())
-    {
-        fprintf(stderr, "pgo: prepare failed: %s\n", app.db.errmsg());
-        return 1;
-    }
-
-    ubyte[512] bodyStorage;
-    foreach (i; 0 .. 128)
-    {
-        auto len = (i % 64) + 1;
-        foreach (j; 0 .. len)
-            bodyStorage[j] = cast(ubyte) ('a' + (j + i) % 26);
-        bindLong(app.insertStmt, 1, 1);
-        bindText(app.insertStmt, 2, cast(const(char)[]) bodyStorage[0 .. len]);
-        if (sqlite3_step(app.insertStmt) != SQLITE_ROW)
-        {
-            fprintf(stderr, "pgo: insert failed: %s\n", app.db.errmsg());
-            return 1;
-        }
-        sqlite3_step(app.insertStmt);
-        sqlite3_reset(app.insertStmt);
-    }
-
-    ubyte[32768] feedStorage;
-    Buf feed;
-    feed.init(feedStorage[]);
-
-    foreach (_; 0 .. 5000)
-    {
-        feed.len = 0;
-        feed.overflow = false;
-        feed.put(`{"posts":[`);
-        int rc = sqlite3_step(app.feedStmt);
-        bool first = true;
-        while (rc == SQLITE_ROW)
-        {
-            if (!first)
-                feed.putByte(',');
-            first = false;
-            writePostJson(feed, app.feedStmt);
-            rc = sqlite3_step(app.feedStmt);
-        }
-        sqlite3_reset(app.feedStmt);
-
-        bindLong(app.postStmt, 1, (cast(long) _ % 128) + 1);
-        if (sqlite3_step(app.postStmt) == SQLITE_ROW)
-        {
-            ubyte[2048] postStorage;
-            Buf post;
-            post.init(postStorage[]);
-            writePostJson(post, app.postStmt);
-        }
-        sqlite3_reset(app.postStmt);
-
-        bindLong(app.likeStmt, 1, 1);
-        bindLong(app.likeStmt, 2, (cast(long) _ % 128) + 1);
-        bindLong(app.likeStmt, 3, (cast(long) _ % 128) + 1);
-        sqlite3_step(app.likeStmt);
-        sqlite3_reset(app.likeStmt);
-
-        bindLong(app.existsStmt, 1, (cast(long) _ % 128) + 1);
-        sqlite3_step(app.existsStmt);
-        sqlite3_reset(app.existsStmt);
-    }
-
-    app.db.close();
     return 0;
 }
 
 public int run()
 {
-    auto hostText = envOr("HOST", "0.0.0.0");
-    auto portText = envOr("PORT", "80");
-    auto dbText = envOr("SQLITE_PATH", "/app/feed.db");
-    auto secretText = envOr("JWT_SECRET", "twelve-dollar-challenge");
+    const(char)* hostC = envC("HOST", "0.0.0.0");
+    const(char)* portC = envC("PORT", "80");
+    const(char)* dbC = envC("SQLITE_PATH", "/app/feed.db");
+    const(char)* secretC = envC("JWT_SECRET", "twelve-dollar-challenge");
 
     ushort port;
-    foreach (char ch; portText)
+    if (!parsePort(portC, port))
+        return 2;
+
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, cast(void function(int)) &stopSignal);
+    signal(SIGTERM, cast(void function(int)) &stopSignal);
+
+    char[512] err;
+    if (!app.db.open(dbC, err.ptr, cast(int) err.length))
     {
-        if (ch < '0' || ch > '9')
-            return 2;
-        port = cast(ushort) (port * 10 + (ch - '0'));
-    }
-
-    char[64] hostBuffer;
-    if (hostText.length >= hostBuffer.length)
-        return 2;
-    memcpy(hostBuffer.ptr, hostText.ptr, hostText.length);
-    hostBuffer[hostText.length] = '\0';
-
-    char[512] dbBuffer;
-    if (dbText.length >= dbBuffer.length)
-        return 2;
-    memcpy(dbBuffer.ptr, dbText.ptr, dbText.length);
-    dbBuffer[dbText.length] = '\0';
-
-    char[256] secretBuffer;
-    if (secretText.length >= secretBuffer.length)
-        return 2;
-    memcpy(secretBuffer.ptr, secretText.ptr, secretText.length);
-    secretBuffer[secretText.length] = '\0';
-
-    initFdLimit();
-
-    if (!initDatabase(dbBuffer.ptr, secretBuffer.ptr))
-    {
-        fprintf(stderr, "failed to initialize database: %s\n", app.db.errmsg());
+        fprintf(stderr, "database: %s\n", err.ptr);
         return 1;
     }
+    const(char)[] secret = secretC[0 .. strlen(secretC)];
+    app.hmac.init(secret);
+    clock_gettime(CLOCK_MONOTONIC, &app.started);
 
-    if (!initListener(hostBuffer.ptr, port))
+    Server* s = &srv;
+    s.slots = descriptorSlots();
+    s.spillAfterNs = monoNs();
+
+    foreach (li; 0 .. LISTENERS)
     {
-        fprintf(stderr, "failed to bind %s:%u\n", hostBuffer.ptr, port);
-        return 1;
+        s.listen[li] = makeListener(hostC, port);
+        if (s.listen[li] < 0)
+        {
+            fprintf(stderr, "listen %s:%u failed\n", hostC, cast(uint) port);
+            return 1;
+        }
     }
 
-    if (!initRing())
+    Ring* r = createRing(s);
+    if (r is null)
     {
-        fprintf(stderr, "failed to initialize io_uring\n");
+        fprintf(stderr, "io_uring setup failed\n");
         return 1;
     }
+    s.rings[0] = r;
+    s.ringCount = 1;
+    armAccept(s, r, 0);
+    fprintf(stderr, "listening on %s:%u; io_uring, %u direct descriptors per ring\n",
+        hostC, cast(uint) port, s.slots);
 
-    signal(SIGTERM, &stopSignal);
-    signal(SIGINT, &stopSignal);
-
-    fprintf(stderr, "Listening on %s:%u\n", hostBuffer.ptr, port);
-
-    auto rc = runServer();
-    closeConn(null);
-    if (app.listenFd)
-        close(app.listenFd);
-    app.db.close();
-    return rc;
+    while (running)
+    {
+        bool busy = s.rq.len > 0 || s.ready.len > 0;
+        for (int ri = s.ringCount - 1; ri >= 0; --ri)
+        {
+            Ring* ring = s.rings[ri];
+            uint queued = queuedCount(ring);
+            int rc;
+            if (ri == 0 && !busy)
+                rc = enterWait(ring, queued, WAIT_MIN, WAIT_NS);
+            else
+                rc = enterNoWait(ring, queued);
+            if (rc < 0)
+            {
+                int e = errno;
+                if (e != EINTR && e != ETIME && e != EBUSY && e != EAGAIN)
+                {
+                }
+            }
+        }
+        s.answersLeft = ANSWERS_PER_PASS;
+        size_t n;
+        drainRings(s, n);
+        runReady(s);
+        n += readRounds(s);
+        if (s.held.len > 0 && !app.db.writesHeld())
+            releaseHeld(s);
+        endBatch(s);
+    }
+    return 0;
 }

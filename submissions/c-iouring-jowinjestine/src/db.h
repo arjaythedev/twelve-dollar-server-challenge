@@ -20,6 +20,8 @@
 #include "btree.h"
 
 #define VFS_NAME "feed-wal"
+static int wal_reclaim_on = 1;
+static _Atomic uint64_t wal_reclaim_bytes, wal_reclaim_calls;
 static int ckpt_frames = 16384;  /* WAL frames (64 MB) after which the bulk thread copies the log back */
 static int ckpt_urgent = 32768;  /* past this many frames (128 MB) the passes run on a nice-10 thread: the log stays bounded */
 #define HOLD_GROW_FRAMES 32768   /* a log this long has missed restarts: the hold limit grows (to 2x at most) */
@@ -356,6 +358,9 @@ struct ck_thread {
   int urgent;        /* bulk threads: 1 = the nice-10 one, for a log past ckpt_urgent */
   int db_fd;         /* the bulk thread's descriptor on the database file, for DB_DROP_MS */
   uint64_t dropped_at;
+  int64_t wal_evicted;
+  unsigned char wal_salt[8];
+  int wal_salt_valid;
   int last_frames;   /* log size after the tail thread's last commit (1 = it restarted the log) */
 };
 static int tail_wal_hook(void *ud, sqlite3 *c, const char *name, int frames) {
@@ -419,6 +424,30 @@ static void wb_kick(struct ck_thread *t) {
   if (end - t->wb_kicked < (int64_t)(64 * 4120)) return;
   if (sync_file_range(t->wal_fd, t->wb_kicked, end - t->wb_kicked, SYNC_FILE_RANGE_WRITE) == 0) t->wb_kicked = end;
 }
+/* SQLite still owns every byte. DONTNEED is a cache hint, never a truncate
+ * or a read-result cache. Keep the partially checkpointed OS page resident.
+ * A WAL salt change means restart even if the new log grew past its old size. */
+static void wal_reclaim(struct ck_thread *t, int nlog, int ndone) {
+  if (!wal_reclaim_on || nlog <= 0 || ndone <= 0 || ndone > nlog || wal_fd_open(t) < 0) return;
+  unsigned char salt[8];
+  if (pread(t->wal_fd, salt, sizeof salt, 16) != sizeof salt) return;
+  if (!t->wal_salt_valid || memcmp(salt, t->wal_salt, sizeof salt)) {
+    memcpy(t->wal_salt, salt, sizeof salt);
+    t->wal_salt_valid = 1;
+    t->wal_evicted = 0;
+  }
+  int64_t end = (32 + (int64_t)ndone * 4120) & ~4095LL;
+  if (end < t->wal_evicted) t->wal_evicted = 0;
+  if (end <= t->wal_evicted) return;
+  int64_t count = end - t->wal_evicted;
+  if (posix_fadvise(t->wal_fd, t->wal_evicted, count, POSIX_FADV_DONTNEED) == 0) {
+    t->wal_evicted = end;
+    atomic_fetch_add_explicit(&wal_reclaim_calls, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&wal_reclaim_bytes, (uint64_t)count, memory_order_relaxed);
+    if (ckpt_log) fprintf(stderr, "wal_reclaim: copied=%d/%d prefix=%lld bytes\n", ndone, nlog, (long long)end);
+  }
+}
+
 static void *ck_main(void *arg) {
   struct ck_thread *t = arg;
   struct db *d = t->d;
@@ -442,6 +471,7 @@ static void *ck_main(void *arg) {
     if (t->state == CK_BULK && wal_ra_on) wal_readahead(t);
     int nlog = -1, ndone = -2;
     int rc = sqlite3_wal_checkpoint_v2(t->c, "main", SQLITE_CHECKPOINT_PASSIVE, &nlog, &ndone);
+    if (rc == SQLITE_OK) wal_reclaim(t, nlog, ndone);
     int restarted = t->state == CK_TAIL && rc == SQLITE_OK && nlog > 0 && nlog == ndone && tail_restart_on && tail_restart(t);
     pthread_mutex_lock(&d->mu);
     d->tail_restarted = restarted;

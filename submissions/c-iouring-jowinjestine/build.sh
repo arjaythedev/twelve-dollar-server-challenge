@@ -77,3 +77,11 @@ $CC -o bin/server.new bin/server.o $LDFLAGS
 rm -f bin/server.o
 mv bin/server.new bin/server
 echo "built bin/server ($(stat -c %s bin/server) bytes)"
+
+# Extra author-lookup checks on disposable seed copies. The benchmark compares
+# modes of one plain optimized binary, independent of the server's PGO profile.
+if [[ "${AUTHOR_CHECKS:-${GITHUB_ACTIONS:-0}}" =~ ^(1|true)$ ]] && [[ -f "${SQLITE_PATH:-}" ]]; then
+  $CC $CFLAGS -o bin/test-author-cursors tests/author_cursors.c $LDFLAGS
+  python3 tests/check_authors.py bin/test-author-cursors "$SQLITE_PATH"
+  rm -f bin/test-author-cursors
+fi

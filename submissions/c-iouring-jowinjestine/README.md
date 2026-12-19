@@ -407,3 +407,20 @@ seed and PGO binary, preferably from a separate k6 host, and collect
 p95/p99, errors, CPU/request, RAM, `enobufs`, retransmissions and TCP
 memory. A smaller receive window may hurt throughput, so **do not enable
 without an A/B win**. No performance claim until the official benchmark.
+
+## Transaction-scoped author cursors
+
+By default the two GET handlers select one of 32 SQLite users-table cursors
+by post ID. Each request seeks the user ID from the post and decodes the
+current username. The response builder consumes the username before another
+lookup can move that cursor or reuse its overflow buffer. SQLite owns the
+cursor position and visibility. The server closes all opened author cursors
+before each commit or rollback. Set `AUTHOR_CURSORS=0` to use the original
+batched feed lookup and single cursor for individual posts.
+
+To repeat the parity and timing checks, set `AUTHOR_CHECKS=1` and
+`SQLITE_PATH` to the challenge seed when running `bash build.sh`. They use
+disposable database copies. The paired samples share one non-PGO binary so
+both modes have the same compiler treatment. The main server still uses its
+normal build and PGO training. The timing covers in-process feed and mixed
+handlers; the leaderboard uses a separate five-minute network load test.

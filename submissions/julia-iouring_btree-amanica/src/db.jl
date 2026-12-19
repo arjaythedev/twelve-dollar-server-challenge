@@ -346,13 +346,26 @@ const ONE_ROW = Ref{JRow}()
 end
 @inline bt_leave(own::Bool) = (own && end_read!(); nothing)
 
+# One capacity check for the whole row, then the pointer-level writers (src/buf.jl).
 function put_jrow!(out::Buf, row::JRow)
-    putstr!(out, "{\"id\":"); putint!(out, Int(row.id))
-    putstr!(out, ",\"body\":"); putjsonstr!(out, row.body, Int(row.blen))
-    putstr!(out, ",\"created_at\":"); putjsonstr!(out, row.ca, Int(row.clen))
-    putstr!(out, ",\"author\":"); putjsonstr!(out, row.au, Int(row.alen))
-    putstr!(out, ",\"like_count\":"); putint!(out, Int(row.likes))
-    pushb!(out, UInt8('}'))
+    reserve!(out, 6 * (Int(row.blen) + Int(row.clen) + Int(row.alen)) + 120)
+    data = out.data
+    GC.@preserve data begin
+        start = pointer(data, out.len + 1)
+        dst = wlit(start, "{\"id\":")
+        dst = wint(dst, Int(row.id))
+        dst = wlit(dst, ",\"body\":")
+        dst = wjson(dst, row.body, Int(row.blen))
+        dst = wlit(dst, ",\"created_at\":")
+        dst = wjson(dst, row.ca, Int(row.clen))
+        dst = wlit(dst, ",\"author\":")
+        dst = wjson(dst, row.au, Int(row.alen))
+        dst = wlit(dst, ",\"like_count\":")
+        dst = wint(dst, Int(row.likes))
+        unsafe_store!(dst, UInt8('}'))
+        out.len += Int(dst + 1 - start)
+    end
+    nothing
 end
 
 function feed!(::BtreeBackend, out::Buf)

@@ -20,10 +20,19 @@ static Btree *bt;
 static Pgno root_posts, root_users, root_feed_idx, root_likes_idx;
 static KeyInfo *ki_feed, *ki_likes;
 
-/* 0 posts, 1 users, 2 posts_created_at_id_idx, 3 likes_post_id_idx */
+/* 0 posts, 1 users (rows go through the pools below; these for slot clashes, the tail walk and exists), 2 posts_created_at_id_idx, 3 likes_post_id_idx */
 #define NCUR 4
 static BtCursor *cur[NCUR];
 static int cur_open;
+/* Posts and their authors through 32 posts and 32 users cursors chosen by post id & 31 (ficshscript-iouring-32bitx64bit
+ * #621, CUR_POST_POOL / CUR_POST_USER): the feed is the same 20 posts for every request until a new post, so in one
+ * transaction each post and its author is read through the cursor that last read it, which SQLite's
+ * sqlite3BtreeTableMoveto answers without a search when it is already on that row. The cursors then also stay on
+ * their rows while Julia writes the JSON, so the text needs no copy. Only SQLite's cursor state carries over,
+ * within the transaction; every read fetches the row from SQLite. Opened on first use, closed with the others. */
+#define NUPOOL 32
+static BtCursor *upool[NUPOOL], *ppool[NUPOOL];
+static uint32_t upool_open, ppool_open;
 
 /* Feed rows: text copied here (the posts cursor moves on to the next row before Julia writes the JSON).
  * Also holds a record that spills onto overflow pages (not expected with this schema: rows < 2.1 KB). */
@@ -119,6 +128,11 @@ const char *jr_bt_init(sqlite3 *db) {
         cur[i] = sqlite3_malloc(sqlite3BtreeCursorSize());
         if (!cur[i]) return "cursor alloc";
     }
+    for (int i = 0; i < NUPOOL; i++) {
+        upool[i] = sqlite3_malloc(sqlite3BtreeCursorSize());
+        ppool[i] = sqlite3_malloc(sqlite3BtreeCursorSize());
+        if (!upool[i] || !ppool[i]) return "cursor alloc";
+    }
     return 0;
 }
 
@@ -126,8 +140,26 @@ const char *jr_bt_init(sqlite3 *db) {
 void jr_bt_close(void) {
     if (!cur_open) return;
     for (int i = 0; i < NCUR; i++) sqlite3BtreeCloseCursor(cur[i]);
+    for (int i = 0; i < NUPOOL; i++) {
+        if (upool_open & (1u << i)) sqlite3BtreeCloseCursor(upool[i]);
+        if (ppool_open & (1u << i)) sqlite3BtreeCloseCursor(ppool[i]);
+    }
+    upool_open = ppool_open = 0;
     cur_open = 0;
 }
+
+/* The pool cursor for post id (NUPOOL above), opened on first use; 0 on error. */
+static BtCursor *pool_cursor(BtCursor **pool, uint32_t *open, Pgno root, i64 post_id) {
+    int slot = (int)(post_id & (NUPOOL - 1));
+    if (!(*open & (1u << slot))) {
+        sqlite3BtreeCursorZero(pool[slot]);
+        if (sqlite3BtreeCursor(bt, root, 0, 0, pool[slot]) != SQLITE_OK) return 0;
+        *open |= 1u << slot;
+    }
+    return pool[slot];
+}
+static BtCursor *user_cursor(i64 post_id) { return pool_cursor(upool, &upool_open, root_users, post_id); }
+static BtCursor *post_cursor(i64 post_id) { return pool_cursor(ppool, &ppool_open, root_posts, post_id); }
 
 /* In a transaction the loop has begun (BEGIN): the B-tree read transaction and the cursors, once per
  * transaction. If the transaction already writes, BeginTrans(read) leaves it as it is. 0 ok, -1 error. */
@@ -271,21 +303,23 @@ static const u8 *keep(const u8 *src, u32 nbytes) {
     return dst;
 }
 
-/* Post row id (posts: id = rowid, user_id, body, created_at) and its author into *row; copy: text into the
- * arena (else it points into the cursors' pages, valid until they move). 1 found, 0 absent, 2 no such
- * user (the SQL join drops the row), -1 error. */
-static int row_at(i64 id, jr_row *row, int copy);
-static int row_of(i64 id, jr_row *row, int copy) {
-    int found = seek_row(cur[0], id);
+/* Post row id (posts: id = rowid, user_id, body, created_at) through posts cursor posts, and its author, into
+ * *row; copy: text into the arena (else it points into the cursors' pages, valid until they move; a record
+ * read into spill is copied either way). 1 found, 0 absent, 2 no such user (the SQL join drops the row),
+ * -1 error. */
+static int row_at(BtCursor *posts, BtCursor *users, i64 id, jr_row *row, int copy);
+static int row_of(BtCursor *posts, BtCursor *users, i64 id, jr_row *row, int copy) {
+    if (!posts) return -1;
+    int found = seek_row(posts, id);
     if (found <= 0) return found;
-    return row_at(id, row, copy);
+    return row_at(posts, users, id, row, copy);
 }
 
-/* The same, for the row the posts cursor is on. */
-static int row_at(i64 id, jr_row *row, int copy) {
+/* The same, for the row the posts cursor is on; the author through users cursor users. */
+static int row_at(BtCursor *posts, BtCursor *users, i64 id, jr_row *row, int copy) {
     int found;
     u32 len;
-    const u8 *post_rec = record(cur[0], &len);
+    const u8 *post_rec = record(posts, &len);
     u64 types[4];
     u32 offsets[4];
     i64 uid;
@@ -296,19 +330,20 @@ static int row_at(i64 id, jr_row *row, int copy) {
     row->clen = (int32_t)st_size(types[3]);
     row->body = post_rec + offsets[2];
     row->ca = post_rec + offsets[3];
-    if (copy) {
+    if (copy || post_rec == spill) {
         row->body = keep(row->body, row->blen);
         row->ca = keep(row->ca, row->clen);
         if (!row->body || !row->ca) return -1;
     }
-    found = seek_row(cur[1], uid);
+    if (!users) return -1;
+    found = seek_row(users, uid);
     if (found < 0) return -1;
     if (found == 0) return 2;
-    const u8 *user_rec = record(cur[1], &len);
+    const u8 *user_rec = record(users, &len);
     if (!user_rec || !decode(user_rec, len, 2, types, offsets) || !is_text(types[1])) return -1;
     row->alen = (int32_t)st_size(types[1]);
     row->au = user_rec + offsets[1];
-    if (copy && !(row->au = keep(row->au, row->alen))) return -1;
+    if ((copy || user_rec == spill) && !(row->au = keep(row->au, row->alen))) return -1;
     return 1;
 }
 
@@ -316,7 +351,8 @@ static int row_at(i64 id, jr_row *row, int copy) {
 int jr_bt_post(int64_t id, jr_row *row) {
     if (ensure()) return fail();
     bt_reads++;
-    int found = row_of(id, row, 0);
+    arena_len = 0;
+    int found = row_of(post_cursor(id), user_cursor(id), id, row, 0);
     if (found < 0) return fail();
     if (found != 1) return 0;   /* absent, or no such user: the SQL join finds no row either */
     row->likes = 0;
@@ -358,7 +394,7 @@ static int feed_tail(jr_row *rows) {
     if (sqlite3BtreeLast(cursor, &empty) != SQLITE_OK) return fail();
     while (!empty && nrows < 20) {
         i64 id = sqlite3BtreeIntegerKey(cursor);
-        int found = row_at(id, &rows[nrows], 1);
+        int found = row_at(cursor, user_cursor(id), id, &rows[nrows], 1);
         if (found < 0) return fail();
         if (found == 2) return -2;
         nrows++;
@@ -397,12 +433,10 @@ int jr_bt_feed(jr_row *rows) {
      * (the usual case: hi, hi-1, ..., since ids and created_at both grow with each insert), else one seek
      * per post. */
     i64 mn = INT64_MAX, mx = INT64_MIN;
-    int dense = nrows > 0;
     for (int k = 0; k < nrows; k++) {
         rows[k].likes = 0;
         if (rows[k].id < mn) mn = rows[k].id;
         if (rows[k].id > mx) mx = rows[k].id;
-        if (rows[k].id != rows[0].id - k) dense = 0;
     }
     if (nrows > 0 && mx - mn < SPAN) {
         static int64_t cnt[SPAN];
@@ -413,26 +447,18 @@ int jr_bt_feed(jr_row *rows) {
         for (int k = 0; k < nrows; k++)
             if (count_likes(rows[k].id, rows[k].id, &rows[k].likes) < 0) return fail();
     }
-    /* Rows: for hi, hi-1, ..., lo one seek to lo and then the next rows in the table, else a seek each. */
-    int walk = 0;
-    if (dense) {
-        int found = seek_row(cur[0], mn);
-        if (found < 0) return fail();
-        walk = found;
-    }
-    int up = walk;                          /* the order is fixed once: walking up from lo, newest last */
-    for (int i = 0; i < nrows; i++) {
-        int k = up ? nrows - 1 - i : i;
+    /* Rows through the pool cursors (NUPOOL), text left in their pages. Two ids on one slot (ids 32 or more
+     * apart, after deletes): the second one through cur[0] and cur[1], text copied to the arena. */
+    uint32_t used = 0;
+    for (int k = 0; k < nrows; k++) {
+        i64 id = rows[k].id;
         int64_t likes = rows[k].likes;
-        int found;
-        if (walk && i > 0) {
-            int rc = sqlite3BtreeNext(cur[0], 0);
-            if (rc != SQLITE_OK && rc != SQLITE_DONE) return fail();
-            /* the next row is not the next id (none deleted between: the feed index said so) */
-            if (rc == SQLITE_DONE || sqlite3BtreeIntegerKey(cur[0]) != rows[k].id) walk = 0;
-        }
-        found = walk ? row_at(rows[k].id, &rows[k], 1) : row_of(rows[k].id, &rows[k], 1);
-        if (found <= 0) return fail();          /* an index entry without its row: corrupt */
+        uint32_t bit = 1u << (id & (NUPOOL - 1));
+        int found = (used & bit) ? row_of(cur[0], cur[1], id, &rows[k], 1)
+                                 : row_of(post_cursor(id), user_cursor(id), id, &rows[k], 0);
+        used |= bit;
+        if (found < 0) return fail();
+        if (found == 0) return fail();          /* an index entry without its row: corrupt */
         if (found == 2) return -2;
         rows[k].likes = likes;
     }

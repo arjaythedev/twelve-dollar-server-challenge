@@ -15,6 +15,8 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <stdint.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <fcntl.h>
@@ -176,7 +178,30 @@ long jr_walbuf_flushes(void) { return atomic_load(&wb_flushes); }
 
 /* Sets the VFS for every connection and returns its name ("": SQLite's default). JR_WALBUF=on wraps it in
  * jr-walbuf above (dev A/B; off by default since fb69c08 on the box, README). */
+/* JR_PCACHE_MB (dev A/B; 0: off; idea from ficshscript-iouring-32bitx64bit #592 and fsharp-uring-delneg): SQLite's
+ * page cache in one 2 MiB-aligned block with MADV_HUGEPAGE (SQLITE_CONFIG_PAGECACHE, public API), so the cache's
+ * pages sit on huge pages: fewer TLB misses on the B-tree walks. Pages past the block come from malloc as before.
+ * Must run before SQLite initializes: jr_set_vfs is the first SQLite call (src/db.jl). */
+static long pc_slots;
+long jr_pcache_slots(void) { return pc_slots; }
+static void pcache_setup(void) {
+    const char *env_value = getenv("JR_PCACHE_MB");
+    long mb = env_value ? atol(env_value) : 0;
+    if (mb <= 0) return;
+    int hdr = 0;
+    if (sqlite3_config(SQLITE_CONFIG_PCACHE_HDRSZ, &hdr) != SQLITE_OK) return;
+    long slot = (4096 + hdr + 63) & ~63L;
+    size_t bytes = (size_t)mb << 20, huge = 2u << 20;
+    void *raw = mmap(NULL, bytes + huge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) return;
+    char *base = (char *)(((uintptr_t)raw + huge - 1) & ~(uintptr_t)(huge - 1));
+    madvise(base, bytes, MADV_HUGEPAGE);
+    long n = (long)(bytes / slot);
+    if (sqlite3_config(SQLITE_CONFIG_PAGECACHE, base, (int)slot, (int)n) == SQLITE_OK) pc_slots = n;
+}
+
 const char *jr_set_vfs(const char *name) {
+    pcache_setup();
     const char *walbuf = getenv("JR_WALBUF");
     if (walbuf && strcmp(walbuf, "on") == 0) name = wb_register(name && *name ? name : NULL);
     snprintf(jr_vfs_name, sizeof jr_vfs_name, "%s", name ? name : "");

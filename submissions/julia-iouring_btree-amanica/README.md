@@ -70,6 +70,25 @@ Small CPU changes are measured as user instructions per request (`perf stat -p` 
 line): 39,880/40,030 → 38,810/38,900 (-2.8%); the same results on ~300,000 well-formed and cut-off requests,
 and a bare `\r` in a header is now rejected (RFC 9112 allows it). Not kept: a JSON-escape scan of 16 bytes at a
 time with SSE2 in C instead of 8 at a time in Julia (+280: the strings are short, and the `ccall` costs as much).
+Also off (`JR_PCACHE_MB`, dev only): SQLite's page cache in one 80 MB block on 2 MiB huge pages
+(`SQLITE_CONFIG_PAGECACHE` + `MADV_HUGEPAGE`; ficshscript-iouring-32bitx64bit, fsharp-uring-delneg). Page-table
+walks per request fell 14.4 → 11.0/11.2 and user cycles 30,500/30,970 → 29,830/30,440 (~-1.8%, ~0.7% of all
+cycles: the kernel's TCP send path is most of the rest), for 55 MB more RSS.
+Writing each feed row with one capacity check and pointer stores (`put_jrow!` with `wlit`/`wint`/`wjson` in
+src/buf.jl: each 8-byte word of a JSON string is stored while it is checked for characters to escape, the last
+1-7 bytes as one overlapping word, no `memcpy` call per piece): 38,980/38,870 → 35,810/35,840 user instructions
+(-8%), user cycles 30,800/30,720 → 28,340/28,700 (-7%), CPU per request 22.0/22.1 → 21.4/21.4 µs (-2.6%);
+byte-identical to the old writer on 400,000 random strings and integers.
+Authors read through 32 users cursors chosen by post id & 31 (csrc/btree.c `upool`; ficshscript-iouring-32bitx64bit
+#621, `CUR_POST_USER`): every feed in a transaction shows the same 20 posts, so each author is read through the
+cursor that read it last, and `sqlite3BtreeTableMoveto` returns at once when the cursor is already on the row
+(no search). Only SQLite's cursor position carries over, within one transaction; each read still fetches the
+row from SQLite. 35,840/35,710 → 27,600/27,340 user instructions (-23%), user cycles 28,880/28,530 →
+23,750/23,290 (-18%), CPU per request 21.7/21.7 → 20.2/20.3 µs (-6.7%); 42/42, btreediff 10,961 checks, 0
+mismatches. Then the posts too, through 32 posts cursors (`ppool`, #621's `CUR_POST_POOL`): a repeat post needs no
+search, and the cursors stay on their rows while Julia writes the JSON, so the text is no longer copied out
+first (two ids on one slot, possible only after deletes, go the old way). 27,530/27,420 → 26,330/26,430 user
+instructions (-4%), user cycles 23,510/23,510 → 22,670/22,710 (-3.5%); 42/42, btreediff 0 mismatches.
 
 Julia 1.13.3, compiled ahead of time (`juliac --trim`) · no framework · SQLite 3.54.1 (amalgamation compiled from source, called with `ccall`) ·
 JWT HMAC from Ubuntu's OpenSSL 3 (`libssl3t64`) · **direct** (no Nginx: serves `0.0.0.0:80`)
@@ -471,8 +490,16 @@ wrk users (`GEN=users`, think time per connection) are cheap, so they reach the 
 | wwin50 A/B: 50 | – | 280,000 (222 MB) | – |
 | ipr old | – | 200,000 (185 MB) | – |
 | ipr new | – | 200,000 (189 MB) | – |
-| perf instr profile 200k | – | – | – |
+| perf instr profile 200k | – | 200,000 (185 MB) | – |
 | ipr swar | – | 200,000 (191 MB) | – |
 | ipr sse | – | 200,000 (191 MB) | – |
 | ipr pair | – | 200,000 (191 MB) | – |
+| perf kernel profile 200k | – | 200,000 (185 MB) | – |
+| ipr off | – | 200,000 (184 MB) | – |
+| ipr on | – | 200,000 (242 MB) | – |
+| ipr pre_w | – | 200,000 (191 MB) | – |
+| ipr w | – | 200,000 (187 MB) | – |
+| ipr pre_pool | – | 200,000 (185 MB) | – |
+| ipr pool | – | 200,000 (194 MB) | – |
+| ipr ppool | – | 200,000 (189 MB) | – |
 <!-- results:end -->

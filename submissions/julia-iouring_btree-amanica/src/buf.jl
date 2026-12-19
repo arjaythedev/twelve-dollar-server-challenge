@@ -44,41 +44,6 @@ const DIGIT_PAIRS = let pairs = Vector{UInt8}(undef, 200)
     pairs
 end
 
-function putint!(buf::Buf, value::Int)
-    if value < 0
-        pushb!(buf, UInt8('-'))
-        value = -value
-    end
-    # Digits written backwards into the 20 bytes past the end, two at a time (DIGIT_PAIRS), then moved down:
-    # no ndigits (its loop was ~1% of the server's cycles at 280k, perf 2026-12-13). Unsigned: no sign fix-up
-    # after each division. typemin(Int) can't occur (ids and counts).
-    reserve!(buf, 20)
-    data = buf.data
-    stop = buf.len + 20
-    pos = stop
-    rest = UInt(value)
-    @inbounds while rest >= 100
-        quotient = rest ÷ 100
-        pair = 2 * (rest - 100 * quotient)
-        data[pos - 1] = DIGIT_PAIRS[pair + 1]
-        data[pos] = DIGIT_PAIRS[pair + 2]
-        pos -= 2
-        rest = quotient
-    end
-    @inbounds if rest >= 10
-        data[pos - 1] = DIGIT_PAIRS[2 * rest + 1]
-        data[pos] = DIGIT_PAIRS[2 * rest + 2]
-        pos -= 2
-    else
-        data[pos] = UInt8('0') + rest % UInt8
-        pos -= 1
-    end
-    width = stop - pos
-    GC.@preserve data unsafe_copyto!(pointer(data, buf.len + 1), pointer(data, pos + 1), width)
-    buf.len += width
-    nothing
-end
-
 const HEXDIGITS = b"0123456789abcdef"
 
 # Does any of the 8 bytes of word need escaping: < 0x20, '"' or '\'? (SWAR: the high bit of a byte of the
@@ -92,46 +57,124 @@ const HEXDIGITS = b"0123456789abcdef"
     (ctl | quotes | backslashes) & hi != 0
 end
 
-# JSON string with JSON.stringify escaping (", \, control chars); non-ASCII passes through raw.
-# 8 bytes at a time while none needs escaping (PLAN 9.1: the byte loop was ~10% of user cycles).
-function putjsonstr!(buf::Buf, ptr::Ptr{UInt8}, nbytes::Int)
-    reserve!(buf, nbytes + 2)
-    pushb!(buf, UInt8('"'))
-    run = 0                       # start offset of the pending run of plain bytes
+# Pointer-level writers for hot responses: the caller reserves room first (reserve!) and each returns the
+# pointer past what it wrote, so a whole row needs one capacity check and no memcpy call per piece.
+@inline function wlit(dst::Ptr{UInt8}, str::String)
+    GC.@preserve str unsafe_copyto!(dst, pointer(str), sizeof(str))
+    dst + sizeof(str)
+end
+
+# Integer digits: room for 21 bytes. Written backwards into the 20 bytes from dst, two at a time
+# (DIGIT_PAIRS), then moved down: no ndigits (its loop was ~1% of the server's cycles at 280k, perf
+# 2026-12-13). Unsigned: no sign fix-up after each division. typemin(Int) can't occur (ids and counts).
+function wint(dst::Ptr{UInt8}, value::Int)
+    if value < 0
+        unsafe_store!(dst, UInt8('-'))
+        dst += 1
+        value = -value
+    end
+    pos = dst + 20                  # one past the last digit
+    rest = UInt(value)
+    pairs = DIGIT_PAIRS
+    GC.@preserve pairs begin
+        @inbounds while rest >= 100
+            quotient = rest ÷ 100
+            pair = 2 * (rest - 100 * quotient)
+            pos -= 2
+            unsafe_store!(Ptr{UInt16}(pos), unsafe_load(Ptr{UInt16}(pointer(pairs, pair + 1))))
+            rest = quotient
+        end
+        if rest >= 10
+            pos -= 2
+            unsafe_store!(Ptr{UInt16}(pos), unsafe_load(Ptr{UInt16}(pointer(pairs, 2 * rest + 1))))
+        else
+            pos -= 1
+            unsafe_store!(pos, UInt8('0') + rest % UInt8)
+        end
+    end
+    width = Int(dst + 20 - pos)
+    unsafe_copyto!(dst, pos, width)
+    dst + width
+end
+
+function putint!(buf::Buf, value::Int)
+    reserve!(buf, 21)
+    data = buf.data
+    GC.@preserve data begin
+        start = pointer(data, buf.len + 1)
+        buf.len += Int(wint(start, value) - start)
+    end
+    nothing
+end
+
+# One byte of a JSON string, escaped as JSON.stringify does (", \, control chars); non-ASCII passes through raw.
+@inline function wesc(dst::Ptr{UInt8}, byte::UInt8)
+    if byte >= 0x20 && byte != 0x22 && byte != 0x5c
+        unsafe_store!(dst, byte)
+        return dst + 1
+    end
+    wesc_slow(dst, byte)
+end
+@noinline function wesc_slow(dst::Ptr{UInt8}, byte::UInt8)
+    unsafe_store!(dst, UInt8('\\'))
+    second = byte == 0x22 ? UInt8('"') : byte == 0x5c ? UInt8('\\') : byte == 0x0a ? UInt8('n') :
+             byte == 0x0d ? UInt8('r') : byte == 0x09 ? UInt8('t') : byte == 0x08 ? UInt8('b') :
+             byte == 0x0c ? UInt8('f') : UInt8('u')
+    unsafe_store!(dst + 1, second)
+    second != UInt8('u') && return dst + 2
+    unsafe_store!(dst + 2, UInt8('0'))
+    unsafe_store!(dst + 3, UInt8('0'))
+    @inbounds unsafe_store!(dst + 4, HEXDIGITS[(byte >> 4) + 1])
+    @inbounds unsafe_store!(dst + 5, HEXDIGITS[(byte & 0x0f) + 1])
+    dst + 6
+end
+
+# JSON string: room for 6 * nbytes + 2. Copies 8 bytes at a time while none needs escaping (stored before
+# the check: the room is there), byte by byte through a word that does. The last 1-7 bytes: when the string
+# has 8 or more, the word ending at its end is checked; if plain, it is stored ending at the output's end:
+# its first bytes were plain too, so they were copied 1:1 and are overwritten with themselves.
+function wjson(dst::Ptr{UInt8}, ptr::Ptr{UInt8}, nbytes::Int)
+    unsafe_store!(dst, UInt8('"'))
+    dst += 1
     i = 0
-    while i < nbytes
-        if i + 8 <= nbytes && !needs_escape(unsafe_load(Ptr{UInt64}(ptr + i)))
+    while i + 8 <= nbytes
+        word = unsafe_load(Ptr{UInt64}(ptr + i))
+        unsafe_store!(Ptr{UInt64}(dst), word)
+        if !needs_escape(word)
+            dst += 8
             i += 8
             continue
         end
-        byte = unsafe_load(ptr + i)
-        i += 1
-        (byte >= 0x20 && byte != 0x22 && byte != 0x5c) && continue
-        putraw!(buf, ptr + run, i - 1 - run)
-        run = i
-        pushb!(buf, UInt8('\\'))
-        if byte == 0x22
-            pushb!(buf, UInt8('"'))
-        elseif byte == 0x5c
-            pushb!(buf, UInt8('\\'))
-        elseif byte == 0x0a
-            pushb!(buf, UInt8('n'))
-        elseif byte == 0x0d
-            pushb!(buf, UInt8('r'))
-        elseif byte == 0x09
-            pushb!(buf, UInt8('t'))
-        elseif byte == 0x08
-            pushb!(buf, UInt8('b'))
-        elseif byte == 0x0c
-            pushb!(buf, UInt8('f'))
-        else
-            pushb!(buf, UInt8('u')); pushb!(buf, UInt8('0')); pushb!(buf, UInt8('0'))
-            @inbounds pushb!(buf, HEXDIGITS[(byte >> 4) + 1])
-            @inbounds pushb!(buf, HEXDIGITS[(byte & 0x0f) + 1])
+        stop = i + 8
+        while i < stop
+            dst = wesc(dst, unsafe_load(ptr + i))
+            i += 1
         end
     end
-    putraw!(buf, ptr + run, nbytes - run)
-    pushb!(buf, UInt8('"'))
+    left = nbytes - i
+    if left > 0 && nbytes >= 8
+        word = unsafe_load(Ptr{UInt64}(ptr + nbytes - 8))
+        if !needs_escape(word)
+            unsafe_store!(Ptr{UInt64}(dst + left - 8), word)
+            dst += left
+            i = nbytes
+        end
+    end
+    while i < nbytes
+        dst = wesc(dst, unsafe_load(ptr + i))
+        i += 1
+    end
+    unsafe_store!(dst, UInt8('"'))
+    dst + 1
+end
+
+function putjsonstr!(buf::Buf, ptr::Ptr{UInt8}, nbytes::Int)
+    reserve!(buf, 6 * nbytes + 2)
+    data = buf.data
+    GC.@preserve data begin
+        start = pointer(data, buf.len + 1)
+        buf.len += Int(wjson(start, ptr, nbytes) - start)
+    end
     nothing
 end
 putjsonstr!(buf::Buf, src::Buf) = GC.@preserve src putjsonstr!(buf, pointer(src.data), src.len)

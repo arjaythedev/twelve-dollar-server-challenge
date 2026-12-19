@@ -1,0 +1,108 @@
+//! SQLite record format: a header of varint serial types, then the values.
+//! https://www.sqlite.org/fileformat2.html#record_format
+
+/// Reads a varint at `p[*i]` and moves `*i` past it.
+pub fn varint(p: &[u8], i: &mut usize) -> u64 {
+    let mut v: u64 = 0;
+    let mut k = 0;
+    while k < 8 {
+        let b = p[*i] as u64;
+        *i += 1;
+        v = (v << 7) | (b & 0x7F);
+        if b < 0x80 {
+            return v;
+        }
+        k += 1;
+    }
+    v = (v << 8) | (p[*i] as u64);
+    *i += 1;
+    v
+}
+
+pub fn serial_len(t: u64) -> usize {
+    if t >= 12 {
+        return ((t - 12) >> 1) as usize;
+    }
+    if t == 0 || t == 8 || t == 9 || t == 10 || t == 11 {
+        return 0;
+    }
+    if t <= 4 {
+        return t as usize;
+    }
+    if t == 5 {
+        return 6;
+    }
+    8
+}
+
+fn read_int(p: &[u8], off: usize, t: u64) -> i64 {
+    if t == 8 {
+        return 0;
+    }
+    if t == 9 {
+        return 1;
+    }
+    let n = serial_len(t);
+    let mut v: u64 = 0;
+    let mut k = 0;
+    while k < n {
+        v = (v << 8) | (p[off + k] as u64);
+        k += 1;
+    }
+    let bits = n * 8;
+    if bits > 0 && bits < 64 && ((v >> (bits - 1)) & 1) == 1 {
+        // sign-extend
+        v |= !0u64 << bits;
+    }
+    v as i64
+}
+
+/// The serial types and offsets of a record's first four columns.
+pub struct Rec {
+    pub ncols: usize,
+    t: [u64; 4],
+    o: [usize; 4],
+}
+
+impl Rec {
+    pub fn new() -> Rec {
+        Rec { ncols: 0, t: [0; 4], o: [0; 4] }
+    }
+
+    /// Decodes up to four columns of the record `p`. False if the header or a
+    /// column does not fit the record, in which case no column may be read.
+    pub fn decode(&mut self, p: &[u8]) -> bool {
+        self.ncols = 0;
+        if p.len() == 0 {
+            return false;
+        }
+        let mut i = 0;
+        let hdr = varint(p, &mut i) as usize;
+        if hdr > p.len() {
+            return false;
+        }
+        let mut off = hdr;
+        let mut n = 0;
+        while i < hdr && n < 4 {
+            let t = varint(p, &mut i);
+            self.t[n] = t;
+            self.o[n] = off;
+            off += serial_len(t);
+            n += 1;
+        }
+        if off > p.len() {
+            return false;
+        }
+        self.ncols = n;
+        true
+    }
+
+    pub fn int_at(&self, p: &[u8], col: usize) -> i64 {
+        read_int(p, self.o[col], self.t[col])
+    }
+
+    pub fn bytes_at<'a>(&self, p: &'a [u8], col: usize) -> &'a [u8] {
+        let start = self.o[col];
+        &p[start..start + serial_len(self.t[col])]
+    }
+}

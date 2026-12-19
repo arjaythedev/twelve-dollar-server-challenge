@@ -1,0 +1,185 @@
+//! JWT HS256 verification: base64url, the signature check, then the header and
+//! payload checks. The result codes follow SPEC.md's error table.
+use crate::bytes::{eq, find_byte, parse_pos_int};
+use crate::jsonscan::{find_key, number_int, scan_string, string_value};
+use crate::sha256::Hmac;
+
+pub const JWT_OK: u8 = 0;
+/// "invalid or expired token"
+pub const JWT_INVALID: u8 = 1;
+/// "invalid token payload"
+pub const JWT_PAYLOAD: u8 = 2;
+
+const MAX_TOKEN: usize = 4096;
+
+fn b64url_val(c: u8) -> Option<u32> {
+    if c >= 0x41 && c <= 0x5A {
+        return Some((c - 0x41) as u32);
+    }
+    if c >= 0x61 && c <= 0x7A {
+        return Some((c - 0x61) as u32 + 26);
+    }
+    if c >= 0x30 && c <= 0x39 {
+        return Some((c - 0x30) as u32 + 52);
+    }
+    if c == 0x2D {
+        return Some(62);
+    }
+    if c == 0x5F {
+        return Some(63);
+    }
+    None
+}
+
+/// Decodes unpadded base64url, the only form a compact JWT allows, into `dst`;
+/// returns the byte count. `dst` must hold at least three quarters of `src`.
+fn b64url_decode(src: &[u8], dst: &mut [u8]) -> Option<usize> {
+    let m = src.len();
+    if m % 4 == 1 {
+        return None;
+    }
+    let mut o = 0;
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut i = 0;
+    while i < m {
+        // Only the low 14 bits are ever used again, so the rest is dropped before it can overflow.
+        acc = ((acc & 0x3FFF) << 6) | b64url_val(src[i])?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            dst[o] = ((acc >> bits) & 0xFF) as u8;
+            o += 1;
+        }
+        i += 1;
+    }
+    // An encoder leaves the unused low bits of the last character at zero.
+    if (acc & ((1 << bits) - 1)) != 0 {
+        return None;
+    }
+    Some(o)
+}
+
+/// Verifier state. After a JWT_OK result, `user_id` and `name()` describe the token.
+pub struct Jwt {
+    hmac: Hmac,
+    hdr: Vec<u8>,
+    pay: Vec<u8>,
+    /// The decoded signature during the check, then the unescaped username.
+    sig: Vec<u8>,
+    pub user_id: i64,
+    name_len: usize,
+}
+
+impl Jwt {
+    pub fn new(secret: &[u8]) -> Jwt {
+        Jwt {
+            hmac: Hmac::new(secret),
+            hdr: vec![0u8; MAX_TOKEN],
+            pay: vec![0u8; MAX_TOKEN],
+            sig: vec![0u8; MAX_TOKEN],
+            user_id: 0,
+            name_len: 0,
+        }
+    }
+
+    pub fn name(&self) -> &[u8] {
+        &self.sig[..self.name_len]
+    }
+
+    pub fn verify(&mut self, tok: &[u8], now: i64) -> u8 {
+        let n = tok.len();
+        if n < 3 || n > MAX_TOKEN {
+            return JWT_INVALID;
+        }
+        let d1 = match find_byte(tok, 0, n, 0x2E) {
+            Some(d) => d,
+            None => return JWT_INVALID,
+        };
+        if d1 == 0 {
+            return JWT_INVALID;
+        }
+        let d2 = match find_byte(tok, d1 + 1, n, 0x2E) {
+            Some(d) => d,
+            None => return JWT_INVALID,
+        };
+        if d2 <= d1 + 1 || d2 >= n - 1 || find_byte(tok, d2 + 1, n, 0x2E).is_some() {
+            return JWT_INVALID;
+        }
+        // Signature first: the cheapest rejection of garbage, and no header check
+        // ever runs on an unsigned token.
+        match b64url_decode(&tok[d2 + 1..], &mut self.sig) {
+            Some(32) => {}
+            _ => return JWT_INVALID,
+        }
+        let mac = self.hmac.mac(&tok[..d2]);
+        let mut diff: u8 = 0;
+        let mut i = 0;
+        while i < 32 {
+            diff |= mac[i] ^ self.sig[i];
+            i += 1;
+        }
+        if diff != 0 {
+            return JWT_INVALID;
+        }
+        // Header: JSON with "alg":"HS256".
+        let hn = match b64url_decode(&tok[..d1], &mut self.hdr) {
+            Some(len) => len,
+            None => return JWT_INVALID,
+        };
+        let hdr = &self.hdr[..hn];
+        let alg = match find_key(hdr, b"alg") {
+            Some(v) => v,
+            None => return JWT_INVALID,
+        };
+        // Long enough for "HS256" and for the 18 digits of a user id.
+        let mut short = [0u8; 20];
+        match string_value(hdr, alg, &mut short) {
+            Some(len) => {
+                if !eq(&short[..len], b"HS256") {
+                    return JWT_INVALID;
+                }
+            }
+            None => return JWT_INVALID,
+        }
+        // Payload: exp (a number later than now), sub (a positive integer string), username (a string).
+        let pn = match b64url_decode(&tok[d1 + 1..d2], &mut self.pay) {
+            Some(len) => len,
+            None => return JWT_INVALID,
+        };
+        let pay = &self.pay[..pn];
+        let exp = match find_key(pay, b"exp") {
+            Some(v) => number_int(pay, v),
+            None => return JWT_INVALID,
+        };
+        if exp < 0 || exp <= now {
+            return JWT_INVALID;
+        }
+        let sub = match find_key(pay, b"sub") {
+            Some(v) => v,
+            None => return JWT_PAYLOAD,
+        };
+        let uid = match string_value(pay, sub, &mut short) {
+            Some(len) => parse_pos_int(&short[..len]),
+            None => return JWT_PAYLOAD,
+        };
+        if uid <= 0 {
+            return JWT_PAYLOAD;
+        }
+        let user = match find_key(pay, b"username") {
+            Some(v) => v,
+            None => return JWT_PAYLOAD,
+        };
+        if pay[user.0] != 0x22 {
+            return JWT_PAYLOAD;
+        }
+        // The username is used as written, so take its unescaped form.
+        let ulen = match scan_string(pay, user.0, &mut self.sig) {
+            Some((_, len)) => len,
+            None => return JWT_PAYLOAD,
+        };
+        self.user_id = uid;
+        self.name_len = ulen;
+        JWT_OK
+    }
+}

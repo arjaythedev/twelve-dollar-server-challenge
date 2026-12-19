@@ -1,0 +1,182 @@
+//! HTTP/1.1 request parsing: the request line, the three headers the API needs
+//! and a Content-Length body. Everything else is skipped.
+use crate::bytes::{eq, eq_ci, find_byte, find_crlf, parse_uint};
+
+pub const M_OTHER: u8 = 0;
+pub const M_GET: u8 = 1;
+pub const M_POST: u8 = 2;
+
+pub const P_INCOMPLETE: u8 = 0;
+pub const P_COMPLETE: u8 = 1;
+pub const P_BAD: u8 = 2;
+/// The head is over MAX_HEAD or the declared body over MAX_BODY.
+pub const P_TOO_LARGE: u8 = 3;
+
+pub const MAX_HEAD: usize = 8192;
+pub const MAX_BODY: usize = 16384;
+
+/// One parsed request. The ranges index the buffer that was parsed.
+pub struct Req {
+    pub status: u8,
+    pub method: u8,
+    pub path: usize,
+    pub path_len: usize,
+    /// The Authorization header starts with "Bearer ".
+    pub bearer: bool,
+    pub tok: usize,
+    pub tok_len: usize,
+    pub body: usize,
+    pub body_len: usize,
+    pub close: bool,
+    /// Total bytes of this request.
+    pub consumed: usize,
+}
+
+impl Req {
+    pub fn new() -> Req {
+        Req {
+            status: P_INCOMPLETE,
+            method: M_OTHER,
+            path: 0,
+            path_len: 0,
+            bearer: false,
+            tok: 0,
+            tok_len: 0,
+            body: 0,
+            body_len: 0,
+            close: false,
+            consumed: 0,
+        }
+    }
+}
+
+fn is_blank(b: u8) -> bool {
+    b == 0x20 || b == 0x09
+}
+
+pub fn parse_request(p: &[u8], r: &mut Req) {
+    let n = p.len();
+    r.status = P_INCOMPLETE;
+    // request line
+    let eol = match find_crlf(p, 0) {
+        Some(e) => e,
+        None => {
+            if n > MAX_HEAD {
+                r.status = P_TOO_LARGE;
+            }
+            return;
+        }
+    };
+    let sp1 = match find_byte(p, 0, eol, 0x20) {
+        Some(s) => s,
+        None => {
+            r.status = P_BAD;
+            return;
+        }
+    };
+    let sp2 = match find_byte(p, sp1 + 1, eol, 0x20) {
+        Some(s) => s,
+        None => {
+            r.status = P_BAD;
+            return;
+        }
+    };
+    let method = &p[..sp1];
+    r.method = if eq(method, b"GET") {
+        M_GET
+    } else if eq(method, b"POST") {
+        M_POST
+    } else {
+        M_OTHER
+    };
+    r.path = sp1 + 1;
+    r.path_len = sp2 - sp1 - 1;
+    // drop a query string
+    if let Some(qm) = find_byte(p, r.path, sp2, 0x3F) {
+        r.path_len = qm - r.path;
+    }
+    let version = &p[sp2 + 1..eol];
+    let http10 = eq(version, b"HTTP/1.0");
+    if !http10 && !eq(version, b"HTTP/1.1") {
+        r.status = P_BAD;
+        return;
+    }
+    r.close = http10;
+    r.bearer = false;
+    r.tok = 0;
+    r.tok_len = 0;
+    r.body_len = 0;
+    let mut content_length: i64 = 0;
+    let mut i = eol + 2;
+    loop {
+        let e = match find_crlf(p, i) {
+            Some(e) => e,
+            None => {
+                if n > MAX_HEAD {
+                    r.status = P_TOO_LARGE;
+                }
+                return;
+            }
+        };
+        if e == i {
+            i += 2;
+            break;
+        }
+        let colon = match find_byte(p, i, e, 0x3A) {
+            Some(c) => c,
+            None => {
+                r.status = P_BAD;
+                return;
+            }
+        };
+        let name = &p[i..colon];
+        let mut vs = colon + 1;
+        while vs < e && is_blank(p[vs]) {
+            vs += 1;
+        }
+        let mut ve = e;
+        while ve > vs && is_blank(p[ve - 1]) {
+            ve -= 1;
+        }
+        let value = &p[vs..ve];
+        if eq_ci(name, b"authorization") {
+            if value.len() >= 7 && eq_ci(&value[..7], b"bearer ") {
+                r.bearer = true;
+                let mut ts = vs + 7;
+                while ts < ve && p[ts] == 0x20 {
+                    ts += 1;
+                }
+                r.tok = ts;
+                r.tok_len = ve - ts;
+            }
+        } else if eq_ci(name, b"content-length") {
+            content_length = parse_uint(value);
+            if content_length < 0 {
+                r.status = P_BAD;
+                return;
+            }
+        } else if eq_ci(name, b"connection") {
+            if eq_ci(value, b"close") {
+                r.close = true;
+            } else if eq_ci(value, b"keep-alive") {
+                r.close = false;
+            }
+        } else if eq_ci(name, b"transfer-encoding") {
+            r.status = P_BAD;
+            return;
+        }
+        i = e + 2;
+    }
+    if i > MAX_HEAD || content_length > MAX_BODY as i64 {
+        r.status = P_TOO_LARGE;
+        return;
+    }
+    let cl = content_length as usize;
+    if n - i < cl {
+        return;
+    }
+    r.body = i;
+    r.body_len = cl;
+    r.consumed = i + cl;
+    r.status = P_COMPLETE;
+}

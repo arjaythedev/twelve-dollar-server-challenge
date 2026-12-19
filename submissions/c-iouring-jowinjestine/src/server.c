@@ -118,6 +118,17 @@ static struct {
   uint64_t poll_events, poll_ends, poll_rearmed, eventfd_events;
   uint64_t max_turn_ns, max_commit_ns, max_gap_ns; /* longest batch, longest commit, longest time outside a batch while busy */
 } S;
+enum { DX_RINGS, DX_BEGIN, DX_READY, DX_REAP, DX_READ, DX_HELD, DX_COMMIT, DX_FLUSH, DX_TICK, DX_N };
+static int stall_diag = 1;
+static const char *dx_name[DX_N] = {"rings_wait", "begin", "ready", "reap", "read", "held", "commit", "flush", "checkpoint"};
+static uint64_t dx_part[DX_N], dx_worst[DX_N], dx_max[DX_N], dx_t, dx_worst_ns;
+static void dx_mark(unsigned stage) {
+  if (!stall_diag) return;
+  uint64_t t = now_ns(), dt = t - dx_t;
+  dx_part[stage] = dt;
+  if (dt > dx_max[stage]) dx_max[stage] = dt;
+  dx_t = t;
+}
 static uint64_t reads_done; /* single-shot reads that returned data or EAGAIN */
 
 /* ---------- arenas ---------- */
@@ -770,6 +781,13 @@ static void stats(uint64_t dt_ns) {
       (unsigned long long)(MG.cg_current >> 20), (unsigned long long)(MG.cg_limit >> 20),
       (unsigned long long)(MG.cg_sock >> 20), MG.tcp_mem_pages,
       (unsigned long long)MG.changes, (unsigned long long)MG.samples);
+  if (stall_diag) {
+    fprintf(stderr, "stall_diag worst_loop_ms=%.3f stages=max_ms/worst_loop_ms", (double)dx_worst_ns / 1e6);
+    for (unsigned i = 0; i < DX_N; i++) fprintf(stderr, " %s=%.3f/%.3f", dx_name[i], (double)dx_max[i]/1e6, (double)dx_worst[i]/1e6);
+    fputc('\n', stderr);
+    memset(dx_max, 0, sizeof dx_max);
+    dx_worst_ns = 0;
+  }
   majflt_prev = ru.ru_majflt;
   memset(&S, 0, sizeof S);
   A.db.bulk_max_ns = A.db.hold_max_ns = A.db.hold_total_ns = A.db.tail_frames_max = 0;
@@ -1074,6 +1092,8 @@ int main(int argc, char **argv) {
   recv_bufs = (unsigned)env_long("RECV_BUFS", 8192);
   answers_per_pass = (unsigned)env_long("ANSWERS_PER_PASS", 2048);
   reap_every = (unsigned)env_long("REAP_EVERY", 512);
+  stall_diag = env_long("STALL_DIAG", 1) != 0;
+  fprintf(stderr, "stall_diag=%d\n", stall_diag);
   poll_idle = env_long("IDLE_POLL", 0) != 0;
   eventfd_wake = env_long("EVENTFD_WAKE", 0) != 0;
   recv_buf_size = (unsigned)env_long("RECV_SIZE", RECV_BUF_SIZE_DEFAULT);
@@ -1126,6 +1146,8 @@ int main(int argc, char **argv) {
   uint64_t last_stats = now_ns(), te_prev = 0;
   unsigned last_cqes = 0;
   for (;;) {
+    uint64_t dx_start = stall_diag ? now_ns() : 0;
+    dx_t = dx_start;
     /* 1. the other rings: submit what the last batch queued and collect their completions */
     for (unsigned i = 1; i < NR; i++)
       if (!eventfd_wake || ring_pending_submit(&R[i].r)) ring_enter(&R[i].r, 0, 0);
@@ -1138,24 +1160,33 @@ int main(int argc, char **argv) {
       fprintf(stderr, "io_uring_enter: %s\n", strerror((int)-rc));
       return 1;
     }
+    dx_mark(DX_RINGS);
     /* 3. the batch */
     uint64_t t = now_ns();
     if (last_cqes && te_prev && t - te_prev > S.max_gap_ns) S.max_gap_ns = t - te_prev; /* a busy wait should take ~1 ms */
     A.now = (int64_t)time(NULL);
     writes_ok = !A.db.writes_held;
     if (writes_ok && db_begin_write(&A.db) < 0) writes_ok = 0; /* the tail thread is restarting the log: this batch reads only */
+    dx_mark(DX_BEGIN);
     answers_left = answers_per_pass;
     run_ready(); /* oldest first: what earlier batches read, before this batch's arrivals can take the answer slots */
+    dx_mark(DX_READY);
     unsigned ncq = reap_all();
+    dx_mark(DX_REAP);
     ncq += read_rounds();
+    dx_mark(DX_READ);
     if (writes_ok && nheld) release_held();
+    dx_mark(DX_HELD);
     uint64_t tc = now_ns();
     int failed = db_commit(&A.db) < 0;
     uint64_t tc2 = now_ns();
     if (tc2 - tc > S.max_commit_ns) S.max_commit_ns = tc2 - tc;
+    dx_mark(DX_COMMIT);
     flush_replies(failed);
+    dx_mark(DX_FLUSH);
     A.db.wrote = 0;
     db_tick(&A.db); /* no transaction is open: the only point where a hold starts or ends */
+    dx_mark(DX_TICK);
     for (unsigned i = 0; i < NR; i++) ring_buf_publish(&R[i].r);
     rearm_ended_polls();
     accept_policy();
@@ -1168,6 +1199,10 @@ int main(int argc, char **argv) {
     uint64_t te = now_ns();
     te_prev = te;
     memgov_tick(te);
+    if (stall_diag && (busy || last_cqes || nready || nheld) && te - dx_start > dx_worst_ns) {
+      dx_worst_ns = te - dx_start;
+      memcpy(dx_worst, dx_part, sizeof dx_part);
+    }
     if (te - t > S.max_turn_ns) S.max_turn_ns = te - t;
     if (t - last_stats > STATS_NS) { stats(t - last_stats); last_stats = t; }
     if (stop_requested) {

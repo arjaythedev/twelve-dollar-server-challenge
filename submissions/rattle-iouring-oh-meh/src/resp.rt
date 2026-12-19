@@ -1,0 +1,153 @@
+//! Response arenas. A batch writes its responses back to back into an arena; each
+//! send points into it (no copy) and holds a reference until its completion
+//! arrives. An arena is reused once nothing in flight points into it.
+use crate::bytes::Out;
+use crate::uring::alloc_bytes;
+
+const HDR_RESERVE: usize = 128;
+const ARENA_SIZE: usize = 1 << 20;
+
+// Upper bounds for the variable-size responses, so an arena is reserved tightly:
+// a post object is at most ~3 KB (500 code points escaped as \u00XX) plus a
+// username; the feed is 20 of them; a created post echoes a token's username.
+pub const SMALL_MAX: usize = 128;
+pub const POST_MAX: usize = 32 << 10;
+pub const FEED_MAX: usize = 96 << 10;
+pub const CREATE_MAX: usize = 64 << 10;
+
+struct Arena {
+    base: *mut u8,
+    used: usize,
+    inflight: usize,
+}
+
+/// Bytes ready to send. `arena` is the arena that holds them, or -1 for a constant response.
+#[derive(Clone, Copy)]
+pub struct Resp {
+    pub ptr: *const u8,
+    pub len: usize,
+    pub arena: i32,
+}
+
+fn status_line(status: u16) -> &'static [u8] {
+    if status == 200 {
+        return b"HTTP/1.1 200 OK\r\n";
+    }
+    if status == 201 {
+        return b"HTTP/1.1 201 Created\r\n";
+    }
+    if status == 400 {
+        return b"HTTP/1.1 400 Bad Request\r\n";
+    }
+    if status == 401 {
+        return b"HTTP/1.1 401 Unauthorized\r\n";
+    }
+    if status == 404 {
+        return b"HTTP/1.1 404 Not Found\r\n";
+    }
+    if status == 413 {
+        return b"HTTP/1.1 413 Content Too Large\r\n";
+    }
+    if status == 503 {
+        return b"HTTP/1.1 503 Service Unavailable\r\n";
+    }
+    b"HTTP/1.1 500 Internal Server Error\r\n"
+}
+
+/// Writes the header so that it ends exactly at `buf[body_start]`; returns where it starts.
+fn write_header(buf: &mut [u8], body_start: usize, status: u16, body_len: usize) -> usize {
+    let mut tmp = [0u8; HDR_RESERVE];
+    let mut o = Out::new(&mut tmp);
+    o.put_bytes(status_line(status));
+    o.put_bytes(b"Content-Type: application/json\r\nContent-Length: ");
+    o.put_int(body_len as i64);
+    o.put_bytes(b"\r\n\r\n");
+    let n = o.n;
+    let start = body_start - n;
+    buf[start..body_start].copy_from_slice(&tmp[..n]);
+    start
+}
+
+/// A constant response, built once and never freed.
+pub fn const_resp(status: u16, body: &[u8]) -> Resp {
+    let total = HDR_RESERVE + body.len();
+    let base = alloc_bytes(total);
+    // SAFETY: `base` is a fresh allocation of `total` bytes that nothing else refers to.
+    let buf = unsafe { core::slice::from_raw_parts_mut(base, total) };
+    buf[HDR_RESERVE..].copy_from_slice(body);
+    let start = write_header(buf, HDR_RESERVE, status, body.len());
+    Resp { ptr: buf[start..].as_ptr(), len: total - start, arena: -1 }
+}
+
+pub struct Arenas {
+    arenas: Vec<Arena>,
+    cur: usize,
+    /// Where the body that `begin` handed out starts in the current arena.
+    body_start: usize,
+}
+
+impl Arenas {
+    pub fn new() -> Arenas {
+        let mut arenas = Vec::new();
+        arenas.push(Arena { base: alloc_bytes(ARENA_SIZE), used: 0, inflight: 0 });
+        Arenas { arenas, cur: 0, body_start: 0 }
+    }
+
+    /// Makes the current arena one with room for `need` more bytes.
+    fn ensure(&mut self, need: usize) {
+        if self.arenas[self.cur].used + need <= ARENA_SIZE {
+            return;
+        }
+        let mut i = 0;
+        while i < self.arenas.len() {
+            if i != self.cur && self.arenas[i].inflight == 0 {
+                self.arenas[i].used = 0;
+                self.cur = i;
+                return;
+            }
+            i += 1;
+        }
+        self.arenas.push(Arena { base: alloc_bytes(ARENA_SIZE), used: 0, inflight: 0 });
+        self.cur = self.arenas.len() - 1;
+    }
+
+    /// Starts a response body of at most `max_body` bytes. Each `begin` is followed
+    /// by its `finish` (or dropped) before the next `begin`.
+    pub fn begin(&mut self, max_body: usize) -> Out<'static> {
+        self.ensure(HDR_RESERVE + max_body);
+        let a = &self.arenas[self.cur];
+        self.body_start = a.used + HDR_RESERVE;
+        // SAFETY: `ensure` left `HDR_RESERVE + max_body` bytes past `used` inside this
+        // arena's allocation. Sends in flight only cover bytes below `used`, and the
+        // kernel only reads those, so nothing else touches this range.
+        let body = unsafe { core::slice::from_raw_parts_mut(a.base.add(self.body_start), max_body) };
+        Out::new(body)
+    }
+
+    /// Finishes the body `begin` started: writes the header just before it and
+    /// accounts the send. None if the body did not fit, in which case nothing is kept.
+    pub fn finish(&mut self, status: u16, body: Out<'static>) -> Option<Resp> {
+        let n = body.n;
+        if body.full {
+            return None;
+        }
+        let body_start = self.body_start;
+        let a = &mut self.arenas[self.cur];
+        // SAFETY: the header's HDR_RESERVE bytes sit between `used` and the body, inside
+        // the arena, and `body` is not used again.
+        let head = unsafe { core::slice::from_raw_parts_mut(a.base.add(a.used), HDR_RESERVE) };
+        let start = a.used + write_header(head, HDR_RESERVE, status, n);
+        let end = body_start + n;
+        a.used = end;
+        a.inflight += 1;
+        // SAFETY: `start..end` is inside the arena.
+        let ptr = unsafe { a.base.add(start) as *const u8 };
+        Some(Resp { ptr, len: end - start, arena: self.cur as i32 })
+    }
+
+    pub fn release(&mut self, arena: i32) {
+        if arena >= 0 {
+            self.arenas[arena as usize].inflight -= 1;
+        }
+    }
+}

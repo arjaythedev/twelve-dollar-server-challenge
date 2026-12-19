@@ -1,0 +1,1296 @@
+#![dialect(Rust)]
+//! The server: one thread, one event loop over several io_uring rings.
+//!
+//! A pass reaps every ring and answers reads from committed SQLite state.
+//! Nearby writes share a transaction across passes. No write reply leaves
+//! before COMMIT, and pipelined replies stay behind their write placeholder.
+
+mod bytes;
+mod db;
+mod http;
+mod jsonscan;
+mod jwt;
+mod record;
+mod resp;
+mod sha256;
+mod uring;
+
+use crate::bytes::{eq, find_byte, parse_pos_int, parse_uint, Out};
+use crate::db::{write_post_obj, Db, CREATED_LEN, LIKE_DUP, LIKE_MISSING, LIKE_NEW, POST_FOUND, POST_MISSING};
+use crate::http::{parse_request, Req, MAX_BODY, MAX_HEAD, M_GET, M_POST, P_BAD, P_INCOMPLETE, P_TOO_LARGE};
+use crate::jsonscan::{validate_body, BODY_MALFORMED, BODY_REQUIRED, BODY_TOO_LONG};
+use crate::jwt::{Jwt, JWT_INVALID, JWT_PAYLOAD};
+use crate::resp::{const_resp, Arenas, Resp, CREATE_MAX, FEED_MAX, POST_MAX, SMALL_MAX};
+use crate::uring::*;
+use std::ffi::c_int;
+
+// user_data layout: op(4) | ring(4) | life(24) | slot(32). The 4-bit ring field is
+// why MAX_RINGS is 16 here and in shim.c.
+const OP_ACCEPT: u64 = 1;
+const OP_RECV: u64 = 2;
+const OP_SEND: u64 = 3;
+const OP_CLOSE: u64 = 4;
+const OP_SHUTDOWN: u64 = 5; // the shutdown linked before a close; its completion is ignored
+const MAX_RINGS: usize = 16;
+const LIFE_MASK: u32 = 0xFFFFFF;
+
+const SQ_ENTRIES: u32 = 4096;
+const NBUFS: u32 = 2048;
+const BUFSIZE: usize = 512;
+const CQ_BATCH: usize = 4096;
+const TARGET_CONNS: usize = 1_000_000;
+const PARTIAL_MIN: usize = 512;
+// The largest request the parser takes, and the receive that completed it.
+const PARTIAL_MAX: usize = MAX_HEAD + MAX_BODY + BUFSIZE;
+const SCRATCH_CHUNK: usize = 1 << 20;
+const ACCEPT_DEPTH: i64 = 64;
+const LISTEN_BACKLOG: c_int = 4096;
+const CKPT_INTERVAL_MS: c_int = 250;
+// Accepting pauses below MEM_PAUSE_KB of MemAvailable and resumes above
+// MEM_RESUME_KB; the gap keeps it from flapping while the kernel reclaims.
+const MEM_PAUSE_KB: i64 = 160 * 1024;
+const MEM_RESUME_KB: i64 = 256 * 1024;
+// Batch formation: after a pass that handled at least BUSY_MIN completions, the
+// next wait asks for BATCH_WANT completions or BATCH_US, so one wake-up (and its
+// BEGIN/COMMIT and submits) is shared by more requests. Costs up to BATCH_US of
+// latency only while the server is busy.
+const BUSY_MIN: usize = 8;
+const BATCH_WANT: u32 = 32;
+const BATCH_US: u32 = 250;
+// While writes are held for a WAL restart the wait is bounded, so the hold ends
+// (backfilled, or expired) even if no completion arrives to wake the loop.
+const HOLD_POLL_MS: i64 = 2;
+// A sparse write goes straight through. Under load, share the next commit
+// until this much time since the previous commit, or one full batch.
+const WRITE_WINDOW_MS: i64 = 5;
+const WRITE_BATCH: usize = 64;
+
+// connection flags
+const F_OPEN: u8 = 1;
+const F_SENDING: u8 = 2;
+const F_CLOSE_AFTER: u8 = 4;
+const F_CLOSING: u8 = 8;
+
+const W_POST: u8 = 1;
+const W_LIKE: u8 = 2;
+
+// queue node states
+const N_READY: u8 = 0;
+/// A write's placeholder: its response is built after COMMIT.
+const N_WAITING: u8 = 1;
+/// A placeholder whose connection went away before the write resolved.
+const N_ORPHAN: u8 = 2;
+
+// constant responses
+const C_NOT_FOUND: usize = 0;
+const C_BAD_ID: usize = 1;
+const C_POST_MISSING: usize = 2;
+const C_MISSING_TOKEN: usize = 3;
+const C_BAD_TOKEN: usize = 4;
+const C_BAD_PAYLOAD: usize = 5;
+const C_BAD_JSON: usize = 6;
+const C_BODY_REQUIRED: usize = 7;
+const C_BODY_LONG: usize = 8;
+const C_INTERNAL: usize = 9;
+const C_BAD_REQUEST: usize = 10;
+const C_TOO_LARGE: usize = 11;
+const C_DEGRADED: usize = 12;
+const C_COUNT: usize = 13;
+
+fn mk_ud(op: u64, ring: usize, life: u32, slot: usize) -> u64 {
+    (op << 60) | ((ring as u64) << 56) | (((life & LIFE_MASK) as u64) << 32) | (slot as u64)
+}
+
+/// Everything the loop knows about one connection, 48 bytes, in a zeroed table
+/// indexed by ring * table + slot (untouched slots cost nothing).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Conn {
+    send_ptr: *const u8,
+    /// A malloc'd buffer holding the start of a request that spans receives, or null.
+    partial: *mut u8,
+    send_len: u32,
+    send_arena: i32,
+    plen: u32,
+    pcap: u32,
+    /// Queue node index + 1; 0 means empty.
+    q_head: u32,
+    q_tail: u32,
+    /// Bumped on accept and on close, so a completion for an earlier use of the slot is recognized.
+    life: u32,
+    flags: u8,
+}
+
+/// A response waiting behind the connection's send in flight.
+#[derive(Clone, Copy)]
+struct Node {
+    ptr: *const u8,
+    len: usize,
+    arena: i32,
+    /// Node index + 1; 0 means none.
+    next: u32,
+    state: u8,
+}
+
+#[derive(Clone, Copy)]
+struct WriteReq {
+    conn: usize,
+    kind: u8,
+    user_id: i64,
+    post_id: i64,
+    /// W_POST: the token's username and the trimmed body, in scratch.
+    name: *const u8,
+    name_len: usize,
+    body: *const u8,
+    body_len: usize,
+    /// W_LIKE: a LIKE_* code; W_POST: 1 ok, 0 failed.
+    result: i32,
+    /// W_POST: CREATED_LEN bytes in scratch.
+    created: *const u8,
+    /// The response-queue placeholder reserved at parse time.
+    node: usize,
+}
+
+/// Per-batch bump allocator for bodies and usernames that outlive the receive buffer.
+struct Scratch {
+    chunks: Vec<*mut u8>,
+    cur: usize,
+    used: usize,
+}
+
+impl Scratch {
+    fn new() -> Scratch {
+        let mut chunks = Vec::new();
+        chunks.push(alloc_bytes(SCRATCH_CHUNK));
+        Scratch { chunks, cur: 0, used: 0 }
+    }
+
+    fn reset(&mut self) {
+        self.cur = 0;
+        self.used = 0;
+    }
+
+    /// `n` bytes (at most SCRATCH_CHUNK) that stay in place until the next `reset`.
+    fn take(&mut self, n: usize) -> *mut u8 {
+        if self.used + n > SCRATCH_CHUNK {
+            self.cur += 1;
+            if self.cur == self.chunks.len() {
+                self.chunks.push(alloc_bytes(SCRATCH_CHUNK));
+            }
+            self.used = 0;
+        }
+        // SAFETY: `used + n` is within this chunk's SCRATCH_CHUNK bytes.
+        let p = unsafe { self.chunks[self.cur].add(self.used) };
+        self.used += n;
+        p
+    }
+
+    fn stash(&mut self, src: &[u8]) -> *const u8 {
+        let p = self.take(src.len());
+        // SAFETY: `take` returned `src.len()` writable bytes that nothing else refers to.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), p, src.len());
+        }
+        p as *const u8
+    }
+}
+
+struct Server {
+    db: Db,
+    jwt: Jwt,
+    arenas: Arenas,
+    scratch: Scratch,
+    table: usize,
+    /// Rings opened so far.
+    nrings: usize,
+    max_rings: usize,
+    accept_ring: usize,
+    accept_paused: bool,
+    /// Always the sum of `ring_inflight`; kept so the pump need not add it up.
+    accept_inflight: i64,
+    ring_live: [i64; MAX_RINGS],
+    ring_inflight: [i64; MAX_RINGS],
+    lfd: c_int,
+    start_ms: i64,
+    now: i64,
+    single_wait_ok: bool,
+    conns: &'static mut [Conn],
+    nodes: Vec<Node>,
+    free_nodes: Vec<usize>,
+    cqes: Vec<Cqe>,
+    writes: Vec<WriteReq>,
+    rearm: Vec<usize>,
+    /// Connections whose close could not get its two SQEs.
+    close_retry: Vec<usize>,
+    body_buf: Vec<u8>,
+    req: Req,
+    consts: [Resp; C_COUNT],
+    last_tick: i64,
+    last_tick_prev: i64,
+    efd0_ready: bool,
+}
+
+fn fatal(msg: &str) -> ! {
+    eprintln!("{}", msg);
+    std::process::exit(1);
+}
+
+impl Server {
+    fn new(db_path: &[u8], secret: &[u8], host: &[u8], port: c_int) -> Server {
+        // Test-only knobs: a tiny threshold makes WAL holds happen after a few writes,
+        // a tiny table makes rings fill after a few connections, and few buffers make
+        // receives run out of them, so the probes can exercise those paths. Never set
+        // on the benchmark box.
+        let hold_override = env_number("RATTLE_WAL_HOLD_OVERRIDE");
+        let db = Db::open(db_path, hold_override);
+        let mut table = sh_table_size() as usize;
+        if let Some(v) = env_number("RATTLE_TABLE_OVERRIDE") {
+            table = v as usize;
+        }
+        if table == 0 {
+            fatal("cannot determine the descriptor limit");
+        }
+        let mut nbufs = NBUFS;
+        if let Some(v) = env_number("RATTLE_NBUFS_OVERRIDE") {
+            nbufs = v as u32;
+        }
+        let mut max_rings = (TARGET_CONNS + table - 1) / table;
+        if max_rings > MAX_RINGS {
+            max_rings = MAX_RINGS;
+        }
+        if max_rings < 1 {
+            max_rings = 1;
+        }
+        if sh_init(SQ_ENTRIES, table as u32, nbufs, BUFSIZE as u32) < 0 {
+            fatal("ring init failed");
+        }
+        let chost = c_string(host);
+        // SAFETY: `chost` is NUL-terminated and outlives the call.
+        let lfd = unsafe { sh_listen(c_ptr(&chost), port, LISTEN_BACKLOG) };
+        if lfd < 0 {
+            eprintln!("listen failed: {}", lfd);
+            std::process::exit(1);
+        }
+        let nconns = max_rings * table;
+        let raw = sh_calloc(nconns, core::mem::size_of::<Conn>()) as *mut Conn;
+        if raw.is_null() {
+            fatal("cannot allocate the connection table");
+        }
+        // SAFETY: calloc returned `nconns` zeroed, suitably aligned Conn slots that are
+        // never freed, and all-zero bytes are a valid Conn.
+        let conns = unsafe { core::slice::from_raw_parts_mut(raw, nconns) };
+        let start_ms = sh_now_ms();
+        let consts = [
+            const_resp(404, b"{\"error\":\"not found\"}"),
+            const_resp(400, b"{\"error\":\"invalid post id\"}"),
+            const_resp(404, b"{\"error\":\"post not found\"}"),
+            const_resp(401, b"{\"error\":\"missing bearer token\"}"),
+            const_resp(401, b"{\"error\":\"invalid or expired token\"}"),
+            const_resp(401, b"{\"error\":\"invalid token payload\"}"),
+            const_resp(400, b"{\"error\":\"malformed JSON body\"}"),
+            const_resp(400, b"{\"error\":\"body is required\"}"),
+            const_resp(400, b"{\"error\":\"body must be at most 500 characters\"}"),
+            const_resp(500, b"{\"error\":\"internal server error\"}"),
+            const_resp(400, b"{\"error\":\"bad request\"}"),
+            const_resp(413, b"{\"error\":\"request too large\"}"),
+            const_resp(503, b"{\"status\":\"degraded\",\"db\":\"unreachable\",\"error\":\"SELECT 1 failed\"}"),
+        ];
+        let mut srv = Server {
+            db,
+            jwt: Jwt::new(secret),
+            arenas: Arenas::new(),
+            scratch: Scratch::new(),
+            table,
+            nrings: 0,
+            max_rings,
+            accept_ring: 0,
+            accept_paused: false,
+            accept_inflight: 0,
+            ring_live: [0; MAX_RINGS],
+            ring_inflight: [0; MAX_RINGS],
+            lfd,
+            start_ms,
+            now: sh_unix_time(),
+            single_wait_ok: true,
+            conns,
+            nodes: Vec::new(),
+            free_nodes: Vec::new(),
+            cqes: vec![Cqe { res: 0, flags: 0, user_data: 0 }; CQ_BATCH],
+            writes: Vec::new(),
+            rearm: Vec::new(),
+            close_retry: Vec::new(),
+            body_buf: vec![0u8; PARTIAL_MAX * 4],
+            req: Req::new(),
+            consts,
+            last_tick: start_ms,
+            last_tick_prev: start_ms,
+            efd0_ready: false,
+        };
+        if sh_ring_open(0) != 0 {
+            fatal("ring 0 open failed");
+        }
+        srv.nrings = 1;
+        srv.pump_accepts();
+        srv
+    }
+
+    // ---- accepting
+
+    fn ring_free(&self, r: usize) -> i64 {
+        self.table as i64 - self.ring_live[r] - self.ring_inflight[r]
+    }
+
+    /// Picks the ring to accept on: the next one in order, else any with free slots.
+    fn next_accept_ring(&mut self) -> bool {
+        let nr = self.accept_ring + 1;
+        if nr < self.max_rings {
+            if nr >= self.nrings {
+                if sh_ring_open(nr as c_int) != 0 {
+                    eprintln!("ring open failed; accepting paused");
+                    return false;
+                }
+                self.nrings = nr + 1;
+            }
+            self.accept_ring = nr;
+            return true;
+        }
+        let mut best = self.nrings;
+        let mut best_free = 0;
+        let mut r = 0;
+        while r < self.nrings {
+            let free = self.ring_free(r);
+            if free > best_free {
+                best = r;
+                best_free = free;
+            }
+            r += 1;
+        }
+        if best == self.nrings {
+            return false;
+        }
+        self.accept_ring = best;
+        true
+    }
+
+    /// Keeps up to ACCEPT_DEPTH one-shot accepts outstanding, never more than the
+    /// accept ring has free slots; moves to another ring when it is full.
+    fn pump_accepts(&mut self) {
+        if self.accept_paused {
+            return;
+        }
+        while self.accept_inflight < ACCEPT_DEPTH {
+            let r = self.accept_ring;
+            let free = self.ring_free(r);
+            if free <= 0 {
+                if !self.next_accept_ring() {
+                    eprintln!("all rings full; accepting paused");
+                    self.accept_paused = true;
+                    return;
+                }
+                continue;
+            }
+            let mut want = ACCEPT_DEPTH - self.accept_inflight;
+            if want > free {
+                want = free;
+            }
+            let mut k = 0;
+            while k < want {
+                if sh_prep_accept(r as c_int, self.lfd, mk_ud(OP_ACCEPT, r, 0, 0)) != 0 {
+                    return;
+                }
+                self.accept_inflight += 1;
+                self.ring_inflight[r] += 1;
+                k += 1;
+            }
+        }
+    }
+
+    fn on_accept(&mut self, ring: usize, res: i32) {
+        self.accept_inflight -= 1;
+        self.ring_inflight[ring] -= 1;
+        if res >= 0 {
+            let slot = res as usize;
+            if slot >= self.table {
+                eprintln!("accept returned slot {} outside the table", slot);
+                return;
+            }
+            let conn = ring * self.table + slot;
+            self.conns[conn].flags = F_OPEN;
+            self.conns[conn].life = self.conns[conn].life.wrapping_add(1);
+            self.ring_live[ring] += 1;
+            self.arm_recv(ring, slot, conn);
+        } else if res != EAGAIN {
+            eprintln!("accept failed: {} on ring {}", res, ring);
+        }
+    }
+
+    // ---- sends and closes
+
+    fn arm_recv(&mut self, ring: usize, slot: usize, conn: usize) {
+        if sh_prep_recv(ring as c_int, slot as c_int, mk_ud(OP_RECV, ring, self.conns[conn].life, slot)) != 0 {
+            // No submission entry even after a submit. Without a receive the
+            // connection would never be heard from again, so it is closed.
+            self.give_up(ring, slot, conn);
+        }
+    }
+
+    /// Ends a connection that cannot go on (a receive or send could not be queued,
+    /// or a send failed): nothing more is read, what is queued is dropped, and it
+    /// closes once no send is in flight.
+    fn give_up(&mut self, ring: usize, slot: usize, conn: usize) {
+        self.drop_queue(conn);
+        self.do_close(ring, slot, conn);
+    }
+
+    fn start_send(&mut self, ring: usize, slot: usize, conn: usize, ptr: *const u8, len: usize, arena: i32) {
+        let ud = mk_ud(OP_SEND, ring, self.conns[conn].life, slot);
+        let c = &mut self.conns[conn];
+        c.send_ptr = ptr;
+        c.send_len = len as u32;
+        c.send_arena = arena;
+        c.flags |= F_SENDING;
+        // SAFETY: `ptr..ptr + len` is a constant response or lies in an arena that
+        // `send_arena` keeps from being reused until this send's completion arrives.
+        let queued = unsafe { sh_prep_send(ring as c_int, slot as c_int, ptr, len as u32, ud) == 0 };
+        if !queued {
+            // No completion will come for a send that was never queued.
+            self.conns[conn].flags &= !F_SENDING;
+            self.arenas.release(arena);
+            self.give_up(ring, slot, conn);
+        }
+    }
+
+    /// Closes the connection, now or as soon as it can be done. From here on it
+    /// takes no more requests: F_CLOSE_AFTER stays set whatever happens next.
+    fn do_close(&mut self, ring: usize, slot: usize, conn: usize) {
+        let f = self.conns[conn].flags | F_CLOSE_AFTER;
+        self.conns[conn].flags = f;
+        if (f & F_CLOSING) != 0 {
+            return;
+        }
+        if (f & F_SENDING) != 0 {
+            // The kernel still reads the send's bytes. Its completion closes the
+            // connection (on_send), so the arena is not given back before then.
+            return;
+        }
+        self.conns[conn].flags = f | F_CLOSING;
+        let life = self.conns[conn].life;
+        let shutdown = mk_ud(OP_SHUTDOWN, ring, life, slot);
+        if sh_prep_close(ring as c_int, slot as c_int, shutdown, mk_ud(OP_CLOSE, ring, life, slot)) != 0 {
+            // no room even after a submit: try again at the end of the batch
+            self.conns[conn].flags = f;
+            self.close_retry.push(conn);
+        }
+    }
+
+    /// Appends a queue node for `conn` and returns its index.
+    fn enqueue(&mut self, conn: usize, node: Node) -> usize {
+        let index = match self.free_nodes.pop() {
+            Some(i) => {
+                self.nodes[i] = node;
+                i
+            }
+            None => {
+                self.nodes.push(node);
+                self.nodes.len() - 1
+            }
+        };
+        let tail = self.conns[conn].q_tail as usize;
+        if tail == 0 {
+            self.conns[conn].q_head = (index + 1) as u32;
+        } else {
+            self.nodes[tail - 1].next = (index + 1) as u32;
+        }
+        self.conns[conn].q_tail = (index + 1) as u32;
+        index
+    }
+
+    /// Reserves the place of a write's response in the connection's queue.
+    fn enqueue_placeholder(&mut self, conn: usize) -> usize {
+        self.enqueue(conn, Node { ptr: core::ptr::null(), len: 0, arena: -1, next: 0, state: N_WAITING })
+    }
+
+    /// Queues a response for a connection: sends now if nothing is ahead of it, else
+    /// appends (pipelined requests are answered in order, one send in flight).
+    fn respond(&mut self, ring: usize, slot: usize, conn: usize, r: Resp, close: bool) {
+        let mut f = self.conns[conn].flags;
+        if (f & F_CLOSING) != 0 {
+            self.arenas.release(r.arena); // a close is already on its way; nothing more goes out
+            return;
+        }
+        if close {
+            f |= F_CLOSE_AFTER;
+            self.conns[conn].flags = f;
+        }
+        if (f & F_SENDING) == 0 && self.conns[conn].q_head == 0 {
+            self.start_send(ring, slot, conn, r.ptr, r.len, r.arena);
+            return;
+        }
+        self.enqueue(conn, Node { ptr: r.ptr, len: r.len, arena: r.arena, next: 0, state: N_READY });
+    }
+
+    fn respond_const(&mut self, ring: usize, slot: usize, conn: usize, which: usize, close: bool) {
+        let r = self.consts[which];
+        self.respond(ring, slot, conn, r, close);
+    }
+
+    /// Finishes a response body, or falls back to the 500 if it could not be built.
+    fn finish(&mut self, status: u16, body: Out<'static>, ok: bool) -> Resp {
+        if ok {
+            if let Some(r) = self.arenas.finish(status, body) {
+                return r;
+            }
+        }
+        self.consts[C_INTERNAL]
+    }
+
+    /// Starts the next queued response. False if there is none, or if the head is a
+    /// write still waiting for its commit.
+    fn send_next(&mut self, ring: usize, slot: usize, conn: usize) -> bool {
+        if (self.conns[conn].flags & F_CLOSING) != 0 {
+            self.drop_queue(conn);
+            return false;
+        }
+        let head = self.conns[conn].q_head as usize;
+        if head == 0 {
+            return false;
+        }
+        let index = head - 1;
+        let node = self.nodes[index];
+        if node.state != N_READY {
+            return false;
+        }
+        self.conns[conn].q_head = node.next;
+        if node.next == 0 {
+            self.conns[conn].q_tail = 0;
+        }
+        self.start_send(ring, slot, conn, node.ptr, node.len, node.arena);
+        self.free_nodes.push(index);
+        true
+    }
+
+    /// A placeholder got its response: send it if the connection is idle.
+    fn kick(&mut self, conn: usize) {
+        let f = self.conns[conn].flags;
+        if (f & F_SENDING) == 0 && (f & F_CLOSING) == 0 {
+            let ring = conn / self.table;
+            let slot = conn % self.table;
+            if !self.send_next(ring, slot, conn) && (f & F_CLOSE_AFTER) != 0 && self.conns[conn].q_head == 0 {
+                self.do_close(ring, slot, conn);
+            }
+        }
+    }
+
+    /// Drops everything queued for a connection that is going away. A placeholder
+    /// still waiting for its write is not freed: run_writes owns it until it has
+    /// resolved the write, and sees the orphan mark then.
+    fn drop_queue(&mut self, conn: usize) {
+        let mut head = self.conns[conn].q_head as usize;
+        while head != 0 {
+            let index = head - 1;
+            head = self.nodes[index].next as usize;
+            if self.nodes[index].state == N_WAITING {
+                self.nodes[index].state = N_ORPHAN;
+            } else {
+                self.arenas.release(self.nodes[index].arena);
+                self.free_nodes.push(index);
+            }
+        }
+        self.conns[conn].q_head = 0;
+        self.conns[conn].q_tail = 0;
+    }
+
+    // ---- request handling
+
+    /// Answers the request `self.req` describes, which was parsed from `p`.
+    fn handle_request(&mut self, ring: usize, slot: usize, conn: usize, p: &[u8]) {
+        let close = self.req.close;
+        let path = &p[self.req.path..self.req.path + self.req.path_len];
+        let n = path.len();
+        if self.req.method == M_GET {
+            if eq(path, b"/feed") {
+                let mut o = self.arenas.begin(FEED_MAX);
+                let ok = self.db.write_feed(&mut o);
+                let r = self.finish(200, o, ok);
+                self.respond(ring, slot, conn, r, close);
+                return;
+            }
+            if n > 7 && eq(&path[..7], b"/posts/") && find_byte(path, 7, n, 0x2F).is_none() {
+                let id = parse_pos_int(&path[7..]);
+                if id <= 0 {
+                    self.respond_const(ring, slot, conn, C_BAD_ID, close);
+                    return;
+                }
+                let mut o = self.arenas.begin(POST_MAX);
+                let found = self.db.write_post(id, &mut o);
+                if found == POST_MISSING {
+                    self.respond_const(ring, slot, conn, C_POST_MISSING, close);
+                    return;
+                }
+                let r = self.finish(200, o, found == POST_FOUND);
+                self.respond(ring, slot, conn, r, close);
+                return;
+            }
+            if eq(path, b"/health") {
+                if !self.db.health_ok() {
+                    self.respond_const(ring, slot, conn, C_DEGRADED, close);
+                    return;
+                }
+                let mut o = self.arenas.begin(SMALL_MAX);
+                o.put_bytes(b"{\"status\":\"ok\",\"db\":\"ok\",\"uptime_s\":");
+                o.put_int((sh_now_ms() - self.start_ms) / 1000);
+                o.put(0x7D);
+                let r = self.finish(200, o, true);
+                self.respond(ring, slot, conn, r, close);
+                return;
+            }
+            self.respond_const(ring, slot, conn, C_NOT_FOUND, close);
+            return;
+        }
+        if self.req.method != M_POST {
+            self.respond_const(ring, slot, conn, C_NOT_FOUND, close);
+            return;
+        }
+        let is_create = eq(path, b"/posts");
+        let is_like = n > 12
+            && eq(&path[..7], b"/posts/")
+            && eq(&path[n - 5..], b"/like")
+            && find_byte(path, 7, n - 5, 0x2F).is_none();
+        if !is_create && !is_like {
+            self.respond_const(ring, slot, conn, C_NOT_FOUND, close);
+            return;
+        }
+        // auth first
+        if !self.req.bearer {
+            self.respond_const(ring, slot, conn, C_MISSING_TOKEN, close);
+            return;
+        }
+        let rc = self.jwt.verify(&p[self.req.tok..self.req.tok + self.req.tok_len], self.now);
+        if rc == JWT_INVALID {
+            self.respond_const(ring, slot, conn, C_BAD_TOKEN, close);
+            return;
+        }
+        if rc == JWT_PAYLOAD {
+            self.respond_const(ring, slot, conn, C_BAD_PAYLOAD, close);
+            return;
+        }
+        let mut w = WriteReq {
+            conn,
+            kind: W_LIKE,
+            user_id: self.jwt.user_id,
+            post_id: 0,
+            name: core::ptr::null(),
+            name_len: 0,
+            body: core::ptr::null(),
+            body_len: 0,
+            result: 0,
+            created: core::ptr::null(),
+            node: 0,
+        };
+        if is_like {
+            let id = parse_pos_int(&path[7..n - 5]);
+            if id <= 0 {
+                self.respond_const(ring, slot, conn, C_BAD_ID, close);
+                return;
+            }
+            w.post_id = id;
+        } else {
+            // create: validate the JSON body now, then copy the trimmed body and the
+            // token's username to scratch (the receive buffer is returned after this)
+            let body = &p[self.req.body..self.req.body + self.req.body_len];
+            let (brc, blen) = validate_body(body, &mut self.body_buf);
+            if brc == BODY_MALFORMED {
+                self.respond_const(ring, slot, conn, C_BAD_JSON, close);
+                return;
+            }
+            if brc == BODY_REQUIRED {
+                self.respond_const(ring, slot, conn, C_BODY_REQUIRED, close);
+                return;
+            }
+            if brc == BODY_TOO_LONG {
+                self.respond_const(ring, slot, conn, C_BODY_LONG, close);
+                return;
+            }
+            w.kind = W_POST;
+            w.name_len = self.jwt.name().len();
+            w.name = self.scratch.stash(self.jwt.name());
+            w.body_len = blen;
+            w.body = self.scratch.stash(&self.body_buf[..blen]);
+        }
+        w.node = self.enqueue_placeholder(conn);
+        self.writes.push(w);
+        if close {
+            self.conns[conn].flags |= F_CLOSE_AFTER;
+        }
+    }
+
+    /// Parses as many complete requests as `data` holds. Returns the bytes
+    /// consumed, or None if the connection takes no more requests.
+    fn consume(&mut self, ring: usize, slot: usize, conn: usize, data: &[u8]) -> Option<usize> {
+        let mut off = 0;
+        while off < data.len() {
+            let rest = &data[off..];
+            parse_request(rest, &mut self.req);
+            if self.req.status == P_INCOMPLETE {
+                break;
+            }
+            if self.req.status == P_BAD || self.req.status == P_TOO_LARGE {
+                let which = if self.req.status == P_BAD { C_BAD_REQUEST } else { C_TOO_LARGE };
+                self.respond_const(ring, slot, conn, which, true);
+                return None;
+            }
+            self.handle_request(ring, slot, conn, rest);
+            off += self.req.consumed;
+            if (self.conns[conn].flags & (F_CLOSE_AFTER | F_CLOSING)) != 0 {
+                return None;
+            }
+        }
+        Some(off)
+    }
+
+    /// Makes the connection's partial-request buffer hold `need` bytes (realloc
+    /// keeps what is already there). False past the cap or without memory.
+    fn grow_partial(&mut self, conn: usize, need: usize) -> bool {
+        if need > PARTIAL_MAX {
+            return false;
+        }
+        let old = self.conns[conn].partial;
+        if !old.is_null() && self.conns[conn].pcap as usize >= need {
+            return true;
+        }
+        let mut want = PARTIAL_MIN;
+        while want < need {
+            want *= 2;
+        }
+        if want > PARTIAL_MAX {
+            want = PARTIAL_MAX;
+        }
+        // SAFETY: `old` is null or the live malloc'd buffer this connection owns.
+        let grown = if old.is_null() { sh_malloc(want) } else { unsafe { sh_realloc(old, want) } };
+        if grown.is_null() {
+            return false;
+        }
+        self.conns[conn].partial = grown;
+        self.conns[conn].pcap = want as u32;
+        true
+    }
+
+    fn free_partial(&mut self, conn: usize) {
+        let old = self.conns[conn].partial;
+        if !old.is_null() {
+            // SAFETY: `old` is the live malloc'd buffer this connection owns, and the
+            // field is cleared so it is freed once.
+            unsafe {
+                sh_free(old);
+            }
+            self.conns[conn].partial = core::ptr::null_mut();
+            self.conns[conn].plen = 0;
+            self.conns[conn].pcap = 0;
+        }
+    }
+
+    /// The first `len` bytes of the connection's partial-request buffer.
+    ///
+    /// SAFETY: the connection has a partial buffer of at least `len` bytes, and the
+    /// caller drops the result before the buffer is grown, freed or written.
+    unsafe fn partial<'a>(&self, conn: usize, len: usize) -> &'a [u8] {
+        unsafe { core::slice::from_raw_parts(self.conns[conn].partial as *const u8, len) }
+    }
+
+    fn on_recv(&mut self, ring: usize, slot: usize, conn: usize, res: i32, cflags: u32) {
+        let f = self.conns[conn].flags;
+        let has_buf = (cflags & CQE_F_BUFFER) != 0;
+        let bid = cflags >> CQE_BUFFER_SHIFT;
+        // A later receive must not reparse a retained fragment or execute
+        // another request while a terminal reply is waiting to be sent.
+        if (f & F_OPEN) == 0 || (f & (F_CLOSING | F_CLOSE_AFTER)) != 0 {
+            if has_buf {
+                sh_buf_return(ring as c_int, bid);
+            }
+            return;
+        }
+        if res <= 0 || !has_buf {
+            if has_buf {
+                sh_buf_return(ring as c_int, bid);
+            }
+            if res == ENOBUFS {
+                self.rearm.push(conn);
+                return;
+            }
+            // EOF or error: let anything queued (including writes waiting for their
+            // commit) go out first, then close
+            if (f & F_SENDING) != 0 || self.conns[conn].q_head != 0 {
+                self.conns[conn].flags = f | F_CLOSE_AFTER;
+            } else {
+                self.do_close(ring, slot, conn);
+            }
+            return;
+        }
+        let n = res as usize;
+        if n > BUFSIZE {
+            // The kernel never reports more than the buffer holds.
+            sh_buf_return(ring as c_int, bid);
+            self.give_up(ring, slot, conn);
+            return;
+        }
+        // SAFETY: the kernel wrote `n <= BUFSIZE` bytes into provided buffer `bid` of
+        // this ring, and the buffer is not handed back before `data` is last used.
+        let data = unsafe { core::slice::from_raw_parts(sh_buf_base(ring as c_int).add(bid as usize * BUFSIZE), n) };
+        if !self.conns[conn].partial.is_null() {
+            // continue a request that spans receives: append, then parse the whole
+            let mut have = self.conns[conn].plen as usize;
+            if !self.grow_partial(conn, have + n) {
+                sh_buf_return(ring as c_int, bid);
+                self.respond_const(ring, slot, conn, C_TOO_LARGE, true);
+                return;
+            }
+            let pbuf = self.conns[conn].partial;
+            // SAFETY: grow_partial made room for `have + n` bytes, and the receive
+            // buffer does not overlap a malloc'd one.
+            unsafe {
+                core::ptr::copy_nonoverlapping(data.as_ptr(), pbuf.add(have), n);
+            }
+            sh_buf_return(ring as c_int, bid);
+            have += n;
+            self.conns[conn].plen = have as u32;
+            // SAFETY: the buffer holds `have` bytes; consume does not touch this
+            // connection's partial buffer.
+            let whole = unsafe { self.partial(conn, have) };
+            let consumed = match self.consume(ring, slot, conn, whole) {
+                Some(c) => c,
+                None => return,
+            };
+            if consumed == have {
+                self.free_partial(conn);
+            } else if consumed > 0 {
+                let rest = have - consumed;
+                // SAFETY: both ranges are inside the buffer; `copy` allows them to overlap.
+                unsafe {
+                    core::ptr::copy(pbuf.add(consumed) as *const u8, pbuf, rest);
+                }
+                self.conns[conn].plen = rest as u32;
+            }
+        } else {
+            let consumed = match self.consume(ring, slot, conn, data) {
+                Some(c) => c,
+                None => {
+                    sh_buf_return(ring as c_int, bid);
+                    return;
+                }
+            };
+            if consumed < n {
+                let rest = n - consumed;
+                if !self.grow_partial(conn, rest) {
+                    sh_buf_return(ring as c_int, bid);
+                    self.respond_const(ring, slot, conn, C_TOO_LARGE, true);
+                    return;
+                }
+                // SAFETY: grow_partial made room for `rest` bytes in a buffer that
+                // does not overlap the receive buffer.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(data[consumed..].as_ptr(), self.conns[conn].partial, rest);
+                }
+                self.conns[conn].plen = rest as u32;
+            }
+            sh_buf_return(ring as c_int, bid);
+        }
+        if (cflags & CQE_F_MORE) == 0 {
+            self.rearm.push(conn);
+        }
+    }
+
+    fn on_send(&mut self, ring: usize, slot: usize, conn: usize, res: i32) {
+        let mut f = self.conns[conn].flags;
+        if (f & F_OPEN) == 0 || (f & F_SENDING) == 0 {
+            return;
+        }
+        let arena = self.conns[conn].send_arena;
+        if res < 0 {
+            self.arenas.release(arena);
+            self.conns[conn].flags = f & !F_SENDING;
+            self.give_up(ring, slot, conn);
+            return;
+        }
+        let sent = res as u32;
+        let len = self.conns[conn].send_len;
+        if sent < len {
+            let left = len - sent;
+            // SAFETY: the kernel sent `sent < len` bytes, so the rest is inside the same response.
+            let ptr = unsafe { self.conns[conn].send_ptr.add(sent as usize) };
+            self.start_send(ring, slot, conn, ptr, left as usize, arena);
+            return;
+        }
+        self.arenas.release(arena);
+        f &= !F_SENDING;
+        self.conns[conn].flags = f;
+        if self.send_next(ring, slot, conn) {
+            return;
+        }
+        // not sent: either nothing is queued, or the head is a write still waiting
+        // for its commit; only the first case may close
+        if (f & F_CLOSE_AFTER) != 0 && self.conns[conn].q_head == 0 {
+            self.do_close(ring, slot, conn);
+        }
+    }
+
+    fn on_close(&mut self, conn: usize) {
+        self.drop_queue(conn);
+        self.conns[conn].flags = 0;
+        self.conns[conn].life = self.conns[conn].life.wrapping_add(1);
+        self.ring_live[conn / self.table] -= 1;
+        self.free_partial(conn);
+    }
+
+    // ---- the write phase
+
+    fn run_writes(&mut self) {
+        self.db.close_cursors();
+        let mut i = 0;
+        while i < self.writes.len() {
+            let w = self.writes[i];
+            if w.kind == W_POST {
+                let created = self.scratch.take(CREATED_LEN);
+                // SAFETY: `body` and `created` are scratch ranges of these lengths, in
+                // place until the scratch resets after this batch, and they do not overlap.
+                let (body, stamp) = unsafe {
+                    (core::slice::from_raw_parts(w.body, w.body_len), core::slice::from_raw_parts_mut(created, CREATED_LEN))
+                };
+                match self.db.insert_post(w.user_id, body, stamp) {
+                    Some(id) => {
+                        self.writes[i].result = 1;
+                        self.writes[i].post_id = id;
+                    }
+                    None => self.writes[i].result = 0,
+                }
+                self.writes[i].created = created as *const u8;
+            } else {
+                self.writes[i].result = self.db.like(w.user_id, w.post_id);
+            }
+            i += 1;
+        }
+        let committed = self.db.commit();
+        i = 0;
+        while i < self.writes.len() {
+            let w = self.writes[i];
+            i += 1;
+            if self.nodes[w.node].state == N_ORPHAN {
+                // the connection dropped its queue (close, send error) since the parse;
+                // the write still ran, but nobody is waiting for the response
+                self.free_nodes.push(w.node);
+                continue;
+            }
+            let r = if !committed || w.result < 0 || (w.kind == W_POST && w.result == 0) {
+                self.consts[C_INTERNAL]
+            } else if w.kind == W_LIKE {
+                if w.result == LIKE_MISSING {
+                    self.consts[C_POST_MISSING]
+                } else {
+                    let mut o = self.arenas.begin(SMALL_MAX);
+                    o.put_bytes(b"{\"liked\":true,\"already_liked\":");
+                    if w.result == LIKE_DUP {
+                        o.put_bytes(b"true");
+                    } else {
+                        o.put_bytes(b"false");
+                    }
+                    o.put_bytes(b",\"post_id\":");
+                    o.put_int(w.post_id);
+                    o.put(0x7D);
+                    let status = if w.result == LIKE_NEW { 201 } else { 200 };
+                    self.finish(status, o, true)
+                }
+            } else {
+                // SAFETY: the three ranges are this write's scratch copies, in place
+                // until the scratch resets after this batch.
+                let (body, stamp, name) = unsafe {
+                    (
+                        core::slice::from_raw_parts(w.body, w.body_len),
+                        core::slice::from_raw_parts(w.created, CREATED_LEN),
+                        core::slice::from_raw_parts(w.name, w.name_len),
+                    )
+                };
+                let mut o = self.arenas.begin(CREATE_MAX);
+                o.put_bytes(b"{\"post\":");
+                write_post_obj(&mut o, w.post_id, body, stamp, name, 0);
+                o.put(0x7D);
+                self.finish(201, o, true)
+            };
+            let node = &mut self.nodes[w.node];
+            node.ptr = r.ptr;
+            node.len = r.len;
+            node.arena = r.arena;
+            node.state = N_READY;
+            self.kick(w.conn);
+        }
+        self.writes.clear();
+    }
+
+    // ---- the loop
+
+    fn dispatch(&mut self, c: Cqe) {
+        let ud = c.user_data;
+        let op = ud >> 60;
+        let ring = ((ud >> 56) & 0xF) as usize;
+        let life = ((ud >> 32) & 0xFFFFFF) as u32;
+        let slot = (ud & 0xFFFFFFFF) as usize;
+        if op == OP_ACCEPT {
+            self.on_accept(ring, c.res);
+            return;
+        }
+        if slot >= self.table || ring >= self.nrings {
+            return;
+        }
+        let conn = ring * self.table + slot;
+        if (self.conns[conn].life & LIFE_MASK) != life {
+            // a completion for an earlier use of this slot
+            if op == OP_RECV && (c.flags & CQE_F_BUFFER) != 0 {
+                sh_buf_return(ring as c_int, c.flags >> CQE_BUFFER_SHIFT);
+            }
+            return;
+        }
+        if op == OP_RECV {
+            self.on_recv(ring, slot, conn, c.res, c.flags);
+        } else if op == OP_SEND {
+            self.on_send(ring, slot, conn, c.res);
+        } else if op == OP_CLOSE {
+            self.on_close(conn);
+        }
+    }
+
+    fn tick(&mut self) {
+        let t = sh_now_ms();
+        if t - self.last_tick < 1000 {
+            return;
+        }
+        self.last_tick = t;
+        // a line every minute on how the WAL has been kept short (restarts should do it all)
+        if (t - self.start_ms) / 60000 != (self.last_tick_prev - self.start_ms) / 60000 {
+            eprintln!(
+                "wal: holds {}, restarts {}, expired {}, loop truncates {}",
+                self.db.holds, self.db.restarts, self.db.holds_expired, self.db.truncates
+            );
+        }
+        self.last_tick_prev = t;
+        let kb = sh_mem_available_kb();
+        if self.accept_paused {
+            // Stay on the current ring while it has room; another opens only when it is full.
+            if (kb == 0 || kb > MEM_RESUME_KB) && (self.ring_free(self.accept_ring) > 0 || self.next_accept_ring()) {
+                self.accept_paused = false;
+                self.pump_accepts();
+            }
+        } else if kb != 0 && kb < MEM_PAUSE_KB {
+            eprintln!("MemAvailable low; accepting paused");
+            self.accept_paused = true;
+        }
+    }
+
+    /// One ring and nothing paused: submit and wait in a single enter. Otherwise
+    /// submit each ring, then epoll on their eventfds.
+    fn single_mode(&self) -> bool {
+        self.nrings == 1 && self.single_wait_ok && !self.accept_paused
+    }
+
+    fn submit_all(&mut self) {
+        let mut r = 0;
+        while r < self.nrings {
+            sh_submit(r as c_int);
+            r += 1;
+        }
+    }
+
+    fn run(&mut self) -> ! {
+        let mut single = self.single_mode();
+        let mut busy = false;
+        let mut next_commit: i64 = 0;
+        if !single {
+            self.submit_all();
+        }
+        loop {
+            // An otherwise idle connection must still get its queued reply.
+            // Keep the normal busy wait when it is shorter than the deadline.
+            let mut timeout_ms: i64 = 0;
+            if self.db.writes_held {
+                timeout_ms = HOLD_POLL_MS;
+            } else if self.writes.len() > 0 {
+                timeout_ms = next_commit - sh_now_ms();
+                if timeout_ms < 1 {
+                    timeout_ms = 1;
+                }
+            } else if self.close_retry.len() > 0 {
+                // A close that could not be queued produces no completion to wake on.
+                timeout_ms = 1;
+            }
+            if single {
+                let rc = if busy {
+                    sh_wait_one_batch(0, BATCH_WANT, BATCH_US)
+                } else if timeout_ms > 0 {
+                    sh_wait_one_batch(0, 1, (timeout_ms * 1000) as u32)
+                } else {
+                    sh_wait_one(0)
+                };
+                if rc < 0 && rc != EAGAIN && rc != EINTR {
+                    eprintln!("wait_one failed: {}; using epoll waits", rc);
+                    self.single_wait_ok = false;
+                }
+            } else {
+                if !self.efd0_ready {
+                    if sh_ring_enable_efd(0) == 0 {
+                        self.efd0_ready = true;
+                    } else {
+                        eprintln!("eventfd registration failed; epoll waits will time out instead");
+                    }
+                }
+                let wait_ms = if timeout_ms > 0 {
+                    timeout_ms
+                } else if !self.efd0_ready {
+                    100
+                } else {
+                    1000
+                };
+                sh_wait(wait_ms as c_int);
+                if busy {
+                    sh_settle(BATCH_US);
+                }
+            }
+            self.now = sh_unix_time();
+            self.db.release_hold();
+            // held writes keep their names and bodies in scratch across batches
+            if self.writes.len() == 0 {
+                self.scratch.reset();
+            }
+            let mut handled = 0;
+            let mut r = 0;
+            while r < self.nrings {
+                loop {
+                    // SAFETY: `cqes` has room for CQ_BATCH entries.
+                    let n = unsafe { sh_reap(r as c_int, self.cqes.as_mut_ptr(), CQ_BATCH as u32) } as usize;
+                    handled += n;
+                    let mut i = 0;
+                    while i < n {
+                        let c = self.cqes[i];
+                        self.dispatch(c);
+                        i += 1;
+                    }
+                    if n < CQ_BATCH {
+                        break;
+                    }
+                }
+                r += 1;
+            }
+            busy = handled >= BUSY_MIN;
+            if self.db.writes_held || self.writes.len() == 0 {
+                self.db.commit();
+            } else if self.writes.len() >= WRITE_BATCH || sh_now_ms() >= next_commit {
+                self.run_writes();
+                next_commit = sh_now_ms() + WRITE_WINDOW_MS;
+            }
+            // Otherwise the read transaction stays open until this bounded group
+            // commits. Only this loop writes to the database.
+
+            // hand buffers back before re-arming receives that ran out of them
+            r = 0;
+            while r < self.nrings {
+                sh_buf_flush(r as c_int);
+                r += 1;
+            }
+            if self.rearm.len() > 0 {
+                let mut i = 0;
+                while i < self.rearm.len() {
+                    let conn = self.rearm[i];
+                    let f = self.conns[conn].flags;
+                    if (f & F_OPEN) != 0 && (f & (F_CLOSING | F_CLOSE_AFTER)) == 0 {
+                        self.arm_recv(conn / self.table, conn % self.table, conn);
+                    }
+                    i += 1;
+                }
+                self.rearm.clear();
+            }
+            if self.close_retry.len() > 0 {
+                let n = self.close_retry.len();
+                let mut i = 0;
+                while i < n {
+                    let conn = self.close_retry[i];
+                    if (self.conns[conn].flags & F_OPEN) != 0 {
+                        self.do_close(conn / self.table, conn % self.table, conn);
+                    }
+                    i += 1;
+                }
+                // keep only what do_close re-queued during this pass
+                let mut left = Vec::new();
+                while i < self.close_retry.len() {
+                    left.push(self.close_retry[i]);
+                    i += 1;
+                }
+                self.close_retry = left;
+            }
+            self.pump_accepts();
+            self.tick();
+            single = self.single_mode();
+            if !single {
+                self.submit_all();
+            }
+        }
+    }
+}
+
+/// An environment variable's bytes with a trailing NUL, or `default` if it is unset.
+/// The bytes are taken as they are, so a secret need not be UTF-8.
+fn env_or(name: &str, default: &str) -> Vec<u8> {
+    let key = c_string(name.as_bytes());
+    // SAFETY: `key` is NUL-terminated, and getenv returns null or a NUL-terminated
+    // string that stays in place, since nothing here changes the environment.
+    unsafe {
+        let value = sh_getenv(c_ptr(&key));
+        if value.is_null() {
+            return c_string(default.as_bytes());
+        }
+        c_string(std::ffi::CStr::from_ptr(value).to_bytes())
+    }
+}
+
+/// A non-negative number from the environment, if the variable holds one.
+fn env_number(name: &str) -> Option<i64> {
+    let text = env_or(name, "");
+    let v = parse_uint(&text[..text.len() - 1]);
+    if v < 0 { None } else { Some(v) }
+}
+
+fn main() {
+    // Each value carries a trailing NUL for the C calls that take a string.
+    let db_path = env_or("SQLITE_PATH", "");
+    if db_path.len() == 1 {
+        fatal("SQLITE_PATH is required");
+    }
+    let secret = env_or("JWT_SECRET", "twelve-dollar-challenge");
+    let host = env_or("HOST", "127.0.0.1");
+    let port_text = env_or("PORT", "3000");
+    let port = parse_uint(&port_text[..port_text.len() - 1]);
+    if port < 1 || port > 65535 {
+        fatal("PORT must be a number from 1 to 65535");
+    }
+    let mut srv = Server::new(
+        &db_path[..db_path.len() - 1],
+        &secret[..secret.len() - 1],
+        &host[..host.len() - 1],
+        port as c_int,
+    );
+    // SAFETY: `db_path` is NUL-terminated; the checkpointer copies it before returning.
+    unsafe {
+        sh_checkpointer_start(c_ptr(&db_path), CKPT_INTERVAL_MS);
+    }
+    let mut binary_ok: c_int = 0;
+    // SAFETY: `binary_ok` is a valid place for the one int the call writes.
+    let locked = unsafe { sh_lock_code(&mut binary_ok) };
+    eprintln!(
+        "locked {} KB of code and read-only data{}",
+        locked / 1024,
+        if binary_ok != 0 { "" } else { " (the binary itself only partly: RLIMIT_MEMLOCK)" }
+    );
+    eprintln!(
+        "rattle server listening on port {} (descriptor table {} x up to {} rings, tail plan {})",
+        port,
+        srv.table,
+        srv.max_rings,
+        if srv.db.tail_ok { "on" } else { "off" }
+    );
+    srv.run();
+}

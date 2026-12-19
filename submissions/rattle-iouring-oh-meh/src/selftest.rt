@@ -1,0 +1,199 @@
+#![dialect(Rust)]
+//! Checks of the modules that need no server: hashing, token verification, request
+//! parsing, JSON validation, the writer and the record decoder. build.sh runs it
+//! before the server is linked.
+
+mod bytes;
+mod http;
+mod jsonscan;
+mod jwt;
+mod record;
+mod sha256;
+
+use crate::bytes::{eq, hex_digit, parse_pos_int, Out};
+use crate::http::{parse_request, Req, M_GET, M_POST, P_COMPLETE, P_INCOMPLETE, P_TOO_LARGE};
+use crate::jsonscan::{validate_body, BODY_MALFORMED, BODY_OK, BODY_REQUIRED, BODY_TOO_LONG};
+use crate::jwt::{Jwt, JWT_INVALID, JWT_OK};
+use crate::record::{varint, Rec};
+use crate::sha256::{sha256, Hmac};
+
+const TOKEN_EXP: i64 = 2000000000;
+
+fn hex(p: &[u8]) -> Vec<u8> {
+    let mut text = Vec::new();
+    let mut i = 0;
+    while i < p.len() {
+        text.push(hex_digit(p[i] >> 4));
+        text.push(hex_digit(p[i] & 15));
+        i += 1;
+    }
+    text
+}
+
+fn check(fails: &mut u32, name: &str, ok: bool) {
+    if ok {
+        println!("  ok   {}", name);
+    } else {
+        println!("  FAIL {}", name);
+        *fails += 1;
+    }
+}
+
+fn body_code(doc: &[u8], dst: &mut [u8]) -> u8 {
+    validate_body(doc, dst).0
+}
+
+fn main() {
+    let mut fails: u32 = 0;
+    let fails = &mut fails;
+
+    check(
+        fails,
+        "sha256(abc)",
+        eq(&hex(&sha256(b"abc")), b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+    );
+    check(
+        fails,
+        "sha256('')",
+        eq(&hex(&sha256(b"")), b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+    );
+    check(
+        fails,
+        "sha256(56 bytes)",
+        eq(
+            &hex(&sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            b"248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+        ),
+    );
+    check(
+        fails,
+        "hmac rfc4231 #2",
+        eq(
+            &hex(&Hmac::new(b"Jefe").mac(b"what do ya want for nothing?")),
+            b"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+        ),
+    );
+
+    // A token for user 1 signed with the test suite's secret, valid until `TOKEN_EXP`.
+    let tok: &[u8] = b"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIiwidXNlcm5hbWUiOiJnb2xkZW5fZW1iZXJfMSIsImV4cCI6MjAwMDAwMDAwMH0.N_YmiosK_nNOwAAadxSzJxLkDLSx3m0xOHzq4aK80RY";
+    let now = TOKEN_EXP - 1000;
+    let mut jwt = Jwt::new(b"twelve-dollar-challenge");
+    check(fails, "jwt verify ok", jwt.verify(tok, now) == JWT_OK);
+    check(fails, "jwt user_id == 1", jwt.user_id == 1);
+    check(fails, "jwt username == golden_ember_1", eq(jwt.name(), b"golden_ember_1"));
+    check(fails, "jwt expires at exp", jwt.verify(tok, TOKEN_EXP - 1) == JWT_OK && jwt.verify(tok, TOKEN_EXP) == JWT_INVALID);
+    let mut bad = Vec::new();
+    bad.extend_from_slice(tok);
+    bad.push(0x78);
+    check(fails, "jwt bad sig", jwt.verify(&bad, now) == JWT_INVALID);
+    check(fails, "jwt garbage", jwt.verify(b"abc", now) == JWT_INVALID);
+    let mut padded = Vec::new();
+    padded.extend_from_slice(tok);
+    padded.push(0x3D);
+    check(fails, "jwt refuses a padded signature", jwt.verify(&padded, now) == JWT_INVALID);
+    // The next character in the alphabet decodes to the same 32 bytes with a stray low bit.
+    let mut stray = Vec::new();
+    stray.extend_from_slice(tok);
+    let last = stray.len() - 1;
+    stray[last] += 1;
+    check(fails, "jwt refuses stray bits in the last character", jwt.verify(&stray, now) == JWT_INVALID);
+    // "exp":2000000000.0e-1 is a valid number that means 1976.
+    let exponent: &[u8] = b"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIiwidXNlcm5hbWUiOiJ4IiwiZXhwIjoyMDAwMDAwMDAwLjBlLTF9.fukUDI6bHUQG1fGRuauWFlm8KzrRyKuA_1gXwVfvlMU";
+    check(fails, "jwt refuses exp in exponent form", jwt.verify(exponent, now) == JWT_INVALID);
+    // The claim name "sub" and its value "1", each written with a JSON unicode escape.
+    let escaped: &[u8] = b"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzXHUwMDc1YiI6Ilx1MDAzMSIsInVzZXJuYW1lIjoieCIsImV4cCI6MjAwMDAwMDAwMH0.e7fzLLX8h_vkuJP6HAo4JQaBy4JxV2EG2CTSwztJZCs";
+    check(fails, "jwt reads escaped names and values", jwt.verify(escaped, now) == JWT_OK && jwt.user_id == 1);
+
+    // HTTP
+    let get = b"GET /posts/42?x=1 HTTP/1.1\r\nHost: a\r\nAuthorization:  Bearer abc.def.ghi \r\nConnection: close\r\n\r\n";
+    let mut r = Req::new();
+    parse_request(get, &mut r);
+    check(fails, "http complete", r.status == P_COMPLETE);
+    check(fails, "http method GET", r.method == M_GET);
+    check(fails, "http path", eq(&get[r.path..r.path + r.path_len], b"/posts/42"));
+    check(fails, "http bearer", r.bearer && eq(&get[r.tok..r.tok + r.tok_len], b"abc.def.ghi"));
+    check(fails, "http close", r.close);
+    check(fails, "http consumed", r.consumed == get.len());
+    let post = b"POST /posts HTTP/1.1\r\nContent-Length: 12\r\n\r\n{\"body\":\"x\"}";
+    parse_request(post, &mut r);
+    check(
+        fails,
+        "http post body",
+        r.status == P_COMPLETE && r.method == M_POST && r.body_len == 12 && !r.close && !r.bearer,
+    );
+    parse_request(&post[..post.len() - 3], &mut r);
+    check(fails, "http incomplete body", r.status == P_INCOMPLETE);
+    parse_request(b"POST /posts HTTP/1.1\r\nContent-Length: 16384\r\n\r\n{", &mut r);
+    check(fails, "http largest body is taken", r.status == P_INCOMPLETE);
+    parse_request(b"POST /posts HTTP/1.1\r\nContent-Length: 16385\r\n\r\n{", &mut r);
+    check(fails, "http larger body is refused", r.status == P_TOO_LARGE);
+
+    // JSON body. \x5C is a backslash, so \x5Cu spells a JSON unicode escape.
+    let mut dst = vec![0u8; 8192];
+    let doc = b"{\"body\":\"  hi \\\"there\\\" \x5Cu00e9 \x5Cud83d\x5Cude00  \",\"x\":[1,2.5e3,true,null,{}]}";
+    let (code, len) = validate_body(doc, &mut dst);
+    check(fails, "json ok", code == BODY_OK);
+    check(fails, "json unescaped+trimmed", len == 18 && dst[0] == 0x68 && dst[17] == 0x80);
+    check(fails, "json malformed", body_code(b"{bad json", &mut dst) == BODY_MALFORMED);
+    check(fails, "json whitespace body", body_code(b"{\"body\":\"   \"}", &mut dst) == BODY_REQUIRED);
+    check(fails, "json numeric body", body_code(b"{\"body\":123}", &mut dst) == BODY_REQUIRED);
+    check(fails, "json missing body", body_code(b"{}", &mut dst) == BODY_REQUIRED);
+    check(fails, "json escaped key", body_code(b"{\"bo\x5Cu0064y\":\"hi\"}", &mut dst) == BODY_OK);
+    let mut big = Vec::new();
+    big.extend_from_slice(b"{\"body\":\"");
+    let mut i = 0;
+    while i < 501 {
+        big.push(0x61);
+        i += 1;
+    }
+    big.extend_from_slice(b"\"}");
+    check(fails, "json 501 chars", body_code(&big, &mut dst) == BODY_TOO_LONG);
+    check(fails, "json trailing garbage", body_code(b"{\"body\":\"ok\"} trailing", &mut dst) == BODY_MALFORMED);
+    check(fails, "json bad escape", body_code(b"{\"body\":\"a\\x\"}", &mut dst) == BODY_MALFORMED);
+
+    // writer and integers
+    let mut room = [0u8; 64];
+    let mut w = Out::new(&mut room);
+    w.put_int(0);
+    w.put(0x20);
+    w.put_int(1234567);
+    w.put(0x20);
+    w.put_int(-45);
+    w.put(0x20);
+    w.put_json(b"a\"b\\c\n");
+    let written = w.n;
+    check(fails, "writer", !w.full && eq(&room[..written], b"0 1234567 -45 a\\\"b\\\\c\\n"));
+    let mut tiny = [0u8; 4];
+    let mut t = Out::new(&mut tiny);
+    t.put_bytes(b"12345");
+    check(fails, "writer refuses an overrun", t.full && t.n == 0);
+    check(
+        fails,
+        "parse_pos_int",
+        parse_pos_int(b"42") == 42 && parse_pos_int(b"042") == -1 && parse_pos_int(b"1.5") == -1,
+    );
+
+    // records
+    let mut at = 0;
+    check(fails, "varint", varint(&[0x81, 0x02], &mut at) == 130 && at == 2);
+    // header 5 bytes: NULL, 1-byte int, text of 2, text of 1; then 0x07, "hi", "x"
+    let row = [5u8, 0, 1, 17, 15, 7, 0x68, 0x69, 0x78];
+    let mut rec = Rec::new();
+    check(
+        fails,
+        "record",
+        rec.decode(&row)
+            && rec.ncols == 4
+            && rec.int_at(&row, 1) == 7
+            && eq(rec.bytes_at(&row, 2), b"hi")
+            && eq(rec.bytes_at(&row, 3), b"x"),
+    );
+    check(fails, "record refuses a short row", !rec.decode(&row[..7]));
+
+    if *fails == 0 {
+        println!("ALL OK");
+    } else {
+        println!("FAILURES: {}", *fails);
+        std::process::exit(1);
+    }
+}

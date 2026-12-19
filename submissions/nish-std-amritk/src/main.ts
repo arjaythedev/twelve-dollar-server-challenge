@@ -194,7 +194,9 @@ const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32,
     // A checkpoint that copied the whole log has synced the database file,
     // so its pages in the kernel's page cache are clean: dropped, they leave
     // the memory to the sockets instead of copies of pages the server's own
-    // cache holds (`PAGE_DROP`). Only the database here: the WAL's pages go
+    // cache holds (`PAGE_DROP`, off by default: on the box it scored 230,000
+    // against 285,000, and on the replica it doubled the checkpointer's disk
+    // writes). Only the database here: the WAL's pages go
     // when the serving process cuts the file (`WAL_LIMIT_KIB`), since a WAL
     // frame is not a whole page and a write into a dropped page would read
     // it back from the disk first.
@@ -384,11 +386,9 @@ export const main = (): i32 => {
   cfg.writeWinMs = workers === 1 ? envInt("WRITE_WIN_MS", 5) : 0
   cfg.keepReadMs = workers === 1 ? ((getenv("KEEP_READ_MS") ?? "20") === "0" ? 0 : envInt("KEEP_READ_MS", 20)) : 0
   cfg.slots = envInt("SLOTS", rings ? 350000 : 60000)
-  // One process on rings keeps a 50 MiB page cache: 64 MiB measured 2.4% less
-  // CPU a request than 16 MiB, and 50 MiB, with the page drops below, stays
-  // within a point of 64 MiB's CPU for 14 MiB less memory. Five processes on
-  // descriptors keep 16 MiB each.
-  cfg.cacheKib = envInt("CACHE_KIB", rings ? 51200 : 16384)
+  // One process on rings keeps a 64 MiB page cache, which measured 2.4% less
+  // CPU a request than 16 MiB; five on descriptors keep 16 MiB each.
+  cfg.cacheKib = envInt("CACHE_KIB", rings ? 65536 : 16384)
   const prefork = new PreforkConfig()
   // When passive-only WAL restart (`walHoldFrames > 0`) is enabled, one low-
   // priority PASSIVE checkpointer is enough: past the soft watermark the
@@ -411,7 +411,7 @@ export const main = (): i32 => {
     return index === PREFORK_STOPPED ? 0 : 1
   }
   if (index === workers) {
-    return checkpointer(cfg.sqlitePath, envInt("CHECKPOINT_MS", 250), toI64(restartFrames), envInt("CHECKPOINT_NICE", 10), (getenv("STATS") ?? "0") === "1", !split && !passiveRestart, cfg.walHoldFrames, (getenv("PAGE_DROP") ?? "1") !== "0")
+    return checkpointer(cfg.sqlitePath, envInt("CHECKPOINT_MS", 250), toI64(restartFrames), envInt("CHECKPOINT_NICE", 10), (getenv("STATS") ?? "0") === "1", !split && !passiveRestart, cfg.walHoldFrames, (getenv("PAGE_DROP") ?? "0") === "1")
   }
   if (split && index === workers + 1) {
     return restarter(cfg.sqlitePath, envInt("RESTART_POLL_MS", 50), toI64(restartFrames), toI64(envInt("TAIL_FRAMES", 1024)), (getenv("STATS") ?? "0") === "1")
@@ -421,8 +421,8 @@ export const main = (): i32 => {
   // taken waits for the next pass instead of sleeping in SQLite.
   // journal_size_limit: the first commit after the log starts again cuts the
   // WAL file to this size, which takes its pages out of the kernel's page
-  // cache (`WAL_LIMIT_KIB`, 0; -1 keeps the file whole).
-  const walLimit: i64 = (getenv("WAL_LIMIT_KIB") ?? "0") === "-1" ? toI64(-1) : toI64(envInt("WAL_LIMIT_KIB", 0)) * toI64(1024)
+  // cache (`WAL_LIMIT_KIB`; -1, the default, keeps the file whole).
+  const walLimit: i64 = (getenv("WAL_LIMIT_KIB") ?? "-1") === "-1" ? toI64(-1) : toI64(envInt("WAL_LIMIT_KIB", 0)) * toI64(1024)
   const db = open(cfg.sqlitePath, [
     `PRAGMA journal_size_limit=${walLimit}`,
     "PRAGMA journal_mode=WAL",

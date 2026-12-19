@@ -2070,7 +2070,10 @@ row, not merged. Re-run at #613's head `b23bf4e` (built with Nish 0.71.0, overlo
 below the merged row, not merged. Re-run at #613's head `9ed8049` (built with Nish 0.72.0, 2026-12-18): **285,000** held
 5 min (27,153 req/s, p95 31.1 / p99 214.0 ms, 70 % CPU, 23 µs/req, 0 errors, 1,612 MB; 300,000 passed the 2-minute probe
 but failed the 5-minute hold on p95/p99 (223 ms / 1.03 s), 310,000 the 2-minute probe on p95/p99 (780 ms / 1.65 s)),
-42/42 tests, still below the merged row, not merged.
+42/42 tests, still below the merged row, not merged. Re-run at #613's head `a399818` (built with Nish 0.73.0, checkpointed
+pages dropped from `$SQLITE_PATH`, `journal_size_limit=0`, 50 MiB cache, 2026-12-19): **230,000** held 5 min (22,379
+req/s, p95 13.2 / p99 58.7 ms, 63 % CPU, 26 µs/req, 0 errors, 814 MB; 240,000 failed the 2-minute probe on p95/p99
+(1.18 / 2.96 s), 320,000 on p95/p99 (1.61 / 2.11 s)), 42/42 tests, still below the merged row, not merged.
 
 ᶷ **c-uring-festoinc** stays on its merged #610 row. Follow-up PR **#611** (`e8d02d5`, multishot recv, direct JSON
 serialization, HMAC ctx reuse, 2026-12-12): **150,000** held 5 min (14,763 req/s, p95 6.9 / p99 87.4 ms, 62 % CPU, 0

@@ -29,6 +29,8 @@ declare function setpriority(which: i32, who: u32, prio: i32): i32
 /** libc's openat(2) and fsync(2), for the checkpointer's flush (-100 is AT_FDCWD). */
 declare function openat(dirfd: i32, path: string, flags: i32): i32
 declare function fsync(fd: i32): i32
+/** libc's posix_fadvise(2): advice 4 is POSIX_FADV_DONTNEED. */
+declare function posix_fadvise(fd: i32, off: i64, len: i64, advice: i32): i32
 
 /**
  * The ring probe, run as a child of the supervisor before any worker starts:
@@ -110,7 +112,7 @@ const open = (path: string, pragmas: string[]): Database | null => {
  * file is synced just before each RESTART, so the RESTART holds the lock only
  * to copy and sync its last frames.
  */
-const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32, stats: boolean, restarts: boolean, holdFrames: i64): i32 => {
+const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32, stats: boolean, restarts: boolean, holdFrames: i64, pageDrop: boolean): i32 => {
   // On one CPU the checkpointer would take the server's core for its whole
   // copy; at a low priority it copies in the time the server leaves idle.
   if (nice > 0) {
@@ -152,6 +154,7 @@ const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32,
   let sMax: i64 = 0
   let at: i64 = monotonicNanos()
   let urgent: boolean = false
+  let drops: i64 = 0
   while (true) {
     if (holdFrames > toI64(0)) {
       if (urgent) {
@@ -188,6 +191,18 @@ const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32,
     }
     const p = passive.reset()
     urgent = holdFrames > toI64(0) && frames >= holdFrames && filled < frames
+    // A checkpoint that copied the whole log has synced the database file,
+    // so its pages in the kernel's page cache are clean: dropped, they leave
+    // the memory to the sockets instead of copies of pages the server's own
+    // cache holds (`PAGE_DROP`). Only the database here: the WAL's pages go
+    // when the serving process cuts the file (`WAL_LIMIT_KIB`), since a WAL
+    // frame is not a whole page and a write into a dropped page would read
+    // it back from the disk first.
+    if (pageDrop && dbFd >= 0 && p.isOk() && frames > toI64(0) && filled === frames) {
+      if (posix_fadvise(dbFd, toI64(0), toI64(0), 4) === 0) {
+        drops++
+      }
+    }
     const t1: i64 = monotonicNanos()
     nP++
     pNs += t1 - t0
@@ -195,7 +210,7 @@ const checkpointer = (path: string, everyMs: i32, restartFrames: i64, nice: i32,
     if (frames > maxFrames) maxFrames = frames
     if (stats && t1 - at >= toI64(10000) * toI64(1000000)) {
       const ms: i64 = toI64(1000000)
-      console.log(`ckpt passive=${nP} ${pNs / ms}ms max=${pMax / ms}ms restart=${nR} ${rNs / ms}ms max=${rMax / ms}ms fail=${rFail} maxFrames=${maxFrames} stepMax=${sMax / ms}ms`)
+      console.log(`ckpt passive=${nP} ${pNs / ms}ms max=${pMax / ms}ms restart=${nR} ${rNs / ms}ms max=${rMax / ms}ms fail=${rFail} maxFrames=${maxFrames} stepMax=${sMax / ms}ms drops=${drops}`)
       sMax = 0
       nP = 0
       pNs = 0
@@ -369,9 +384,11 @@ export const main = (): i32 => {
   cfg.writeWinMs = workers === 1 ? envInt("WRITE_WIN_MS", 5) : 0
   cfg.keepReadMs = workers === 1 ? ((getenv("KEEP_READ_MS") ?? "20") === "0" ? 0 : envInt("KEEP_READ_MS", 20)) : 0
   cfg.slots = envInt("SLOTS", rings ? 350000 : 60000)
-  // One process on rings keeps a 64 MiB page cache, which measured 2.4% less
-  // CPU a request than 16 MiB; five on descriptors keep 16 MiB each.
-  cfg.cacheKib = envInt("CACHE_KIB", rings ? 65536 : 16384)
+  // One process on rings keeps a 50 MiB page cache: 64 MiB measured 2.4% less
+  // CPU a request than 16 MiB, and 50 MiB, with the page drops below, stays
+  // within a point of 64 MiB's CPU for 14 MiB less memory. Five processes on
+  // descriptors keep 16 MiB each.
+  cfg.cacheKib = envInt("CACHE_KIB", rings ? 51200 : 16384)
   const prefork = new PreforkConfig()
   // When passive-only WAL restart (`walHoldFrames > 0`) is enabled, one low-
   // priority PASSIVE checkpointer is enough: past the soft watermark the
@@ -394,7 +411,7 @@ export const main = (): i32 => {
     return index === PREFORK_STOPPED ? 0 : 1
   }
   if (index === workers) {
-    return checkpointer(cfg.sqlitePath, envInt("CHECKPOINT_MS", 250), toI64(restartFrames), envInt("CHECKPOINT_NICE", 10), (getenv("STATS") ?? "0") === "1", !split && !passiveRestart, cfg.walHoldFrames)
+    return checkpointer(cfg.sqlitePath, envInt("CHECKPOINT_MS", 250), toI64(restartFrames), envInt("CHECKPOINT_NICE", 10), (getenv("STATS") ?? "0") === "1", !split && !passiveRestart, cfg.walHoldFrames, (getenv("PAGE_DROP") ?? "1") !== "0")
   }
   if (split && index === workers + 1) {
     return restarter(cfg.sqlitePath, envInt("RESTART_POLL_MS", 50), toI64(restartFrames), toI64(envInt("TAIL_FRAMES", 1024)), (getenv("STATS") ?? "0") === "1")
@@ -402,7 +419,12 @@ export const main = (): i32 => {
   // WAL with synchronous=NORMAL: a commit is in the log before it is
   // answered (rule 6). busy_timeout=0: a group that finds the write lock
   // taken waits for the next pass instead of sleeping in SQLite.
+  // journal_size_limit: the first commit after the log starts again cuts the
+  // WAL file to this size, which takes its pages out of the kernel's page
+  // cache (`WAL_LIMIT_KIB`, 0; -1 keeps the file whole).
+  const walLimit: i64 = (getenv("WAL_LIMIT_KIB") ?? "0") === "-1" ? toI64(-1) : toI64(envInt("WAL_LIMIT_KIB", 0)) * toI64(1024)
   const db = open(cfg.sqlitePath, [
+    `PRAGMA journal_size_limit=${walLimit}`,
     "PRAGMA journal_mode=WAL",
     "PRAGMA synchronous=NORMAL",
     "PRAGMA busy_timeout=0",

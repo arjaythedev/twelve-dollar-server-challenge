@@ -17,6 +17,18 @@ scored 295,000 (#606), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
 
+- **Less memory held for the file system** (`src/main.ts`): the
+  checkpointer drops the database file's pages from the kernel's page cache
+  after each checkpoint that copied the whole log (`PAGE_DROP`, clean pages
+  only, since that checkpoint synced the file); the serving process sets
+  `journal_size_limit=0`, so the first commit after the log starts again
+  cuts the WAL file, and its cached pages with it (`WAL_LIMIT_KIB`); and
+  the page cache is 50 MiB rather than 64 MiB. On the replica at 285,000
+  users (5-minute hold, two runs each, alternating): the app's memory peak
+  went from 782-783 MB to 656-657 MB, the cached file pages ended at 39-65 MB
+  instead of 170-172 MB and stopped growing with the database, app CPU was
+  47.9% and 46.6% against 46.7% and 45.9%, and p95 was 16-17 ms against
+  51-71 ms.
 - **Nish 0.72.0** (`install.sh`): small io_uring receives are held as
   views of the ring's buffer instead of copied out; small responses are
   sent from per-ring arena pages instead of 8 KiB pool chunks, so steady
@@ -409,8 +421,9 @@ SQLITE_PATH=/path/to/feed.db JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 POR
   are malformed; the last `body` wins, as in `JSON.parse`), trimmed with
   JavaScript's `trim()` whitespace set and counted in code points, the unit of
   the schema's `CHECK`.
-- **A 64 MiB page cache** on rings (16 MiB a process on descriptors), which
-  measured 2.4% less CPU a request than 16 MiB.
+- **A 50 MiB page cache** on rings (16 MiB a process on descriptors). 64 MiB
+  measured 2.4% less CPU a request than 16 MiB; 50 MiB, with the page drops,
+  stays within a point of 64 MiB.
 
 **Profile-guided build.** `build.sh` first builds the server instrumented
 (`--pgo-generate`), makes a synthetic database with the challenge's schema
@@ -435,8 +448,11 @@ Optional settings, with their defaults: `RING` (1; 0 keeps descriptors),
 `CURSORS` (1; 0 reads posts through SQL), `ONE_TX` (1; 0 commits reads before
 writes), `BATCH_MIN` (64), `BATCH_MS`
 (1; 0 never waits), `PASS_ROUNDS` (1; extra non-blocking waits per pass), `WORKERS` (1 on rings, 5 on descriptors), `SLOTS`
-(350000 on rings, 60000 on descriptors) per process, `CACHE_KIB` (65536 on
-rings, 16384 on descriptors) SQLite page cache per process, `MMAP_MIB` (0),
+(350000 on rings, 60000 on descriptors) per process, `CACHE_KIB` (51200 on
+rings, 16384 on descriptors) SQLite page cache per process, `PAGE_DROP` (1;
+0 keeps the database file's pages cached after a checkpoint),
+`WAL_LIMIT_KIB` (0; the size the WAL file is cut to when it starts again,
+-1 keeps it whole), `MMAP_MIB` (0),
 `BATCH_US` (1000; 0 uses `BATCH_MS`),
 `CHECKPOINT_MS` (250), `RESTART_FRAMES` (16384), `AUTOCHECKPOINT` (4 × `RESTART_FRAMES`),
 `CHECKPOINT_NICE` (10; the checkpointer's `nice`), `CKPT_SPLIT` (1; 0 runs the
@@ -585,6 +601,10 @@ code:
   coalescing sequential WAL frame header + page writes via a `sqlite3_vfs`
   wrapper over stock `unix` (implemented in Nish 0.66.0's `nish-wal` VFS), and
   compiling SQLite with `-march=x86-64-v3 -DSQLITE_DEFAULT_LOOKASIDE=512,32 -DSQLITE_TEMP_STORE=3`.
+- [ficshscript-iouring-32bitx64bit](../ficshscript-iouring-32bitx64bit):
+  dropping the database file's checkpointed pages from the kernel's page
+  cache, `journal_size_limit=0`, and a 50 MiB page cache (`PAGE_DROP`,
+  `WAL_LIMIT_KIB`, `CACHE_KIB`).
 
 [c-iouring-pavlyhalim](../c-iouring-pavlyhalim) and
 [c-epoll-unorig-username](../c-epoll-unorig-username) were also built and run

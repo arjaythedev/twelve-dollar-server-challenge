@@ -34,7 +34,10 @@ its #229 run (`f0fb733`) held 232,000, its #216 run (`ee683db`) and #211 run (`7
 not merged: it didn't beat the merged row) scored 290,000 (27,513 req/s, p95 78 / p99 345 ms, 0 err, 87 % CPU, 28 µs/req,
 654 MB, 2026-11-02; 300,000 failed the 2-minute probe on p99 4.0 s). rust-iouring-kensac is scored at its follow-up PR #264
 (`4298101`, merged 2026-11-04 as the same folder rebased to `e69dbb6`); its earlier merged #248 code (`3bd2352`, merged as rebased `551ff3a`) held 270,000 and its
-#247 run (`d42783b`) 257,000. php-symfony-gnugat is scored at its follow-up PR #338 (`9c22b83`); its
+#247 run (`d42783b`) 257,000. Its later follow-up #634 by nelsonramosua (`d5e257e`, oldest-first ready queue, 10 ms
+write window, read-only `users` page walk for author lookups; held, not merged: it didn't beat the merged row) scored
+247,000 (23,870 req/s, p95 33.0 / p99 184.3 ms, 0 err, 71 % CPU, 27 µs/req, 1,026 MB, 2026-12-21; 260,000 passed 2 min
+but failed 5 min on p95/p99 585 ms / 1.82 s). php-symfony-gnugat is scored at its follow-up PR #338 (`9c22b83`); its
 merged #256 code (`4a11a5d`) held 18,500 and its earlier #136 run (`48e3783`) 15,500. mojo-iouring-oh-meh is scored at its follow-up PR #257 (`a9df151`); its merged
 #224 code (`ef45beb`) held 280,000, and its earlier #224 runs held 280,000 (`29024f3`) and 290,000 (`1f4eb0b`). Its later follow-up #319 (`396de83`, bounded reads after a burst;
 held, not merged: it didn't beat the merged row) scored 280,000 (26,667 req/s, p95 206 / p99 812 ms, 0 err, 84 % CPU,

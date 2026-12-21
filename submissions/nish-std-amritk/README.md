@@ -12,12 +12,18 @@ written through prepared statements), `nish/json` and `nish/json-tokenizer`,
 `nish/bytes` and `nish/crypto/hmac`. No third-party package is used, and
 SQLite is unmodified.
 
-**Builds with Nish 0.73.0.** Changes since the version of this entry that
+**Builds with Nish 0.74.0.** Changes since the version of this entry that
 scored 295,000 (#606), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
 
-- **Nish 0.73.0** (`install.sh`): the cursors are reopened with
+- **Nish 0.74.0** (`install.sh`): each ring connection's state sits in its
+  slot's own 128-byte record, so a completion touches one or two cache lines
+  instead of several arrays. On the replica at 300,000 users, alternated
+  with 0.73.0 over two rounds: p95 over the hold 156/116 ms down to
+  74/36 ms, p99 422/435 ms down to 328/297 ms, app CPU about the same
+  (56.3/53.3% vs 57.5/49.6%).
+- **Nish 0.73.0**: the cursors are reopened with
   `reopenCursorCode`, whose answer packs into a word. `reopenCursor` left
   32 bytes in the serving loop's arena on every call, about 17,000 a second
   at 285,000 users, so the process's memory grew for as long as it served

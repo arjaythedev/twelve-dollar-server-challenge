@@ -122,9 +122,11 @@ sockets under `LimitNOFILE=65535`.
   `DEFER_TASKRUN` they complete inside the non-blocking enter), in rounds while the queue is
   longer than the buffers. A read that fills its buffer is queued again. A shorter read, or
   EAGAIN, means the socket is drained, and the multishot receive is armed again.
-- **Drain first.** A pass reads up to 16,384 times but answers at most 2,048 reads. The rest are
-  kept on the connection, next to a partial request, and go on a ready list that later passes
-  answer first, oldest first. While anything is queued, ring 0 doesn't wait. Reading costs a
+- **Oldest first.** A pass reads up to 16,384 times but answers at most 2,048 reads. The rest are
+  kept on the connection, next to a partial request, and go on a ready list. The next pass answers
+  that list first, oldest first, and only then what has just arrived. (The other order, new first,
+  lets a deferred request wait behind every later arrival: at the limit that gave p50 ~70 ms but
+  p99 ~600-750 ms. Oldest first trades a higher median, ~300 ms there, for a p99 within ~1.2x of p95.) While anything is queued, ring 0 doesn't wait. Reading costs a
   copy the size of the request, while a request left in its socket costs a 3–4 KB socket buffer.
   So the socket queues empty as fast as the reads can run, instead of building up toward TCP's
   memory limit. In a 40k-user run with four 2 s stalls, receives ended with ENOBUFS about once

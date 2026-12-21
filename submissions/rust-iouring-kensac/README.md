@@ -25,6 +25,12 @@ unmodified, writes go through SQL, and there's a SQL fallback.
   records already hold `created_at` and `id`. The 20 posts are then looked up in ascending id
   order. Consecutive ids land on the next cell of the same leaf (SQLite's own `TableMoveto`
   fast path), so no root-to-leaf descent is needed per row. Next come the 20 authors in `users`.
+  `users` has three levels at 50k rows, and the 20 authors are random rows, so `td_t_get` pins the
+  table's root page for the whole feed, keeps the last middle and leaf page, guesses each level's
+  slot from where the id falls between the bounds (checked against the neighbouring keys, so it
+  only has to be right when rowids are dense) and otherwise does a branch-free binary search. More
+  than three levels, an overflow payload or a page that isn't an integer-key b-tree: the cursor
+  answers that row as before.
   The like counts take one range walk of `likes_post_id_idx` when the ids fall within 512 of each
   other, and a seek per post otherwise.
 - **No assumptions about the data:** the plan doesn't need dense ids, timestamps in id order, or

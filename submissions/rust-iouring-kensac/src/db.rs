@@ -12,6 +12,9 @@ unsafe extern "C" {
     fn td_commit() -> c_int;
     fn td_tick();
     fn td_writes_held() -> c_int;
+    fn td_t_begin(w: c_int) -> c_int;
+    fn td_t_get(w: c_int, id: i64, rec: *mut *const u8, len: *mut u32) -> c_int;
+    fn td_t_end(w: c_int);
     fn td_cursor(i: c_int) -> Cur;
     fn td_seek(c: Cur, id: i64) -> c_int;
     fn td_seek_ge(c: Cur, k: i64) -> c_int;
@@ -189,6 +192,49 @@ struct Row {
     created: (u32, u32),
     author: (u32, u32),
     likes: i64,
+}
+
+/// A table's pinned pages (see td_t_begin): released when this goes out of scope, on any path.
+struct Pin {
+    w: c_int,
+    on: bool,
+}
+
+impl Pin {
+    fn new(w: c_int) -> Result<Pin, DbError> {
+        match unsafe { td_t_begin(w) } {
+            1 => Ok(Pin { w, on: true }),
+            0 => Ok(Pin { w, on: false }),
+            _ => Err(DbError),
+        }
+    }
+
+    /// The record of row `id`: from the pinned pages when they can answer, else through the cursor.
+    /// None if there is no such row. The bytes are valid until the next lookup on this table.
+    fn row<'a>(&self, cur: Cur, id: i64) -> Result<Option<&'a [u8]>, DbError> {
+        if self.on {
+            let (mut rec, mut n) = (std::ptr::null::<u8>(), 0u32);
+            match unsafe { td_t_get(self.w, id, &mut rec, &mut n) } {
+                1 => return Ok(Some(unsafe { std::slice::from_raw_parts(rec, n as usize) })),
+                0 => return Ok(None),
+                2 => {}
+                _ => return Err(DbError),
+            }
+        }
+        match unsafe { td_seek(cur, id) } {
+            1 => Ok(Some(payload(cur)?)),
+            0 => Ok(None),
+            _ => Err(DbError),
+        }
+    }
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        if self.on {
+            unsafe { td_t_end(self.w) };
+        }
+    }
 }
 
 pub struct Db {
@@ -398,18 +444,20 @@ impl Db {
             t.extend_from_slice(text(body)?);
             rows[i].body = (s, t.len() as u32);
         }
-        // 3. Authors.
+        // 3. Authors. 20 random rows of a three-level table: the pinned pages and the guesses of
+        // td_t_get beat the cursor here (not for the posts, whose consecutive ids the cursor
+        // already walks one step at a time).
+        let pins_u = Pin::new(0)?;
         for row in rows.iter_mut() {
-            match unsafe { td_seek(cu, row.user_id) } {
-                1 => {}
-                0 => return Ok(false), // a post without a user: the JOIN drops it
-                _ => return Err(DbError),
-            }
-            let [_, name] = columns::<2>(payload(cu)?)?;
+            let Some(rec) = pins_u.row(cu, row.user_id)? else {
+                return Ok(false); // a post without a user: the JOIN drops it
+            };
+            let [_, name] = columns::<2>(rec)?;
             let s = t.len() as u32;
             t.extend_from_slice(text(name)?);
             row.author = (s, t.len() as u32);
         }
+        drop(pins_u);
         // 4. Like counts: one walk over likes_post_id_idx when the ids are close together.
         if let (Some(&lo), Some(&hi)) = (self.order.first(), self.order.last()) {
             let (lo, hi) = (rows[lo].id, rows[hi].id);

@@ -332,6 +332,126 @@ int td_seek(BtCursor *c, i64 id) {
   return res == 0 && c->eState == CURSOR_VALID;
 }
 
+/* Row lookups for the feed without a cursor, for the users table (0) and the posts table (1).
+ * td_t_begin pins the table's root page for the whole feed, td_t_get finds a row by walking the
+ * interior pages and the leaf directly (the same comparisons sqlite3BtreeTableMoveto makes), and
+ * td_t_end releases the pages. The record bytes td_t_get returns are valid until the next call
+ * for that table. Both tables have three levels, so the page of each lower level is kept while
+ * the next lookup falls under it too. Each level first tries a guess at where the key sits
+ * (rowids are dense in practice) and accepts it only if it checks out against its neighbours;
+ * otherwise a branch-free binary search finds it. Anything unexpected (more than three levels, an
+ * overflow payload, a page that isn't an integer-key b-tree) returns 2 and the caller uses the
+ * cursor for that row instead. 1 found, 0 absent, -1 error. */
+typedef struct { MemPage *root, *mid, *leaf; } TLook;
+static TLook tl[2];
+static inline u32 ul_varint(const u8 *p, u64 *v) {
+  if (p[0] < 0x80) { *v = p[0]; return 1; }
+  return sqlite3GetVarint(p, v);
+}
+int td_t_begin(int w) {
+  TLook *t = &tl[w];
+  t->root = t->mid = t->leaf = 0;
+  if (getAndInitPage(bt->pBt, w ? root_posts : root_users, &t->root, PAGER_GET_READONLY) != SQLITE_OK) { t->root = 0; return -1; }
+  if (!t->root->intKey) { releasePage(t->root); t->root = 0; return 0; }
+  return 1;
+}
+void td_t_end(int w) {
+  TLook *t = &tl[w];
+  if (t->leaf) releasePage(t->leaf);
+  if (t->mid) releasePage(t->mid);
+  if (t->root) releasePage(t->root);
+  t->root = t->mid = t->leaf = 0;
+}
+/* Separator key of interior cell i (the largest rowid below its child). */
+static inline i64 ul_ikey(const MemPage *pg, int i) {
+  u64 k;
+  ul_varint(findCell(pg, i) + 4, &k);
+  return (i64)k;
+}
+/* Rowid of leaf cell i; also where the cell is and the size of its header (two varints). */
+static inline i64 ul_lkey(const MemPage *pg, int i, const u8 **cellp, u64 *psz, u32 *hdr) {
+  const u8 *cell = findCell(pg, i);
+  u64 rk;
+  u32 n1 = ul_varint(cell, psz);
+  u32 n2 = ul_varint(cell + n1, &rk);
+  *cellp = cell;
+  *hdr = n1 + n2;
+  return (i64)rk;
+}
+/* The page behind `pgno`, kept in the slot while it is the one asked for again. */
+static inline int ul_page(MemPage **slot, Pgno pgno, MemPage **out) {
+  if (*slot && (*slot)->pgno == pgno) { *out = *slot; return 0; }
+  if (*slot) { releasePage(*slot); *slot = 0; }
+  if (getAndInitPage(bt->pBt, pgno, out, PAGER_GET_READONLY) != SQLITE_OK) return -1;
+  *slot = *out;
+  return 0;
+}
+int td_t_get(int w, i64 id, const u8 **rec, u32 *len) {
+  TLook *t = &tl[w];
+  MemPage *pg = t->root;
+  i64 lob = 0, hib = -1; /* the rowids below this page are > lob and <= hib (-1: unbounded) */
+  for (int depth = 0; !pg->leaf; depth++) {
+    if (!pg->intKey || depth > 1) return 2; /* more than three levels */
+    int n = pg->nCell, lo = -1;
+    i64 top = hib;
+    if (depth == 0 && n > 8) top = ul_ikey(pg, n - 1);
+    /* key(g-1) < id <= key(g) selects child g */
+    if (n > 8 && top > lob && id > lob && id <= top) {
+      int g = (int)(((__int128)(id - lob - 1) * n) / (top - lob));
+      if (g >= n) g = n - 1;
+      for (int step = 0; step < 2; step++) {
+        if (ul_ikey(pg, g) < id) { if (g + 1 >= n) break; g++; continue; }
+        if (g > 0 && ul_ikey(pg, g - 1) >= id) { g--; continue; }
+        lo = g;
+        break;
+      }
+    }
+    if (lo < 0) { /* branch-free search for the first cell whose key is >= id */
+      int base = 0, len2 = n;
+      while (len2 > 0) {
+        int half = len2 >> 1;
+        int less = ul_ikey(pg, base + half) < id;
+        base = less ? base + half + 1 : base;
+        len2 = less ? len2 - half - 1 : half;
+      }
+      lo = base;
+    }
+    Pgno child = lo < n ? get4byte(findCell(pg, lo)) : get4byte(&pg->aData[pg->hdrOffset + 8]);
+    if (lo > 0) lob = ul_ikey(pg, lo - 1);
+    if (lo < n) hib = ul_ikey(pg, lo);
+    MemPage *next;
+    if (ul_page(depth == 0 ? &t->mid : &t->leaf, child, &next) != 0) return -1;
+    pg = next;
+  }
+  if (!pg->intKeyLeaf) return 2;
+  int hi = (int)pg->nCell - 1, idx = -1;
+  const u8 *cell = 0;
+  u64 psz = 0;
+  u32 hdr = 0;
+  if (id > lob && id - lob - 1 <= hi) { /* consecutive rowids: the row sits at id - lob - 1 */
+    int g = (int)(id - lob - 1);
+    if (ul_lkey(pg, g, &cell, &psz, &hdr) == id) idx = g;
+  }
+  if (idx < 0) { /* branch-free search for the first cell with rowid >= id, then check it */
+    int base = 0, len2 = hi + 1;
+    while (len2 > 0) {
+      int half = len2 >> 1;
+      const u8 *c2; u64 p2; u32 h2;
+      int less = ul_lkey(pg, base + half, &c2, &p2, &h2) < id;
+      base = less ? base + half + 1 : base;
+      len2 = less ? len2 - half - 1 : half;
+    }
+    if (base > hi) return 0;
+    if (ul_lkey(pg, base, &cell, &psz, &hdr) != id) return 0;
+    idx = base;
+  }
+  const u8 *pay = cell + hdr;
+  if (psz > pg->maxLocal || pay + psz > pg->aDataEnd) return 2; /* overflow pages */
+  *rec = pay;
+  *len = (u32)psz;
+  return 1;
+}
+
 /* Index cursor to the first entry whose leading integer column is >= k: 1 on an entry, 0 none. */
 int td_seek_ge(BtCursor *c, i64 k) {
   Mem m;

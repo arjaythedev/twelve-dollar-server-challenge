@@ -774,12 +774,14 @@ impl Server {
             let _ = n;
             #[cfg(feature = "stats")]
             stats::queues(self.rq.len(), self.ready.len());
+            self.app.db.win_expire();
             if !self.held.is_empty() && !self.app.db.writes_held() {
                 self.release_held();
             }
             #[cfg(feature = "stats")]
             stats::batch(n, self.touched.len(), self.app.wrote);
             self.end_batch();
+            self.app.db.win_end_pass();
         }
     }
 }
@@ -879,7 +881,7 @@ fn serve(app: &mut App, pool: &mut Vec<Box<Vec<u8>>>, touched: &mut Vec<(u8, u32
     loop {
         match http::parse(&buf[off..]) {
             http::Parsed::Done(req, used) => {
-                if req.method == b"POST" && app.db.writes_held() {
+                if req.method == b"POST" && app.db.hold_write() {
                     if !c.held {
                         c.held = true;
                         held.push((ri as u8, slot, c.gen));

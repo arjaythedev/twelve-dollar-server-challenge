@@ -47,7 +47,9 @@ unmodified, writes go through SQL, and there's a SQL fallback.
   and the WAL index lives in heap memory shared by the process's two connections (no `-shm`
   file, no file locks per transaction).
 - Each event-loop pass is one SQLite transaction. Its reads share a snapshot, and its writes are
-  group-committed (rule 6). **No response from a pass is handed to the kernel until its COMMIT
+  group-committed (rule 6): a write waits up to 10 ms (a "window", opened by the first write and
+  closed by `win_expire`, using the same held-write path as the checkpoint hold) so that more of them
+  share one COMMIT. **No response from a pass is handed to the kernel until its COMMIT
   returns.** If a commit fails, every response from that pass is replaced with a 500 and the
   connection is closed, so a 201 never claims a write that didn't land. Reads that see this
   pass's own writes are also held until COMMIT, and become 500s if it fails, so no client ever

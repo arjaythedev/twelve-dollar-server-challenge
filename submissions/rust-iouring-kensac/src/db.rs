@@ -38,6 +38,8 @@ const POSTS: c_int = 0;
 const USERS: c_int = 1;
 const LIKES_IDX: c_int = 3;
 const FEED_LEN: usize = 20;
+/// How long a write waits for others to share its COMMIT.
+const WRITE_WINDOW_MS: u64 = 10;
 /// Count likes with one index range walk when the feed's ids span at most this many ids.
 const RANGE_SPAN: i64 = 512;
 
@@ -196,6 +198,10 @@ pub struct Db {
     /// Copies of the feed rows' text, so each cursor can move on.
     text: Vec<u8>,
     order: Vec<usize>,
+    /// Write window: the first write opens it and waits; when it expires every held write runs
+    /// in one transaction, so one COMMIT covers the whole window.
+    win_t0: Option<std::time::Instant>,
+    win_flush: bool,
 }
 
 impl Db {
@@ -207,7 +213,7 @@ impl Db {
             return Err(msg.to_string_lossy().into_owned());
         }
         let cursors = [0, 1, 2, 3].map(|i| unsafe { td_cursor(i) });
-        Ok(Db { in_tx: false, cursors, rows: Vec::with_capacity(FEED_LEN), text: Vec::with_capacity(16384), order: Vec::with_capacity(FEED_LEN) })
+        Ok(Db { in_tx: false, cursors, rows: Vec::with_capacity(FEED_LEN), text: Vec::with_capacity(16384), order: Vec::with_capacity(FEED_LEN), win_t0: None, win_flush: false })
     }
 
     /// Joins the batch's transaction, starting it if needed. Called by every request that
@@ -240,7 +246,41 @@ impl Db {
     /// Writes must wait: the checkpoint thread is copying the log's last frames.
     #[inline]
     pub fn writes_held(&self) -> bool {
-        unsafe { td_writes_held() != 0 }
+        unsafe { td_writes_held() != 0 || self.win_t0.is_some() }
+    }
+
+    /// Whether a write that arrives now must wait: a checkpoint hold, or an open write window
+    /// (the first write opens it). Held writes are answered, after their COMMIT, when the hold
+    /// or the window ends.
+    #[inline]
+    pub fn hold_write(&mut self) -> bool {
+        if unsafe { td_writes_held() != 0 } {
+            return true;
+        }
+        if self.win_flush {
+            return false;
+        }
+        if self.win_t0.is_none() {
+            self.win_t0 = Some(std::time::Instant::now());
+        }
+        true
+    }
+
+    /// Closes the window once it has run its time; the writes it held are served this pass.
+    #[inline]
+    pub fn win_expire(&mut self) {
+        if let Some(t) = self.win_t0 {
+            if t.elapsed().as_millis() as u64 >= WRITE_WINDOW_MS {
+                self.win_t0 = None;
+                self.win_flush = true;
+            }
+        }
+    }
+
+    /// A pass that flushed the window is over: writes that arrive next open a new one.
+    #[inline]
+    pub fn win_end_pass(&mut self) {
+        self.win_flush = false;
     }
 
     pub fn health(&mut self) -> Result<(), String> {

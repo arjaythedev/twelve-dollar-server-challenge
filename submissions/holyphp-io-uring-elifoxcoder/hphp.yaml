@@ -1,0 +1,15 @@
+# HolyPHP project file - https://hphp.ch/pkg.html
+name: hphp_12_dollar
+version: 0.1.0
+type: project
+description: A HolyPHP program.
+entry: src/main.hphp
+author: Elias Fuchs
+license: MIT
+
+# packages this project needs: name: "version constraint"
+# ("*" any, "^1.2" 1.x from 1.2, "~1.2" 1.2.x, "path:../lib" a local folder)
+require: {}
+
+# only for development and tests
+require-dev: {}

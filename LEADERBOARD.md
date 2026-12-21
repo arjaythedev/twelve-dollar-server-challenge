@@ -2082,7 +2082,11 @@ req/s, p95 13.2 / p99 58.7 ms, 63 % CPU, 26 µs/req, 0 errors, 814 MB; 240,000 f
 (1.18 / 2.96 s), 320,000 on p95/p99 (1.61 / 2.11 s)), 42/42 tests, still below the merged row, not merged. Re-run at
 #613's head `b91101b` (page drop, WAL limit and 50 MiB cache off by default, 2026-12-20): **290,000** held 5 min (27,544
 req/s, p95 203.6 / p99 529.2 ms, 76 % CPU, 25 µs/req, 0 errors, 988 MB; 300,000 failed the 2-minute probe on p95/p99
-(509 ms / 1.82 s), 320,000 on p95/p99 (981 ms / 1.32 s)), 42/42 tests, still below the merged row, not merged.
+(509 ms / 1.82 s), 320,000 on p95/p99 (981 ms / 1.32 s)), 42/42 tests, still below the merged row, not merged. Re-run
+at #613's head `002579d` (built with Nish 0.74.0, 2026-12-21): **271,000** held 5 min (25,893 req/s, p95 143.7 / p99
+699.3 ms, 71 % CPU, 25 µs/req, 0 errors, 887 MB; 300,000 passed the 2-minute probe but failed the 5-minute hold on p99
+1.95 s, 285,000 the 5-minute hold on p99 2.47 s, 310,000 the 2-minute probe on p95/p99 (1.52 / 2.26 s)), 42/42 tests,
+still below the merged row, not merged.
 
 ᶷ **c-uring-festoinc** stays on its merged #610 row. Follow-up PR **#611** (`e8d02d5`, multishot recv, direct JSON
 serialization, HMAC ctx reuse, 2026-12-12): **150,000** held 5 min (14,763 req/s, p95 6.9 / p99 87.4 ms, 62 % CPU, 0

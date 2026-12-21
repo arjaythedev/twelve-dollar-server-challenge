@@ -41,7 +41,7 @@ const BUF_COUNT: u16 = 1024;
 /// list. A request read costs a
 /// copy the size of the request; one left in its socket costs a 3-4 KB socket buffer.
 const READS_PER_PASS: usize = 16384;
-const ANSWERS_PER_PASS: u32 = 2048;
+const ANSWERS_PER_PASS: u32 = 1024;
 const MAX_RINGS: usize = 16;
 /// Each pass waits on ring 0 for this many completions or WAIT_NS, whichever comes first.
 /// Larger passes share one COMMIT. Newer kernels cap the deferred task work one enter runs

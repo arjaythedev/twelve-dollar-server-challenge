@@ -122,7 +122,7 @@ sockets under `LimitNOFILE=65535`.
   `DEFER_TASKRUN` they complete inside the non-blocking enter), in rounds while the queue is
   longer than the buffers. A read that fills its buffer is queued again. A shorter read, or
   EAGAIN, means the socket is drained, and the multishot receive is armed again.
-- **Oldest first.** A pass reads up to 16,384 times but answers at most 2,048 reads. The rest are
+- **Oldest first.** A pass reads up to 16,384 times but answers at most 1,024 reads. The rest are
   kept on the connection, next to a partial request, and go on a ready list. The next pass answers
   that list first, oldest first, and only then what has just arrived. (The other order, new first,
   lets a deferred request wait behind every later arrival: at the limit that gave p50 ~70 ms but

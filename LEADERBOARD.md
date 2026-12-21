@@ -432,7 +432,10 @@ p99 328.3 ms, 0 err, 63 % CPU, 29 µs/req, 582 MB, 2026-11-28); 220,000 passed t
 320,000 on p95/p99 (5.3 / 6.7 s, 100 % CPU). Its follow-up **#631** (`facd44b`, HolyPHP v2 native compiler from
 the pinned HolyPHP source, SQLite 3.54.1, on-box PGO; not merged: ties 270,000, not above it) held **270,000**
 (25,849 req/s, p95 27.8 / p99 469.7 ms, 0 err, 73 % CPU, 26 µs/req, 936 MB, 2026-12-21); 280,000 failed the 2-minute
-probe on p99 (2.8 s) and 320,000 on p95/p99 (2.1 / 7.5 s).
+probe on p99 (2.8 s) and 320,000 on p95/p99 (2.1 / 7.5 s). Its follow-up **#632** (`5a8193f`, HolyPHP source
+re-pinned to `04543bc`, hot-path linker script and LTO bundle; not merged: ties 270,000, not above it) held **270,000**
+(25,854 req/s, p95 24.9 / p99 455.9 ms, 0 err, 71 % CPU, 25 µs/req, 757 MB, 2026-12-21); 280,000 failed the 2-minute
+probe on p95/p99 (374 ms / 4.2 s) and 320,000 on p95/p99 (2.1 / 7.8 s).
 Before that
 it was scored at **#447** at commit **`4c0adfb`** (**260,000**, 24,961 req/s, p95 154.1 / p99 658.8 ms, 79 % CPU, 29
 µs/req, 782 MB, 2026-11-16; per-ring receive-recovery FIFO, buffer reserve fix, pooled multi-seek result structs on

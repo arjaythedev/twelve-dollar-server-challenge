@@ -1,0 +1,1881 @@
+<?php
+/* HolyPHP v2 Challenge Server (twelve-dollar-server-challenge)
+ *
+ * Integrated with HolyPHP v2.4+ compiler (-O3, non-null raw pointer elim),
+ * SQLite 3.54.1 LTO+PGO pure B-tree cursor pools, 50 MiB THP PCACHE2 xRekey,
+ * streaming sync_file_range+fadvise checkpointer, multi-ring direct io_uring
+ * (IOU_PBUF_RING_MMAP, NO_SQARRAY, REGISTER_RING_FDS, zero-copy recv,
+ * adaptive FIFO->LIFO SLO salvage), and zero-alloc SSE2/AVX2 HTTP/JWT/JSON.
+ */
+
+class Server {
+    /* Listeners & DB */
+    pub int $srv = 0;
+    pub array $listeners = [];
+    pub int $listenerIds = 0;
+    pub int $listenerIdsPtr = 0;
+    pub int $db = 0;
+    pub string $secret = "";
+    pub string $jwtVerifier = "";
+    pub int $start = 0;
+    pub int $sweep = 0;
+    pub int $nowSec = 0;
+    pub bool $bgCheckpoint = false;
+    pub bool $ring = false;
+
+    /* Flat unboxed connection tables (indexed by fd / direct handle) */
+    pub int $socks = 0;
+    pub int $socksPtr = 0;
+    pub int $lasts = 0;
+    pub int $lastsPtr = 0;
+    pub int $sockList = 0;
+    pub int $sockListPtr = 0;
+    pub int $sockListLen = 0;
+    pub int $sweepPos = 0;
+    pub int $connectionSeq = 0;
+    pub int $nconn = 0;
+    pub int $shedAt = 58000;
+    pub int $paused = 0;
+    pub int $idleTimeout = 90;
+    pub int $idleSweep = 1;
+
+    /* Poll event arrays (unboxed iarr) */
+    pub int $readyIds = 0;
+    pub int $readyIdsPtr = 0;
+    pub int $writableIds = 0;
+    pub int $writableIdsPtr = 0;
+
+    /* Rare partial-recv / partial-send maps, guarded by O(1) counters */
+    pub array $bufs = [];
+    pub int $nPartialBuf = 0;
+    pub array $out = [];
+    pub array $closing = [];
+    pub int $nOut = 0;
+
+    /* Pre-allocated scratch slabs (zero per-request iarr/sb alloc/free) */
+    pub int $reqOut = 0;
+    pub int $reqOutPtr = 0;
+    pub int $slotOut = 0;
+    pub int $slotOutPtr = 0;
+    pub int $authSb = 0;
+    pub int $bodySb = 0;
+
+    /* Pre-allocated feed scratch slabs */
+    pub int $fRows = 0;
+    pub int $fRowsPtr = 0;
+    pub int $fUids = 0;
+    pub int $fUidsPtr = 0;
+    pub int $fHits = 0;
+    pub int $fHitsPtr = 0;
+    pub int $fCounts = 0;
+    pub int $fCountsPtr = 0;
+    pub int $fPostHits = 0;
+    pub int $fPostHitsPtr = 0;
+
+    /* Compact HeldWrite parallel slabs (Phase 1 -> Phase 2 group commit) */
+    pub int $wCap = 16384;
+    pub int $wCount = 0;
+    pub int $wStrCount = 0;
+    pub int $wKind = 0;
+    pub int $wKindPtr = 0;
+    pub int $wFd = 0;
+    pub int $wFdPtr = 0;
+    pub int $wConn = 0;
+    pub int $wConnPtr = 0;
+    pub int $wUid = 0;
+    pub int $wUidPtr = 0;
+    pub int $wPid = 0;
+    pub int $wPidPtr = 0;
+    pub int $wCode = 0;
+    pub int $wCodePtr = 0;
+    pub int $wOutPid = 0;
+    pub int $wOutPidPtr = 0;
+    pub int $wStrIdx = 0;
+    pub int $wStrIdxPtr = 0;
+    pub int $wClose = 0;
+    pub int $wClosePtr = 0;
+    pub array $wText = [];
+    pub array $wName = [];
+    pub array $wCat = [];
+
+    /* Write window tuning */
+    pub int $writeGroupMs = 8;
+    pub int $writeBatchCap = 192;
+    pub int $writeGroupStart = 0;
+    pub bool $retryingWrites = false;
+
+    /* B-tree cursors (closed LIFO before writes & at end of pass) */
+    pub int $btPosts = 0;
+    pub int $btFeed = 0;
+    pub int $btLikes = 0;
+    pub int $btUsers = 0;
+    pub bool $tailSafe = false;
+    pub bool $feedTailBatch = true;
+    pub bool $feedJsonOnly = false;
+    pub string $maxCreatedAt = "";
+
+    /* Prepared SQL statements */
+    pub int $stmtFeed = 0;
+    pub int $stmtPost = 0;
+    pub int $stmtHealth = 0;
+    pub int $stmtLikeCnt = 0;
+    pub int $stmtInsPost = 0;
+    pub int $stmtInsLike = 0;
+    pub int $stmtHasPost = 0;
+    pub int $stmtBegin = 0;
+    pub int $stmtCommit = 0;
+    pub int $stmtRollback = 0;
+
+    /* Pre-built static error responses (keep-alive & Connection: close) */
+    pub string $r404NotFound = "";
+    pub string $r404NotFoundClose = "";
+    pub string $r404Post = "";
+    pub string $r404PostClose = "";
+    pub string $r400Id = "";
+    pub string $r400IdClose = "";
+    pub string $r401Missing = "";
+    pub string $r401MissingClose = "";
+    pub string $r401Invalid = "";
+    pub string $r401InvalidClose = "";
+    pub string $r401Payload = "";
+    pub string $r401PayloadClose = "";
+    pub string $r400Json = "";
+    pub string $r400JsonClose = "";
+    pub string $r400BodyReq = "";
+    pub string $r400BodyReqClose = "";
+    pub string $r400BodyLen = "";
+    pub string $r400BodyLenClose = "";
+    pub string $r500 = "";
+    pub string $r500Close = "";
+
+    /* Optional operator stats (off by default) */
+    pub bool $statsmode = false;
+    pub int $reqs = 0;
+    pub int $reqsBase = 0;
+
+    /* ----------------------------------------------------------- setup */
+
+    public function build_static_resp(int $code, string $text, string $body, bool $close): string {
+        $tail = $close ? "\r\nConnection: close\r\n\r\n" : "\r\n\r\n";
+        return "HTTP/1.1 " . $code . " " . $text
+            . "\r\nContent-Type: application/json\r\nContent-Length: "
+            . strlen($body) . $tail . $body;
+    }
+
+    public function open_bt_cursors(): void {
+        unsafe {
+            if ($this->btPosts == 0) { $this->btPosts = bt_open($this->db, "posts", 0); }
+            if ($this->btFeed == 0)  { $this->btFeed  = bt_open($this->db, "posts_created_at_id_idx", 1); }
+            if ($this->btLikes == 0) { $this->btLikes = bt_open($this->db, "likes_post_id_idx", 1); }
+            if ($this->btUsers == 0) { $this->btUsers = bt_open($this->db, "users", 0); }
+        }
+    }
+
+    /* Strict LIFO cursor close before writes / end of pass */
+    public function close_bt_cursors(): void {
+        if ($this->btUsers != 0) { bt_close($this->btUsers); $this->btUsers = 0; }
+        if ($this->btLikes != 0) { bt_close($this->btLikes); $this->btLikes = 0; }
+        if ($this->btFeed != 0)  { bt_close($this->btFeed);  $this->btFeed = 0; }
+        if ($this->btPosts != 0) { bt_close($this->btPosts); $this->btPosts = 0; }
+    }
+
+    public function open(string $host, int $port): bool {
+        /* Best-effort mlock hot .text pages (< 7.5 MiB) for 2 GB wall immunity */
+        if (getenv("HPHP_MLOCK") != "0") {
+            mlock_hot_text();
+        }
+
+        $path = getenv("SQLITE_PATH");
+        if ($path === false || $path == "") { $path = "feed.db"; }
+        $sec = getenv("JWT_SECRET");
+        if ($sec === false || $sec == "") { $sec = "twelve-dollar-challenge"; }
+        $this->secret = $sec;
+        $this->jwtVerifier = jwt_verifier_new($sec);
+
+        $groupEnv = getenv("HPHP_WRITE_GROUP_MS");
+        if ($groupEnv !== false && $groupEnv != "") {
+            $g = intval($groupEnv);
+            if ($g >= 0 && $g <= 50) { $this->writeGroupMs = $g; }
+        }
+        $capEnv = getenv("HPHP_WRITE_BATCH_CAP");
+        if ($capEnv !== false && $capEnv != "") {
+            $c = intval($capEnv);
+            if ($c >= 1 && $c <= 512) { $this->writeBatchCap = $c; }
+        }
+        $idleEnv = getenv("HPHP_IDLE_TIMEOUT");
+        if ($idleEnv !== false && $idleEnv != "") {
+            $idleSecs = intval($idleEnv);
+            if ($idleSecs >= 1 && $idleSecs <= 3600) { $this->idleTimeout = $idleSecs; }
+        }
+        if (getenv("HPHP_IDLE_SWEEP") == "0") { $this->idleSweep = 0; }
+        if (getenv("HPHP_STATS") == "1") { $this->statsmode = true; }
+        if (getenv("HPHP_FEED") == "json") { $this->feedJsonOnly = true; }
+        if (getenv("HPHP_FEED_TAIL_BATCH") == "0") { $this->feedTailBatch = false; }
+
+        /* Pre-allocate 2 MiB-aligned THP 50 MiB SQLite pagecache + PCACHE2 xRekey
+         * BEFORE opening the database. */
+        $pcSlots = 11872;
+        $pcEnv = getenv("HPHP_SQLITE_PCACHE_SLOTS");
+        if ($pcEnv !== false && $pcEnv != "") {
+            $psv = intval($pcEnv);
+            if ($psv >= 0 && $psv <= 131072) { $pcSlots = $psv; }
+        }
+        if ($pcSlots > 0) {
+            sqlite_configure_cache($pcSlots);
+        }
+
+        $bgCheckpoint = (getenv("HPHP_BG_CHECKPOINT") == "1");
+        $this->bgCheckpoint = $bgCheckpoint;
+        $sqliteVfs = getenv("HPHP_SQLITE_VFS");
+        $db = 0;
+        if ($sqliteVfs !== false && $sqliteVfs != "") {
+            unsafe { $db = sqlite_open_vfs($path, $sqliteVfs); }
+        } else {
+            unsafe { $db = sqlite_open($path); }
+        }
+        if ($db == 0) {
+            echo "fatal: cannot open sqlite database " . $path . "\n";
+            return false;
+        }
+        $this->db = $db;
+        if ($bgCheckpoint) { sqlite_busy_timeout($db, 0); }
+        else { sqlite_busy_timeout($db, 5000); }
+
+        sqlite_exec($db, "PRAGMA journal_mode=WAL");
+        sqlite_exec($db, "PRAGMA synchronous=NORMAL");
+        if (!$bgCheckpoint) { sqlite_exec($db, "PRAGMA locking_mode=EXCLUSIVE"); }
+        sqlite_exec($db, "PRAGMA temp_store=MEMORY");
+
+        $cachePagesEnv = getenv("HPHP_SQLITE_CACHE_PAGES");
+        if ($cachePagesEnv !== false && $cachePagesEnv != "") {
+            $cp = intval($cachePagesEnv);
+            if ($cp >= 128 && $cp <= 262144) {
+                sqlite_exec($db, "PRAGMA cache_size=" . $cp);
+            }
+        } else if ($pcSlots > 32) {
+            /* Leave 16 pages for the background checkpoint connection */
+            sqlite_exec($db, "PRAGMA cache_size=" . ($pcSlots - 16));
+        } else {
+            $sqliteCacheKiB = 51200;
+            $sqliteCacheEnv = getenv("HPHP_SQLITE_CACHE_KIB");
+            if ($sqliteCacheEnv !== false && $sqliteCacheEnv != "") {
+                $sc = intval($sqliteCacheEnv);
+                if ($sc >= 1024 && $sc <= 262144) { $sqliteCacheKiB = $sc; }
+            }
+            sqlite_exec($db, "PRAGMA cache_size=-" . $sqliteCacheKiB);
+        }
+
+        if (getenv("HPHP_MMAP") == "1") { sqlite_exec($db, "PRAGMA mmap_size=268435456"); }
+        else { sqlite_exec($db, "PRAGMA mmap_size=0"); }
+        sqlite_exec($db, "PRAGMA foreign_keys=OFF");
+
+        /* MRU warmup of hot index/user pages, then immediately evict OS page
+         * cache strictly on $SQLITE_PATH so RSS/file cache starts near 0 MiB. */
+        if (getenv("HPHP_SQLITE_WARM") == "1") {
+            sqlite_exec($db, "SELECT sum(user_id) FROM likes INDEXED BY sqlite_autoindex_likes_1");
+            sqlite_exec($db, "SELECT sum(user_id) FROM posts INDEXED BY posts_user_id_idx");
+            sqlite_exec($db, "SELECT sum(length(username)) FROM users");
+            sqlite_drop_os_cache($db);
+        }
+
+        if ($bgCheckpoint) {
+            sqlite_exec($db, "PRAGMA wal_autocheckpoint=0");
+            $ckptFrames = 8000;
+            $ckptFramesEnv = getenv("HPHP_CKPT_FRAMES");
+            if ($ckptFramesEnv !== false && $ckptFramesEnv != "") {
+                $cf = intval($ckptFramesEnv);
+                if ($cf >= 32 && $cf <= 32768) { $ckptFrames = $cf; }
+            }
+            $ckptHoldMs = 250;
+            $ckptHoldEnv = getenv("HPHP_CKPT_HOLD_MS");
+            if ($ckptHoldEnv !== false && $ckptHoldEnv != "") {
+                $ch = intval($ckptHoldEnv);
+                if ($ch >= 1 && $ch <= 1000) { $ckptHoldMs = $ch; }
+            }
+            if (!sqlite_bg_checkpoint_start($db, $path, $ckptFrames, $ckptHoldMs)) {
+                echo "fatal: cannot start SQLite background checkpoint worker\n";
+                return false;
+            }
+        } else {
+            sqlite_exec($db, "PRAGMA wal_autocheckpoint=4000");
+        }
+
+        /* Prepared SQL statements (NO JSON1, NO RETURNING) */
+        $qFeed = "SELECT p.id, p.body, p.created_at, u.username, "
+               . "(SELECT count(*) FROM likes l WHERE l.post_id = p.id) "
+               . "FROM posts p JOIN users u ON u.id = p.user_id "
+               . "ORDER BY p.created_at DESC, p.id DESC LIMIT 20";
+        $qPost = "SELECT p.id, p.body, p.created_at, "
+               . "(SELECT username FROM users u WHERE u.id = p.user_id), "
+               . "(SELECT count(*) FROM likes l WHERE l.post_id = p.id) "
+               . "FROM posts p WHERE p.id = ?1";
+        $qInsPost = "INSERT INTO posts (user_id, body, created_at) VALUES (?1, ?2, ?3)";
+        $qInsLike = "INSERT INTO likes (user_id, post_id) "
+                  . "SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM posts WHERE id = ?2) "
+                  . "ON CONFLICT (user_id, post_id) DO NOTHING";
+        unsafe {
+            $this->stmtFeed     = sqlite_prepare($db, $qFeed);
+            $this->stmtPost     = sqlite_prepare($db, $qPost);
+            $this->stmtHealth   = sqlite_prepare($db, "SELECT 1");
+            $this->stmtLikeCnt  = sqlite_prepare($db, "SELECT count(*) FROM likes WHERE post_id = ?1");
+            $this->stmtInsPost  = sqlite_prepare($db, $qInsPost);
+            $this->stmtInsLike  = sqlite_prepare($db, $qInsLike);
+            $this->stmtHasPost  = sqlite_prepare($db, "SELECT 1 FROM posts WHERE id = ?1 LIMIT 1");
+            $this->stmtBegin    = sqlite_prepare($db, "BEGIN IMMEDIATE");
+            $this->stmtCommit   = sqlite_prepare($db, "COMMIT");
+            $this->stmtRollback = sqlite_prepare($db, "ROLLBACK");
+        }
+        if ($this->stmtFeed == 0 || $this->stmtPost == 0 || $this->stmtHealth == 0 ||
+            $this->stmtLikeCnt == 0 || $this->stmtInsPost == 0 || $this->stmtInsLike == 0 ||
+            $this->stmtHasPost == 0 || $this->stmtBegin == 0 || $this->stmtCommit == 0 ||
+            $this->stmtRollback == 0) {
+            echo "fatal: prepare failed: " . sqlite_errmsg($db) . "\n";
+            return false;
+        }
+
+        /* Startup parity check for table-tail feed scan via native helper */
+        $parity = bt_check_tail_parity($db, "posts", "created_at", 20);
+        if ($parity == "") {
+            $this->tailSafe = false;
+            $this->maxCreatedAt = "";
+        } else if ($parity == "EMPTY") {
+            $this->tailSafe = true;
+            $this->maxCreatedAt = "";
+        } else {
+            $this->tailSafe = true;
+            $this->maxCreatedAt = $parity;
+        }
+
+        /* Pre-build static HTTP error responses (zero alloc per error) */
+        $this->r404NotFound      = $this->build_static_resp(404, "Not Found", '{"error":"not found"}', false);
+        $this->r404NotFoundClose = $this->build_static_resp(404, "Not Found", '{"error":"not found"}', true);
+        $this->r404Post          = $this->build_static_resp(404, "Not Found", '{"error":"post not found"}', false);
+        $this->r404PostClose     = $this->build_static_resp(404, "Not Found", '{"error":"post not found"}', true);
+        $this->r400Id            = $this->build_static_resp(400, "Bad Request", '{"error":"invalid post id"}', false);
+        $this->r400IdClose       = $this->build_static_resp(400, "Bad Request", '{"error":"invalid post id"}', true);
+        $this->r401Missing       = $this->build_static_resp(401, "Unauthorized", '{"error":"missing bearer token"}', false);
+        $this->r401MissingClose  = $this->build_static_resp(401, "Unauthorized", '{"error":"missing bearer token"}', true);
+        $this->r401Invalid       = $this->build_static_resp(401, "Unauthorized", '{"error":"invalid or expired token"}', false);
+        $this->r401InvalidClose  = $this->build_static_resp(401, "Unauthorized", '{"error":"invalid or expired token"}', true);
+        $this->r401Payload       = $this->build_static_resp(401, "Unauthorized", '{"error":"invalid token payload"}', false);
+        $this->r401PayloadClose  = $this->build_static_resp(401, "Unauthorized", '{"error":"invalid token payload"}', true);
+        $this->r400Json          = $this->build_static_resp(400, "Bad Request", '{"error":"malformed JSON body"}', false);
+        $this->r400JsonClose     = $this->build_static_resp(400, "Bad Request", '{"error":"malformed JSON body"}', true);
+        $this->r400BodyReq       = $this->build_static_resp(400, "Bad Request", '{"error":"body is required"}', false);
+        $this->r400BodyReqClose  = $this->build_static_resp(400, "Bad Request", '{"error":"body is required"}', true);
+        $this->r400BodyLen       = $this->build_static_resp(400, "Bad Request", '{"error":"body must be at most 500 characters"}', false);
+        $this->r400BodyLenClose  = $this->build_static_resp(400, "Bad Request", '{"error":"body must be at most 500 characters"}', true);
+        $this->r500              = $this->build_static_resp(500, "Internal Server Error", '{"error":"internal server error"}', false);
+        $this->r500Close         = $this->build_static_resp(500, "Internal Server Error", '{"error":"internal server error"}', true);
+
+        /* Listeners: 8 SO_REUSEPORT sockets with TCP_NODELAY & SO_RCVBUF */
+        $addr = "tcp://" . $host . ":" . $port;
+        $listeners = [];
+        $groupOk = true;
+        $wantListeners = 8;
+        $listenerEnv = getenv("HPHP_LISTENERS");
+        if ($listenerEnv !== false && $listenerEnv != "") {
+            $cl = intval($listenerEnv);
+            if ($cl >= 1 && $cl <= 8) { $wantListeners = $cl; }
+        }
+        if ($wantListeners == 1) {
+            $ls = stream_socket_server($addr);
+            if ($ls === false || intval($ls) <= 0) { $groupOk = false; }
+            else { $listeners[] = intval($ls); }
+        } else {
+            for ($i = 0; $i < $wantListeners; $i++) {
+                $ls = stream_socket_server_reuseport($addr);
+                if ($ls === false || intval($ls) <= 0) { $groupOk = false; break; }
+                $listeners[] = intval($ls);
+            }
+        }
+        if (!$groupOk) {
+            foreach ($listeners as $ls) { stream_close($ls); }
+            $listeners = [];
+            $srv = stream_socket_server($addr);
+            if ($srv === false || intval($srv) <= 0) {
+                $addr = "tcp://127.0.0.1:3000";
+                $srv = stream_socket_server($addr);
+                if ($srv === false || intval($srv) <= 0) {
+                    echo "fatal: cannot listen on " . $host . ":" . $port . " or 127.0.0.1:3000\n";
+                    return false;
+                }
+            }
+            $listeners[] = intval($srv);
+        }
+        $this->listeners = $listeners;
+        $this->srv = $listeners[0];
+        $this->listenerIds = iarr_new(65536);
+        unsafe { $this->listenerIdsPtr = iarr_data_ptr($this->listenerIds); }
+        foreach ($this->listeners as $ls) {
+            stream_set_nodelay($ls);
+            if (getenv("HPHP_SOCKET_BUFFERS") != "0") {
+                $rcvBuf = 16384;
+                $sndBuf = 0;
+                $rcvEnv = getenv("HPHP_SOCKET_RCVBUF");
+                if ($rcvEnv !== false && $rcvEnv != "") { $rcvBuf = intval($rcvEnv); }
+                $sndEnv = getenv("HPHP_SOCKET_SNDBUF");
+                if ($sndEnv !== false && $sndEnv != "") { $sndBuf = intval($sndEnv); }
+                stream_set_socket_buffers($ls, $rcvBuf, $sndBuf);
+            }
+            iarr_set($this->listenerIds, $ls, 1);
+            epoll_add($ls);
+        }
+
+        /* Allocate flat unboxed slabs once */
+        $this->socks = iarr_new(655360);
+        unsafe { $this->socksPtr = iarr_data_ptr($this->socks); }
+        if ($this->idleSweep == 1) {
+            $this->lasts = iarr_new(655360);
+            $this->sockList = iarr_new(655360);
+            unsafe {
+                $this->lastsPtr = iarr_data_ptr($this->lasts);
+                $this->sockListPtr = iarr_data_ptr($this->sockList);
+            }
+        }
+        $this->readyIds = iarr_new(262144);
+        $this->writableIds = iarr_new(262144);
+        $this->authSb = sb_new();
+        sb_reserve($this->authSb, 128);
+        $this->bodySb = sb_new();
+        sb_reserve($this->bodySb, 1024);
+        unsafe {
+            $this->readyIdsPtr = iarr_data_ptr($this->readyIds);
+            $this->writableIdsPtr = iarr_data_ptr($this->writableIds);
+
+            $this->reqOut  = iarr_new_uninit(8);
+            $this->slotOut = iarr_new_uninit(4);
+            $this->reqOutPtr  = iarr_data_ptr($this->reqOut);
+            $this->slotOutPtr = iarr_data_ptr($this->slotOut);
+
+            /* Pre-allocated feed scratch slabs */
+            $this->fRows     = iarr_new_uninit(200);
+            $this->fUids     = iarr_new_uninit(20);
+            $this->fHits     = iarr_new_uninit(60);
+            $this->fCounts   = iarr_new_uninit(256);
+            $this->fPostHits = iarr_new_uninit(60);
+            $this->fRowsPtr     = iarr_data_ptr($this->fRows);
+            $this->fUidsPtr     = iarr_data_ptr($this->fUids);
+            $this->fHitsPtr     = iarr_data_ptr($this->fHits);
+            $this->fCountsPtr   = iarr_data_ptr($this->fCounts);
+            $this->fPostHitsPtr = iarr_data_ptr($this->fPostHits);
+
+            /* Compact HeldWrite parallel slabs */
+            $this->wKind   = iarr_new($this->wCap);
+            $this->wFd     = iarr_new($this->wCap);
+            $this->wConn   = iarr_new($this->wCap);
+            $this->wUid    = iarr_new($this->wCap);
+            $this->wPid    = iarr_new($this->wCap);
+            $this->wCode   = iarr_new($this->wCap);
+            $this->wOutPid = iarr_new($this->wCap);
+            $this->wStrIdx = iarr_new($this->wCap);
+            $this->wClose  = iarr_new($this->wCap);
+            $this->wKindPtr   = iarr_data_ptr($this->wKind);
+            $this->wFdPtr     = iarr_data_ptr($this->wFd);
+            $this->wConnPtr   = iarr_data_ptr($this->wConn);
+            $this->wUidPtr    = iarr_data_ptr($this->wUid);
+            $this->wPidPtr    = iarr_data_ptr($this->wPid);
+            $this->wCodePtr   = iarr_data_ptr($this->wCode);
+            $this->wOutPidPtr = iarr_data_ptr($this->wOutPid);
+            $this->wStrIdxPtr = iarr_data_ptr($this->wStrIdx);
+            $this->wClosePtr  = iarr_data_ptr($this->wClose);
+        }
+
+        /* Shedding threshold from real descriptor capacity */
+        $this->ring = uring_active();
+        $lim = nofile_limit();
+        if (uring_direct()) {
+            $this->shedAt = intval(uring_direct_slots()) - 1024;
+            if ($this->shedAt < 1024) { $this->shedAt = 1024; }
+        } else if ($lim > 0) {
+            $this->shedAt = $lim - 4096;
+            if ($this->shedAt < 32000) { $this->shedAt = 32000; }
+            if ($this->shedAt > $lim) { $this->shedAt = $lim; }
+        }
+        $shedEnv = getenv("HPHP_SHED_AT");
+        if ($shedEnv !== false && $shedEnv != "") {
+            $sv = intval($shedEnv);
+            if ($sv > 0) { $this->shedAt = $sv; }
+        }
+
+        $this->start = time();
+        $this->sweep = $this->start;
+        $this->nowSec = $this->start;
+        return true;
+    }
+
+    /* ------------------------------------------------------- main loop */
+
+    public function run(): void {
+        while (true) {
+            /* Compute poll wait based on pending write window */
+            $pollWaitMs = 50;
+            if ($this->retryingWrites) {
+                $pollWaitMs = 1;
+            } else if ($this->wCount > 0) {
+                if ($this->wCount >= $this->writeBatchCap || $this->writeGroupMs == 0) {
+                    $pollWaitMs = 0;
+                } else {
+                    $nowNs = hrtime(true);
+                    if ($this->writeGroupStart == 0) { $this->writeGroupStart = $nowNs; }
+                    $elapsedMs = intdiv($nowNs - $this->writeGroupStart, 1000000);
+                    $rem = $this->writeGroupMs - $elapsedMs;
+                    if ($rem <= 0) { $pollWaitMs = 0; }
+                    else { $pollWaitMs = $rem; }
+                }
+            }
+
+            unsafe { epoll_wait_iarr2($this->readyIds, $this->writableIds, $pollWaitMs); }
+
+            /* Phase 1: Accepts -> Writable flushes -> Reads */
+            $this->handle_ready();
+
+            /* Phase 2: LIFO close cursors -> Durable group commit */
+            if ($this->wCount > 0) {
+                $doCommit = false;
+                if ($this->retryingWrites || $this->writeGroupMs == 0 ||
+                    $this->wCount >= $this->writeBatchCap || $this->nconn <= 4) {
+                    $doCommit = true;
+                } else {
+                    $nowNs = hrtime(true);
+                    if ($this->writeGroupStart == 0) { $this->writeGroupStart = $nowNs; }
+                    if ($nowNs - $this->writeGroupStart >= $this->writeGroupMs * 1000000) {
+                        $doCommit = true;
+                    }
+                }
+                if ($doCommit) {
+                    $this->execute_writes();
+                }
+            }
+
+            /* Release batch-scoped read snapshot (LIFO) before next poll/ckpt */
+            $this->close_bt_cursors();
+
+            /* Phase 3: Housekeeping (idle sweep + background checkpoint tick) */
+            $now = time();
+            $this->nowSec = $now;
+            if ($this->idleSweep == 1 && $now >= $this->sweep + 1) {
+                $this->expire($now);
+            }
+            if ($this->bgCheckpoint) {
+                sqlite_bg_checkpoint_tick($this->db);
+            }
+        }
+    }
+
+    public function handle_ready(): void {
+        unsafe {
+            $rPtr = $this->readyIdsPtr;
+            $lPtr = $this->listenerIdsPtr;
+            $sPtr = $this->socksPtr;
+            if ($rPtr == 0 || $lPtr == 0 || $sPtr == 0) { return; }
+            $srv = $this->srv;
+            $rn = iarr_len($this->readyIds);
+
+            /* 1. Admit new sockets from listeners first (direct handles >= 65536 skip lPtr load) */
+            $i = 0;
+            while ($i < $rn) {
+                $fd = i64_at($rPtr, $i);
+                if ($fd < 65536 && $fd >= 0 && ($fd == $srv || i64_at($lPtr, $fd) != 0)) {
+                    $this->accept_all($fd);
+                }
+                $i = $i + 1;
+            }
+
+            /* 2. Flush any buffered fallback sends (skipped in O(1) when nOut == 0) */
+            if ($this->nOut > 0) {
+                $wPtr = $this->writableIdsPtr;
+                if ($wPtr != 0) {
+                    $wn = iarr_len($this->writableIds);
+                    $i = 0;
+                    while ($i < $wn) {
+                        $fd = i64_at($wPtr, $i);
+                        if (array_key_exists($fd, $this->out)) { $this->flush_fd($fd); }
+                        $i = $i + 1;
+                    }
+                }
+            }
+
+            /* 3. Process readable client sockets */
+            $i = 0;
+            while ($i < $rn) {
+                $fd = i64_at($rPtr, $i);
+                if ($fd < 65536 && ($fd < 0 || $fd == $srv || i64_at($lPtr, $fd) != 0)) {
+                    $i = $i + 1;
+                    continue;
+                }
+                if ($fd >= 655360 || i64_at($sPtr, $fd) == 0) {
+                    $i = $i + 1;
+                    continue;
+                }
+                if ($this->nOut > 0 && array_key_exists($fd, $this->out)) {
+                    $i = $i + 1;
+                    continue;
+                }
+                $this->read_fd($fd);
+                $i = $i + 1;
+            }
+        }
+    }
+
+    public function accept_all(int $listener): void {
+        unsafe {
+            $sPtr = $this->socksPtr;
+            $lPtr = $this->lastsPtr;
+            $slPtr = $this->sockListPtr;
+            if ($sPtr == 0) { return; }
+            $doIdle = ($this->idleSweep == 1 && $lPtr != 0 && $slPtr != 0);
+            $now = $this->nowSec;
+            while (true) {
+                $s = stream_socket_accept2($listener, 0);
+                if ($s === false) {
+                    if ($this->paused == 0 && accept_emfile() && !uring_direct()) {
+                        foreach ($this->listeners as $ls) { epoll_del($ls); }
+                        $this->paused = 1;
+                    }
+                    return;
+                }
+                $fd = intval($s);
+                if ($fd <= 0 || $fd >= 655360) { return; }
+                $this->connectionSeq = $this->connectionSeq + 1;
+                i64_set($sPtr, $fd, $this->connectionSeq);
+                $this->nconn = $this->nconn + 1;
+                if ($doIdle) {
+                    i64_set($lPtr, $fd, $now + 1);
+                    if ($this->sockListLen < 655360) {
+                        i64_set($slPtr, $this->sockListLen, $fd);
+                        $this->sockListLen = $this->sockListLen + 1;
+                    }
+                }
+                epoll_add($fd);
+            }
+        }
+    }
+
+    public function expire(int $now): void {
+        $this->sweep = $now;
+        $n = $this->sockListLen;
+        if ($n == 0) { return; }
+        unsafe {
+            $sPtr = $this->socksPtr;
+            $lPtr = $this->lastsPtr;
+            $slPtr = $this->sockListPtr;
+            if ($sPtr == 0 || $lPtr == 0 || $slPtr == 0) { return; }
+            $budget = 2048;
+            $timeout = $this->idleTimeout;
+            while ($budget > 0 && $this->sweepPos < $n) {
+                $fd = i64_at($slPtr, $this->sweepPos);
+                $this->sweepPos = $this->sweepPos + 1;
+                $budget = $budget - 1;
+                if (i64_at($sPtr, $fd) == 0) { continue; }
+                if ($now - i64_at($lPtr, $fd) >= $timeout) {
+                    $this->close_fd($fd);
+                }
+            }
+            if ($this->sweepPos >= $n) {
+                $this->sweepPos = 0;
+                if ($n > $this->nconn * 2 + 1024) {
+                    $w = 0;
+                    $k = 0;
+                    while ($k < 655360) {
+                        if (i64_at($sPtr, $k) != 0) {
+                            i64_set($slPtr, $w, $k);
+                            $w = $w + 1;
+                        }
+                        $k = $k + 1;
+                    }
+                    $this->sockListLen = $w;
+                }
+            }
+        }
+    }
+
+    public function close_fd(int $fd): void {
+        unsafe {
+            $sPtr = $this->socksPtr;
+            if ($sPtr != 0 && $fd >= 0 && $fd < 655360) {
+                if (i64_at($sPtr, $fd) != 0) {
+                    $this->nconn = $this->nconn - 1;
+                    i64_set($sPtr, $fd, 0);
+                }
+                if ($this->idleSweep == 1 && $this->lastsPtr != 0) {
+                    i64_set($this->lastsPtr, $fd, 0);
+                }
+            }
+        }
+        if ($this->nPartialBuf > 0 && array_key_exists($fd, $this->bufs)) {
+            unset($this->bufs[$fd]);
+            $this->nPartialBuf = $this->nPartialBuf - 1;
+        }
+        if ($this->nOut > 0 && array_key_exists($fd, $this->out)) {
+            unset($this->out[$fd]);
+            unset($this->closing[$fd]);
+            $this->nOut = $this->nOut - 1;
+        }
+        epoll_del($fd);
+        stream_close($fd);
+        if ($this->paused == 1 && $this->nconn < $this->shedAt) {
+            $this->paused = 0;
+            foreach ($this->listeners as $ls) { epoll_add($ls); }
+        }
+    }
+
+    public function flush_fd(int $fd): void {
+        $data = $this->out[$fd];
+        $sent = stream_send2_nb($fd, $data, "");
+        if ($sent == -2) { $this->close_fd($fd); return; }
+        if ($sent < 0) { return; }
+        if ($sent < strlen($data)) {
+            $this->out[$fd] = substr($data, $sent);
+            return;
+        }
+        unset($this->out[$fd]);
+        $this->nOut = $this->nOut - 1;
+        if (array_key_exists($fd, $this->closing)) {
+            unset($this->closing[$fd]);
+            $this->close_fd($fd);
+            return;
+        }
+        if (!epoll_mod($fd, 1)) { $this->close_fd($fd); }
+    }
+
+    /* -------------------------------------------------------- read side */
+
+    public function read_fd(int $fd): void {
+        $chunk = stream_recv($fd, 4096);
+        if ($chunk == "") {
+            if (stream_eof($fd)) { $this->close_fd($fd); }
+            return;
+        }
+        if ($this->idleSweep == 1) {
+            unsafe {
+                $lPtr = $this->lastsPtr;
+                if ($lPtr != 0) { i64_set($lPtr, $fd, $this->sweep + 1); }
+            }
+        }
+        /* Fast path (99.99%): zero-copy parse directly from provided buffer */
+        if ($this->nPartialBuf == 0 || !array_key_exists($fd, $this->bufs)) {
+            $this->parse($fd, $chunk);
+            stream_recv_release($fd);
+            return;
+        }
+        $buf = $this->bufs[$fd] . $chunk;
+        unset($this->bufs[$fd]);
+        $this->nPartialBuf = $this->nPartialBuf - 1;
+        $this->parse($fd, $buf);
+        stream_recv_release($fd);
+    }
+
+    public function save_partial(int $fd, string $buf): void {
+        if (!array_key_exists($fd, $this->bufs)) {
+            $this->nPartialBuf = $this->nPartialBuf + 1;
+        }
+        /* Promote borrowed zero-copy buffer to an owned string before release */
+        $this->bufs[$fd] = str_persist($buf);
+    }
+
+    public function parse(int $fd, string $in): void {
+        if ($this->statsmode) { $this->reqs = $this->reqs + 1; }
+        $buf = $in;
+        unsafe {
+            $qPtr = $this->reqOutPtr;
+            $sPtr = $this->socksPtr;
+            if ($qPtr == 0 || $sPtr == 0) { return; }
+            while (true) {
+                $bufLen = strlen($buf);
+                if ($bufLen == 0) { return; }
+
+                $st = http_parse_req($buf, $this->reqOut);
+                if ($st == 0) {
+                    $this->save_partial($fd, $buf);
+                    return;
+                }
+                if ($st < 0) {
+                    $this->close_fd($fd);
+                    return;
+                }
+
+                $route = i64_at($qPtr, 1);
+                $reqClose = ($st == 2);
+                $consumed = i64_at($qPtr, 3);
+
+                if ($route == 1) {
+                    $this->on_feed($fd, $reqClose);
+                } else if ($route == 2) {
+                    $this->on_post_id($fd, i64_at($qPtr, 2), $reqClose);
+                } else if ($route == 5) {
+                    $this->on_like_parsed($fd, $buf, i64_at($qPtr, 4), i64_at($qPtr, 5), i64_at($qPtr, 2), $reqClose);
+                } else if ($route == 4) {
+                    $this->on_create_parsed($fd, $buf, i64_at($qPtr, 4), i64_at($qPtr, 5), i64_at($qPtr, 6), i64_at($qPtr, 7), $reqClose);
+                } else if ($route == 3) {
+                    $this->on_health($fd, $reqClose);
+                } else if ($route == 6 && $this->statsmode) {
+                    $this->on_stats($fd, $reqClose);
+                } else {
+                    $this->send_static($fd, $this->r404NotFound, $this->r404NotFoundClose, $reqClose);
+                }
+
+                if ($consumed >= $bufLen) { return; }
+                if (i64_at($sPtr, $fd) == 0) { return; }
+                $buf = substr($buf, $consumed);
+            }
+        }
+    }
+
+    /* ---------------------------------------------------- GET /health */
+
+    public function on_health(int $fd, bool $reqClose): void {
+        $rc = sqlite_step($this->stmtHealth);
+        if ($rc == 100) {
+            sqlite_reset($this->stmtHealth);
+            $up = $this->nowSec - $this->start;
+            if ($up < 0) { $up = 0; }
+            $sb = sb_new();
+            sb_reserve($sb, 128);
+            sb_put($sb, '{"status":"ok","db":"ok","uptime_s":');
+            sb_int($sb, $up);
+            sb_put($sb, '}');
+            $this->send_sb_status($fd, $sb, 200, $reqClose);
+        } else {
+            $e = sqlite_errmsg($this->db);
+            sqlite_reset($this->stmtHealth);
+            $sb = sb_new();
+            sb_reserve($sb, 256);
+            sb_put($sb, '{"status":"degraded","db":"unreachable","error":');
+            sb_json_str($sb, $e);
+            sb_put($sb, '}');
+            $this->send_sb_status($fd, $sb, 503, $reqClose);
+        }
+    }
+
+    public function on_stats(int $fd, bool $reqClose): void {
+        $rt = runtime_stats();
+        $body = '{"interval":{"reqs":' . ($this->reqs - $this->reqsBase)
+              . '},"server":{"connections":' . $this->nconn
+              . ',"shed_at":' . $this->shedAt
+              . ',"pending_writes":' . $this->wCount
+              . ',"tail_safe":' . ($this->tailSafe ? "true" : "false")
+              . '},"runtime":' . $rt . ',"sqlite":' . sqlite_status($this->db) . '}';
+        $this->reqsBase = $this->reqs;
+        $sb = sb_new();
+        sb_reserve($sb, strlen($body) + 128);
+        sb_put($sb, $body);
+        $this->send_sb_status($fd, $sb, 200, $reqClose);
+    }
+
+    /* ------------------------------------------------------ GET /feed */
+
+    public function on_feed(int $fd, bool $reqClose): void {
+        if (!$this->feedJsonOnly) {
+            if ($this->btPosts == 0) { $this->open_bt_cursors(); }
+            if ($this->btPosts != 0 && $this->btLikes != 0 && $this->btUsers != 0) {
+                if ($this->tailSafe && $this->on_feed_bt_tail($fd, $reqClose)) { return; }
+                if ($this->btFeed != 0 && $this->on_feed_bt_index($fd, $reqClose)) { return; }
+            }
+        }
+        $this->on_feed_sql($fd, $reqClose);
+    }
+
+    public function raw_bytes_gt(int $p1, int $l1, int $p2, int $l2): bool {
+        unsafe {
+            if ($p1 == 0 || $p2 == 0) { return false; }
+            $m = $l1 < $l2 ? $l1 : $l2;
+            $k = 0;
+            /* Skip matching 4-byte prefixes (ISO timestamps share YYYY-MM-DDTHH:) */
+            while ($k + 4 <= $m && u32_at($p1, $k) == u32_at($p2, $k)) {
+                $k = $k + 4;
+            }
+            while ($k < $m) {
+                $b1 = u8_at($p1, $k);
+                $b2 = u8_at($p2, $k);
+                if ($b1 != $b2) { return $b1 > $b2; }
+                $k = $k + 1;
+            }
+            return $l1 > $l2;
+        }
+    }
+
+    public function on_feed_bt_tail(int $fd, bool $reqClose): bool {
+        unsafe {
+            $rowData = $this->fRowsPtr;
+            $uidData = $this->fUidsPtr;
+            $hitData = $this->fHitsPtr;
+            $cntData = $this->fCountsPtr;
+            if ($rowData == 0 || $uidData == 0 || $hitData == 0 || $cntData == 0) { return false; }
+
+            $tailMulti = 0;
+            $bulkCount = 0;
+            $bulkPosts = $this->feedTailBatch;
+            if ($bulkPosts) {
+                $tailMulti = bt_tail($this->btPosts, 20);
+                if ($tailMulti == 0 || !bt_multi_payloads($tailMulti, $this->fHits)) {
+                    if ($tailMulti != 0) { bt_multi_release($tailMulti); }
+                    return false;
+                }
+                $bulkCount = bt_multi_keys($tailMulti, $this->fUids);
+                if ($bulkCount < 0 || $bulkCount > 20) {
+                    bt_multi_release($tailMulti);
+                    return false;
+                }
+            }
+            $r = 0;
+            if (!$bulkPosts) { $r = bt_last($this->btPosts); }
+            $n = 0;
+            $pinned = 0;
+            $ok = true;
+            $prevCatPtr = 0;
+            $prevCatLen = 0;
+
+            while (($bulkPosts && $n < $bulkCount) || (!$bulkPosts && $r == 1 && $n < 20)) {
+                $base = $n * 10;
+                $id = 0;
+                $p = 0;
+                $psz = 0;
+                if ($bulkPosts) {
+                    $id = i64_at($uidData, $n);
+                    $p = i64_at($hitData, $n * 3 + 1);
+                    $psz = i64_at($hitData, $n * 3 + 2);
+                } else {
+                    $id = bt_rowid($this->btPosts);
+                    $p = bt_payload_ptr($this->btPosts);
+                    if ($p != 0) { $psz = bt_payload_size($this->btPosts); }
+                }
+                if ($p == 0 || $psz < 5) { $ok = false; break; }
+
+                /* Inline raw SQLite record decode for posts(NULL, uid, body, created_at) */
+                $uid = 0;
+                $bo = 0; $bl = 0;
+                $co = 0; $cl = 0;
+                $bad = false;
+                $k = 0;
+                $hdr = u8_at($p, 0);
+                if ($hdr < 128) {
+                    $k = 1;
+                } else {
+                    $hdr = 0;
+                    $vn = 0;
+                    $done = false;
+                    while ($vn < 5 && $k < $psz) {
+                        $vb = u8_at($p, $k);
+                        $k = $k + 1;
+                        $hdr = ($hdr << 7) | ($vb & 127);
+                        $vn = $vn + 1;
+                        if ($vb < 128) { $done = true; break; }
+                    }
+                    if (!$done) { $bad = true; }
+                }
+                if (!$bad && ($hdr < $k || $hdr > $psz || $k >= $hdr || u8_at($p, $k) != 0)) {
+                    $bad = true;
+                }
+                $k = $k + 1;
+                $st1 = 0; $st2 = 0; $st3 = 0;
+                if (!$bad && $k < $hdr) { $st1 = u8_at($p, $k); $k = $k + 1; } else { $bad = true; }
+                if (!$bad && $st1 >= 128) { $bad = true; }
+                if (!$bad && $k < $hdr) { $st2 = u8_at($p, $k); $k = $k + 1; } else { $bad = true; }
+                if (!$bad && $st2 >= 128) {
+                    if ($k >= $hdr) { $bad = true; }
+                    else {
+                        $vb = u8_at($p, $k);
+                        $st2 = (($st2 & 127) << 7) | ($vb & 127);
+                        $k = $k + 1;
+                        if ($vb >= 128) { $bad = true; }
+                    }
+                }
+                if (!$bad && $k < $hdr) { $st3 = u8_at($p, $k); $k = $k + 1; } else { $bad = true; }
+                if (!$bad && $st3 >= 128) {
+                    if ($k >= $hdr) { $bad = true; }
+                    else {
+                        $vb = u8_at($p, $k);
+                        $st3 = (($st3 & 127) << 7) | ($vb & 127);
+                        $k = $k + 1;
+                        if ($vb >= 128) { $bad = true; }
+                    }
+                }
+                if (!$bad && ($k != $hdr || $st2 < 13 || ($st2 & 1) == 0 || $st3 < 13 || ($st3 & 1) == 0)) {
+                    $bad = true;
+                }
+                if (!$bad) {
+                    $l1 = 0;
+                    if ($st1 == 2) {
+                        $l1 = 2;
+                        if ($hdr + 2 <= $psz) {
+                            $uid = (u8_at($p, $hdr) << 8) | u8_at($p, $hdr + 1);
+                        } else { $bad = true; }
+                    } else if ($st1 == 3) {
+                        $l1 = 3;
+                        if ($hdr + 3 <= $psz) {
+                            $uid = (u8_at($p, $hdr) << 16) | (u8_at($p, $hdr + 1) << 8) | u8_at($p, $hdr + 2);
+                        } else { $bad = true; }
+                    } else if ($st1 == 1) {
+                        $l1 = 1;
+                        if ($hdr + 1 <= $psz) { $uid = u8_at($p, $hdr); }
+                        else { $bad = true; }
+                    } else if ($st1 == 9) {
+                        $uid = 1;
+                    } else if ($st1 == 4 || $st1 == 5 || $st1 == 6) {
+                        $l1 = ($st1 == 4) ? 4 : (($st1 == 5) ? 6 : 8);
+                        if ($hdr + $l1 <= $psz) {
+                            $j = 0;
+                            while ($j < $l1) { $uid = ($uid << 8) | u8_at($p, $hdr + $j); $j = $j + 1; }
+                        } else { $bad = true; }
+                    } else if ($st1 != 8) {
+                        $bad = true;
+                    }
+                    $bo = $hdr + $l1;
+                    $bl = ($st2 - 13) >> 1;
+                    $co = $bo + $bl;
+                    $cl = ($st3 - 13) >> 1;
+                    if ($co + $cl > $psz) { $bad = true; }
+                }
+                if ($bad || $uid <= 0) { $ok = false; break; }
+
+                /* Runtime monotonic created_at guard */
+                if ($n > 0 && $this->raw_bytes_gt($p + $co, $cl, $prevCatPtr, $prevCatLen)) {
+                    $this->tailSafe = false;
+                    $ok = false;
+                    break;
+                }
+                $prevCatPtr = $p + $co;
+                $prevCatLen = $cl;
+
+                $pin = 0;
+                if (!$bulkPosts) {
+                    $pin = bt_payload_pin($this->btPosts);
+                    if ($pin == 0) { $ok = false; break; }
+                }
+
+                i64_set($rowData, $base,     $id);
+                i64_set($rowData, $base + 1, $p);
+                i64_set($rowData, $base + 2, $bo);
+                i64_set($rowData, $base + 3, $bl);
+                i64_set($rowData, $base + 4, $co);
+                i64_set($rowData, $base + 5, $cl);
+                i64_set($rowData, $base + 6, 0);
+                i64_set($rowData, $base + 7, $pin);
+                i64_set($uidData, $n, $uid);
+                $pinned = $pinned + 1;
+                $n = $n + 1;
+                if (!$bulkPosts) { $r = bt_prev($this->btPosts); }
+            }
+
+            if (!$ok) {
+                if (!$bulkPosts) {
+                    $i = 0;
+                    while ($i < $pinned) { bt_page_release(i64_at($rowData, $i * 10 + 7)); $i = $i + 1; }
+                }
+                if ($tailMulti != 0) { bt_multi_release($tailMulti); }
+                return false;
+            }
+            if ($n == 0) {
+                if ($tailMulti != 0) { bt_multi_release($tailMulti); }
+                $sb = sb_new();
+                sb_reserve($sb, 64);
+                sb_put($sb, '{"posts":[]}');
+                $this->send_sb_status($fd, $sb, 200, $reqClose);
+                return true;
+            }
+
+            /* Ping-pong likes_post_id_idx range scan covering all 20 feed posts */
+            $lo = i64_at($rowData, ($n - 1) * 10);
+            $hi = i64_at($rowData, 0);
+            if ($hi < $lo || $hi - $lo >= 256 ||
+                bt_count_range($this->btLikes, $lo, $hi, $this->fCounts) != 0) {
+                if (!$bulkPosts) {
+                    $i = 0;
+                    while ($i < $pinned) { bt_page_release(i64_at($rowData, $i * 10 + 7)); $i = $i + 1; }
+                }
+                if ($tailMulti != 0) { bt_multi_release($tailMulti); }
+                return false;
+            }
+            $i = 0;
+            while ($i < $n) {
+                $id = i64_at($rowData, $i * 10);
+                i64_set($rowData, $i * 10 + 6, i64_at($cntData, $id - $lo));
+                $i = $i + 1;
+            }
+
+            /* Batched author lookup (pure cursor pool in runtime) */
+            $multi = bt_multi_seek($this->btUsers, $this->fUids, $n);
+            if ($multi == 0 || !bt_multi_payloads($multi, $this->fHits)) { $ok = false; }
+            $i = 0;
+            while ($ok && $i < $n) {
+                $base = $i * 10;
+                if (i64_at($hitData, $i * 3) == 0) { $ok = false; break; }
+                $up = i64_at($hitData, $i * 3 + 1);
+                $us = i64_at($hitData, $i * 3 + 2);
+                if ($up == 0 || $us < 3) { $ok = false; break; }
+                $uh = u8_at($up, 0);
+                $st = u8_at($up, 2);
+                if ($st >= 128 && $us > 3) {
+                    $st = (($st & 127) << 7) | u8_at($up, 3);
+                }
+                $al = 0;
+                if ($st >= 13 && ($st & 1) == 1) { $al = ($st - 13) >> 1; }
+                else { $ok = false; }
+                if ($uh <= 0 || $uh + $al > $us) { $ok = false; }
+                i64_set($rowData, $base + 8, $up + $uh);
+                i64_set($rowData, $base + 9, $al);
+                $i = $i + 1;
+            }
+            if (!$ok) {
+                if ($multi != 0) { bt_multi_release($multi); }
+                if (!$bulkPosts) {
+                    $i = 0;
+                    while ($i < $pinned) { bt_page_release(i64_at($rowData, $i * 10 + 7)); $i = $i + 1; }
+                }
+                if ($tailMulti != 0) { bt_multi_release($tailMulti); }
+                return false;
+            }
+
+            /* Render compact JSON directly into sb; sb_http_header writes into headroom */
+            $sb = sb_new();
+            sb_reserve($sb, 8192);
+            sb_put($sb, '{"posts":[');
+            $i = 0;
+            while ($i < $n) {
+                $base = $i * 10;
+                if ($i > 0) { sb_put($sb, ','); }
+                $pp = i64_at($rowData, $base + 1);
+                sb_put($sb, '{"id":');
+                sb_int($sb, i64_at($rowData, $base));
+                sb_put($sb, ',"body":');
+                sb_json($sb, $pp + i64_at($rowData, $base + 2), i64_at($rowData, $base + 3));
+                sb_put($sb, ',"created_at":');
+                sb_json($sb, $pp + i64_at($rowData, $base + 4), i64_at($rowData, $base + 5));
+                sb_put($sb, ',"author":');
+                sb_json($sb, i64_at($rowData, $base + 8), i64_at($rowData, $base + 9));
+                sb_put($sb, ',"like_count":');
+                sb_int($sb, i64_at($rowData, $base + 6));
+                sb_put($sb, '}');
+                $i = $i + 1;
+            }
+            sb_put($sb, ']}');
+
+            bt_multi_release($multi);
+            if (!$bulkPosts) {
+                $i = 0;
+                while ($i < $pinned) { bt_page_release(i64_at($rowData, $i * 10 + 7)); $i = $i + 1; }
+            }
+            if ($tailMulti != 0) { bt_multi_release($tailMulti); }
+
+            $this->send_sb_status($fd, $sb, 200, $reqClose);
+            return true;
+        }
+    }
+
+    /* Index-driven B-tree feed fallback (handles non-monotonic created_at) */
+    public function on_feed_bt_index(int $fd, bool $reqClose): bool {
+        unsafe {
+            $rowData = $this->fRowsPtr;
+            $uidData = $this->fUidsPtr;
+            $hitData = $this->fHitsPtr;
+            $pHitData = $this->fPostHitsPtr;
+            $cntData = $this->fCountsPtr;
+            if ($rowData == 0 || $uidData == 0 || $hitData == 0 || $pHitData == 0 || $cntData == 0) {
+                return false;
+            }
+
+            $r = bt_first($this->btFeed);
+            $n = 0;
+            while ($r == 1 && $n < 20) {
+                if (bt_cols($this->btFeed) < 2) { return false; }
+                $pid = bt_col_int(1);
+                i64_set($rowData, $n * 10, $pid);
+                i64_set($uidData, $n, $pid);
+                $n = $n + 1;
+                $r = bt_next($this->btFeed);
+            }
+            if ($n == 0) {
+                $sb = sb_new();
+                sb_reserve($sb, 64);
+                sb_put($sb, '{"posts":[]}');
+                $this->send_sb_status($fd, $sb, 200, $reqClose);
+                return true;
+            }
+            $postMulti = bt_multi_seek($this->btPosts, $this->fUids, $n);
+            if ($postMulti == 0 || !bt_multi_payloads($postMulti, $this->fPostHits)) {
+                if ($postMulti != 0) { bt_multi_release($postMulti); }
+                return false;
+            }
+            $lo = i64_at($rowData, 0);
+            $hi = $lo;
+            $ok = true;
+            $i = 0;
+            while ($i < $n) {
+                $base = $i * 10;
+                $id = i64_at($rowData, $base);
+                if ($id < $lo) { $lo = $id; }
+                if ($id > $hi) { $hi = $id; }
+                if (i64_at($pHitData, $i * 3) == 0) { $ok = false; break; }
+                $p = i64_at($pHitData, $i * 3 + 1);
+                $psz = i64_at($pHitData, $i * 3 + 2);
+                if ($p == 0 || $psz < 5) { $ok = false; break; }
+                $hdr = u8_at($p, 0);
+                $st1 = u8_at($p, 2);
+                $st2 = u8_at($p, 3);
+                $k = 4;
+                if ($st2 >= 128) {
+                    if ($k >= $psz) { $ok = false; break; }
+                    $st2 = (($st2 & 127) << 7) | u8_at($p, $k);
+                    $k = $k + 1;
+                }
+                if ($k >= $psz) { $ok = false; break; }
+                $st3 = u8_at($p, $k);
+                $uid = 0; $l1 = 0;
+                if ($st1 >= 1 && $st1 <= 4) { $l1 = $st1; }
+                else if ($st1 == 5) { $l1 = 6; }
+                else if ($st1 == 6) { $l1 = 8; }
+                else if ($st1 == 9) { $uid = 1; }
+                else if ($st1 != 8) { $ok = false; break; }
+                if ($st2 < 13 || ($st2 & 1) == 0 || $st3 < 13 || ($st3 & 1) == 0) { $ok = false; break; }
+                $bl = ($st2 - 13) >> 1;
+                $cl = ($st3 - 13) >> 1;
+                $bo = $hdr + $l1;
+                $co = $bo + $bl;
+                if ($hdr <= 0 || $co + $cl > $psz) { $ok = false; break; }
+                $j = 0;
+                while ($j < $l1) { $uid = ($uid << 8) | u8_at($p, $hdr + $j); $j = $j + 1; }
+                if ($uid <= 0) { $ok = false; break; }
+                i64_set($rowData, $base + 1, $p);
+                i64_set($rowData, $base + 2, $bo);
+                i64_set($rowData, $base + 3, $bl);
+                i64_set($rowData, $base + 4, $co);
+                i64_set($rowData, $base + 5, $cl);
+                i64_set($uidData, $i, $uid);
+                $i = $i + 1;
+            }
+            if (!$ok) {
+                bt_multi_release($postMulti);
+                return false;
+            }
+
+            if ($hi >= $lo && $hi - $lo < 256 &&
+                bt_count_range($this->btLikes, $lo, $hi, $this->fCounts) == 0) {
+                $i = 0;
+                while ($i < $n) {
+                    $id = i64_at($rowData, $i * 10);
+                    i64_set($rowData, $i * 10 + 6, i64_at($cntData, $id - $lo));
+                    $i = $i + 1;
+                }
+            } else {
+                $i = 0;
+                while ($i < $n) {
+                    $id = i64_at($rowData, $i * 10);
+                    $c = bt_count_key($this->btLikes, $id);
+                    if ($c < 0) { $ok = false; break; }
+                    i64_set($rowData, $i * 10 + 6, $c);
+                    $i = $i + 1;
+                }
+                if (!$ok) { bt_multi_release($postMulti); return false; }
+            }
+
+            $userMulti = bt_multi_seek($this->btUsers, $this->fUids, $n);
+            if ($userMulti == 0 || !bt_multi_payloads($userMulti, $this->fHits)) {
+                if ($userMulti != 0) { bt_multi_release($userMulti); }
+                bt_multi_release($postMulti);
+                return false;
+            }
+            $sb = sb_new();
+            sb_reserve($sb, 12288);
+            sb_put($sb, '{"posts":[');
+            $i = 0;
+            while ($i < $n) {
+                $base = $i * 10;
+                if (i64_at($hitData, $i * 3) == 0) { $ok = false; break; }
+                $up = i64_at($hitData, $i * 3 + 1);
+                $us = i64_at($hitData, $i * 3 + 2);
+                if ($up == 0 || $us < 3) { $ok = false; break; }
+                $uh = u8_at($up, 0);
+                $st = u8_at($up, 2);
+                if ($st >= 128 && $us > 3) {
+                    $st = (($st & 127) << 7) | u8_at($up, 3);
+                }
+                if ($st < 13 || ($st & 1) == 0) { $ok = false; break; }
+                $al = ($st - 13) >> 1;
+                if ($uh <= 0 || $uh + $al > $us) { $ok = false; break; }
+                if ($i > 0) { sb_put($sb, ','); }
+                $pp = i64_at($rowData, $base + 1);
+                sb_put($sb, '{"id":');
+                sb_int($sb, i64_at($rowData, $base));
+                sb_put($sb, ',"body":');
+                sb_json($sb, $pp + i64_at($rowData, $base + 2), i64_at($rowData, $base + 3));
+                sb_put($sb, ',"created_at":');
+                sb_json($sb, $pp + i64_at($rowData, $base + 4), i64_at($rowData, $base + 5));
+                sb_put($sb, ',"author":');
+                sb_json($sb, $up + $uh, $al);
+                sb_put($sb, ',"like_count":');
+                sb_int($sb, i64_at($rowData, $base + 6));
+                sb_put($sb, '}');
+                $i = $i + 1;
+            }
+            bt_multi_release($userMulti);
+            bt_multi_release($postMulti);
+            if (!$ok) {
+                sb_discard($sb);
+                return false;
+            }
+            sb_put($sb, ']}');
+            $this->send_sb_status($fd, $sb, 200, $reqClose);
+            return true;
+        }
+    }
+
+    public function on_feed_sql(int $fd, bool $reqClose): void {
+        $sb = sb_new();
+        sb_reserve($sb, 12288);
+        sb_put($sb, '{"posts":[');
+        $i = 0;
+        while (sqlite_step($this->stmtFeed) == 100) {
+            if ($i > 0) { sb_put($sb, ','); }
+            sb_put($sb, '{"id":');
+            sb_int($sb, sqlite_column_int($this->stmtFeed, 0));
+            sb_put($sb, ',"body":');
+            sb_json_str($sb, sqlite_column_text($this->stmtFeed, 1));
+            sb_put($sb, ',"created_at":');
+            sb_json_str($sb, sqlite_column_text($this->stmtFeed, 2));
+            sb_put($sb, ',"author":');
+            sb_json_str($sb, sqlite_column_text($this->stmtFeed, 3));
+            sb_put($sb, ',"like_count":');
+            sb_int($sb, sqlite_column_int($this->stmtFeed, 4));
+            sb_put($sb, '}');
+            $i = $i + 1;
+        }
+        sqlite_reset($this->stmtFeed);
+        sb_put($sb, ']}');
+        $this->send_sb_status($fd, $sb, 200, $reqClose);
+    }
+
+    /* -------------------------------------------------- GET /posts/:id */
+
+    public function on_post_id(int $fd, int $id, bool $reqClose): void {
+        if ($id <= 0) {
+            $this->send_static($fd, $this->r400Id, $this->r400IdClose, $reqClose);
+            return;
+        }
+        if (!$this->feedJsonOnly) {
+            if ($this->btPosts == 0) { $this->open_bt_cursors(); }
+            if ($this->btPosts != 0 && $this->btUsers != 0) {
+                if ($this->on_post_bt_id($fd, $id, $reqClose)) { return; }
+            }
+        }
+        $this->on_post_sql_id($fd, $id, $reqClose);
+    }
+
+    /* Single-crossing 32-slot cursor-pooled fetch (bt_fetch_slot) sharing
+     * warm cursor hints with bt_tail(posts, 20) + fresh PayloadFetch every read. */
+    public function on_post_bt_id(int $fd, int $id, bool $reqClose): bool {
+        unsafe {
+            $sOutPtr = $this->slotOutPtr;
+            if ($sOutPtr == 0) { return false; }
+
+            $rc = bt_fetch_slot($this->btPosts, $id & 31, $id, $this->slotOut);
+            if ($rc == 0) {
+                $this->send_static($fd, $this->r404Post, $this->r404PostClose, $reqClose);
+                return true;
+            }
+            if ($rc < 0) { return false; }
+            $p = i64_at($sOutPtr, 0);
+            $psz = i64_at($sOutPtr, 1);
+            if ($p == 0 || $psz < 5) { return false; }
+
+            $uid = 0;
+            $bo = 0; $bl = 0;
+            $co = 0; $cl = 0;
+            $k = 0;
+            $hdr = u8_at($p, 0);
+            if ($hdr < 128) {
+                $k = 1;
+            } else {
+                $hdr = 0; $vn = 0; $done = false;
+                while ($vn < 5 && $k < $psz) {
+                    $vb = u8_at($p, $k);
+                    $k = $k + 1;
+                    $hdr = ($hdr << 7) | ($vb & 127);
+                    $vn = $vn + 1;
+                    if ($vb < 128) { $done = true; break; }
+                }
+                if (!$done) { return false; }
+            }
+            if ($hdr < $k || $hdr > $psz || $k >= $hdr || u8_at($p, $k) != 0) { return false; }
+            $k = $k + 1;
+            if ($k >= $hdr) { return false; }
+            $st1 = u8_at($p, $k); $k = $k + 1;
+            if ($st1 >= 128 || $k >= $hdr) { return false; }
+            $st2 = u8_at($p, $k); $k = $k + 1;
+            if ($st2 >= 128) {
+                if ($k >= $hdr) { return false; }
+                $vb = u8_at($p, $k);
+                $st2 = (($st2 & 127) << 7) | ($vb & 127);
+                $k = $k + 1;
+                if ($vb >= 128) { return false; }
+            }
+            if ($k >= $hdr) { return false; }
+            $st3 = u8_at($p, $k); $k = $k + 1;
+            if ($st3 >= 128) {
+                if ($k >= $hdr) { return false; }
+                $vb = u8_at($p, $k);
+                $st3 = (($st3 & 127) << 7) | ($vb & 127);
+                $k = $k + 1;
+                if ($vb >= 128) { return false; }
+            }
+            if ($k != $hdr || $st2 < 13 || ($st2 & 1) == 0 || $st3 < 13 || ($st3 & 1) == 0) {
+                return false;
+            }
+            $l1 = 0;
+            if ($st1 == 2) {
+                $l1 = 2;
+                if ($hdr + 2 > $psz) { return false; }
+                $uid = (u8_at($p, $hdr) << 8) | u8_at($p, $hdr + 1);
+            } else if ($st1 == 3) {
+                $l1 = 3;
+                if ($hdr + 3 > $psz) { return false; }
+                $uid = (u8_at($p, $hdr) << 16) | (u8_at($p, $hdr + 1) << 8) | u8_at($p, $hdr + 2);
+            } else if ($st1 == 1) {
+                $l1 = 1;
+                if ($hdr + 1 > $psz) { return false; }
+                $uid = u8_at($p, $hdr);
+            } else if ($st1 == 9) {
+                $uid = 1;
+            } else if ($st1 == 4 || $st1 == 5 || $st1 == 6) {
+                $l1 = ($st1 == 4) ? 4 : (($st1 == 5) ? 6 : 8);
+                if ($hdr + $l1 > $psz) { return false; }
+                $j = 0;
+                while ($j < $l1) { $uid = ($uid << 8) | u8_at($p, $hdr + $j); $j = $j + 1; }
+            } else if ($st1 != 8) {
+                return false;
+            }
+            $bo = $hdr + $l1;
+            $bl = ($st2 - 13) >> 1;
+            $co = $bo + $bl;
+            $cl = ($st3 - 13) >> 1;
+            if ($co + $cl > $psz) { return false; }
+
+            $a = 0;
+            $al = 0;
+            $urc = bt_fetch_slot($this->btUsers, $uid & 31, $uid, $this->slotOut);
+            if ($urc == 1) {
+                $up = i64_at($sOutPtr, 0);
+                $usz = i64_at($sOutPtr, 1);
+                if ($up == 0 || $usz < 3) { return false; }
+                $uh = u8_at($up, 0);
+                $ust = u8_at($up, 2);
+                if ($ust >= 128 && $usz > 3) {
+                    $ust = (($ust & 127) << 7) | u8_at($up, 3);
+                }
+                if ($ust < 13 || ($ust & 1) == 0) { return false; }
+                $al = ($ust - 13) >> 1;
+                if ($uh <= 0 || $uh + $al > $usz) { return false; }
+                $a = $up + $uh;
+            } else if ($urc < 0) {
+                return false;
+            }
+
+            $n = -1;
+            if ($this->btLikes != 0) { $n = bt_count_key($this->btLikes, $id); }
+            if ($n < 0) {
+                sqlite_bind_int($this->stmtLikeCnt, 1, $id);
+                $n = 0;
+                if (sqlite_step($this->stmtLikeCnt) == 100) {
+                    $n = sqlite_column_int($this->stmtLikeCnt, 0);
+                }
+                sqlite_reset($this->stmtLikeCnt);
+                sqlite_clear_bindings($this->stmtLikeCnt);
+            }
+
+            $sb = sb_new();
+            sb_reserve($sb, 1024);
+            sb_put($sb, '{"post":{"id":');
+            sb_int($sb, $id);
+            sb_put($sb, ',"body":');
+            sb_json($sb, $p + $bo, $bl);
+            sb_put($sb, ',"created_at":');
+            sb_json($sb, $p + $co, $cl);
+            sb_put($sb, ',"author":');
+            sb_json($sb, $a, $al);
+            sb_put($sb, ',"like_count":');
+            sb_int($sb, $n);
+            sb_put($sb, '}}');
+            $this->send_sb_status($fd, $sb, 200, $reqClose);
+            return true;
+        }
+    }
+
+    public function on_post_sql_id(int $fd, int $id, bool $reqClose): void {
+        sqlite_bind_int($this->stmtPost, 1, $id);
+        $rc = sqlite_step($this->stmtPost);
+        if ($rc == 100) {
+            $sb = sb_new();
+            sb_reserve($sb, 1024);
+            sb_put($sb, '{"post":{"id":');
+            sb_int($sb, sqlite_column_int($this->stmtPost, 0));
+            sb_put($sb, ',"body":');
+            sb_json_str($sb, sqlite_column_text($this->stmtPost, 1));
+            sb_put($sb, ',"created_at":');
+            sb_json_str($sb, sqlite_column_text($this->stmtPost, 2));
+            sb_put($sb, ',"author":');
+            sb_json_str($sb, sqlite_column_text($this->stmtPost, 3));
+            sb_put($sb, ',"like_count":');
+            sb_int($sb, sqlite_column_int($this->stmtPost, 4));
+            sb_put($sb, '}}');
+            sqlite_reset($this->stmtPost);
+            sqlite_clear_bindings($this->stmtPost);
+            $this->send_sb_status($fd, $sb, 200, $reqClose);
+        } else {
+            sqlite_reset($this->stmtPost);
+            sqlite_clear_bindings($this->stmtPost);
+            $this->send_static($fd, $this->r404Post, $this->r404PostClose, $reqClose);
+        }
+    }
+
+    /* ----------------------------------------- POST /posts & /like */
+
+    public function on_like_parsed(int $fd, string $buf, int $tokStart, int $tokEnd, int $pid, bool $reqClose): void {
+        /* SPEC: check auth BEFORE :id validation */
+        if ($tokStart < 0 || $tokEnd <= $tokStart) {
+            $this->send_static($fd, $this->r401Missing, $this->r401MissingClose, $reqClose);
+            return;
+        }
+        $uid = jwt_auth_range($buf, $tokStart, $tokEnd, $this->jwtVerifier, $this->nowSec, 0);
+        if ($uid <= 0) {
+            if ($uid == -2) { $this->send_static($fd, $this->r401Payload, $this->r401PayloadClose, $reqClose); }
+            else { $this->send_static($fd, $this->r401Invalid, $this->r401InvalidClose, $reqClose); }
+            return;
+        }
+        if ($pid <= 0) {
+            $this->send_static($fd, $this->r400Id, $this->r400IdClose, $reqClose);
+            return;
+        }
+        if ($this->wCount >= $this->wCap) {
+            $this->execute_writes();
+            if ($this->wCount >= $this->wCap) {
+                $this->send_static($fd, $this->r500, $this->r500Close, $reqClose);
+                return;
+            }
+        }
+        $idx = $this->wCount;
+        unsafe {
+            i64_set($this->wKindPtr,   $idx, 2);
+            i64_set($this->wFdPtr,     $idx, $fd);
+            i64_set($this->wConnPtr,   $idx, i64_at($this->socksPtr, $fd));
+            i64_set($this->wUidPtr,    $idx, $uid);
+            i64_set($this->wPidPtr,    $idx, $pid);
+            i64_set($this->wCodePtr,   $idx, 0);
+            i64_set($this->wOutPidPtr, $idx, $pid);
+            i64_set($this->wStrIdxPtr, $idx, -1);
+            i64_set($this->wClosePtr,  $idx, $reqClose ? 1 : 0);
+        }
+        $this->wCount = $idx + 1;
+        if ($this->writeGroupStart == 0) { $this->writeGroupStart = hrtime(true); }
+    }
+
+    public function on_create_parsed(int $fd, string $buf, int $tokStart, int $tokEnd, int $bodyStart, int $bodyLen, bool $reqClose): void {
+        if ($tokStart < 0 || $tokEnd <= $tokStart) {
+            $this->send_static($fd, $this->r401Missing, $this->r401MissingClose, $reqClose);
+            return;
+        }
+        sb_reset($this->authSb);
+        $uid = jwt_auth_range($buf, $tokStart, $tokEnd, $this->jwtVerifier, $this->nowSec, $this->authSb);
+        if ($uid <= 0) {
+            if ($uid == -2) { $this->send_static($fd, $this->r401Payload, $this->r401PayloadClose, $reqClose); }
+            else { $this->send_static($fd, $this->r401Invalid, $this->r401InvalidClose, $reqClose); }
+            return;
+        }
+
+        sb_reset($this->bodySb);
+        $jr = json_parse_post_body($buf, $bodyStart, $bodyLen, $this->bodySb);
+        if ($jr != 0) {
+            if ($jr == 1) { $this->send_static($fd, $this->r400Json, $this->r400JsonClose, $reqClose); }
+            else if ($jr == 2) { $this->send_static($fd, $this->r400BodyReq, $this->r400BodyReqClose, $reqClose); }
+            else { $this->send_static($fd, $this->r400BodyLen, $this->r400BodyLenClose, $reqClose); }
+            return;
+        }
+
+        if ($this->wCount >= $this->wCap) {
+            $this->execute_writes();
+            if ($this->wCount >= $this->wCap) {
+                $this->send_static($fd, $this->r500, $this->r500Close, $reqClose);
+                return;
+            }
+        }
+        $idx = $this->wCount;
+        $sidx = $this->wStrCount;
+        unsafe {
+            $this->wText[$sidx] = str_from_bytes(sb_data_ptr($this->bodySb), sb_len($this->bodySb));
+            $this->wName[$sidx] = str_from_bytes(sb_data_ptr($this->authSb), sb_len($this->authSb));
+            $this->wCat[$sidx]  = "";
+            $this->wStrCount = $sidx + 1;
+
+            i64_set($this->wKindPtr,   $idx, 1);
+            i64_set($this->wFdPtr,     $idx, $fd);
+            i64_set($this->wConnPtr,   $idx, i64_at($this->socksPtr, $fd));
+            i64_set($this->wUidPtr,    $idx, $uid);
+            i64_set($this->wPidPtr,    $idx, 0);
+            i64_set($this->wCodePtr,   $idx, 0);
+            i64_set($this->wOutPidPtr, $idx, 0);
+            i64_set($this->wStrIdxPtr, $idx, $sidx);
+            i64_set($this->wClosePtr,  $idx, $reqClose ? 1 : 0);
+        }
+        $this->wCount = $idx + 1;
+        if ($this->writeGroupStart == 0) { $this->writeGroupStart = hrtime(true); }
+    }
+
+    /* ----------------------------------------- Phase 2: group commit */
+
+    public function txn(int $stmt): bool {
+        if ($stmt == 0) { return false; }
+        $rc = sqlite_step($stmt);
+        sqlite_reset($stmt);
+        return $rc == 101;
+    }
+
+    public function execute_writes(): void {
+        $n = $this->wCount;
+        if ($n == 0) { return; }
+        $this->writeGroupStart = 0;
+
+        if ($this->bgCheckpoint && sqlite_bg_checkpoint_hold($this->db)) {
+            $this->retryingWrites = true;
+            return;
+        }
+
+        /* LIFO close all B-tree cursors before mutating the database */
+        $this->close_bt_cursors();
+
+        if (!$this->txn($this->stmtBegin)) {
+            if (sqlite_is_lock_error($this->db)) {
+                $this->retryingWrites = true;
+                return;
+            }
+            $this->fail_writes("begin", sqlite_errmsg($this->db), sqlite_extended_errcode($this->db));
+            $this->flush_writes();
+            return;
+        }
+
+        $ok = true;
+        $failWhere = "";
+        $failDetail = "";
+        $failCode = 0;
+        $i = 0;
+
+        unsafe {
+            $kPtr = $this->wKindPtr;
+            $uPtr = $this->wUidPtr;
+            $pPtr = $this->wPidPtr;
+            $cPtr = $this->wCodePtr;
+            $oPtr = $this->wOutPidPtr;
+            $sPtr = $this->wStrIdxPtr;
+
+            while ($i < $n) {
+                $kind = i64_at($kPtr, $i);
+                if ($kind == 1) {
+                    /* POST /posts: cached UTC ISO-8601 + monotonic guard + last_insert_rowid() */
+                    $sidx = i64_at($sPtr, $i);
+                    $cat = utc_now_iso();
+                    if ($this->maxCreatedAt != "" && $cat < $this->maxCreatedAt) {
+                        $cat = $this->maxCreatedAt;
+                    } else {
+                        $this->maxCreatedAt = $cat;
+                    }
+                    $this->wCat[$sidx] = $cat;
+                    sqlite_bind_int($this->stmtInsPost, 1, i64_at($uPtr, $i));
+                    sqlite_bind_text($this->stmtInsPost, 2, $this->wText[$sidx]);
+                    sqlite_bind_text($this->stmtInsPost, 3, $cat);
+                    $rc = sqlite_step($this->stmtInsPost);
+                    $pid = 0;
+                    if ($rc == 101) {
+                        $pid = sqlite_last_insert_rowid($this->db);
+                    } else {
+                        $failWhere = "insert post";
+                        $failDetail = sqlite_errmsg($this->db);
+                        $failCode = sqlite_extended_errcode($this->db);
+                    }
+                    sqlite_reset($this->stmtInsPost);
+                    sqlite_clear_bindings($this->stmtInsPost);
+                    if ($rc != 101) { $ok = false; break; }
+                    i64_set($oPtr, $i, $pid);
+                    i64_set($cPtr, $i, 201);
+                } else {
+                    /* POST /posts/:id/like */
+                    $uid = i64_at($uPtr, $i);
+                    $pid = i64_at($pPtr, $i);
+                    sqlite_bind_int($this->stmtInsLike, 1, $uid);
+                    sqlite_bind_int($this->stmtInsLike, 2, $pid);
+                    $rc = sqlite_step($this->stmtInsLike);
+                    $ch = sqlite_changes($this->db);
+                    if ($rc != 101 && $rc != 100) {
+                        $failWhere = "insert like";
+                        $failDetail = sqlite_errmsg($this->db);
+                        $failCode = sqlite_extended_errcode($this->db);
+                    }
+                    sqlite_reset($this->stmtInsLike);
+                    sqlite_clear_bindings($this->stmtInsLike);
+                    if ($rc != 101 && $rc != 100) { $ok = false; break; }
+                    if ($ch > 0) {
+                        i64_set($cPtr, $i, 201);
+                    } else {
+                        sqlite_bind_int($this->stmtHasPost, 1, $pid);
+                        $hc = sqlite_step($this->stmtHasPost);
+                        if ($hc != 100 && $hc != 101) {
+                            $failWhere = "check liked post";
+                            $failDetail = sqlite_errmsg($this->db);
+                            $failCode = sqlite_extended_errcode($this->db);
+                        }
+                        sqlite_reset($this->stmtHasPost);
+                        sqlite_clear_bindings($this->stmtHasPost);
+                        if ($hc != 100 && $hc != 101) { $ok = false; break; }
+                        if ($hc == 101) {
+                            i64_set($cPtr, $i, 404);
+                        } else {
+                            i64_set($cPtr, $i, 200);
+                        }
+                    }
+                }
+                $i = $i + 1;
+            }
+        }
+
+        if ($ok && !$this->txn($this->stmtCommit)) {
+            $ok = false;
+            $failWhere = "commit";
+            $failDetail = sqlite_errmsg($this->db);
+            $failCode = sqlite_extended_errcode($this->db);
+        }
+        if (!$ok) {
+            $retryLock = sqlite_is_lock_error($this->db);
+            $this->txn($this->stmtRollback);
+            if ($retryLock) {
+                $this->retryingWrites = true;
+                return;
+            }
+            $this->fail_writes($failWhere, $failDetail, $failCode);
+        }
+        $this->flush_writes();
+    }
+
+    public function fail_writes(string $where, string $detail, int $code): void {
+        echo "sqlite write failure at " . $where . " code=" . $code . ": " . $detail . "\n";
+        unsafe {
+            $cPtr = $this->wCodePtr;
+            $i = 0;
+            $n = $this->wCount;
+            while ($i < $n) {
+                i64_set($cPtr, $i, 500);
+                $i = $i + 1;
+            }
+        }
+    }
+
+    public function flush_writes(): void {
+        $n = $this->wCount;
+        unsafe {
+            $kPtr = $this->wKindPtr;
+            $fPtr = $this->wFdPtr;
+            $cnPtr = $this->wConnPtr;
+            $cPtr = $this->wCodePtr;
+            $oPtr = $this->wOutPidPtr;
+            $sPtr = $this->wStrIdxPtr;
+            $clPtr = $this->wClosePtr;
+            $skPtr = $this->socksPtr;
+
+            $i = 0;
+            while ($i < $n) {
+                $fd = i64_at($fPtr, $i);
+                $conn = i64_at($cnPtr, $i);
+                if ($conn != 0 && i64_at($skPtr, $fd) == $conn) {
+                    $code = i64_at($cPtr, $i);
+                    $kind = i64_at($kPtr, $i);
+                    $reqClose = (i64_at($clPtr, $i) != 0);
+                    if ($code == 500) {
+                        $this->send_static($fd, $this->r500, $this->r500Close, $reqClose);
+                    } else if ($kind == 1) {
+                        /* 201 Created POST /posts -> direct sb with headroom header */
+                        $sidx = i64_at($sPtr, $i);
+                        $sb = sb_new();
+                        sb_reserve($sb, 512);
+                        sb_put($sb, '{"post":{"id":');
+                        sb_int($sb, i64_at($oPtr, $i));
+                        sb_put($sb, ',"body":');
+                        sb_json_str($sb, $this->wText[$sidx]);
+                        sb_put($sb, ',"created_at":"');
+                        sb_put($sb, $this->wCat[$sidx]);
+                        sb_put($sb, '","author":');
+                        sb_json_str($sb, $this->wName[$sidx]);
+                        sb_put($sb, ',"like_count":0}}');
+                        $this->send_sb_status($fd, $sb, 201, $reqClose);
+                    } else {
+                        /* POST /posts/:id/like */
+                        if ($code == 404) {
+                            $this->send_static($fd, $this->r404Post, $this->r404PostClose, $reqClose);
+                        } else {
+                            $pid = i64_at($oPtr, $i);
+                            $sb = sb_new();
+                            sb_reserve($sb, 96);
+                            if ($code == 201) {
+                                sb_put($sb, '{"liked":true,"already_liked":false,"post_id":');
+                            } else {
+                                sb_put($sb, '{"liked":true,"already_liked":true,"post_id":');
+                            }
+                            sb_int($sb, $pid);
+                            sb_put($sb, '}');
+                            $this->send_sb_status($fd, $sb, $code, $reqClose);
+                        }
+                    }
+                }
+                $i = $i + 1;
+            }
+        }
+        $this->wCount = 0;
+        if ($this->wStrCount > 0) {
+            arr_clear($this->wText);
+            arr_clear($this->wName);
+            arr_clear($this->wCat);
+            $this->wStrCount = 0;
+        }
+        $this->retryingWrites = false;
+    }
+
+    /* ------------------------------------------------------ send side */
+
+    public function send_sb_status(int $fd, int $sb, int $status, bool $reqClose): void {
+        $closeAfter = $reqClose || ($this->nconn >= $this->shedAt);
+        sb_http_header($sb, $status, $closeAfter ? 0 : 1);
+        $sent = stream_send_sb($fd, $sb);
+        if ($sent == -2 || $closeAfter) { $this->close_fd($fd); }
+    }
+
+    public function send_static(int $fd, string $keepAlive, string $closeResp, bool $reqClose): void {
+        $closeAfter = $reqClose || ($this->nconn >= $this->shedAt);
+        $raw = $closeAfter ? $closeResp : $keepAlive;
+        if ($this->nOut > 0 && array_key_exists($fd, $this->out)) {
+            if (strlen($this->out[$fd]) > 1048576) { $this->close_fd($fd); return; }
+            $this->out[$fd] = $this->out[$fd] . $raw;
+            return;
+        }
+        $sent = stream_send2_nb($fd, $raw, "");
+        if ($sent == -2) { $this->close_fd($fd); return; }
+        if ($sent < 0) { $sent = 0; }
+        $total = strlen($raw);
+        if ($sent == $total) {
+            if ($closeAfter) { $this->close_fd($fd); }
+            return;
+        }
+        $this->out[$fd] = substr($raw, $sent);
+        $this->nOut = $this->nOut + 1;
+        if ($closeAfter) { $this->closing[$fd] = 1; }
+        if (!epoll_mod($fd, 3)) { $this->close_fd($fd); }
+    }
+}
+
+/* ---------------------------------------------------------------- main */
+
+$port = 3000;
+$p = getenv("PORT");
+if ($p !== false && $p != "") { $port = intval($p); }
+
+$host = "0.0.0.0";
+$h = getenv("HOST");
+if ($h !== false && $h != "") { $host = $h; }
+
+$server = new Server();
+if (!$server->open($host, $port)) { exit(1); }
+$server->run();

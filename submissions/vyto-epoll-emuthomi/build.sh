@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 VYTO_REPO=https://github.com/vytolang/vyto.git
-VYTO_REV=39a3860b6730766ef9194b823176cd3d7cd144bf
+VYTO_REV=dc0f1538fb7f4119a85a2f353d09dfbef7ce72bb
 mkdir -p bin deps
 if [ ! -x deps/vyto/vytoc ] || [ "$(git -C deps/vyto rev-parse HEAD)" != "$VYTO_REV" ]; then
   rm -rf deps/vyto

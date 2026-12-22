@@ -44,6 +44,10 @@ The whole server is `server.vt`, about 270 lines.
   the other worker has committed, would fail with `SQLITE_BUSY` without waiting.
 - **The database is opened in the worker**, on its first request, because a SQLite connection must
   not cross a `fork`.
+- **Idle connections hold no buffers.** Each worker lends the connection it is serving one receive
+  buffer and one output buffer, and takes them back when that connection's turn ends. A connection
+  keeps a buffer of its own only for a request still arriving or a reply the socket hasn't taken yet.
+  15,000 kept-alive connections that have each fetched `/feed` add about 5.5 MB to the server.
 - **No caching** (rule 5). Every request runs its query, and every token's HMAC-SHA256 is computed.
   Nothing derived from a request is kept.
 - **Responses are written straight into one buffer.**

@@ -1,0 +1,885 @@
+/// The server: one thread, one event loop over several io_uring rings.
+///
+/// A pass reaps every ring and answers reads from committed SQLite state. Nearby writes
+/// share a transaction across passes. No write reply leaves before COMMIT, and pipelined
+/// replies stay behind their write's placeholder.
+namespace feed
+
+/// What nearly everything here uses: the C shim, access to its memory, and stderr.
+bundle Io = { Shim, std.Unsafe, std.sys.Stdio }
+
+// user_data layout: op(4) | ring(4) | life(24) | slot(32). The 4-bit ring field is why
+// MAX_RINGS is 16 here and in shim.c.
+const OP_ACCEPT: u64 = 1
+const OP_RECV: u64 = 2
+const OP_SEND: u64 = 3
+const OP_CLOSE: u64 = 4
+const OP_SHUTDOWN: u64 = 5 // the shutdown linked before a close; its completion is ignored
+const MAX_RINGS: u64 = 16
+const LIFE_MASK: u32 = 0xFF_FFFF
+
+const SQ_ENTRIES: u32 = 4096
+const NBUFS: u32 = 2048
+const BUFSIZE: u64 = 512
+const CQ_BATCH: u64 = 4096
+const TARGET_CONNS: u64 = 1_000_000
+// The largest request the parser takes, and the receive that completed it.
+const PARTIAL_MAX: u64 = MAX_HEAD + MAX_BODY + BUFSIZE
+const SCRATCH_CHUNK: u64 = 1_048_576
+const ACCEPT_DEPTH: u64 = 64
+const LISTEN_BACKLOG: i32 = 4096
+// Accepting pauses below MEM_PAUSE_KB of MemAvailable and resumes above MEM_RESUME_KB; the
+// gap keeps it from flapping while the kernel reclaims.
+const MEM_PAUSE_KB: i64 = 160 * 1024
+const MEM_RESUME_KB: i64 = 256 * 1024
+// Batch formation: after a pass that handled at least BUSY_MIN completions, the next wait
+// asks for BATCH_WANT completions or BATCH_US, so one wake-up (and its BEGIN/COMMIT and
+// submits) is shared by more requests. Costs up to BATCH_US of latency only while busy.
+const BUSY_MIN: u64 = 8
+const BATCH_WANT: u32 = 32
+const BATCH_US: u32 = 250
+// While writes are held for a WAL restart the wait is bounded, so the hold ends
+// (backfilled, or expired) even if no completion arrives to wake the loop.
+const HOLD_POLL_MS: i64 = 2
+// A sparse write goes straight through. Under load, share the next commit until this much
+// time since the previous commit, or one full batch.
+const WRITE_WINDOW_MS: i64 = 5
+const WRITE_BATCH: u64 = 64
+
+// connection flags
+const F_OPEN: u8 = 1
+const F_SENDING: u8 = 2
+const F_CLOSE_AFTER: u8 = 4
+const F_CLOSING: u8 = 8
+
+/// A connection: its ring and its slot in that ring's file table.
+@derive(Copy)
+struct Id { ring: u64, slot: u64 }
+
+/// Everything the loop knows about one connection, in 40 bytes.
+@derive(Copy)
+struct Conn {
+    /// The bytes of the send in flight, and the arena that holds them.
+    send: Mem = Mem { addr: 0, len: 0 }
+    send_arena: u32 = NO_ARENA
+    /// Index + 1 of the buffer holding the start of a request that spans receives; 0 for none.
+    partial: u32 = 0
+    /// Queue node index + 1; 0 means empty.
+    q_head: u32 = 0
+    q_tail: u32 = 0
+    /// Bumped on accept and on close, so a completion for an earlier use of the slot is recognized.
+    life: u32 = 0
+    flags: u8 = 0
+}
+
+struct Ring {
+    /// By slot. It grows to the highest slot accepted so far, and the kernel reuses freed
+    /// slots, so memory follows the number of connections and not the table's size.
+    conns: Vec<Conn>
+    live: u64 = 0
+    /// Accepts outstanding.
+    inflight: u64 = 0
+}
+
+@derive(Copy)
+enum NodeState {
+    Ready
+    /// A write's placeholder: its response is built after COMMIT.
+    Waiting
+    /// A placeholder whose connection went away before the write resolved.
+    Orphan
+}
+
+/// A response waiting behind the connection's send in flight.
+@derive(Copy)
+struct Node {
+    resp: Resp = Resp { bytes: Mem { addr: 0, len: 0 }, arena: NO_ARENA }
+    /// Node index + 1; 0 means none.
+    next: u32 = 0
+    state: NodeState
+}
+
+@derive(Copy)
+enum Action {
+    /// The trimmed body and the token's username, in scratch.
+    Post { body: Mem, name: Mem }
+    /// The post's id.
+    Like(i64)
+}
+
+/// A write that waits for the next group commit.
+@derive(Copy)
+struct Write {
+    id: Id
+    /// The response-queue placeholder reserved at parse time.
+    node: u64
+    user_id: i64
+    action: Action
+}
+
+/// What a write did, once it has run. It counts only after COMMIT.
+@derive(Copy)
+enum Outcome {
+    Posted { id: i64, created: Mem }
+    Liked(Liked)
+    Failed
+}
+
+/// Per-batch bump allocator for bodies and usernames that outlive the receive buffer.
+struct Scratch {
+    chunks: Vec<Mem>
+    cur: u64 = 0
+    used: u64 = 0
+}
+
+fn Scratch.new() -> Scratch needs { Shim } fails { Fatal } { Scratch { chunks: [Mem.alloc(SCRATCH_CHUNK)?] } }
+
+fn Scratch.reset(mut s: Scratch) {
+    s.cur = 0
+    s.used = 0
+}
+
+/// `n` bytes (at most SCRATCH_CHUNK) that stay in place until the next `reset`.
+fn Scratch.take(mut s: Scratch, n: u64) -> Mem needs { Shim } fails { Fatal } {
+    if s.used + n > SCRATCH_CHUNK {
+        s.cur += 1
+        if s.cur == s.chunks.len() { s.chunks.push(Mem.alloc(SCRATCH_CHUNK)?) }
+        s.used = 0
+    }
+    let at = s.used
+    s.used = at + n
+    s.chunks[s.cur].sub(at, at + n)
+}
+
+fn Scratch.stash(mut s: Scratch, src: [u8]) -> Mem needs { Shim, std.Unsafe } fails { Fatal } {
+    let m = s.take(src.len)?
+    m.fill_from(src)
+    m
+}
+
+/// Received bytes, kept apart from `Server` so that a request can be read from here while
+/// the server changes.
+pub struct Inbox {
+    /// The receive being handled.
+    fresh: Vec<u8>
+    /// Starts of requests that span receives; `Conn.partial` points here.
+    partials: Vec<std.bytes.Bytes>
+    free: Vec<u32>
+}
+
+pub fn Inbox.new() -> Inbox { Inbox { fresh: Vec.zeroed_u8(BUFSIZE), partials: [], free: [] } }
+
+/// Keeps `fresh[from..to]` as the start of a request; returns its index + 1.
+fn Inbox.keep(mut b: Inbox, from: u64, to: u64) -> u32 {
+    let start = std.bytes.Bytes.new()
+    start.push_bytes(b.fresh[from..to])
+    let count = b.partials.len().to_u32()
+    let index = b.free.pop() ?? count
+    if index == count { b.partials.push(move start) } else { b.partials[index.to_u64()] = move start }
+    index + 1
+}
+
+fn Inbox.drop(mut b: Inbox, partial: u32) {
+    if partial == 0 { return }
+    b.partials[(partial - 1).to_u64()] = std.bytes.Bytes.new()
+    b.free.push(partial - 1)
+}
+
+/// The constant responses.
+struct Fixed {
+    not_found: Resp
+    bad_id: Resp
+    post_missing: Resp
+    missing_token: Resp
+    bad_token: Resp
+    bad_payload: Resp
+    bad_json: Resp
+    body_required: Resp
+    body_long: Resp
+    internal: Resp
+    bad_request: Resp
+    too_large: Resp
+    degraded: Resp
+}
+
+fn Fixed.new() -> Fixed needs { Shim, std.Unsafe } fails { Fatal } {
+    Fixed {
+        not_found: const_resp(404, "{\"error\":\"not found\"}")?
+        bad_id: const_resp(400, "{\"error\":\"invalid post id\"}")?
+        post_missing: const_resp(404, "{\"error\":\"post not found\"}")?
+        missing_token: const_resp(401, "{\"error\":\"missing bearer token\"}")?
+        bad_token: const_resp(401, "{\"error\":\"invalid or expired token\"}")?
+        bad_payload: const_resp(401, "{\"error\":\"invalid token payload\"}")?
+        bad_json: const_resp(400, "{\"error\":\"malformed JSON body\"}")?
+        body_required: const_resp(400, "{\"error\":\"body is required\"}")?
+        body_long: const_resp(400, "{\"error\":\"body must be at most 500 characters\"}")?
+        internal: const_resp(500, "{\"error\":\"internal server error\"}")?
+        bad_request: const_resp(400, "{\"error\":\"bad request\"}")?
+        too_large: const_resp(413, "{\"error\":\"request too large\"}")?
+        degraded: const_resp(503, "{\"status\":\"degraded\",\"db\":\"unreachable\",\"error\":\"SELECT 1 failed\"}")?
+    }
+}
+
+/// How to start. The overrides are test-only knobs: a tiny WAL threshold makes holds happen
+/// after a few writes, a tiny table makes rings fill after a few connections, and few
+/// buffers make receives run out of them. Never set on the benchmark box.
+pub struct Config {
+    /// NUL-terminated, like `host`.
+    db_path: Vec<u8>
+    host: Vec<u8>
+    port: i32
+    secret: Vec<u8>
+    wal_hold: Option<i64>
+    table: Option<i64>
+    nbufs: Option<i64>
+}
+
+pub struct Server {
+    db: Db
+    jwt: Jwt
+    arenas: Arenas
+    scratch: Scratch
+    fixed: Fixed
+    /// Slots per ring.
+    table: u64
+    max_rings: u64
+    /// Rings opened so far.
+    rings: Vec<Ring>
+    lfd: i32
+    accept_ring: u64 = 0
+    accept_paused: bool = false
+    /// Always the sum of the rings' `inflight`; kept so the pump need not add it up.
+    accept_inflight: u64 = 0
+    nodes: Vec<Node>
+    free_nodes: Vec<u64>
+    writes: Vec<Write>
+    /// Connections whose receive must be armed again.
+    rearm: Vec<Id>
+    /// Connections whose close could not get its two SQEs.
+    close_retry: Vec<Id>
+    /// Where a post's body is unescaped; it never grows.
+    body: Vec<u8>
+    start_ms: i64
+    /// Unix time as of this batch.
+    now: i64
+    last_tick: i64
+    single_wait_ok: bool = true
+    efd0_ready: bool = false
+}
+
+pub fn Server.new(c: Config) -> Server needs { Io } fails { Fatal } {
+    let db = Db.open(c.db_path, c.wal_hold)?
+    let table = if c.table is .Some(n) { n.to_u64() } else { Shim.table_size().to_u64() }
+    if table == 0 { fail Fatal { why: "cannot determine the descriptor limit" } }
+    let nbufs = if c.nbufs is .Some(n) { n.to_u32() } else { NBUFS }
+    if Shim.init(SQ_ENTRIES, table.to_u32(), nbufs, BUFSIZE.to_u32()) < 0 { fail Fatal { why: "ring init failed" } }
+    let lfd = Shim.listen(c.host, c.port, LISTEN_BACKLOG)
+    if lfd < 0 { fail Fatal { why: "listen failed: $lfd" } }
+    let start_ms = Shim.now_ms()
+    let s = Server {
+        db: move db
+        jwt: Jwt.new(c.secret)
+        arenas: Arenas.new()?
+        scratch: Scratch.new()?
+        fixed: Fixed.new()?
+        table
+        max_rings: std.num.min((TARGET_CONNS + table - 1) / table, MAX_RINGS)
+        rings: []
+        lfd
+        nodes: []
+        free_nodes: []
+        writes: []
+        rearm: []
+        close_retry: []
+        body: Vec.zeroed_u8(MAX_BODY)
+        start_ms
+        now: Shim.unix_time()
+        last_tick: start_ms
+    }
+    if !s.open_ring() { fail Fatal { why: "ring 0 open failed" } }
+    s
+}
+
+// ---- accepting
+
+/// Opens the next ring.
+fn Server.open_ring(mut s: Server) -> bool needs { Shim } {
+    if Shim.ring_open(s.rings.len().to_i32()) != 0 { return false }
+    s.rings.push(Ring { conns: [] })
+    true
+}
+
+fn Server.ring_free(s: Server, ring: u64) -> u64 { s.table - s.rings[ring].live - s.rings[ring].inflight }
+
+/// Picks the ring to accept on: the next one in order, else any with free slots.
+fn Server.next_accept_ring(mut s: Server) -> bool needs { Io } {
+    let next = s.accept_ring + 1
+    if next < s.max_rings {
+        if next < s.rings.len() || s.open_ring() {
+            s.accept_ring = next
+            return true
+        }
+        std.sys.Stdio.eprintln("ring open failed; staying with the open ones")
+    }
+    let best_free: u64 = 0
+    for r in 0..s.rings.len() {
+        let free = s.ring_free(r)
+        if free > best_free {
+            s.accept_ring = r
+            best_free = free
+        }
+    }
+    best_free > 0
+}
+
+/// Keeps up to ACCEPT_DEPTH one-shot accepts outstanding, never more than the accept ring
+/// has free slots; moves to another ring when it is full.
+fn Server.pump_accepts(mut s: Server) needs { Io } {
+    if s.accept_paused { return }
+    while s.accept_inflight < ACCEPT_DEPTH {
+        let ring = s.accept_ring
+        let free = s.ring_free(ring)
+        if free == 0 {
+            if !s.next_accept_ring() {
+                std.sys.Stdio.eprintln("all rings full; accepting paused")
+                s.accept_paused = true
+                return
+            }
+            continue
+        }
+        for _k in 0..std.num.min(ACCEPT_DEPTH - s.accept_inflight, free) {
+            if Shim.prep_accept(ring.to_i32(), s.lfd, tag(OP_ACCEPT, Id { ring, slot: 0 }, 0)) != 0 { return }
+            s.accept_inflight += 1
+            s.rings[ring].inflight += 1
+        }
+    }
+}
+
+fn Server.on_accept(mut s: Server, ring: u64, res: i32) needs { Io } {
+    s.accept_inflight -= 1
+    s.rings[ring].inflight -= 1
+    if res < 0 {
+        if res != EAGAIN { std.sys.Stdio.eprintln("accept failed: $res on ring $ring") }
+        return
+    }
+    let slot = res.to_u64()
+    if slot >= s.table {
+        std.sys.Stdio.eprintln("accept returned slot $slot outside the table")
+        return
+    }
+    let id = Id { ring, slot }
+    while s.rings[ring].conns.len() <= slot { s.rings[ring].conns.push(Conn {}) }
+    s.set_flags(id, F_OPEN)
+    s.bump_life(id)
+    s.rings[ring].live += 1
+    s.arm_recv(id)
+}
+
+// ---- connections
+
+fn tag(op: u64, id: Id, life: u32) -> u64 {
+    (op << 60) | (id.ring << 56) | ((life & LIFE_MASK).to_u64() << 32) | id.slot
+}
+
+@inline
+fn Server.conn(s: Server, id: Id) -> Conn { s.rings[id.ring].conns[id.slot] }
+
+@inline
+fn Server.set_flags(mut s: Server, id: Id, flags: u8) { s.rings[id.ring].conns[id.slot].flags = flags }
+
+fn Server.bump_life(mut s: Server, id: Id) {
+    s.rings[id.ring].conns[id.slot].life = s.conn(id).life.wrapping_add(1)
+}
+
+fn Server.arm_recv(mut s: Server, id: Id) needs { Shim } {
+    if Shim.prep_recv(id.ring.to_i32(), id.slot.to_i32(), tag(OP_RECV, id, s.conn(id).life)) != 0 {
+        // No submission entry even after a submit. Without a receive the connection would
+        // never be heard from again, so it is closed.
+        s.give_up(id)
+    }
+}
+
+/// Ends a connection that cannot go on (a receive or send could not be queued, or a send
+/// failed): nothing more is read, what is queued is dropped, and it closes once no send is
+/// in flight.
+fn Server.give_up(mut s: Server, id: Id) needs { Shim } {
+    s.drop_queue(id)
+    s.close(id)
+}
+
+fn Server.start_send(mut s: Server, id: Id, r: Resp) needs { Shim } {
+    let c = s.conn(id)
+    c.send = r.bytes
+    c.send_arena = r.arena
+    c.flags |= F_SENDING
+    s.rings[id.ring].conns[id.slot] = c
+    // The bytes are a constant response or lie in an arena that `send_arena` keeps from
+    // being reused until this send's completion arrives.
+    if Shim.prep_send(id.ring.to_i32(), id.slot.to_i32(), r.bytes.addr, r.bytes.len.to_u32(), tag(OP_SEND, id, c.life)) != 0 {
+        // No completion will come for a send that was never queued.
+        s.set_flags(id, c.flags & ~F_SENDING)
+        s.arenas.release(r.arena)
+        s.give_up(id)
+    }
+}
+
+/// Closes the connection, now or as soon as it can be done. From here on it takes no more
+/// requests: F_CLOSE_AFTER stays set whatever happens next.
+fn Server.close(mut s: Server, id: Id) needs { Shim } {
+    let c = s.conn(id)
+    let f = c.flags | F_CLOSE_AFTER
+    s.set_flags(id, f)
+    // While a send is in flight the kernel still reads its bytes. Its completion closes the
+    // connection (on_send), so the arena is not given back before then.
+    if (f & (F_CLOSING | F_SENDING)) != 0 { return }
+    s.set_flags(id, f | F_CLOSING)
+    if Shim.prep_close(id.ring.to_i32(), id.slot.to_i32(), tag(OP_SHUTDOWN, id, c.life), tag(OP_CLOSE, id, c.life)) != 0 {
+        // no room even after a submit: try again at the end of the batch
+        s.set_flags(id, f)
+        s.close_retry.push(id)
+    }
+}
+
+/// Appends a queue node for a connection and returns its index.
+fn Server.enqueue(mut s: Server, id: Id, node: Node) -> u64 {
+    let index = s.free_nodes.pop() ?? s.nodes.len()
+    if index == s.nodes.len() { s.nodes.push(node) } else { s.nodes[index] = node }
+    let link = (index + 1).to_u32()
+    let tail = s.conn(id).q_tail
+    if tail == 0 { s.rings[id.ring].conns[id.slot].q_head = link } else { s.nodes[(tail - 1).to_u64()].next = link }
+    s.rings[id.ring].conns[id.slot].q_tail = link
+    index
+}
+
+/// Queues a response for a connection: sends now if nothing is ahead of it, else appends
+/// (pipelined requests are answered in order, one send in flight).
+fn Server.respond(mut s: Server, id: Id, r: Resp, close: bool) needs { Shim } {
+    let c = s.conn(id)
+    if (c.flags & F_CLOSING) != 0 {
+        s.arenas.release(r.arena) // a close is already on its way; nothing more goes out
+        return
+    }
+    if close { s.set_flags(id, c.flags | F_CLOSE_AFTER) }
+    if (c.flags & F_SENDING) == 0 && c.q_head == 0 {
+        s.start_send(id, r)
+    } else {
+        let _ = s.enqueue(id, Node { resp: r, state: .Ready })
+    }
+}
+
+/// Finishes a response body, or falls back to the 500 if it could not be built.
+fn Server.finish(mut s: Server, status: u32, body: Out, ok: bool) -> Resp needs { Shim, std.Unsafe } {
+    if ok {
+        if s.arenas.finish(status, body) is .Some(r) { return r }
+    }
+    s.fixed.internal
+}
+
+/// Starts the next queued response. False if there is none, or if the head is a write still
+/// waiting for its commit.
+fn Server.send_next(mut s: Server, id: Id) -> bool needs { Shim } {
+    let c = s.conn(id)
+    if (c.flags & F_CLOSING) != 0 {
+        s.drop_queue(id)
+        return false
+    }
+    if c.q_head == 0 { return false }
+    let index = (c.q_head - 1).to_u64()
+    let node = s.nodes[index]
+    if !(node.state is .Ready) { return false }
+    s.rings[id.ring].conns[id.slot].q_head = node.next
+    if node.next == 0 { s.rings[id.ring].conns[id.slot].q_tail = 0 }
+    s.free_nodes.push(index)
+    s.start_send(id, node.resp)
+    true
+}
+
+/// Sends what is next on an idle connection, or closes it if it was only waiting to finish.
+fn Server.advance(mut s: Server, id: Id) needs { Shim } {
+    if s.send_next(id) { return }
+    // Not sent: either nothing is queued, or the head is a write still waiting for its
+    // commit; only the first case may close.
+    let c = s.conn(id)
+    if (c.flags & F_CLOSE_AFTER) != 0 && c.q_head == 0 { s.close(id) }
+}
+
+/// Drops everything queued for a connection that is going away. A placeholder still waiting
+/// for its write is not freed: run_writes owns it until it has resolved the write, and sees
+/// the orphan mark then.
+fn Server.drop_queue(mut s: Server, id: Id) {
+    let head = s.conn(id).q_head
+    while head != 0 {
+        let index = (head - 1).to_u64()
+        let node = s.nodes[index]
+        head = node.next
+        if node.state is .Waiting {
+            s.nodes[index].state = .Orphan
+        } else {
+            s.arenas.release(node.resp.arena)
+            s.free_nodes.push(index)
+        }
+    }
+    s.rings[id.ring].conns[id.slot].q_head = 0
+    s.rings[id.ring].conns[id.slot].q_tail = 0
+}
+
+// ---- request handling
+
+/// The id text in "/posts/<id>" followed by `suffix`, if `path` has that shape.
+fn id_text(path: [u8], suffix: str) -> Option<[u8]> {
+    if path.len <= 7 + suffix.len() { return .None }
+    let end = path.len - suffix.len()
+    if !same(path[..7], "/posts/") || !same(path[end..], suffix) { return .None }
+    if index_of(path, 7, end, '/') is .Some(_) { return .None }
+    .Some(path[7..end])
+}
+
+fn Server.on_get(mut s: Server, id: Id, path: [u8], close: bool) needs { Io } fails { Fatal } {
+    if same(path, "/feed") {
+        let o = s.arenas.begin(FEED_MAX)?
+        let ok = s.db.write_feed(mut o)
+        let r = s.finish(200, o, ok)
+        s.respond(id, r, close)
+        return
+    }
+    if id_text(path, "") is .Some(text) {
+        let post_id = parse_pos_int(text)
+        if post_id <= 0 { return s.respond(id, s.fixed.bad_id, close) }
+        let o = s.arenas.begin(POST_MAX)?
+        let found = s.db.write_post(post_id, mut o)
+        if found == .Missing { return s.respond(id, s.fixed.post_missing, close) }
+        let r = s.finish(200, o, found == .Yes)
+        s.respond(id, r, close)
+        return
+    }
+    if same(path, "/health") {
+        if !s.db.health_ok() { return s.respond(id, s.fixed.degraded, close) }
+        let o = s.arenas.begin(SMALL_MAX)?
+        o.put_bytes("{\"status\":\"ok\",\"db\":\"ok\",\"uptime_s\":")
+        o.put_int((Shim.now_ms() - s.start_ms) / 1000)
+        o.put('}')
+        let r = s.finish(200, o, true)
+        s.respond(id, r, close)
+        return
+    }
+    s.respond(id, s.fixed.not_found, close)
+}
+
+fn Server.on_post(mut s: Server, id: Id, p: [u8], r: Req) needs { Io } fails { Fatal } {
+    let path = p[r.path.from..r.path.to]
+    let liked = id_text(path, "/like")
+    if liked is .None && !same(path, "/posts") { return s.respond(id, s.fixed.not_found, r.close) }
+    // auth first
+    if !r.bearer { return s.respond(id, s.fixed.missing_token, r.close) }
+    match s.jwt.verify(p[r.token.from..r.token.to], s.now) {
+        .Ok => {}
+        .Invalid => return s.respond(id, s.fixed.bad_token, r.close)
+        .BadPayload => return s.respond(id, s.fixed.bad_payload, r.close)
+    }
+    let action = if liked is .Some(text) {
+        let post_id = parse_pos_int(text)
+        if post_id <= 0 { return s.respond(id, s.fixed.bad_id, r.close) }
+        Action.Like(post_id)
+    } else {
+        // Validate the body now, then copy it, trimmed, and the token's username to
+        // scratch: the received bytes are gone by the time the write runs.
+        match validate_body(p[r.body.from..r.body.to], mut s.body.view_of_mut()) {
+            .Ok(len) => Action.Post { body: s.scratch.stash(s.body[..len])?, name: s.scratch.stash(s.jwt.name())? }
+            .Malformed => return s.respond(id, s.fixed.bad_json, r.close)
+            .Required => return s.respond(id, s.fixed.body_required, r.close)
+            .TooLong => return s.respond(id, s.fixed.body_long, r.close)
+        }
+    }
+    let node = s.enqueue(id, Node { state: .Waiting })
+    s.writes.push(Write { id, node, user_id: s.jwt.user_id, action })
+    if r.close { s.set_flags(id, s.conn(id).flags | F_CLOSE_AFTER) }
+}
+
+/// Answers as many complete requests as `data` holds. Returns the bytes consumed, or `None`
+/// if the connection takes no more requests.
+fn Server.consume(mut s: Server, id: Id, data: [u8]) -> Option<u64> needs { Io } fails { Fatal } {
+    let off: u64 = 0
+    let r = Req {}
+    while off < data.len {
+        let rest = data[off..]
+        match parse_request(rest, mut r) {
+            .Complete => {}
+            .Incomplete => break
+            .Bad => {
+                s.respond(id, s.fixed.bad_request, true)
+                return .None
+            }
+            .TooLarge => {
+                s.respond(id, s.fixed.too_large, true)
+                return .None
+            }
+        }
+        match r.method {
+            .Get => s.on_get(id, rest[r.path.from..r.path.to], r.close)?
+            .Post => s.on_post(id, rest, r)?
+            .Other => s.respond(id, s.fixed.not_found, r.close)
+        }
+        off += r.consumed
+        if (s.conn(id).flags & (F_CLOSE_AFTER | F_CLOSING)) != 0 { return .None }
+    }
+    .Some(off)
+}
+
+fn Server.on_recv(mut s: Server, mut inbox: Inbox, id: Id, res: i32, cflags: u32) needs { Io } fails { Fatal } {
+    let ring = id.ring.to_i32()
+    let c = s.conn(id)
+    let has_buf = (cflags & CQE_F_BUFFER) != 0
+    let n: u64 = if res > 0 && has_buf { res.to_u64() } else { 0 }
+    // A later receive must not reparse a retained fragment or execute another request while
+    // a terminal reply is waiting to be sent.
+    let open = (c.flags & F_OPEN) != 0 && (c.flags & (F_CLOSING | F_CLOSE_AFTER)) == 0
+    if has_buf {
+        // Copy the bytes out and give the kernel its buffer back at once.
+        let bid = cflags >> CQE_BUFFER_SHIFT
+        if open && n > 0 && n <= BUFSIZE { Shim.buf_read(ring, bid, mut inbox.fresh.view_of_mut(), std.ffi.CSize.from_u64(n)) }
+        Shim.buf_return(ring, bid)
+    }
+    if !open { return }
+    if n == 0 {
+        if res == ENOBUFS {
+            s.rearm.push(id)
+        } else if (c.flags & F_SENDING) != 0 || c.q_head != 0 {
+            // EOF or an error: let anything queued (including writes waiting for their
+            // commit) go out first, then close.
+            s.set_flags(id, c.flags | F_CLOSE_AFTER)
+        } else {
+            s.close(id)
+        }
+        return
+    }
+    // The kernel never reports more than the buffer holds.
+    if n > BUFSIZE { return s.give_up(id) }
+    if c.partial == 0 {
+        let .Some(used) = s.consume(id, inbox.fresh[..n])? else { return }
+        if used < n { s.rings[id.ring].conns[id.slot].partial = inbox.keep(used, n) }
+    } else {
+        // Continue a request that spans receives: append, then parse the whole.
+        let at = (c.partial - 1).to_u64()
+        let have = inbox.partials[at].len() + n
+        if have > PARTIAL_MAX { return s.respond(id, s.fixed.too_large, true) }
+        inbox.partials[at].push_bytes(inbox.fresh[..n])
+        let .Some(used) = s.consume(id, inbox.partials[at].view_of())? else { return }
+        if used == have {
+            inbox.drop(c.partial)
+            s.rings[id.ring].conns[id.slot].partial = 0
+        } else if used > 0 {
+            inbox.partials[at].consume(used)
+        }
+    }
+    if (cflags & CQE_F_MORE) == 0 { s.rearm.push(id) }
+}
+
+fn Server.on_send(mut s: Server, id: Id, res: i32) needs { Shim } {
+    let c = s.conn(id)
+    if (c.flags & F_OPEN) == 0 || (c.flags & F_SENDING) == 0 { return }
+    if res >= 0 && res.to_u64() < c.send.len {
+        // A short send: the rest is inside the same response.
+        s.start_send(id, Resp { bytes: c.send.sub(res.to_u64(), c.send.len), arena: c.send_arena })
+        return
+    }
+    s.arenas.release(c.send_arena)
+    s.set_flags(id, c.flags & ~F_SENDING)
+    if res < 0 { s.give_up(id) } else { s.advance(id) }
+}
+
+fn Server.on_close(mut s: Server, mut inbox: Inbox, id: Id) {
+    s.drop_queue(id)
+    inbox.drop(s.conn(id).partial)
+    s.rings[id.ring].conns[id.slot].partial = 0
+    s.set_flags(id, 0)
+    s.bump_life(id)
+    s.rings[id.ring].live -= 1
+}
+
+// ---- the write phase
+
+fn Server.apply(mut s: Server, w: Write) -> Outcome needs { Io } fails { Fatal } {
+    match w.action {
+        .Like(post_id) => Outcome.Liked(s.db.like(w.user_id, post_id))
+        .Post { body, .. } => {
+            let created = s.scratch.take(CREATED_LEN)?
+            match s.db.insert_post(w.user_id, body, created) {
+                .Some(id) => Outcome.Posted { id, created }
+                .None => Outcome.Failed
+            }
+        }
+    }
+}
+
+/// The response to a committed write.
+fn Server.write_reply(mut s: Server, w: Write, did: Outcome) -> Resp needs { Io } fails { Fatal } {
+    match (w.action, did) {
+        (.Post { body, name }, .Posted { id, created }) => {
+            let o = s.arenas.begin(CREATE_MAX)?
+            o.put_bytes("{\"post\":")
+            write_post_obj(mut o, id, body, created, name, 0)
+            o.put('}')
+            s.finish(201, o, true)
+        }
+        (.Like(post_id), .Liked(liked)) => {
+            if liked == .Missing { return s.fixed.post_missing }
+            if liked == .Failed { return s.fixed.internal }
+            let o = s.arenas.begin(SMALL_MAX)?
+            o.put_bytes("{\"liked\":true,\"already_liked\":")
+            o.put_bytes(if liked == .Already { "true" } else { "false" })
+            o.put_bytes(",\"post_id\":")
+            o.put_int(post_id)
+            o.put('}')
+            s.finish(if liked == .New { 201 } else { 200 }, o, true)
+        }
+        _ => s.fixed.internal
+    }
+}
+
+/// Runs the waiting writes in one transaction, commits, and only then answers them.
+fn Server.run_writes(mut s: Server) needs { Io } fails { Fatal } {
+    s.db.close_cursors()
+    let did: Vec<Outcome> = Vec.with_capacity(s.writes.len())
+    for i in 0..s.writes.len() { did.push(s.apply(s.writes[i])?) }
+    let committed = s.db.commit()
+    for i in 0..s.writes.len() {
+        let w = s.writes[i]
+        if s.nodes[w.node].state is .Orphan {
+            // The connection dropped its queue (close, send error) since the parse; the write
+            // still ran, but nobody is waiting for the response.
+            s.free_nodes.push(w.node)
+            continue
+        }
+        let r = if committed { s.write_reply(w, did[i])? } else { s.fixed.internal }
+        s.nodes[w.node].resp = r
+        s.nodes[w.node].state = .Ready
+        if (s.conn(w.id).flags & (F_SENDING | F_CLOSING)) == 0 { s.advance(w.id) }
+    }
+    s.writes.clear()
+}
+
+// ---- the loop
+
+fn Server.dispatch(mut s: Server, mut inbox: Inbox, c: Cqe) needs { Io } fails { Fatal } {
+    let op = c.user_data >> 60
+    let id = Id { ring: (c.user_data >> 56) & 0xF, slot: c.user_data & 0xFFFF_FFFF }
+    if op == OP_ACCEPT { return s.on_accept(id.ring, c.res) }
+    if id.ring >= s.rings.len() || id.slot >= s.rings[id.ring].conns.len() { return }
+    let life = ((c.user_data >> 32) & LIFE_MASK.to_u64()).to_u32()
+    if (s.conn(id).life & LIFE_MASK) != life {
+        // a completion for an earlier use of this slot
+        if op == OP_RECV && (c.flags & CQE_F_BUFFER) != 0 { Shim.buf_return(id.ring.to_i32(), c.flags >> CQE_BUFFER_SHIFT) }
+        return
+    }
+    if op == OP_RECV { s.on_recv(mut inbox, id, c.res, c.flags)? }
+    else if op == OP_SEND { s.on_send(id, c.res) }
+    else if op == OP_CLOSE { s.on_close(mut inbox, id) }
+}
+
+/// Once a second: checks free memory, and every minute logs how the WAL has been kept short
+/// (restarts should do it all).
+fn Server.tick(mut s: Server) needs { Io } {
+    let t = Shim.now_ms()
+    if t - s.last_tick < 1000 { return }
+    if (t - s.start_ms) / 60_000 != (s.last_tick - s.start_ms) / 60_000 {
+        std.sys.Stdio.eprintln(
+            "wal: holds ${s.db.holds}, restarts ${s.db.restarts}, expired ${s.db.holds_expired}, loop truncates ${s.db.truncates}",
+        )
+    }
+    s.last_tick = t
+    let kb = Shim.mem_available_kb()
+    if s.accept_paused {
+        // Stay on the current ring while it has room; another opens only when it is full.
+        if (kb == 0 || kb > MEM_RESUME_KB) && (s.ring_free(s.accept_ring) > 0 || s.next_accept_ring()) {
+            s.accept_paused = false
+            s.pump_accepts()
+        }
+    } else if kb != 0 && kb < MEM_PAUSE_KB {
+        std.sys.Stdio.eprintln("MemAvailable low; accepting paused")
+        s.accept_paused = true
+    }
+}
+
+/// One ring and nothing paused: submit and wait in a single enter. Otherwise submit each
+/// ring, then epoll on their eventfds.
+fn Server.single_mode(s: Server) -> bool { s.rings.len() == 1 && s.single_wait_ok && !s.accept_paused }
+
+fn Server.submit_all(s: Server) needs { Shim } {
+    for r in 0..s.rings.len() { let _ = Shim.submit(r.to_i32()) }
+}
+
+/// Submits what is queued and waits for completions, `timeout_ms` at most if it is not 0.
+fn Server.wait(mut s: Server, busy: bool, timeout_ms: i64) needs { Io } {
+    if s.single_mode() {
+        let rc = if busy { Shim.wait_one_batch(0, BATCH_WANT, BATCH_US) }
+            else if timeout_ms > 0 { Shim.wait_one_batch(0, 1, (timeout_ms * 1000).to_u32()) }
+            else { Shim.wait_one(0) }
+        if rc < 0 && rc != EAGAIN && rc != EINTR {
+            std.sys.Stdio.eprintln("wait_one failed: $rc; using epoll waits")
+            s.single_wait_ok = false
+        }
+        return
+    }
+    // Before the submits: what they complete must signal the eventfd, or epoll sleeps on it.
+    if !s.efd0_ready {
+        s.efd0_ready = Shim.ring_enable_efd(0) == 0
+        if !s.efd0_ready { std.sys.Stdio.eprintln("eventfd registration failed; epoll waits will time out instead") }
+    }
+    s.submit_all()
+    let idle_ms: i64 = if s.efd0_ready { 1000 } else { 100 }
+    let _ = Shim.wait((if timeout_ms > 0 { timeout_ms } else { idle_ms }).to_i32())
+    if busy { Shim.settle(BATCH_US) }
+}
+
+/// Serves until a failure that cannot be recovered from.
+pub fn Server.run(mut s: Server, mut inbox: Inbox) needs { Io } fails { Fatal } {
+    let cq = Vec.filled(CQ_BATCH, Cqe { res: 0, flags: 0, user_data: 0 })
+    let busy = false
+    let next_commit: i64 = 0
+    s.pump_accepts()
+    while true {
+        // An otherwise idle connection must still get its queued reply. Keep the normal busy
+        // wait when it is shorter than the deadline.
+        let timeout_ms: i64 = if s.db.writes_held { HOLD_POLL_MS }
+            else if s.writes.len() > 0 { std.num.max(next_commit - Shim.now_ms(), 1) }
+            // A close that could not be queued produces no completion to wake on.
+            else if s.close_retry.len() > 0 { 1 }
+            else { 0 }
+        s.wait(busy, timeout_ms)
+        s.now = Shim.unix_time()
+        s.db.release_hold()
+        // held writes keep their names and bodies in scratch across batches
+        if s.writes.len() == 0 { s.scratch.reset() }
+        let handled: u64 = 0
+        for r in 0..s.rings.len() {
+            while true {
+                let n = Shim.reap(r.to_i32(), mut cq.view_of_mut(), CQ_BATCH.to_u32()).to_u64()
+                handled += n
+                for i in 0..n { s.dispatch(mut inbox, cq[i])? }
+                if n < CQ_BATCH { break }
+            }
+        }
+        busy = handled >= BUSY_MIN
+        if s.db.writes_held || s.writes.len() == 0 {
+            let _ = s.db.commit()
+        } else if s.writes.len() >= WRITE_BATCH || Shim.now_ms() >= next_commit {
+            s.run_writes()?
+            next_commit = Shim.now_ms() + WRITE_WINDOW_MS
+        }
+        // Otherwise the read transaction stays open until this bounded group commits. Only
+        // this loop writes to the database.
+
+        // Hand buffers back before re-arming receives that ran out of them.
+        for r in 0..s.rings.len() { let _ = Shim.buf_flush(r.to_i32()) }
+        for id in move std.mem.take(mut s.rearm) {
+            let f = s.conn(id).flags
+            if (f & F_OPEN) != 0 && (f & (F_CLOSING | F_CLOSE_AFTER)) == 0 { s.arm_recv(id) }
+        }
+        // A close that still finds no room is queued again for the next pass.
+        for id in move std.mem.take(mut s.close_retry) {
+            if (s.conn(id).flags & F_OPEN) != 0 { s.close(id) }
+        }
+        s.pump_accepts()
+        s.tick()
+    }
+}

@@ -1,0 +1,515 @@
+/// SQLite access: one connection, one transaction per batch.
+///
+/// Reads walk SQLite's B-tree cursors (through the shim's bt_* calls) and decode the
+/// record format here; writes are ordinary prepared statements, group-committed by the
+/// caller. Every request reads its rows from SQLite inside the batch's transaction;
+/// nothing is cached across requests.
+///
+/// A record or column is a `Mem` over SQLite's own bytes. It is used before its cursor
+/// moves or closes, or its statement is stepped or reset, and never kept.
+namespace feed
+
+const SQLITE_ROW: i32 = 100
+const SQLITE_DONE: i32 = 101
+const FEED_N: u64 = 20
+pub const CREATED_LEN: u64 = 24
+// The WAL is kept short by restarting it, not by a checkpoint on the loop: past
+// WAL_HOLD_FRAMES the loop holds its writes (reads go on) until the checkpoint thread
+// reports every frame backfilled, and the next write then restarts the log at frame 1
+// inside SQLite's own frame write. A hold lasts one passive pass, at most WAL_HOLD_MS.
+// Only if the log still reaches WAL_MAX_FRAMES (the thread starved, a reader pinned the
+// old log) does the loop fall back to a TRUNCATE of its own.
+const WAL_HOLD_FRAMES: i64 = 8192 // 32 MB at 4 KB pages: at most 2 hash segments to search
+const WAL_HOLD_MS: i64 = 1000
+const WAL_MAX_FRAMES: i64 = 16384
+const WAL_BUSY_SKIP: u32 = 64 // batches to wait after a BUSY truncate before trying again
+const RECORD_SCRATCH: u64 = 65536
+
+@derive(Copy, Eq)
+pub enum Liked { Missing, New, Already, Failed }
+
+@derive(Copy, Eq)
+pub enum Found { Yes, Missing, Failed }
+
+@derive(Copy)
+struct Statements {
+    insert_post: u64
+    insert_like: u64
+    post_exists: u64
+    health: u64
+    feed_sql: u64
+    begin: u64
+    commit: u64
+    rollback: u64
+    prev: u64
+}
+
+pub struct Db {
+    h: u64
+    posts_root: i32
+    users_root: i32
+    likes_idx_root: i32
+    /// Cursors on posts, users and likes_post_id_idx, and one users cursor per feed row.
+    cp: u64
+    cu: u64
+    cl: u64
+    feed_users: [u64; 20]
+    feed_users_open: bool = false
+    cursors_open: bool = false
+    in_txn: bool = false
+    st: Statements
+    /// Which feed plan to use; see `check_invariant`.
+    tail_ok: bool
+    wal_skip: u32 = 0
+    hold_frames: i64
+    writes_held: bool = false
+    hold_since: i64 = 0
+    expect_restart: bool = false
+    frames_at_release: i64 = 0
+    holds: u64 = 0
+    restarts: u64 = 0
+    holds_expired: u64 = 0
+    truncates: u64 = 0
+    /// Where a record that spills to overflow pages is put together.
+    post_scratch: Mem
+    side_scratch: Mem
+}
+
+/// The record under a cursor: SQLite's own page bytes, or a copy in `scratch` when the row
+/// spills to overflow pages. Empty if it cannot be read.
+fn record(cur: u64, scratch: Mem) -> Mem needs { Shim } {
+    let size: u32 = 0
+    let here: u32 = 0
+    let addr = Shim.record(cur, mut size, mut here)
+    let len = size.to_u64()
+    if here == size && addr != 0 { return Mem { addr, len } }
+    if len > scratch.len || Shim.payload(cur, 0, size, scratch.addr) != 0 { return Mem.none() }
+    scratch.sub(0, len)
+}
+
+/// A statement's text column as bytes.
+fn column(st: u64, i: i32) -> Mem needs { Shim } {
+    let addr = Shim.col_text(st, i)
+    let n = Shim.col_bytes(st, i)
+    if addr == 0 || n <= 0 { return Mem.none() }
+    Mem { addr, len: n.to_u64() }
+}
+
+/// Where a cursor step left the cursor.
+@derive(Copy)
+enum Step { Entry, End, Failed }
+
+@inline
+fn step_of(rc: i32) -> Step { if rc == 0 { .Entry } else if rc == SQLITE_DONE { .End } else { .Failed } }
+
+/// Steps a statement that returns at most one row nobody reads, and resets it.
+fn run(st: u64) -> i32 needs { Shim } {
+    let rc = Shim.step(st)
+    let _ = Shim.reset(st)
+    rc
+}
+
+/// A post as the API shows it, up to the author's name, which comes next as JSON string
+/// contents; `end_post` finishes it.
+fn begin_post(mut o: Out, id: i64, body: Mem, created: Mem) needs { Shim, std.Unsafe } {
+    o.put_bytes("{\"id\":")
+    o.put_int(id)
+    o.put_bytes(",\"body\":\"")
+    o.put_json(body)
+    o.put_bytes("\",\"created_at\":\"")
+    o.put_mem(created)
+    o.put_bytes("\",\"author\":\"")
+}
+
+fn end_post(mut o: Out, likes: i64) needs { Shim, std.Unsafe } {
+    o.put_bytes("\",\"like_count\":")
+    o.put_int(likes)
+    o.put('}')
+}
+
+/// One whole post.
+pub fn write_post_obj(mut o: Out, id: i64, body: Mem, created: Mem, author: Mem, likes: i64) needs { Shim, std.Unsafe } {
+    begin_post(mut o, id, body, created)
+    o.put_json(author)
+    end_post(mut o, likes)
+}
+
+fn prepare(db: u64, sql: std.ffi.CStr) -> u64 needs { Shim } fails { Fatal } {
+    let st = Shim.prepare(db, sql)
+    if st == 0 { fail Fatal { why: "a statement could not be prepared" } }
+    st
+}
+
+fn prepare_all(db: u64) -> Statements needs { Shim } fails { Fatal } {
+    Statements {
+        insert_post: prepare(db, c"INSERT INTO posts (user_id, body) VALUES (?, ?) RETURNING id, created_at")?
+        insert_like: prepare(db, c"INSERT INTO likes (user_id, post_id) VALUES (?, ?) ON CONFLICT (user_id, post_id) DO NOTHING")?
+        post_exists: prepare(db, c"SELECT 1 FROM posts WHERE id = ?")?
+        health: prepare(db, c"SELECT 1")?
+        feed_sql: prepare(db, c"SELECT p.id, p.body, p.created_at, u.username, (SELECT count(*) FROM likes l WHERE l.post_id = p.id) FROM posts p JOIN users u ON u.id = p.user_id ORDER BY p.created_at DESC, p.id DESC LIMIT 20")?
+        begin: prepare(db, c"BEGIN")?
+        commit: prepare(db, c"COMMIT")?
+        rollback: prepare(db, c"ROLLBACK")?
+        prev: prepare(db, c"SELECT created_at FROM posts WHERE id = ?")?
+    }
+}
+
+/// The first column of a one-row query, or -1.
+fn scalar(db: u64, sql: std.ffi.CStr) -> i64 needs { Shim } {
+    let st = Shim.prepare(db, sql)
+    if st == 0 { return -1 }
+    let v = if Shim.step(st) == SQLITE_ROW { Shim.col_int(st, 0) } else { -1 }
+    let _ = Shim.finalize(st)
+    v
+}
+
+/// The tail plan is valid iff post ids are dense (1..n) and created_at never decreases
+/// with id. Then "ORDER BY created_at DESC, id DESC LIMIT 20" is exactly the last 20 rows
+/// of the posts B-tree. Checked once here by SQL, and after every insert by reading the
+/// previous row back from SQLite. Nothing about the data is remembered: the answer only
+/// says which plan to use, and the SQL plan takes over for good if the check ever fails.
+fn check_invariant(db: u64) -> bool needs { Shim } {
+    scalar(db, c"SELECT max(id) = count(*) FROM posts") == 1
+        && scalar(db, c"SELECT count(*) FROM (SELECT created_at < lag(created_at) OVER (ORDER BY id) AS bad FROM posts) WHERE bad") == 0
+}
+
+fn cursor(db: u64, nkey: i32) -> u64 needs { Shim } fails { Fatal } {
+    let c = Shim.cursor_alloc(db, nkey)
+    if c == 0 { fail Fatal { why: "cannot allocate a read cursor" } }
+    c
+}
+
+/// Opens the database at the NUL-terminated `path` for serving. `hold_frames` is
+/// WAL_HOLD_FRAMES except in tests, where a small number makes WAL holds happen early.
+pub fn Db.open(path: [u8], hold_frames: Option<i64>) -> Db needs { Shim } fails { Fatal } {
+    // The invariant scan reads the whole posts table once. Do it on a connection with a
+    // tiny cache, then drop those pages from the page cache, so the server does not start
+    // with ~100 MB charged to it.
+    let plain = Shim.open_plain(path)
+    if plain == 0 { fail Fatal { why: "cannot open the database" } }
+    let tail_ok = check_invariant(plain)
+    let _ = Shim.close(plain)
+    Shim.drop_file_cache(path)
+    let h = Shim.open(path)
+    if h == 0 { fail Fatal { why: "cannot reopen the database" } }
+    let posts_root = scalar(h, c"SELECT rootpage FROM sqlite_master WHERE name='posts'")
+    let users_root = scalar(h, c"SELECT rootpage FROM sqlite_master WHERE name='users'")
+    let likes_idx_root = scalar(h, c"SELECT rootpage FROM sqlite_master WHERE name='likes_post_id_idx'")
+    if posts_root <= 0 || users_root <= 0 || likes_idx_root <= 0 {
+        fail Fatal { why: "schema: missing posts, users or likes_post_id_idx" }
+    }
+    let feed_users: [u64; 20] = [0; 20]
+    for i in 0..FEED_N { feed_users[i] = cursor(h, 0)? }
+    Db {
+        h
+        posts_root: posts_root.to_i32()
+        users_root: users_root.to_i32()
+        likes_idx_root: likes_idx_root.to_i32()
+        cp: cursor(h, 0)?
+        cu: cursor(h, 0)?
+        cl: cursor(h, 1)?
+        feed_users
+        st: prepare_all(h)?
+        tail_ok
+        hold_frames: hold_frames ?? WAL_HOLD_FRAMES
+        post_scratch: Mem.alloc(RECORD_SCRATCH)?
+        side_scratch: Mem.alloc(RECORD_SCRATCH)?
+    }
+}
+
+// ---- transactions
+
+fn Db.begin(mut d: Db) -> bool needs { Shim } {
+    // An I/O error or lack of memory makes SQLite roll the whole batch back by itself. A write
+    // after that would be saved on its own, while the batch's commit fails and answers 500.
+    if d.in_txn { return Shim.autocommit(d.h) == 0 }
+    if run(d.st.begin) != SQLITE_DONE { return false }
+    if Shim.begin_read(d.h) != 0 {
+        // No read transaction on the B-tree: end the SQL one so the next request starts clean.
+        let _ = run(d.st.rollback)
+        return false
+    }
+    d.in_txn = true
+    true
+}
+
+fn Db.open_cursors(mut d: Db) -> bool needs { Shim } {
+    if d.cursors_open { return true }
+    if !d.begin() { return false }
+    let ok = Shim.cursor_open(d.h, d.cp, d.posts_root) == 0
+        && Shim.cursor_open(d.h, d.cu, d.users_root) == 0
+        && Shim.cursor_open(d.h, d.cl, d.likes_idx_root) == 0
+    // Closing ignores a cursor that did not open, so a partial open is undone the usual way.
+    d.cursors_open = true
+    if !ok { d.close_cursors() }
+    ok
+}
+
+pub fn Db.close_cursors(mut d: Db) needs { Shim } {
+    if !d.cursors_open { return }
+    if d.feed_users_open {
+        for c in d.feed_users { Shim.cursor_close(c) }
+        d.feed_users_open = false
+    }
+    Shim.cursor_close(d.cl)
+    Shim.cursor_close(d.cu)
+    Shim.cursor_close(d.cp)
+    d.cursors_open = false
+}
+
+/// Commits the batch. False means its writes were rolled back.
+pub fn Db.commit(mut d: Db) -> bool needs { Shim } {
+    d.close_cursors()
+    if !d.in_txn { return true }
+    d.in_txn = false
+    if run(d.st.commit) != SQLITE_DONE {
+        let _ = run(d.st.rollback)
+        return false
+    }
+    // Keep the WAL bounded: SQLite only restarts it on its own when a write begins with
+    // the log fully backfilled, and group commit never leaves such a moment unless the
+    // loop makes one by holding its writes (see the top).
+    let frames = Shim.wal_frames(d.h)
+    if d.expect_restart && frames != d.frames_at_release {
+        // the first write after a hold: a restarted log has few frames
+        if frames < d.frames_at_release { d.restarts += 1 }
+        d.expect_restart = false
+    }
+    if !d.writes_held && frames > d.hold_frames {
+        d.writes_held = true
+        d.hold_since = Shim.now_ms()
+        d.holds += 1
+        Shim.wal_want_restart(1)
+    }
+    if d.wal_skip > 0 {
+        d.wal_skip -= 1
+    } else if frames > WAL_MAX_FRAMES {
+        d.truncates += 1
+        if Shim.wal_truncate(d.h) != 0 { d.wal_skip = WAL_BUSY_SKIP }
+    }
+    true
+}
+
+/// Called before each batch starts its transaction: ends a hold once the log is fully
+/// backfilled (this batch's write restarts it) or once it has lasted too long.
+pub fn Db.release_hold(mut d: Db) needs { Shim } {
+    if !d.writes_held { return }
+    if Shim.wal_backfilled(d.h) != 0 {
+        d.writes_held = false
+        d.expect_restart = true
+        d.frames_at_release = Shim.wal_frames(d.h)
+    } else if Shim.now_ms() - d.hold_since > WAL_HOLD_MS {
+        d.writes_held = false
+        d.holds_expired += 1
+        Shim.wal_want_restart(0)
+    }
+}
+
+pub fn Db.health_ok(d: Db) -> bool needs { Shim } { run(d.st.health) == SQLITE_ROW }
+
+// ---- reads
+
+/// The post id of the likes_post_id_idx entry under `cl`, or -1 if it cannot be read.
+@inline
+fn Db.like_post_id(d: Db) -> i64 needs { Shim, std.Unsafe } {
+    first_int(record(d.cl, d.side_scratch)) ?? -1
+}
+
+/// Puts `cl` on the first entry whose post id is at least `post_id`.
+fn Db.seek_likes(d: Db, post_id: i64) -> Step needs { Shim } {
+    let res: i32 = 0
+    if Shim.idx_seek_int(d.cl, post_id, mut res) != 0 { return .Failed }
+    if res >= 0 { .Entry } else { step_of(Shim.next(d.cl)) }
+}
+
+/// like_count for one post: one range of likes_post_id_idx. -1 if it cannot be read.
+fn Db.like_count(d: Db, post_id: i64) -> i64 needs { Shim, std.Unsafe } {
+    let n: i64 = 0
+    let at = d.seek_likes(post_id)
+    while at is .Entry {
+        let id = d.like_post_id()
+        if id < 0 { return -1 }
+        if id != post_id { return n }
+        n += 1
+        at = step_of(Shim.next(d.cl))
+    }
+    if at is .Failed { -1 } else { n }
+}
+
+/// Writes a user's name as JSON string contents. Seeks and decodes the SQLite row for
+/// every request, even on a repeat seek.
+fn Db.put_username(d: Db, cur: u64, user_id: i64, mut o: Out) -> Found needs { Shim, std.Unsafe } {
+    let res: i32 = 0
+    if Shim.moveto(cur, user_id, mut res) != 0 { return .Failed }
+    if res != 0 { return .Missing }
+    let p = record(cur, d.side_scratch)
+    let r = Rec {}
+    if !r.decode(p) || r.ncols < 2 { return .Failed }
+    o.put_json(r.bytes_at(p, 1))
+    .Yes
+}
+
+/// Writes the post under `cp` up to and including its author's name, whose row is read through `users`.
+fn Db.put_post(d: Db, id: i64, users: u64, mut o: Out) -> Found needs { Shim, std.Unsafe } {
+    let p = record(d.cp, d.post_scratch)
+    let r = Rec {}
+    if !r.decode(p) || r.ncols < 4 { return .Failed }
+    begin_post(mut o, id, r.bytes_at(p, 2), r.bytes_at(p, 3))
+    d.put_username(users, r.int_at(p, 1), mut o)
+}
+
+/// Opens the feed's own users cursors. Each stays where its row's author seek left it until
+/// the write phase; a single-post lookup uses `cu` and cannot displace any of them.
+fn Db.open_feed_users(mut d: Db) -> bool needs { Shim } {
+    if d.feed_users_open { return true }
+    for i in 0..FEED_N {
+        if Shim.cursor_open(d.h, d.feed_users[i], d.users_root) != 0 {
+            // Undo the ones that did open, so the next feed starts over and never seeks a
+            // cursor that is not open.
+            for k in 0..i { Shim.cursor_close(d.feed_users[k]) }
+            return false
+        }
+    }
+    d.feed_users_open = true
+    true
+}
+
+/// Writes the feed object. False if a read failed; what `o` holds is then dropped.
+pub fn Db.write_feed(mut d: Db, mut o: Out) -> bool needs { Shim, std.Unsafe, std.sys.Stdio } {
+    if !d.open_cursors() { return false }
+    if !d.tail_ok { return d.write_feed_sql(mut o) }
+    o.put_bytes("{\"posts\":[")
+    let empty: i32 = 0
+    if Shim.last(d.cp, mut empty) != 0 { return false }
+    if empty != 0 {
+        o.put_bytes("]}")
+        return true
+    }
+    let max_id = Shim.rowid(d.cp)
+    let lo = std.num.max(max_id - (FEED_N.to_i64() - 1), 1)
+    // One range scan of likes_post_id_idx covers all 20 like counts.
+    let counts: [i64; 20] = [0; 20]
+    let at = d.seek_likes(lo)
+    while at is .Entry {
+        let id = d.like_post_id()
+        if id < 0 { return false }
+        if id > max_id { break }
+        if id >= lo { counts[(id - lo).to_u64()] += 1 }
+        at = step_of(Shim.next(d.cl))
+    }
+    if at is .Failed { return false }
+    // Then the last 20 rows of posts, newest first.
+    if !d.open_feed_users() { return false }
+    for k in 0..FEED_N {
+        let id = Shim.rowid(d.cp)
+        if k > 0 { o.put(',') }
+        let found = d.put_post(id, d.feed_users[k], mut o)
+        if found == .Missing {
+            // The reference query joins users, so it leaves this post out and shows an older
+            // one. Only that query can answer from here on.
+            std.sys.Stdio.eprintln("post $id has no author row; feed served by the SQL plan from now on")
+            d.tail_ok = false
+            o.clear()
+            return d.write_feed_sql(mut o)
+        }
+        if found != .Yes { return false }
+        let count = if id >= lo && id <= max_id { counts[(id - lo).to_u64()] } else { d.like_count(id) }
+        if count < 0 { return false }
+        end_post(mut o, count)
+        let rc = Shim.prev(d.cp)
+        if rc == SQLITE_DONE { break } // fewer than FEED_N posts
+        if rc != 0 { return false }
+    }
+    o.put_bytes("]}")
+    true
+}
+
+/// The feed object from the reference query. False if it stopped on an error.
+fn Db.write_feed_sql(d: Db, mut o: Out) -> bool needs { Shim, std.Unsafe } {
+    let st = d.st.feed_sql
+    o.put_bytes("{\"posts\":[")
+    let first = true
+    let rc = Shim.step(st)
+    while rc == SQLITE_ROW {
+        if !first { o.put(',') }
+        first = false
+        write_post_obj(mut o, Shim.col_int(st, 0), column(st, 1), column(st, 2), column(st, 3), Shim.col_int(st, 4))
+        rc = Shim.step(st)
+    }
+    let _ = Shim.reset(st)
+    o.put_bytes("]}")
+    rc == SQLITE_DONE
+}
+
+/// Writes {"post":{...}}.
+pub fn Db.write_post(mut d: Db, id: i64, mut o: Out) -> Found needs { Shim, std.Unsafe } {
+    if !d.open_cursors() { return .Failed }
+    let res: i32 = 0
+    if Shim.moveto(d.cp, id, mut res) != 0 { return .Failed }
+    if res != 0 { return .Missing }
+    o.put_bytes("{\"post\":")
+    // A post whose author has no row is Missing: the reference query joins users.
+    let found = d.put_post(id, d.cu, mut o)
+    if found != .Yes { return found }
+    let likes = d.like_count(id)
+    if likes < 0 { return .Failed }
+    end_post(mut o, likes)
+    o.put('}')
+    .Yes
+}
+
+// ---- writes (call close_cursors() first; the caller commits)
+
+/// Inserts a post. On success returns its id and writes created_at to `created`
+/// (CREATED_LEN bytes).
+pub fn Db.insert_post(mut d: Db, user_id: i64, body: Mem, created: Mem) -> Option<i64> needs { Shim, std.Unsafe } {
+    if !d.begin() { return .None }
+    let st = d.st.insert_post
+    if Shim.bind_int(st, 1, user_id) != 0 || Shim.bind_text(st, 2, body.addr, body.len.to_i32()) != 0 { return .None }
+    let id: i64 = 0
+    let ok = false
+    if Shim.step(st) == SQLITE_ROW {
+        id = Shim.col_int(st, 0)
+        let stamp = column(st, 1)
+        if stamp.len == CREATED_LEN {
+            created.copy_from(stamp)
+            // The row is the statement's only one; the step after it reports whether the
+            // insert finished cleanly.
+            ok = Shim.step(st) == SQLITE_DONE
+        }
+    }
+    let _ = Shim.reset(st)
+    if !ok { return .None }
+    // Keep the tail-plan invariant honest: the row before this one must exist (dense ids)
+    // and must not be newer (monotonic created_at); read it back.
+    if d.tail_ok {
+        let prev = d.st.prev
+        d.tail_ok = false
+        if Shim.bind_int(prev, 1, id - 1) == 0 && Shim.step(prev) == SQLITE_ROW {
+            let before = column(prev, 0)
+            d.tail_ok = before.len == CREATED_LEN && !later(before, created)
+        }
+        let _ = Shim.reset(prev)
+    }
+    .Some(id)
+}
+
+pub fn Db.like(mut d: Db, user_id: i64, post_id: i64) -> Liked needs { Shim } {
+    if !d.begin() { return .Failed }
+    if Shim.bind_int(d.st.post_exists, 1, post_id) != 0 { return .Failed }
+    let found = run(d.st.post_exists)
+    if found == SQLITE_DONE { return .Missing }
+    if found != SQLITE_ROW { return .Failed }
+    let st = d.st.insert_like
+    if Shim.bind_int(st, 1, user_id) != 0 || Shim.bind_int(st, 2, post_id) != 0 { return .Failed }
+    if run(st) != SQLITE_DONE { return .Failed }
+    if Shim.changes(d.h) == 1 { .New } else { .Already }
+}
+
+/// True if `a` sorts after `b` as bytes (equal lengths).
+fn later(a: Mem, b: Mem) -> bool needs { std.Unsafe } {
+    for i in 0..a.len {
+        if a.at(i) != b.at(i) { return a.at(i) > b.at(i) }
+    }
+    false
+}

@@ -1,0 +1,10 @@
+/// The feed server. build.sh puts the two C libraries it links in `build/`.
+Package {
+    name: "feed"
+    src: "src"
+    entry: "feed.main"
+    ffi: Ffi {
+        symbols: ["sh_*", "sq_*", "bt_*", "memcpy"]
+        linux: Link { libs: ["feedshim", "uring", "m", "pthread"], lib_dirs: ["build"] }
+    }
+}

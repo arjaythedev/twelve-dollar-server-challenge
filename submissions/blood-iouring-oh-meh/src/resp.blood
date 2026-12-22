@@ -1,0 +1,119 @@
+/// Response arenas. A batch writes its responses back to back into an arena; each send
+/// points into it (no copy) and holds a reference until its completion arrives. An arena
+/// is reused once nothing in flight points into it.
+namespace feed
+
+const HDR_RESERVE: u64 = 128
+const ARENA_SIZE: u64 = 1_048_576
+
+// Upper bounds for the variable-size responses, so an arena is reserved tightly: a post
+// object is at most ~3 KB (500 code points escaped as \u00XX) plus a username; the feed is
+// 20 of them; a created post echoes a token's username.
+pub const SMALL_MAX: u64 = 128
+pub const POST_MAX: u64 = 32_768
+pub const FEED_MAX: u64 = 98_304
+pub const CREATE_MAX: u64 = 65_536
+
+/// `Resp.arena` of a constant response, which no arena holds.
+pub const NO_ARENA: u32 = 0xFFFF_FFFF
+
+@derive(Copy)
+struct Arena {
+    room: Mem
+    used: u64
+    inflight: u64
+}
+
+/// Bytes ready to send, and the arena that holds them.
+@derive(Copy)
+pub struct Resp {
+    bytes: Mem
+    arena: u32
+}
+
+fn status_line(status: u32) -> str {
+    match status {
+        200 => "HTTP/1.1 200 OK\r\n"
+        201 => "HTTP/1.1 201 Created\r\n"
+        400 => "HTTP/1.1 400 Bad Request\r\n"
+        401 => "HTTP/1.1 401 Unauthorized\r\n"
+        404 => "HTTP/1.1 404 Not Found\r\n"
+        413 => "HTTP/1.1 413 Content Too Large\r\n"
+        503 => "HTTP/1.1 503 Service Unavailable\r\n"
+        _ => "HTTP/1.1 500 Internal Server Error\r\n"
+    }
+}
+
+/// What every header has between the status line and the length's digits.
+const FIXED_HEADERS: str = "Content-Type: application/json\r\nContent-Length: "
+
+/// Writes the header so that it ends exactly where the body starts, `HDR_RESERVE` bytes
+/// into `room`; returns where it starts.
+fn write_header(room: Mem, status: u32, body_len: u64) -> u64 needs { Shim, std.Unsafe } {
+    let line = status_line(status)
+    let start = HDR_RESERVE - (line.len() + FIXED_HEADERS.len() + std.text.decimal_len(body_len) + 4)
+    let o = Out.over(room.sub(start, HDR_RESERVE))
+    o.put_bytes(line)
+    o.put_bytes(FIXED_HEADERS)
+    o.put_int(body_len.to_i64())
+    o.put_bytes("\r\n\r\n")
+    start
+}
+
+/// A constant response, built once and never freed.
+pub fn const_resp(status: u32, body: str) -> Resp needs { Shim, std.Unsafe } fails { Fatal } {
+    let room = Mem.alloc(HDR_RESERVE + body.len())?
+    room.sub(HDR_RESERVE, room.len).fill_from(body)
+    let start = write_header(room, status, body.len())
+    Resp { bytes: room.sub(start, room.len), arena: NO_ARENA }
+}
+
+pub struct Arenas {
+    all: Vec<Arena>
+    cur: u64
+}
+
+fn new_arena() -> Arena needs { Shim } fails { Fatal } { Arena { room: Mem.alloc(ARENA_SIZE)?, used: 0, inflight: 0 } }
+
+pub fn Arenas.new() -> Arenas needs { Shim } fails { Fatal } {
+    Arenas { all: [new_arena()?], cur: 0 }
+}
+
+/// Makes the current arena one with room for `need` more bytes.
+fn Arenas.ensure(mut a: Arenas, need: u64) needs { Shim } fails { Fatal } {
+    if a.all[a.cur].used + need <= ARENA_SIZE { return }
+    for i in 0..a.all.len() {
+        if i != a.cur && a.all[i].inflight == 0 {
+            a.all[i].used = 0
+            a.cur = i
+            return
+        }
+    }
+    a.all.push(new_arena()?)
+    a.cur = a.all.len() - 1
+}
+
+/// Starts a response body of at most `max_body` bytes. Each `begin` is followed by its
+/// `finish` (or dropped) before the next `begin`.
+pub fn Arenas.begin(mut a: Arenas, max_body: u64) -> Out needs { Shim } fails { Fatal } {
+    a.ensure(HDR_RESERVE + max_body)?
+    let cur = a.all[a.cur]
+    let body = cur.used + HDR_RESERVE
+    Out.over(cur.room.sub(body, body + max_body))
+}
+
+/// Finishes the body `begin` started: writes the header just before it and accounts the
+/// send. `None` if the body did not fit, in which case nothing is kept.
+pub fn Arenas.finish(mut a: Arenas, status: u32, body: Out) -> Option<Resp> needs { Shim, std.Unsafe } {
+    if body.full { return .None }
+    let cur = a.all[a.cur]
+    let end = cur.used + HDR_RESERVE + body.n
+    let start = cur.used + write_header(cur.room.sub(cur.used, end), status, body.n)
+    a.all[a.cur].used = end
+    a.all[a.cur].inflight += 1
+    .Some(Resp { bytes: cur.room.sub(start, end), arena: a.cur.to_u32() })
+}
+
+pub fn Arenas.release(mut a: Arenas, arena: u32) {
+    if arena != NO_ARENA { a.all[arena.to_u64()].inflight -= 1 }
+}

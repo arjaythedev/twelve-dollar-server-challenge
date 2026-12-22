@@ -412,7 +412,11 @@ conflicts with the merged #82 folder) scored **230,000** on the standard 4-sourc
 2-bit CLOCK page-cache eviction, huge-page response arena, a `raw_cmp` builtin, smaller buffer ring; merged
 2026-12-22, above #636's 285,000 row). The 304,000 hold had 0 errors (32,073 req/s during the hold); 320,000 passed
 the 2-minute probe but failed the 5-minute hold on p95/p99 (971 ms / 2.6 s, 85 % CPU), 330,000 failed the 2-minute
-probe on p95/p99 (1.6 / 3.5 s, 0 err) and 340,000 on errors (11.6 %, connection refused). Before that it was scored at
+probe on p95/p99 (1.6 / 3.5 s, 0 err) and 340,000 on errors (11.6 %, connection refused). Its follow-up **#641**
+(`bb4e367`, HolyPHP source re-pinned to `8906f43`, `iarr_sort3` builtin; closed by its author mid-run in favour of
+#642, not merged) held **300,000** (28,304 req/s, p95 474.4 / p99 990.6 ms, 0 err, 77 % CPU, 24 µs/req, 879 MB,
+2026-12-22); 310,000 failed the 2-minute probe on p95/p99 (1.2 / 1.5 s, 86 % CPU) and 320,000 on p95/p99 (804 ms /
+1.3 s, 84 % CPU). Before that it was scored at
 **#636** at commit **`ad9e7d2`** (**285,000**, HolyPHP source re-pinned to `31acfdc`,
 150 MiB custom page cache, index warmup at startup, the periodic full-DB page-cache drop off by default; merged
 2026-12-22, above #490's 270,000 row). The 285,000 hold had 0 errors (30,093 req/s during the hold); 300,000 passed

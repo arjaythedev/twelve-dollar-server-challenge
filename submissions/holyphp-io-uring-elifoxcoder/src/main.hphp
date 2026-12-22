@@ -41,8 +41,6 @@ class Server {
     /* Flat unboxed connection tables (indexed by fd / direct handle) */
     pub int $socks = 0;
     pub int $socksPtr = 0;
-    pub int $lasts = 0;
-    pub int $lastsPtr = 0;
     pub int $sockList = 0;
     pub int $sockListPtr = 0;
     pub int $sockListLen = 0;
@@ -103,6 +101,12 @@ class Server {
     pub int $fCountsPtr = 0;
     pub int $fPostHits = 0;
     pub int $fPostHitsPtr = 0;
+    pub int $fRecCols = 0;
+    pub int $fRecColsPtr = 0;
+    pub int $uRecCols = 0;
+    pub int $uRecColsPtr = 0;
+    pub int $pRecCols = 0;
+    pub int $pRecColsPtr = 0;
 
     /* Compact HeldWrite parallel slabs (Phase 1 -> Phase 2 group commit) */
     pub int $wCap = 16384;
@@ -135,7 +139,7 @@ class Server {
     pub array $wCat = [];
 
     /* Write window tuning */
-    pub int $writeGroupMs = 8;
+    pub int $writeGroupMs = 12;
     pub int $writeBatchCap = 192;
     pub int $writeGroupStart = 0;
     pub bool $retryingWrites = false;
@@ -466,14 +470,12 @@ class Server {
             epoll_add($ls);
         }
 
-        /* Allocate flat unboxed slabs once */
+        /* Allocate flat unboxed slabs once (socks packs (relSec<<32)|seq -> 1 THP slab) */
         $this->socks = iarr_new(655360);
         unsafe { $this->socksPtr = iarr_data_ptr($this->socks); }
         if ($this->idleSweep == 1) {
-            $this->lasts = iarr_new(655360);
             $this->sockList = iarr_new(655360);
             unsafe {
-                $this->lastsPtr = iarr_data_ptr($this->lasts);
                 $this->sockListPtr = iarr_data_ptr($this->sockList);
             }
         }
@@ -511,12 +513,18 @@ class Server {
             $this->fHits     = iarr_new_uninit(60);
             $this->fCounts   = iarr_new_uninit(256);
             $this->fPostHits = iarr_new_uninit(60);
+            $this->fRecCols  = iarr_new_uninit(320);
+            $this->uRecCols  = iarr_new_uninit(160);
+            $this->pRecCols  = iarr_new_uninit(16);
             $this->fRowsPtr     = iarr_data_ptr($this->fRows);
             $this->fPostIdsPtr  = iarr_data_ptr($this->fPostIds);
             $this->fUidsPtr     = iarr_data_ptr($this->fUids);
             $this->fHitsPtr     = iarr_data_ptr($this->fHits);
             $this->fCountsPtr   = iarr_data_ptr($this->fCounts);
             $this->fPostHitsPtr = iarr_data_ptr($this->fPostHits);
+            $this->fRecColsPtr  = iarr_data_ptr($this->fRecCols);
+            $this->uRecColsPtr  = iarr_data_ptr($this->uRecCols);
+            $this->pRecColsPtr  = iarr_data_ptr($this->pRecCols);
 
             /* Compact HeldWrite parallel slabs */
             $this->wKind   = iarr_new($this->wCap);
@@ -743,11 +751,12 @@ class Server {
     public function accept_all(int $listener): void {
         unsafe {
             $sPtr = $this->socksPtr;
-            $lPtr = $this->lastsPtr;
             $slPtr = $this->sockListPtr;
             if ($sPtr == 0) { return; }
-            $doIdle = ($this->idleSweep == 1 && $lPtr != 0 && $slPtr != 0);
-            $now = $this->nowSec;
+            $doIdle = ($this->idleSweep == 1 && $slPtr != 0);
+            $rel = $this->nowSec - $this->start + 1;
+            if ($rel < 1) { $rel = 1; }
+            $relHi = $rel << 32;
             while (true) {
                 $s = stream_socket_accept2($listener, 0);
                 if ($s === false) {
@@ -759,15 +768,14 @@ class Server {
                 }
                 $fd = intval($s);
                 if ($fd <= 0 || $fd >= 655360) { return; }
-                $this->connectionSeq = $this->connectionSeq + 1;
-                i64_set($sPtr, $fd, $this->connectionSeq);
+                $seq = ($this->connectionSeq + 1) & 2147483647;
+                if ($seq == 0) { $seq = 1; }
+                $this->connectionSeq = $seq;
+                i64_set($sPtr, $fd, $relHi | $seq);
                 $this->nconn = $this->nconn + 1;
-                if ($doIdle) {
-                    i64_set($lPtr, $fd, $now + 1);
-                    if ($this->sockListLen < 655360) {
-                        i64_set($slPtr, $this->sockListLen, $fd);
-                        $this->sockListLen = $this->sockListLen + 1;
-                    }
+                if ($doIdle && $this->sockListLen < 655360) {
+                    i64_set($slPtr, $this->sockListLen, $fd);
+                    $this->sockListLen = $this->sockListLen + 1;
                 }
                 epoll_add($fd);
             }
@@ -780,17 +788,18 @@ class Server {
         if ($n == 0) { return; }
         unsafe {
             $sPtr = $this->socksPtr;
-            $lPtr = $this->lastsPtr;
             $slPtr = $this->sockListPtr;
-            if ($sPtr == 0 || $lPtr == 0 || $slPtr == 0) { return; }
+            if ($sPtr == 0 || $slPtr == 0) { return; }
+            $nowRel = $now - $this->start + 1;
             $budget = 2048;
             $timeout = $this->idleTimeout;
             while ($budget > 0 && $this->sweepPos < $n) {
                 $fd = i64_at($slPtr, $this->sweepPos);
                 $this->sweepPos = $this->sweepPos + 1;
                 $budget = $budget - 1;
-                if (i64_at($sPtr, $fd) == 0) { continue; }
-                if ($now - i64_at($lPtr, $fd) >= $timeout) {
+                $entry = i64_at($sPtr, $fd);
+                if ($entry == 0) { continue; }
+                if ($nowRel - ($entry >> 32) >= $timeout) {
                     $this->close_fd($fd);
                 }
             }
@@ -819,9 +828,6 @@ class Server {
                 if (i64_at($sPtr, $fd) != 0) {
                     $this->nconn = $this->nconn - 1;
                     i64_set($sPtr, $fd, 0);
-                }
-                if ($this->idleSweep == 1 && $this->lastsPtr != 0) {
-                    i64_set($this->lastsPtr, $fd, 0);
                 }
             }
         }
@@ -871,8 +877,16 @@ class Server {
         }
         if ($this->idleSweep == 1) {
             unsafe {
-                $lPtr = $this->lastsPtr;
-                if ($lPtr != 0) { i64_set($lPtr, $fd, $this->sweep + 1); }
+                $sPtr = $this->socksPtr;
+                if ($sPtr != 0) {
+                    $cur = i64_at($sPtr, $fd);
+                    if ($cur != 0) {
+                        $rel = $this->sweep - $this->start + 1;
+                        if ($rel < 1) { $rel = 1; }
+                        $want = ($rel << 32) | ($cur & 2147483647);
+                        if ($want != $cur) { i64_set($sPtr, $fd, $want); }
+                    }
+                }
             }
         }
         /* Fast path (99.99%): zero-copy parse directly from provided buffer */
@@ -974,17 +988,14 @@ class Server {
             sqlite_reset($this->stmtHealth);
             $up = $this->nowSec - $this->start;
             if ($up < 0) { $up = 0; }
-            $sb = sb_new();
-            sb_reserve($sb, 128);
-            sb_put($sb, '{"status":"ok","db":"ok","uptime_s":');
-            sb_int($sb, $up);
+            $sb = sb_new_reserve(128);
+            sb_kv_int($sb, '{"status":"ok","db":"ok","uptime_s":', $up);
             sb_put($sb, '}');
             $this->send_sb_status($fd, $sb, 200, $reqClose);
         } else {
             $e = sqlite_errmsg($this->db);
             sqlite_reset($this->stmtHealth);
-            $sb = sb_new();
-            sb_reserve($sb, 256);
+            $sb = sb_new_reserve(256);
             sb_put($sb, '{"status":"degraded","db":"unreachable","error":');
             sb_json_str($sb, $e);
             sb_put($sb, '}');
@@ -1020,147 +1031,63 @@ class Server {
         $this->on_feed_sql($fd, $reqClose);
     }
 
-    public function raw_bytes_gt(int $p1, int $l1, int $p2, int $l2): bool {
-        unsafe {
-            if ($p1 == 0 || $p2 == 0) { return false; }
-            $m = $l1 < $l2 ? $l1 : $l2;
-            $k = 0;
-            while ($k + 4 <= $m && u32_at($p1, $k) == u32_at($p2, $k)) {
-                $k = $k + 4;
-            }
-            while ($k < $m) {
-                $b1 = u8_at($p1, $k);
-                $b2 = u8_at($p2, $k);
-                if ($b1 != $b2) { return $b1 > $b2; }
-                $k = $k + 1;
-            }
-            return $l1 > $l2;
-        }
-    }
-
     /* Ultra-tight single-crossing /feed:
-     *  - bt_tail_into (1 C call, isolated feedCur[32], 0 allocs)
-     *  - bt_count_range (1 ping-pong likes index scan)
-     *  - bt_multi_seek_slots (1 C call, isolated btUsers feedCur[pid & 31])
-     *  - Stride-8 fRows (<< 3), inline user decode + direct cntData read during
-     *    render, combined '},{"id":' puts, and sb_bytes for 24B ASCII created_at. */
+     *  - bt_tail_into (1 C call, isolated feedCur[32], 0 allocs) -> fPostHits
+     *  - bt_records_parse_batch (1 C call, ~135 ns for all 20 rows) -> fRecCols
+     *  - bt_count_range (1 ping-pong likes index scan) -> fCounts
+     *  - bt_multi_seek_slots (1 C call, isolated btUsers feedCur[pid & 31]) -> fHits
+     *  - bt_records_parse_batch (1 C call for all 20 authors) -> uRecCols
+     *  - 2 MiB THP response arena (sb_new_reserve) + fused sb_kv_* (5 calls/row). */
     public function on_feed_bt_tail(int $fd, bool $reqClose): bool {
         unsafe {
-            $rowData = $this->fRowsPtr;
             $pidData = $this->fPostIdsPtr;
             $uidData = $this->fUidsPtr;
-            $hitData = $this->fHitsPtr;
+            $pHitData = $this->fPostHitsPtr;
+            $uHitData = $this->fHitsPtr;
             $cntData = $this->fCountsPtr;
-            if ($rowData == 0 || $pidData == 0 || $uidData == 0 || $hitData == 0 || $cntData == 0) {
+            $fRecPtr = $this->fRecColsPtr;
+            $uRecPtr = $this->uRecColsPtr;
+            if ($pidData == 0 || $uidData == 0 || $pHitData == 0 || $uHitData == 0 ||
+                $cntData == 0 || $fRecPtr == 0 || $uRecPtr == 0) {
                 return false;
             }
 
-            $n = bt_tail_into($this->btPosts, 20, $this->fPostIds, $this->fHits);
+            $n = bt_tail_into($this->btPosts, 20, $this->fPostIds, $this->fPostHits);
             if ($n < 0 || $n > 20) { return false; }
             if ($n == 0) {
-                $sb = sb_new();
-                sb_reserve($sb, 64);
+                $sb = sb_new_reserve(64);
                 sb_put($sb, '{"posts":[]}');
                 $this->send_sb_status($fd, $sb, 200, $reqClose);
                 return true;
+            }
+
+            /* Decode all 20 post records in ONE C crossing (stride 16 = << 4) */
+            if (bt_records_parse_batch($this->fPostHits, $n, $this->fRecCols, 4) != $n) {
+                return false;
             }
 
             $prevCatPtr = 0;
             $prevCatLen = 0;
             $i = 0;
             while ($i < $n) {
-                $id = i64_at($pidData, $i);
-                $p = i64_at($hitData, $i * 3 + 1);
-                $psz = i64_at($hitData, $i * 3 + 2);
-                if ($p == 0 || $psz < 5) { return false; }
-
-                $uid = 0;
-                $bo = 0; $bl = 0;
-                $co = 0; $cl = 0;
-                $k = 0;
-                $hdr = u8_at($p, 0);
-                if ($hdr < 128) {
-                    $k = 1;
-                } else {
-                    $hdr = 0; $vn = 0; $done = false;
-                    while ($vn < 5 && $k < $psz) {
-                        $vb = u8_at($p, $k);
-                        $k = $k + 1;
-                        $hdr = ($hdr << 7) | ($vb & 127);
-                        $vn = $vn + 1;
-                        if ($vb < 128) { $done = true; break; }
-                    }
-                    if (!$done) { return false; }
-                }
-                if ($hdr < $k || $hdr > $psz || $k >= $hdr || u8_at($p, $k) != 0) { return false; }
-                $k = $k + 1;
-                if ($k >= $hdr) { return false; }
-                $st1 = u8_at($p, $k); $k = $k + 1;
-                if ($st1 >= 128 || $k >= $hdr) { return false; }
-                $st2 = u8_at($p, $k); $k = $k + 1;
-                if ($st2 >= 128) {
-                    if ($k >= $hdr) { return false; }
-                    $vb = u8_at($p, $k);
-                    $st2 = (($st2 & 127) << 7) | ($vb & 127);
-                    $k = $k + 1;
-                    if ($vb >= 128) { return false; }
-                }
-                if ($k >= $hdr) { return false; }
-                $st3 = u8_at($p, $k); $k = $k + 1;
-                if ($st3 >= 128) {
-                    if ($k >= $hdr) { return false; }
-                    $vb = u8_at($p, $k);
-                    $st3 = (($st3 & 127) << 7) | ($vb & 127);
-                    $k = $k + 1;
-                    if ($vb >= 128) { return false; }
-                }
-                if ($k != $hdr || $st2 < 13 || ($st2 & 1) == 0 || $st3 < 13 || ($st3 & 1) == 0) {
+                $r = $i << 4;
+                $uid = i64_at($fRecPtr, $r + 7);
+                $st2 = i64_at($fRecPtr, $r + 8);
+                $st3 = i64_at($fRecPtr, $r + 12);
+                if ($uid <= 0 || $st2 < 13 || ($st2 & 1) == 0 || $st3 < 13 || ($st3 & 1) == 0) {
                     return false;
                 }
-                $l1 = 0;
-                if ($st1 == 2) {
-                    $l1 = 2;
-                    if ($hdr + 2 > $psz) { return false; }
-                    $uid = (u8_at($p, $hdr) << 8) | u8_at($p, $hdr + 1);
-                } else if ($st1 == 3) {
-                    $l1 = 3;
-                    if ($hdr + 3 > $psz) { return false; }
-                    $uid = (u8_at($p, $hdr) << 16) | (u8_at($p, $hdr + 1) << 8) | u8_at($p, $hdr + 2);
-                } else if ($st1 == 1) {
-                    $l1 = 1;
-                    if ($hdr + 1 > $psz) { return false; }
-                    $uid = u8_at($p, $hdr);
-                } else if ($st1 == 9) {
-                    $uid = 1;
-                } else if ($st1 == 4 || $st1 == 5 || $st1 == 6) {
-                    $l1 = ($st1 == 4) ? 4 : (($st1 == 5) ? 6 : 8);
-                    if ($hdr + $l1 > $psz) { return false; }
-                    $j = 0;
-                    while ($j < $l1) { $uid = ($uid << 8) | u8_at($p, $hdr + $j); $j = $j + 1; }
-                } else if ($st1 != 8) {
-                    return false;
-                }
-                $bo = $hdr + $l1;
-                $bl = ($st2 - 13) >> 1;
-                $co = $bo + $bl;
-                $cl = ($st3 - 13) >> 1;
-                if ($co + $cl > $psz || $uid <= 0) { return false; }
+                $p = i64_at($pHitData, $i * 3 + 1);
+                $co = i64_at($fRecPtr, $r + 13);
+                $cl = i64_at($fRecPtr, $r + 14);
 
                 /* Runtime monotonic created_at guard */
-                if ($i > 0 && $this->raw_bytes_gt($p + $co, $cl, $prevCatPtr, $prevCatLen)) {
+                if ($i > 0 && raw_cmp($p + $co, $cl, $prevCatPtr, $prevCatLen) > 0) {
                     $this->tailSafe = false;
                     return false;
                 }
                 $prevCatPtr = $p + $co;
                 $prevCatLen = $cl;
-
-                $base = $i << 3;
-                i64_set($rowData, $base,     $id);
-                i64_set($rowData, $base + 1, $p);
-                i64_set($rowData, $base + 2, $bo);
-                i64_set($rowData, $base + 3, $bl);
-                i64_set($rowData, $base + 4, $co);
-                i64_set($rowData, $base + 5, $cl);
                 i64_set($uidData, $i, $uid);
                 $i = $i + 1;
             }
@@ -1173,50 +1100,47 @@ class Server {
                 return false;
             }
 
-            /* Single-crossing batched author lookup into isolated feedCur[pid & 31] */
+            /* Single-crossing batched author lookup + batch record decode (stride 8 = << 3) */
             if (!bt_multi_seek_slots($this->btUsers, $this->fUids, $this->fPostIds, $n, $this->fHits)) {
                 return false;
             }
+            if (bt_records_parse_batch($this->fHits, $n, $this->uRecCols, 2) != $n) {
+                return false;
+            }
 
-            /* Single render loop: decode author inline & read cntData directly */
-            $sb = sb_new();
-            sb_reserve($sb, 8192);
-            sb_put($sb, '{"posts":[{"id":');
+            /* Single render loop into 2 MiB THP response arena with fused sb_kv_* */
+            $sb = sb_new_reserve(8192);
             $i = 0;
             while ($i < $n) {
-                if (i64_at($hitData, $i * 3) == 0) { sb_discard($sb); return false; }
-                $up = i64_at($hitData, $i * 3 + 1);
-                $us = i64_at($hitData, $i * 3 + 2);
-                if ($up == 0 || $us < 3) { sb_discard($sb); return false; }
-                $uh = u8_at($up, 0);
-                $st = u8_at($up, 2);
-                if ($st >= 128 && $us > 3) {
-                    $st = (($st & 127) << 7) | u8_at($up, 3);
-                }
-                if ($st < 13 || ($st & 1) == 0) { sb_discard($sb); return false; }
-                $al = ($st - 13) >> 1;
-                if ($uh <= 0 || $uh + $al > $us) { sb_discard($sb); return false; }
+                $uBase = $i << 3;
+                $ust = i64_at($uRecPtr, $uBase + 4);
+                if ($ust < 13 || ($ust & 1) == 0) { sb_discard($sb); return false; }
+                $up = i64_at($uHitData, $i * 3 + 1);
+                $ao = i64_at($uRecPtr, $uBase + 5);
+                $al = i64_at($uRecPtr, $uBase + 6);
 
-                if ($i > 0) { sb_put($sb, '},{"id":'); }
-                $base = $i << 3;
-                $id = i64_at($rowData, $base);
-                $pp = i64_at($rowData, $base + 1);
-                $cl = i64_at($rowData, $base + 5);
-                sb_int($sb, $id);
-                sb_put($sb, ',"body":');
-                sb_json($sb, $pp + i64_at($rowData, $base + 2), i64_at($rowData, $base + 3));
-                if ($cl == 24) {
-                    sb_put($sb, ',"created_at":"');
-                    sb_bytes($sb, $pp + i64_at($rowData, $base + 4), 24);
-                    sb_put($sb, '","author":');
+                $r = $i << 4;
+                $id = i64_at($pidData, $i);
+                $pp = i64_at($pHitData, $i * 3 + 1);
+                $bo = i64_at($fRecPtr, $r + 9);
+                $bl = i64_at($fRecPtr, $r + 10);
+                $co = i64_at($fRecPtr, $r + 13);
+                $cl = i64_at($fRecPtr, $r + 14);
+
+                if ($i == 0) {
+                    sb_kv_int($sb, '{"posts":[{"id":', $id);
                 } else {
-                    sb_put($sb, ',"created_at":');
-                    sb_json($sb, $pp + i64_at($rowData, $base + 4), $cl);
-                    sb_put($sb, ',"author":');
+                    sb_kv_int($sb, '},{"id":', $id);
                 }
-                sb_json($sb, $up + $uh, $al);
-                sb_put($sb, ',"like_count":');
-                sb_int($sb, i64_at($cntData, $id - $lo));
+                sb_kv_json($sb, ',"body":', $pp + $bo, $bl);
+                if ($cl == 24) {
+                    sb_kv_bytes($sb, ',"created_at":"', $pp + $co, 24);
+                    sb_kv_json($sb, '","author":', $up + $ao, $al);
+                } else {
+                    sb_kv_json($sb, ',"created_at":', $pp + $co, $cl);
+                    sb_kv_json($sb, ',"author":', $up + $ao, $al);
+                }
+                sb_kv_int($sb, ',"like_count":', i64_at($cntData, $id - $lo));
                 $i = $i + 1;
             }
             sb_put($sb, '}]}');
@@ -1421,12 +1345,16 @@ class Server {
 
     /* Sorted-sweep GET /posts/:id:
      *  - bt_fetch_sorted on posts (pure sqlite3BtreeNext() on L1-hot leaf!)
-     *  - bt_fetch_slot on users (isolated 32-slot pool)
-     *  - bt_count_key on likes (forward sqlite3BtreeNext() sweep + ping-pong) */
+     *  - bt_record_parse (1 C call)
+     *  - bt_fetch_slot + bt_record_parse on users (isolated 32-slot pool)
+     *  - bt_count_key on likes (forward sqlite3BtreeNext() sweep + ping-pong)
+     *  - 2 MiB THP response arena (sb_new_reserve) + fused sb_kv_* */
     public function on_post_bt_id_sorted(int $fd, int $id, bool $reqClose): bool {
         unsafe {
             $sOutPtr = $this->slotOutPtr;
-            if ($sOutPtr == 0) { return false; }
+            $pRecPtr = $this->pRecColsPtr;
+            $uRecPtr = $this->uRecColsPtr;
+            if ($sOutPtr == 0 || $pRecPtr == 0 || $uRecPtr == 0) { return false; }
 
             $rc = bt_fetch_sorted($this->btPosts, $id, $this->slotOut);
             if ($rc == 0) {
@@ -1438,77 +1366,17 @@ class Server {
             $psz = i64_at($sOutPtr, 1);
             if ($p == 0 || $psz < 5) { return false; }
 
-            $uid = 0;
-            $bo = 0; $bl = 0;
-            $co = 0; $cl = 0;
-            $k = 0;
-            $hdr = u8_at($p, 0);
-            if ($hdr < 128) {
-                $k = 1;
-            } else {
-                $hdr = 0; $vn = 0; $done = false;
-                while ($vn < 5 && $k < $psz) {
-                    $vb = u8_at($p, $k);
-                    $k = $k + 1;
-                    $hdr = ($hdr << 7) | ($vb & 127);
-                    $vn = $vn + 1;
-                    if ($vb < 128) { $done = true; break; }
-                }
-                if (!$done) { return false; }
-            }
-            if ($hdr < $k || $hdr > $psz || $k >= $hdr || u8_at($p, $k) != 0) { return false; }
-            $k = $k + 1;
-            if ($k >= $hdr) { return false; }
-            $st1 = u8_at($p, $k); $k = $k + 1;
-            if ($st1 >= 128 || $k >= $hdr) { return false; }
-            $st2 = u8_at($p, $k); $k = $k + 1;
-            if ($st2 >= 128) {
-                if ($k >= $hdr) { return false; }
-                $vb = u8_at($p, $k);
-                $st2 = (($st2 & 127) << 7) | ($vb & 127);
-                $k = $k + 1;
-                if ($vb >= 128) { return false; }
-            }
-            if ($k >= $hdr) { return false; }
-            $st3 = u8_at($p, $k); $k = $k + 1;
-            if ($st3 >= 128) {
-                if ($k >= $hdr) { return false; }
-                $vb = u8_at($p, $k);
-                $st3 = (($st3 & 127) << 7) | ($vb & 127);
-                $k = $k + 1;
-                if ($vb >= 128) { return false; }
-            }
-            if ($k != $hdr || $st2 < 13 || ($st2 & 1) == 0 || $st3 < 13 || ($st3 & 1) == 0) {
+            if (bt_record_parse($p, $psz, $this->pRecCols, 4) < 4) { return false; }
+            $uid = i64_at($pRecPtr, 7);
+            $st2 = i64_at($pRecPtr, 8);
+            $bo  = i64_at($pRecPtr, 9);
+            $bl  = i64_at($pRecPtr, 10);
+            $st3 = i64_at($pRecPtr, 12);
+            $co  = i64_at($pRecPtr, 13);
+            $cl  = i64_at($pRecPtr, 14);
+            if ($uid <= 0 || $st2 < 13 || ($st2 & 1) == 0 || $st3 < 13 || ($st3 & 1) == 0) {
                 return false;
             }
-            $l1 = 0;
-            if ($st1 == 2) {
-                $l1 = 2;
-                if ($hdr + 2 > $psz) { return false; }
-                $uid = (u8_at($p, $hdr) << 8) | u8_at($p, $hdr + 1);
-            } else if ($st1 == 3) {
-                $l1 = 3;
-                if ($hdr + 3 > $psz) { return false; }
-                $uid = (u8_at($p, $hdr) << 16) | (u8_at($p, $hdr + 1) << 8) | u8_at($p, $hdr + 2);
-            } else if ($st1 == 1) {
-                $l1 = 1;
-                if ($hdr + 1 > $psz) { return false; }
-                $uid = u8_at($p, $hdr);
-            } else if ($st1 == 9) {
-                $uid = 1;
-            } else if ($st1 == 4 || $st1 == 5 || $st1 == 6) {
-                $l1 = ($st1 == 4) ? 4 : (($st1 == 5) ? 6 : 8);
-                if ($hdr + $l1 > $psz) { return false; }
-                $j = 0;
-                while ($j < $l1) { $uid = ($uid << 8) | u8_at($p, $hdr + $j); $j = $j + 1; }
-            } else if ($st1 != 8) {
-                return false;
-            }
-            $bo = $hdr + $l1;
-            $bl = ($st2 - 13) >> 1;
-            $co = $bo + $bl;
-            $cl = ($st3 - 13) >> 1;
-            if ($co + $cl > $psz) { return false; }
 
             $a = 0;
             $al = 0;
@@ -1516,16 +1384,11 @@ class Server {
             if ($urc == 1) {
                 $up = i64_at($sOutPtr, 0);
                 $usz = i64_at($sOutPtr, 1);
-                if ($up == 0 || $usz < 3) { return false; }
-                $uh = u8_at($up, 0);
-                $ust = u8_at($up, 2);
-                if ($ust >= 128 && $usz > 3) {
-                    $ust = (($ust & 127) << 7) | u8_at($up, 3);
-                }
+                if (bt_record_parse($up, $usz, $this->uRecCols, 2) < 2) { return false; }
+                $ust = i64_at($uRecPtr, 4);
                 if ($ust < 13 || ($ust & 1) == 0) { return false; }
-                $al = ($ust - 13) >> 1;
-                if ($uh <= 0 || $uh + $al > $usz) { return false; }
-                $a = $up + $uh;
+                $a = $up + i64_at($uRecPtr, 5);
+                $al = i64_at($uRecPtr, 6);
             } else if ($urc < 0) {
                 return false;
             }
@@ -1541,24 +1404,17 @@ class Server {
                 sqlite_reset($this->stmtLikeCnt);
             }
 
-            $sb = sb_new();
-            sb_reserve($sb, 1024);
-            sb_put($sb, '{"post":{"id":');
-            sb_int($sb, $id);
-            sb_put($sb, ',"body":');
-            sb_json($sb, $p + $bo, $bl);
+            $sb = sb_new_reserve(1024);
+            sb_kv_int($sb, '{"post":{"id":', $id);
+            sb_kv_json($sb, ',"body":', $p + $bo, $bl);
             if ($cl == 24) {
-                sb_put($sb, ',"created_at":"');
-                sb_bytes($sb, $p + $co, 24);
-                sb_put($sb, '","author":');
+                sb_kv_bytes($sb, ',"created_at":"', $p + $co, 24);
+                sb_kv_json($sb, '","author":', $a, $al);
             } else {
-                sb_put($sb, ',"created_at":');
-                sb_json($sb, $p + $co, $cl);
-                sb_put($sb, ',"author":');
+                sb_kv_json($sb, ',"created_at":', $p + $co, $cl);
+                sb_kv_json($sb, ',"author":', $a, $al);
             }
-            sb_json($sb, $a, $al);
-            sb_put($sb, ',"like_count":');
-            sb_int($sb, $n);
+            sb_kv_int($sb, ',"like_count":', $n);
             sb_put($sb, '}}');
             $this->send_sb_status($fd, $sb, 200, $reqClose);
             return true;
@@ -1619,7 +1475,7 @@ class Server {
         unsafe {
             i64_set($this->wKindPtr,   $idx, 2);
             i64_set($this->wFdPtr,     $idx, $fd);
-            i64_set($this->wConnPtr,   $idx, i64_at($this->socksPtr, $fd));
+            i64_set($this->wConnPtr,   $idx, i64_at($this->socksPtr, $fd) & 2147483647);
             i64_set($this->wUidPtr,    $idx, $uid);
             i64_set($this->wPidPtr,    $idx, $pid);
             i64_set($this->wCodePtr,   $idx, 0);
@@ -1671,7 +1527,7 @@ class Server {
 
             i64_set($this->wKindPtr,   $idx, 1);
             i64_set($this->wFdPtr,     $idx, $fd);
-            i64_set($this->wConnPtr,   $idx, i64_at($this->socksPtr, $fd));
+            i64_set($this->wConnPtr,   $idx, i64_at($this->socksPtr, $fd) & 2147483647);
             i64_set($this->wUidPtr,    $idx, $uid);
             i64_set($this->wPidPtr,    $idx, 0);
             i64_set($this->wCodePtr,   $idx, 0);
@@ -1929,7 +1785,7 @@ class Server {
             while ($i < $n) {
                 $fd = i64_at($fPtr, $i);
                 $conn = i64_at($cnPtr, $i);
-                if ($conn != 0 && i64_at($skPtr, $fd) == $conn) {
+                if ($conn != 0 && (i64_at($skPtr, $fd) & 2147483647) == $conn) {
                     $code = i64_at($cPtr, $i);
                     $kind = i64_at($kPtr, $i);
                     $reqClose = (i64_at($clPtr, $i) != 0);
@@ -1937,10 +1793,8 @@ class Server {
                         $this->send_static($fd, $this->r500, $this->r500Close, $reqClose);
                     } else if ($kind == 1) {
                         $sidx = i64_at($sPtr, $i);
-                        $sb = sb_new();
-                        sb_reserve($sb, 512);
-                        sb_put($sb, '{"post":{"id":');
-                        sb_int($sb, i64_at($oPtr, $i));
+                        $sb = sb_new_reserve(512);
+                        sb_kv_int($sb, '{"post":{"id":', i64_at($oPtr, $i));
                         sb_put($sb, ',"body":');
                         sb_json_str($sb, $this->wText[$sidx]);
                         sb_put($sb, ',"created_at":"');
@@ -1954,14 +1808,12 @@ class Server {
                             $this->send_static($fd, $this->r404Post, $this->r404PostClose, $reqClose);
                         } else {
                             $pid = i64_at($oPtr, $i);
-                            $sb = sb_new();
-                            sb_reserve($sb, 96);
+                            $sb = sb_new_reserve(96);
                             if ($code == 201) {
-                                sb_put($sb, '{"liked":true,"already_liked":false,"post_id":');
+                                sb_kv_int($sb, '{"liked":true,"already_liked":false,"post_id":', $pid);
                             } else {
-                                sb_put($sb, '{"liked":true,"already_liked":true,"post_id":');
+                                sb_kv_int($sb, '{"liked":true,"already_liked":true,"post_id":', $pid);
                             }
-                            sb_int($sb, $pid);
                             sb_put($sb, '}');
                             $this->send_sb_status($fd, $sb, $code, $reqClose);
                         }

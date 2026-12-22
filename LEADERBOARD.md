@@ -438,7 +438,11 @@ the pinned HolyPHP source, SQLite 3.54.1, on-box PGO; not merged: ties 270,000, 
 probe on p99 (2.8 s) and 320,000 on p95/p99 (2.1 / 7.5 s). Its follow-up **#632** (`5a8193f`, HolyPHP source
 re-pinned to `04543bc`, hot-path linker script and LTO bundle; not merged: ties 270,000, not above it) held **270,000**
 (25,854 req/s, p95 24.9 / p99 455.9 ms, 0 err, 71 % CPU, 25 µs/req, 757 MB, 2026-12-21); 280,000 failed the 2-minute
-probe on p95/p99 (374 ms / 4.2 s) and 320,000 on p95/p99 (2.1 / 7.8 s).
+probe on p95/p99 (374 ms / 4.2 s) and 320,000 on p95/p99 (2.1 / 7.8 s). Its follow-up **#635** (`5f5bf90`, HolyPHP
+source re-pinned to `8956534`, new PGO training and `start.sh` defaults; not merged: not above 270,000) held
+**260,000** (25,014 req/s, p95 18.9 / p99 97.5 ms, 0 err, 66 % CPU, 24 µs/req, 535 MB, 2026-12-22); 270,000 failed
+the 2-minute probe on p95/p99 (551 ms / 1.2 s), 280,000 on p95/p99 (134 ms / 1.2 s) and 320,000 on p95/p99
+(1.4 / 1.8 s).
 Before that
 it was scored at **#447** at commit **`4c0adfb`** (**260,000**, 24,961 req/s, p95 154.1 / p99 658.8 ms, 79 % CPU, 29
 µs/req, 782 MB, 2026-11-16; per-ring receive-recovery FIFO, buffer reserve fix, pooled multi-seek result structs on

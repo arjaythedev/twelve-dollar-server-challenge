@@ -411,7 +411,11 @@ conflicts with the merged #82 folder) scored **230,000** on the standard 4-sourc
 150 MiB custom page cache, index warmup at startup, the periodic full-DB page-cache drop off by default; merged
 2026-12-22, above #490's 270,000 row). The 285,000 hold had 0 errors (30,093 req/s during the hold); 300,000 passed
 the 2-minute probe but failed the 5-minute hold on p95/p99 (1.4 / 2.2 s, 85 % CPU), 310,000 failed the 2-minute probe
-on p95/p99 (713 ms / 1.3 s) and 320,000 on p95/p99 (1.2 / 1.3 s, 91 % CPU). Before that it was scored at **#490** at
+on p95/p99 (713 ms / 1.3 s) and 320,000 on p95/p99 (1.2 / 1.3 s, 91 % CPU). Its follow-up **#637** (`db514a6`,
+HolyPHP source re-pinned to `fb89d9c`, record parsing on B-tree cursor payloads, larger checkpoint hold, 12 ms write
+window; not merged: not above 285,000) held **270,000** (25,885 req/s, p95 20.4 / p99 142.3 ms, 0 err, 68 % CPU,
+24 µs/req, 887 MB, 2026-12-22); 280,000 failed the 2-minute probe on p95/p99 (345 ms / 1.1 s, 74 % CPU) and 320,000
+on p95/p99 (2.2 / 3.5 s, 88 % CPU). Before that it was scored at **#490** at
 commit **`bcf0061`** (**270,000**, 25,816 req/s, p95 234.0 / p99 584.6 ms, 84 % CPU, 29 µs/req, 1,325 MB,
 2026-11-17; mixed-ring loop again, larger response-buffer and send-chunk pools, circular FIFOs, SQLite opened through
 the built-in `unix-excl` VFS by default; merged 2026-11-17, above #447's 260,000 row). That 270,000 hold had 0 errors (28,515 req/s during the hold); 280,000

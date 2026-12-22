@@ -674,13 +674,16 @@ class Server {
             $i = 0;
             while ($i < $rn) {
                 $fd = i64_at($rPtr, $i);
-                if ($fd < 65536 && ($fd < 0 || $fd == $srv || i64_at($lPtr, $fd) != 0)) {
-                    $i = $i + 1;
-                    continue;
-                }
-                if ($fd >= 655360 || i64_at($sPtr, $fd) == 0) {
-                    $i = $i + 1;
-                    continue;
+                if ($fd >= 65536) {
+                    if ($fd >= 655360 || i64_at($sPtr, $fd) == 0) {
+                        $i = $i + 1;
+                        continue;
+                    }
+                } else {
+                    if ($fd < 0 || $fd == $srv || i64_at($lPtr, $fd) != 0 || i64_at($sPtr, $fd) == 0) {
+                        $i = $i + 1;
+                        continue;
+                    }
                 }
                 if ($this->nOut > 0 && array_key_exists($fd, $this->out)) {
                     $i = $i + 1;
@@ -690,7 +693,8 @@ class Server {
                 $i = $i + 1;
             }
 
-            /* Micro-Phase 1A: Execute all queued GET /feed requests back-to-back */
+            /* Micro-Phase 1A: Execute all queued GET /feed requests back-to-back
+             * (readyIds is deduplicated per pass and single-req enqueue never closes fd) */
             $fn = $this->qFeedN;
             if ($fn > 0) {
                 $this->qFeedN = 0;
@@ -699,16 +703,13 @@ class Server {
                 if ($ffPtr != 0 && $fcPtr != 0) {
                     $i = 0;
                     while ($i < $fn) {
-                        $fd = i64_at($ffPtr, $i);
-                        if (i64_at($sPtr, $fd) != 0) {
-                            $this->on_feed($fd, i64_at($fcPtr, $i) != 0);
-                        }
+                        $this->on_feed(i64_at($ffPtr, $i), i64_at($fcPtr, $i) != 0);
                         $i = $i + 1;
                     }
                 }
             }
 
-            /* Micro-Phase 1B: Insertion-sort queued GET /posts/:id by post_id ASC and sweep */
+            /* Micro-Phase 1B: Sort queued GET /posts/:id by post_id ASC in C and sweep */
             $pn = $this->qPostN;
             if ($pn > 0) {
                 $this->qPostN = 0;
@@ -717,30 +718,11 @@ class Server {
                 $pcPtr = $this->qPostClosePtr;
                 if ($pfPtr != 0 && $piPtr != 0 && $pcPtr != 0) {
                     if ($pn > 1) {
-                        $i = 1;
-                        while ($i < $pn) {
-                            $kid = i64_at($piPtr, $i);
-                            $kfd = i64_at($pfPtr, $i);
-                            $kcl = i64_at($pcPtr, $i);
-                            $j = $i - 1;
-                            while ($j >= 0 && i64_at($piPtr, $j) > $kid) {
-                                i64_set($piPtr, $j + 1, i64_at($piPtr, $j));
-                                i64_set($pfPtr, $j + 1, i64_at($pfPtr, $j));
-                                i64_set($pcPtr, $j + 1, i64_at($pcPtr, $j));
-                                $j = $j - 1;
-                            }
-                            i64_set($piPtr, $j + 1, $kid);
-                            i64_set($pfPtr, $j + 1, $kfd);
-                            i64_set($pcPtr, $j + 1, $kcl);
-                            $i = $i + 1;
-                        }
+                        iarr_sort3($this->qPostId, $this->qPostFd, $this->qPostClose, $pn);
                     }
                     $i = 0;
                     while ($i < $pn) {
-                        $fd = i64_at($pfPtr, $i);
-                        if (i64_at($sPtr, $fd) != 0) {
-                            $this->on_post_id_sorted($fd, i64_at($piPtr, $i), i64_at($pcPtr, $i) != 0);
-                        }
+                        $this->on_post_id_sorted(i64_at($pfPtr, $i), i64_at($piPtr, $i), i64_at($pcPtr, $i) != 0);
                         $i = $i + 1;
                     }
                 }
@@ -1066,28 +1048,21 @@ class Server {
                 return false;
             }
 
-            $prevCatPtr = 0;
-            $prevCatLen = 0;
+            /* Single-call runtime monotonic created_at guard + col 3 validation */
+            $mono = bt_records_check_mono($this->fPostHits, $this->fRecCols, $n, 3, 16);
+            if ($mono <= 0) {
+                if ($mono == 0) { $this->tailSafe = false; }
+                return false;
+            }
+
             $i = 0;
             while ($i < $n) {
                 $r = $i << 4;
                 $uid = i64_at($fRecPtr, $r + 7);
                 $st2 = i64_at($fRecPtr, $r + 8);
-                $st3 = i64_at($fRecPtr, $r + 12);
-                if ($uid <= 0 || $st2 < 13 || ($st2 & 1) == 0 || $st3 < 13 || ($st3 & 1) == 0) {
+                if ($uid <= 0 || $st2 < 13 || ($st2 & 1) == 0) {
                     return false;
                 }
-                $p = i64_at($pHitData, $i * 3 + 1);
-                $co = i64_at($fRecPtr, $r + 13);
-                $cl = i64_at($fRecPtr, $r + 14);
-
-                /* Runtime monotonic created_at guard */
-                if ($i > 0 && raw_cmp($p + $co, $cl, $prevCatPtr, $prevCatLen) > 0) {
-                    $this->tailSafe = false;
-                    return false;
-                }
-                $prevCatPtr = $p + $co;
-                $prevCatLen = $cl;
                 i64_set($uidData, $i, $uid);
                 $i = $i + 1;
             }
@@ -1108,7 +1083,7 @@ class Server {
                 return false;
             }
 
-            /* Single render loop into 2 MiB THP response arena with fused sb_kv_* */
+            /* Single render loop into 2 MiB THP response arena (3 C calls/row) */
             $sb = sb_new_reserve(8192);
             $i = 0;
             while ($i < $n) {
@@ -1128,19 +1103,17 @@ class Server {
                 $cl = i64_at($fRecPtr, $r + 14);
 
                 if ($i == 0) {
-                    sb_kv_int($sb, '{"posts":[{"id":', $id);
+                    sb_kv_int_json($sb, '{"posts":[{"id":', $id, ',"body":', $pp + $bo, $bl);
                 } else {
-                    sb_kv_int($sb, '},{"id":', $id);
+                    sb_kv_int_json($sb, '},{"id":', $id, ',"body":', $pp + $bo, $bl);
                 }
-                sb_kv_json($sb, ',"body":', $pp + $bo, $bl);
                 if ($cl == 24) {
                     sb_kv_bytes($sb, ',"created_at":"', $pp + $co, 24);
-                    sb_kv_json($sb, '","author":', $up + $ao, $al);
+                    sb_kv_json_int($sb, '","author":', $up + $ao, $al, ',"like_count":', i64_at($cntData, $id - $lo));
                 } else {
                     sb_kv_json($sb, ',"created_at":', $pp + $co, $cl);
-                    sb_kv_json($sb, ',"author":', $up + $ao, $al);
+                    sb_kv_json_int($sb, ',"author":', $up + $ao, $al, ',"like_count":', i64_at($cntData, $id - $lo));
                 }
-                sb_kv_int($sb, ',"like_count":', i64_at($cntData, $id - $lo));
                 $i = $i + 1;
             }
             sb_put($sb, '}]}');
@@ -1405,16 +1378,14 @@ class Server {
             }
 
             $sb = sb_new_reserve(1024);
-            sb_kv_int($sb, '{"post":{"id":', $id);
-            sb_kv_json($sb, ',"body":', $p + $bo, $bl);
+            sb_kv_int_json($sb, '{"post":{"id":', $id, ',"body":', $p + $bo, $bl);
             if ($cl == 24) {
                 sb_kv_bytes($sb, ',"created_at":"', $p + $co, 24);
-                sb_kv_json($sb, '","author":', $a, $al);
+                sb_kv_json_int($sb, '","author":', $a, $al, ',"like_count":', $n);
             } else {
                 sb_kv_json($sb, ',"created_at":', $p + $co, $cl);
-                sb_kv_json($sb, ',"author":', $a, $al);
+                sb_kv_json_int($sb, '","author":', $a, $al, ',"like_count":', $n);
             }
-            sb_kv_int($sb, ',"like_count":', $n);
             sb_put($sb, '}}');
             $this->send_sb_status($fd, $sb, 200, $reqClose);
             return true;

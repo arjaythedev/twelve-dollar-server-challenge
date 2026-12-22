@@ -674,13 +674,16 @@ class Server {
             $i = 0;
             while ($i < $rn) {
                 $fd = i64_at($rPtr, $i);
-                if ($fd < 65536 && ($fd < 0 || $fd == $srv || i64_at($lPtr, $fd) != 0)) {
-                    $i = $i + 1;
-                    continue;
-                }
-                if ($fd >= 655360 || i64_at($sPtr, $fd) == 0) {
-                    $i = $i + 1;
-                    continue;
+                if ($fd >= 65536) {
+                    if ($fd >= 655360 || i64_at($sPtr, $fd) == 0) {
+                        $i = $i + 1;
+                        continue;
+                    }
+                } else {
+                    if ($fd < 0 || $fd == $srv || i64_at($lPtr, $fd) != 0 || i64_at($sPtr, $fd) == 0) {
+                        $i = $i + 1;
+                        continue;
+                    }
                 }
                 if ($this->nOut > 0 && array_key_exists($fd, $this->out)) {
                     $i = $i + 1;
@@ -690,7 +693,8 @@ class Server {
                 $i = $i + 1;
             }
 
-            /* Micro-Phase 1A: Execute all queued GET /feed requests back-to-back */
+            /* Micro-Phase 1A: Execute all queued GET /feed requests back-to-back
+             * (readyIds is deduplicated per pass and single-req enqueue never closes fd) */
             $fn = $this->qFeedN;
             if ($fn > 0) {
                 $this->qFeedN = 0;
@@ -699,16 +703,13 @@ class Server {
                 if ($ffPtr != 0 && $fcPtr != 0) {
                     $i = 0;
                     while ($i < $fn) {
-                        $fd = i64_at($ffPtr, $i);
-                        if (i64_at($sPtr, $fd) != 0) {
-                            $this->on_feed($fd, i64_at($fcPtr, $i) != 0);
-                        }
+                        $this->on_feed(i64_at($ffPtr, $i), i64_at($fcPtr, $i) != 0);
                         $i = $i + 1;
                     }
                 }
             }
 
-            /* Micro-Phase 1B: Insertion-sort queued GET /posts/:id by post_id ASC and sweep */
+            /* Micro-Phase 1B: Sort queued GET /posts/:id by post_id ASC in C and sweep */
             $pn = $this->qPostN;
             if ($pn > 0) {
                 $this->qPostN = 0;
@@ -717,30 +718,11 @@ class Server {
                 $pcPtr = $this->qPostClosePtr;
                 if ($pfPtr != 0 && $piPtr != 0 && $pcPtr != 0) {
                     if ($pn > 1) {
-                        $i = 1;
-                        while ($i < $pn) {
-                            $kid = i64_at($piPtr, $i);
-                            $kfd = i64_at($pfPtr, $i);
-                            $kcl = i64_at($pcPtr, $i);
-                            $j = $i - 1;
-                            while ($j >= 0 && i64_at($piPtr, $j) > $kid) {
-                                i64_set($piPtr, $j + 1, i64_at($piPtr, $j));
-                                i64_set($pfPtr, $j + 1, i64_at($pfPtr, $j));
-                                i64_set($pcPtr, $j + 1, i64_at($pcPtr, $j));
-                                $j = $j - 1;
-                            }
-                            i64_set($piPtr, $j + 1, $kid);
-                            i64_set($pfPtr, $j + 1, $kfd);
-                            i64_set($pcPtr, $j + 1, $kcl);
-                            $i = $i + 1;
-                        }
+                        iarr_sort3($this->qPostId, $this->qPostFd, $this->qPostClose, $pn);
                     }
                     $i = 0;
                     while ($i < $pn) {
-                        $fd = i64_at($pfPtr, $i);
-                        if (i64_at($sPtr, $fd) != 0) {
-                            $this->on_post_id_sorted($fd, i64_at($piPtr, $i), i64_at($pcPtr, $i) != 0);
-                        }
+                        $this->on_post_id_sorted(i64_at($pfPtr, $i), i64_at($piPtr, $i), i64_at($pcPtr, $i) != 0);
                         $i = $i + 1;
                     }
                 }

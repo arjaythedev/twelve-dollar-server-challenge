@@ -462,7 +462,10 @@ CPU, 27 µs/req, 1,158 MB, 2026-12-23); 220,000 passed the 2-minute probe but fa
 probe on p95/p99 (83 ms / 2.3 s, 924 ms / 2.9 s, 1.1 / 1.5 s); at its newer commit **`aa26ee7`** (HolyPHP source
 re-pinned to `e70bf38`, quick-ack export dropped) it held **230,000** (22,350 req/s, p95 16.9 / p99 408.6 ms, 0 err,
 59 % CPU, 24 µs/req, 1,261 MB, 2026-12-23); 240,000 failed the 2-minute probe on p95/p99 (229 ms / 1.5 s, 65 % CPU)
-and 320,000 on p95/p99 (4.3 / 5.0 s, 94 % CPU). Before that
+and 320,000 on p95/p99 (4.3 / 5.0 s, 94 % CPU); at its newer commit **`23576d2`** (full `mlock` fix, libc re-pin)
+it held **230,000** (22,379 req/s, p95 13.9 / p99 31.1 ms, 0 err, 58 % CPU, 24 µs/req, 1,197 MB, 2026-12-23);
+240,000 failed the 2-minute probe on p95/p99 (51 ms / 1.2 s, 62 % CPU) and 320,000 on p95/p99 (2.1 / 2.7 s, 87 %
+CPU). Before that
 it was scored at
 **#636** at commit **`ad9e7d2`** (**285,000**, HolyPHP source re-pinned to `31acfdc`,
 150 MiB custom page cache, index warmup at startup, the periodic full-DB page-cache drop off by default; merged

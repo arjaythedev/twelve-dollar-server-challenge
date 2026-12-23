@@ -454,7 +454,11 @@ commit **`0b1dcf7`** (HolyPHP source re-pinned to `2110186`, deferred compaction
 warmup query tweaks) it held **219,000** (21,377 req/s, p95 18.9 / p99 309.2 ms, 0 err, 63 % CPU, 27 µs/req, 564 MB,
 2026-12-23); 230,000 passed the 2-minute probe but failed the 5-minute hold on p95/p99 (261 ms / 3.3 s, 63 % CPU),
 240,000 failed the 2-minute probe on p95/p99 (447 ms / 1.7 s, 69 % CPU) and 320,000 on p95/p99 (3.5 / 4.7 s, 95 %
-CPU). Before that
+CPU); at its newer commit **`c2b8e5a`** (HolyPHP source re-pinned back to `5f8fd26`, full warmup, 150 MiB page cache,
+no deferred compaction, write batch cap 192) it held **199,000** (19,554 req/s, p95 16.9 / p99 620.6 ms, 0 err, 56 %
+CPU, 27 µs/req, 1,158 MB, 2026-12-23); 220,000 passed the 2-minute probe but failed the 5-minute hold on p95/p99
+(16 ms / 1.8 s, 58 % CPU), as did 209,000 (16 ms / 1.3 s), and 230,000, 240,000 and 320,000 failed the 2-minute
+probe on p95/p99 (83 ms / 2.3 s, 924 ms / 2.9 s, 1.1 / 1.5 s). Before that
 it was scored at
 **#636** at commit **`ad9e7d2`** (**285,000**, HolyPHP source re-pinned to `31acfdc`,
 150 MiB custom page cache, index warmup at startup, the periodic full-DB page-cache drop off by default; merged

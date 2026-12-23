@@ -437,7 +437,10 @@ defaults only: head-of-line SLO salvage on, 64 MiB page cache) it held **280,000
 p99 (2.0–3.0 s, 0 err, 77–82 % CPU); at its newer commit **`91c61c3`** (HolyPHP source re-pinned to `41a78b9`, SLO
 salvage off again) it held **280,000** (26,734 req/s, p95 44.0 / p99 297.2 ms, 0 err, 71 % CPU, 24 µs/req, 666 MB,
 2026-12-23); 290,000 and 300,000 failed the 2-minute probe on p95/p99 (0.6–0.8 / 1.0–2.6 s, 78–84 % CPU) and
-320,000 on p95/p99 (1.2 / 2.1 s, 87 % CPU). Before that it was scored at
+320,000 on p95/p99 (1.2 / 2.1 s, 87 % CPU); at its newer commit **`89c8fa2`** (same pin, page cache back to 150 MiB)
+it held **270,000** (25,880 req/s, p95 22.6 / p99 165.2 ms, 0 err, 68 % CPU, 24 µs/req, 1,068 MB, 2026-12-23);
+280,000 failed the 2-minute probe on p95/p99 (686 ms / 1.1 s, 77 % CPU) and 320,000 on p95/p99 (2.5 / 3.2 s, 95 %
+CPU). Before that it was scored at
 **#636** at commit **`ad9e7d2`** (**285,000**, HolyPHP source re-pinned to `31acfdc`,
 150 MiB custom page cache, index warmup at startup, the periodic full-DB page-cache drop off by default; merged
 2026-12-22, above #490's 270,000 row). The 285,000 hold had 0 errors (30,093 req/s during the hold); 300,000 passed

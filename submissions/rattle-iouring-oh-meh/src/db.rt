@@ -1,0 +1,815 @@
+//! SQLite access: one connection, one transaction per batch.
+//!
+//! Reads walk SQLite's B-tree cursors (through the shim's bt_* calls) and decode
+//! the record format here; writes are ordinary prepared statements, group-committed
+//! by the caller. Every request reads its rows from SQLite inside the batch's
+//! transaction; nothing is cached across requests.
+use crate::bytes::Out;
+use crate::record::Rec;
+use crate::uring::{c_ptr, c_string, sh_now_ms};
+use std::ffi::{c_char, c_int};
+
+const SQLITE_ROW: c_int = 100;
+const SQLITE_DONE: c_int = 101;
+const FEED_N: usize = 20;
+pub const CREATED_LEN: usize = 24;
+// The WAL is kept short by restarting it, never by a checkpoint on the loop: past
+// WAL_HOLD_FRAMES the loop holds its writes (reads go on) until the checkpoint
+// thread reports every frame backfilled, and the next write then restarts the log at
+// frame 1 inside SQLite's own frame write. A hold lasts one passive pass, at most
+// WAL_HOLD_MS. Only if the log still reaches WAL_MAX_FRAMES (the thread starved,
+// a reader pinned the old log) does the loop fall back to a TRUNCATE of its own.
+const WAL_HOLD_FRAMES: i64 = 8192; // 32 MB at 4 KB pages: at most 2 hash segments to search
+const WAL_HOLD_MS: i64 = 1000;
+const WAL_MAX_FRAMES: i64 = 16384;
+const WAL_BUSY_SKIP: u32 = 64; // batches to wait after a BUSY truncate before trying again
+const RECORD_SCRATCH: usize = 1 << 16;
+
+pub const LIKE_MISSING: i32 = 0;
+pub const LIKE_NEW: i32 = 1;
+pub const LIKE_DUP: i32 = 2;
+pub const LIKE_ERR: i32 = -1;
+
+pub const POST_MISSING: i32 = 0;
+pub const POST_FOUND: i32 = 1;
+pub const POST_ERR: i32 = -1;
+
+// what `username` found
+const USER_MISSING: i32 = 0;
+const USER_FOUND: i32 = 1;
+const USER_ERR: i32 = -1;
+
+/// An SQLite connection, statement or the shim's cursor object.
+type Handle = *mut u8;
+
+unsafe extern "C" {
+    fn sq_open(path: *const c_char) -> Handle;
+    fn sq_open_plain(path: *const c_char) -> Handle;
+    fn sq_close(db: Handle) -> c_int;
+    fn sh_drop_file_cache(path: *const c_char);
+    fn sq_errmsg(db: Handle) -> *const c_char;
+    fn sq_prepare(db: Handle, sql: *const c_char) -> Handle;
+    fn sq_step(st: Handle) -> c_int;
+    fn sq_reset(st: Handle) -> c_int;
+    fn sq_finalize(st: Handle) -> c_int;
+    fn sq_col_int(st: Handle, i: c_int) -> i64;
+    fn sq_col_text(st: Handle, i: c_int) -> *const u8;
+    fn sq_col_bytes(st: Handle, i: c_int) -> c_int;
+    fn sq_bind_int(st: Handle, i: c_int, v: i64) -> c_int;
+    /// SQLite copies the text, so it need not outlive the call.
+    fn sq_bind_text(st: Handle, i: c_int, p: *const u8, n: c_int) -> c_int;
+    fn sq_changes(db: Handle) -> c_int;
+    fn sq_wal_frames(db: Handle) -> i64;
+    fn sq_wal_backfilled(db: Handle) -> c_int;
+    fn sq_wal_truncate(db: Handle) -> c_int;
+    safe fn sq_wal_want_restart(on: c_int);
+
+    fn bt_begin_read(db: Handle) -> c_int;
+    fn bt_cursor_alloc(db: Handle, nkey: c_int) -> Handle;
+    fn bt_open(db: Handle, cur: Handle, root: c_int) -> c_int;
+    fn bt_close(cur: Handle);
+    fn bt_last(cur: Handle, empty: *mut c_int) -> c_int;
+    fn bt_prev(cur: Handle) -> c_int;
+    fn bt_next(cur: Handle) -> c_int;
+    fn bt_moveto(cur: Handle, rowid: i64, res: *mut c_int) -> c_int;
+    fn bt_idx_seek_int(cur: Handle, key: i64, res: *mut c_int) -> c_int;
+    fn bt_eof(cur: Handle) -> c_int;
+    fn bt_rowid(cur: Handle) -> i64;
+    fn bt_payload_size(cur: Handle) -> u32;
+    fn bt_payload_fetch(cur: Handle, amt: *mut u32) -> *const u8;
+    fn bt_payload(cur: Handle, off: u32, n: u32, buf: *mut u8) -> c_int;
+}
+
+/// The record under a cursor: SQLite's own page bytes, or a copy in `scratch` when
+/// the row spills to overflow pages. Empty if it cannot be read.
+///
+/// SAFETY: `cur` is an open cursor positioned on a row, and the caller stops using
+/// the result before that cursor moves or closes and before `scratch` is reused.
+unsafe fn record<'a>(cur: Handle, scratch: &mut Vec<u8>) -> &'a [u8] {
+    unsafe {
+        let mut amt: u32 = 0;
+        let p = bt_payload_fetch(cur, &mut amt);
+        let size = bt_payload_size(cur);
+        if amt == size && !p.is_null() {
+            return core::slice::from_raw_parts(p, size as usize);
+        }
+        if size as usize > scratch.len() || bt_payload(cur, 0, size, scratch.as_mut_ptr()) != 0 {
+            return &[];
+        }
+        core::slice::from_raw_parts(scratch.as_ptr(), size as usize)
+    }
+}
+
+/// A statement's text column as bytes.
+///
+/// SAFETY: `st` has a current row, and the caller stops using the result before
+/// the statement is stepped or reset.
+unsafe fn column<'a>(st: Handle, i: c_int) -> &'a [u8] {
+    unsafe {
+        let p = sq_col_text(st, i);
+        let n = sq_col_bytes(st, i);
+        if p.is_null() || n <= 0 {
+            return &[];
+        }
+        core::slice::from_raw_parts(p, n as usize)
+    }
+}
+
+/// Whether a cursor step worked: it moved (0), or it reached the end of the tree
+/// (SQLITE_DONE), which bt_eof then reports. Anything else is a read error.
+fn moved(rc: c_int) -> bool {
+    rc == 0 || rc == SQLITE_DONE
+}
+
+fn step(st: Handle) -> c_int {
+    // SAFETY: every statement handle in this module comes from sq_prepare and is finalized only in `startup`.
+    unsafe { sq_step(st) }
+}
+
+fn reset(st: Handle) {
+    // SAFETY: as in `step`.
+    unsafe {
+        sq_reset(st);
+    }
+}
+
+fn die(msg: &str, db: Handle) -> ! {
+    if db.is_null() {
+        eprintln!("{}", msg);
+    } else {
+        // SAFETY: `db` is an open connection, and sqlite3_errmsg returns a NUL-terminated string.
+        let detail = unsafe { std::ffi::CStr::from_ptr(sq_errmsg(db)) };
+        eprintln!("{}: {}", msg, detail.to_string_lossy());
+    }
+    std::process::exit(1);
+}
+
+/// One post as the API shows it.
+pub fn write_post_obj(o: &mut Out, id: i64, body: &[u8], created: &[u8], author: &[u8], likes: i64) {
+    o.put_bytes(b"{\"id\":");
+    o.put_int(id);
+    o.put_bytes(b",\"body\":\"");
+    o.put_json(body);
+    o.put_bytes(b"\",\"created_at\":\"");
+    o.put_bytes(created);
+    o.put_bytes(b"\",\"author\":\"");
+    o.put_json(author);
+    o.put_bytes(b"\",\"like_count\":");
+    o.put_int(likes);
+    o.put(0x7D);
+}
+
+struct Statements {
+    insert_post: Handle,
+    insert_like: Handle,
+    post_exists: Handle,
+    health: Handle,
+    feed_sql: Handle,
+    begin: Handle,
+    commit: Handle,
+    rollback: Handle,
+    prev: Handle,
+}
+
+fn prepare(db: Handle, sql: &[u8]) -> Handle {
+    // SAFETY: `db` is an open connection and every caller passes a NUL-terminated literal.
+    let st = unsafe { sq_prepare(db, c_ptr(sql)) };
+    if st.is_null() {
+        die("prepare failed", db);
+    }
+    st
+}
+
+fn prepare_all(db: Handle) -> Statements {
+    Statements {
+        insert_post: prepare(db, b"INSERT INTO posts (user_id, body) VALUES (?, ?) RETURNING id, created_at\0"),
+        insert_like: prepare(
+            db,
+            b"INSERT INTO likes (user_id, post_id) VALUES (?, ?) ON CONFLICT (user_id, post_id) DO NOTHING\0",
+        ),
+        post_exists: prepare(db, b"SELECT 1 FROM posts WHERE id = ?\0"),
+        health: prepare(db, b"SELECT 1\0"),
+        feed_sql: prepare(
+            db,
+            b"SELECT p.id, p.body, p.created_at, u.username, (SELECT count(*) FROM likes l WHERE l.post_id = p.id) FROM posts p JOIN users u ON u.id = p.user_id ORDER BY p.created_at DESC, p.id DESC LIMIT 20\0",
+        ),
+        begin: prepare(db, b"BEGIN\0"),
+        commit: prepare(db, b"COMMIT\0"),
+        rollback: prepare(db, b"ROLLBACK\0"),
+        prev: prepare(db, b"SELECT created_at FROM posts WHERE id = ?\0"),
+    }
+}
+
+/// The first column of a one-row query, or -1.
+fn scalar(db: Handle, sql: &[u8]) -> i64 {
+    // SAFETY: `db` is an open connection, `sql` a NUL-terminated literal, and the
+    // statement is finalized before returning.
+    unsafe {
+        let st = sq_prepare(db, c_ptr(sql));
+        if st.is_null() {
+            return -1;
+        }
+        let mut v = -1;
+        if sq_step(st) == SQLITE_ROW {
+            v = sq_col_int(st, 0);
+        }
+        sq_finalize(st);
+        v
+    }
+}
+
+pub struct Db {
+    h: Handle,
+    posts_root: c_int,
+    users_root: c_int,
+    likes_idx_root: c_int,
+    /// Cursors on posts, users and likes_post_id_idx, and one users cursor per feed row.
+    cp: Handle,
+    cu: Handle,
+    cl: Handle,
+    feed_users: [Handle; FEED_N],
+    feed_users_open: bool,
+    cursors_open: bool,
+    in_txn: bool,
+    st: Statements,
+    /// Which feed plan to use; see `check_invariant`.
+    pub tail_ok: bool,
+    wal_skip: u32,
+    hold_frames: i64,
+    pub writes_held: bool,
+    hold_since: i64,
+    expect_restart: bool,
+    frames_at_release: i64,
+    pub holds: u64,
+    pub restarts: u64,
+    pub holds_expired: u64,
+    pub truncates: u64,
+    post_scratch: Vec<u8>,
+    side_scratch: Vec<u8>,
+    rec: Rec,
+    urec: Rec,
+    counts: [i64; FEED_N],
+}
+
+impl Db {
+    /// Opens the database for serving. `hold_frames_override` is the test-only knob
+    /// that makes WAL holds happen after a few writes.
+    pub fn open(path: &[u8], hold_frames_override: Option<i64>) -> Db {
+        let cpath = c_string(path);
+        // The invariant scan reads the whole posts table once. Do it on a connection
+        // with a tiny cache, then drop those pages from the page cache, so the server
+        // does not start with ~100 MB charged to it.
+        // SAFETY: `cpath` is NUL-terminated and outlives these calls; the plain
+        // connection is closed before the serving one is opened.
+        let (h, tail_ok) = unsafe {
+            let plain = sq_open_plain(c_ptr(&cpath));
+            if plain.is_null() {
+                die("cannot open the database", plain);
+            }
+            let tail_ok = check_invariant(plain);
+            sq_close(plain);
+            sh_drop_file_cache(c_ptr(&cpath));
+            let h = sq_open(c_ptr(&cpath));
+            if h.is_null() {
+                die("cannot reopen the database", h);
+            }
+            (h, tail_ok)
+        };
+        let posts_root = scalar(h, b"SELECT rootpage FROM sqlite_master WHERE name='posts'\0");
+        let users_root = scalar(h, b"SELECT rootpage FROM sqlite_master WHERE name='users'\0");
+        let likes_idx_root = scalar(h, b"SELECT rootpage FROM sqlite_master WHERE name='likes_post_id_idx'\0");
+        if posts_root <= 0 || users_root <= 0 || likes_idx_root <= 0 {
+            die("schema: missing posts, users or likes_post_id_idx", h);
+        }
+        // SAFETY: `h` is an open connection.
+        let (cp, cu, cl) = unsafe { (bt_cursor_alloc(h, 0), bt_cursor_alloc(h, 0), bt_cursor_alloc(h, 1)) };
+        if cp.is_null() || cu.is_null() || cl.is_null() {
+            die("cannot allocate read cursors", h);
+        }
+        let mut feed_users = [core::ptr::null_mut(); FEED_N];
+        let mut i = 0;
+        while i < FEED_N {
+            // SAFETY: as above.
+            feed_users[i] = unsafe { bt_cursor_alloc(h, 0) };
+            if feed_users[i].is_null() {
+                die("cannot allocate feed cursors", h);
+            }
+            i += 1;
+        }
+        Db {
+            h,
+            posts_root: posts_root as c_int,
+            users_root: users_root as c_int,
+            likes_idx_root: likes_idx_root as c_int,
+            cp,
+            cu,
+            cl,
+            feed_users,
+            feed_users_open: false,
+            cursors_open: false,
+            in_txn: false,
+            st: prepare_all(h),
+            tail_ok,
+            wal_skip: 0,
+            hold_frames: match hold_frames_override {
+                Some(frames) => frames,
+                None => WAL_HOLD_FRAMES,
+            },
+            writes_held: false,
+            hold_since: 0,
+            expect_restart: false,
+            frames_at_release: 0,
+            holds: 0,
+            restarts: 0,
+            holds_expired: 0,
+            truncates: 0,
+            post_scratch: vec![0u8; RECORD_SCRATCH],
+            side_scratch: vec![0u8; RECORD_SCRATCH],
+            rec: Rec::new(),
+            urec: Rec::new(),
+            counts: [0; FEED_N],
+        }
+    }
+
+    // ---- transactions
+
+    fn begin(&mut self) -> bool {
+        if self.in_txn {
+            return true;
+        }
+        let rc = step(self.st.begin);
+        reset(self.st.begin);
+        if rc != SQLITE_DONE {
+            return false;
+        }
+        // SAFETY: `h` is open and inside the transaction BEGIN just started.
+        if unsafe { bt_begin_read(self.h) } != 0 {
+            // No read transaction on the B-tree: end the SQL one so the next request starts clean.
+            step(self.st.rollback);
+            reset(self.st.rollback);
+            return false;
+        }
+        self.in_txn = true;
+        true
+    }
+
+    fn open_cursors(&mut self) -> bool {
+        if self.cursors_open {
+            return true;
+        }
+        if !self.begin() {
+            return false;
+        }
+        // SAFETY: the cursors were allocated on `h`, are closed, and the transaction is open.
+        let ok = unsafe {
+            bt_open(self.h, self.cp, self.posts_root) == 0
+                && bt_open(self.h, self.cu, self.users_root) == 0
+                && bt_open(self.h, self.cl, self.likes_idx_root) == 0
+        };
+        // bt_close ignores a cursor that did not open, so a partial open is undone the usual way.
+        self.cursors_open = true;
+        if !ok {
+            self.close_cursors();
+        }
+        ok
+    }
+
+    pub fn close_cursors(&mut self) {
+        if !self.cursors_open {
+            return;
+        }
+        // SAFETY: bt_close accepts any allocated cursor, open or not.
+        unsafe {
+            if self.feed_users_open {
+                let mut i = FEED_N;
+                while i > 0 {
+                    i -= 1;
+                    bt_close(self.feed_users[i]);
+                }
+                self.feed_users_open = false;
+            }
+            bt_close(self.cl);
+            bt_close(self.cu);
+            bt_close(self.cp);
+        }
+        self.cursors_open = false;
+    }
+
+    /// Commits the batch. False means its writes were rolled back.
+    pub fn commit(&mut self) -> bool {
+        self.close_cursors();
+        if !self.in_txn {
+            return true;
+        }
+        self.in_txn = false;
+        let rc = step(self.st.commit);
+        reset(self.st.commit);
+        if rc != SQLITE_DONE {
+            step(self.st.rollback);
+            reset(self.st.rollback);
+            return false;
+        }
+        // Keep the WAL bounded: SQLite only restarts it on its own when a write
+        // begins with the log fully backfilled, and group commit never leaves such
+        // a moment unless the loop makes one by holding its writes (see the top).
+        // SAFETY: `h` is open.
+        let frames = unsafe { sq_wal_frames(self.h) };
+        if self.expect_restart && frames != self.frames_at_release {
+            // the first write after a hold: a restarted log has few frames
+            if frames < self.frames_at_release {
+                self.restarts += 1;
+            }
+            self.expect_restart = false;
+        }
+        if !self.writes_held && frames > self.hold_frames {
+            self.writes_held = true;
+            self.hold_since = sh_now_ms();
+            self.holds += 1;
+            sq_wal_want_restart(1);
+        }
+        if self.wal_skip > 0 {
+            self.wal_skip -= 1;
+        } else if frames > WAL_MAX_FRAMES {
+            self.truncates += 1;
+            // SAFETY: `h` is open and no transaction or cursor is active on it.
+            if unsafe { sq_wal_truncate(self.h) } != 0 {
+                self.wal_skip = WAL_BUSY_SKIP;
+            }
+        }
+        true
+    }
+
+    /// Called before each batch starts its transaction: ends a hold once the log is
+    /// fully backfilled (this batch's write restarts it) or once it has lasted too long.
+    pub fn release_hold(&mut self) {
+        if !self.writes_held {
+            return;
+        }
+        // SAFETY: `h` is open.
+        if unsafe { sq_wal_backfilled(self.h) } != 0 {
+            self.writes_held = false;
+            self.expect_restart = true;
+            // SAFETY: `h` is open.
+            self.frames_at_release = unsafe { sq_wal_frames(self.h) };
+        } else if sh_now_ms() - self.hold_since > WAL_HOLD_MS {
+            self.writes_held = false;
+            self.holds_expired += 1;
+            sq_wal_want_restart(0);
+        }
+    }
+
+    pub fn health_ok(&mut self) -> bool {
+        let rc = step(self.st.health);
+        reset(self.st.health);
+        rc == SQLITE_ROW
+    }
+
+    // ---- reads
+
+    /// like_count for one post: one range of likes_post_id_idx. -1 if it cannot be read.
+    fn like_count(&mut self, post_id: i64) -> i64 {
+        let mut n: i64 = 0;
+        // SAFETY: `cl` is open (open_cursors succeeded), and each record is dropped
+        // before the cursor moves.
+        unsafe {
+            let mut res: c_int = 0;
+            if bt_idx_seek_int(self.cl, post_id, &mut res) != 0 {
+                return -1;
+            }
+            if res < 0 && !moved(bt_next(self.cl)) {
+                return -1;
+            }
+            while bt_eof(self.cl) == 0 {
+                let r = record(self.cl, &mut self.side_scratch);
+                if !self.urec.decode(r) {
+                    return -1;
+                }
+                if self.urec.int_at(r, 0) != post_id {
+                    break;
+                }
+                n += 1;
+                if !moved(bt_next(self.cl)) {
+                    return -1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Writes a user's name as JSON string contents. Seeks and decodes the SQLite
+    /// row for every request, even on a repeat seek.
+    fn username(&mut self, cursor: Handle, user_id: i64, o: &mut Out) -> i32 {
+        // SAFETY: `cursor` is an open users cursor, and the record is dropped before it moves.
+        unsafe {
+            let mut res: c_int = 0;
+            if bt_moveto(cursor, user_id, &mut res) != 0 {
+                return USER_ERR;
+            }
+            if res != 0 {
+                return USER_MISSING;
+            }
+            let r = record(cursor, &mut self.side_scratch);
+            if !self.urec.decode(r) || self.urec.ncols < 2 {
+                return USER_ERR;
+            }
+            o.put_json(self.urec.bytes_at(r, 1));
+        }
+        USER_FOUND
+    }
+
+    /// Writes the feed object. False if a read failed; what `o` holds is then dropped.
+    pub fn write_feed(&mut self, o: &mut Out) -> bool {
+        if !self.open_cursors() {
+            return false;
+        }
+        if !self.tail_ok {
+            return self.write_feed_sql(o);
+        }
+        o.put_bytes(b"{\"posts\":[");
+        // SAFETY: the cursors are open, and each record is dropped before its cursor moves.
+        unsafe {
+            let mut empty: c_int = 0;
+            if bt_last(self.cp, &mut empty) != 0 {
+                return false;
+            }
+            if empty != 0 {
+                o.put_bytes(b"]}");
+                return true;
+            }
+            let max_id = bt_rowid(self.cp);
+            let mut lo = max_id - (FEED_N as i64 - 1);
+            if lo < 1 {
+                lo = 1;
+            }
+            self.counts = [0; FEED_N];
+            // One range scan of likes_post_id_idx covers all 20 like counts.
+            let mut res: c_int = 0;
+            if bt_idx_seek_int(self.cl, lo, &mut res) != 0 || (res < 0 && !moved(bt_next(self.cl))) {
+                return false;
+            }
+            while bt_eof(self.cl) == 0 {
+                let r = record(self.cl, &mut self.side_scratch);
+                if !self.urec.decode(r) {
+                    return false;
+                }
+                let pid = self.urec.int_at(r, 0);
+                if pid > max_id {
+                    break;
+                }
+                if pid >= lo {
+                    self.counts[(pid - lo) as usize] += 1;
+                }
+                if !moved(bt_next(self.cl)) {
+                    return false;
+                }
+            }
+            // Then the last 20 rows of posts, newest first. Each row's author seek has
+            // its own cursor, which stays where it is until the write phase; a
+            // single-post lookup uses `cu` and cannot displace any of them.
+            if !self.feed_users_open {
+                let mut i = 0;
+                while i < FEED_N {
+                    if bt_open(self.h, self.feed_users[i], self.users_root) != 0 {
+                        // Undo the ones that did open, so the next feed starts over
+                        // and never seeks a cursor that is not open.
+                        while i > 0 {
+                            i -= 1;
+                            bt_close(self.feed_users[i]);
+                        }
+                        return false;
+                    }
+                    i += 1;
+                }
+                self.feed_users_open = true;
+            }
+            let mut k = 0;
+            while k < FEED_N {
+                let id = bt_rowid(self.cp);
+                let r = record(self.cp, &mut self.post_scratch);
+                if !self.rec.decode(r) || self.rec.ncols < 4 {
+                    return false;
+                }
+                if k > 0 {
+                    o.put(0x2C);
+                }
+                o.put_bytes(b"{\"id\":");
+                o.put_int(id);
+                o.put_bytes(b",\"body\":\"");
+                o.put_json(self.rec.bytes_at(r, 2));
+                o.put_bytes(b"\",\"created_at\":\"");
+                o.put_bytes(self.rec.bytes_at(r, 3));
+                o.put_bytes(b"\",\"author\":\"");
+                let author = self.rec.int_at(r, 1);
+                let cursor = self.feed_users[k];
+                let user = self.username(cursor, author, o);
+                if user == USER_MISSING {
+                    // The reference query joins users, so it leaves this post out and
+                    // shows an older one. Only that query can answer from here on.
+                    eprintln!("post {} has no author row; feed served by the SQL plan from now on", id);
+                    self.tail_ok = false;
+                    o.clear();
+                    return self.write_feed_sql(o);
+                }
+                if user != USER_FOUND {
+                    return false;
+                }
+                o.put_bytes(b"\",\"like_count\":");
+                let count = if id >= lo && id <= max_id { self.counts[(id - lo) as usize] } else { self.like_count(id) };
+                if count < 0 {
+                    return false;
+                }
+                o.put_int(count);
+                o.put(0x7D);
+                let rc = bt_prev(self.cp);
+                if rc == SQLITE_DONE {
+                    break; // fewer than FEED_N posts
+                }
+                if rc != 0 {
+                    return false;
+                }
+                k += 1;
+            }
+        }
+        o.put_bytes(b"]}");
+        true
+    }
+
+    /// The feed object from the reference query. False if it stopped on an error.
+    fn write_feed_sql(&mut self, o: &mut Out) -> bool {
+        o.put_bytes(b"{\"posts\":[");
+        let st = self.st.feed_sql;
+        let mut first = true;
+        let mut rc = step(st);
+        while rc == SQLITE_ROW {
+            if !first {
+                o.put(0x2C);
+            }
+            first = false;
+            // SAFETY: `st` has a current row, and the columns are dropped before the next step.
+            unsafe {
+                write_post_obj(o, sq_col_int(st, 0), column(st, 1), column(st, 2), column(st, 3), sq_col_int(st, 4));
+            }
+            rc = step(st);
+        }
+        reset(st);
+        o.put_bytes(b"]}");
+        rc == SQLITE_DONE
+    }
+
+    /// Writes {"post":{...}}. POST_FOUND, POST_MISSING or POST_ERR.
+    pub fn write_post(&mut self, id: i64, o: &mut Out) -> i32 {
+        if !self.open_cursors() {
+            return POST_ERR;
+        }
+        // SAFETY: the cursors are open, and the record is dropped before `cp` moves.
+        unsafe {
+            let mut res: c_int = 0;
+            if bt_moveto(self.cp, id, &mut res) != 0 {
+                return POST_ERR;
+            }
+            if res != 0 {
+                return POST_MISSING;
+            }
+            let r = record(self.cp, &mut self.post_scratch);
+            if !self.rec.decode(r) || self.rec.ncols < 4 {
+                return POST_ERR;
+            }
+            o.put_bytes(b"{\"post\":{\"id\":");
+            o.put_int(id);
+            o.put_bytes(b",\"body\":\"");
+            o.put_json(self.rec.bytes_at(r, 2));
+            o.put_bytes(b"\",\"created_at\":\"");
+            o.put_bytes(self.rec.bytes_at(r, 3));
+            o.put_bytes(b"\",\"author\":\"");
+            let author = self.rec.int_at(r, 1);
+            let cursor = self.cu;
+            let user = self.username(cursor, author, o);
+            if user == USER_MISSING {
+                return POST_MISSING; // the reference query joins users
+            }
+            if user != USER_FOUND {
+                return POST_ERR;
+            }
+        }
+        o.put_bytes(b"\",\"like_count\":");
+        let likes = self.like_count(id);
+        if likes < 0 {
+            return POST_ERR;
+        }
+        o.put_int(likes);
+        o.put_bytes(b"}}");
+        POST_FOUND
+    }
+
+    // ---- writes (call close_cursors() first; the caller commits)
+
+    /// Inserts a post. On success returns its id and writes created_at to `created`
+    /// (CREATED_LEN bytes). `body` must stay in place until this returns.
+    pub fn insert_post(&mut self, user_id: i64, body: &[u8], created: &mut [u8]) -> Option<i64> {
+        if !self.begin() {
+            return None;
+        }
+        let st = self.st.insert_post;
+        // SAFETY: `st` is a prepared statement; `body` is valid for the bind, which
+        // copies it, and the statement is reset on every path before returning.
+        let id = unsafe {
+            if sq_bind_int(st, 1, user_id) != 0 || sq_bind_text(st, 2, body.as_ptr(), body.len() as c_int) != 0 {
+                return None;
+            }
+            if sq_step(st) != SQLITE_ROW {
+                sq_reset(st);
+                return None;
+            }
+            let id = sq_col_int(st, 0);
+            let stamp = column(st, 1);
+            if stamp.len() != CREATED_LEN {
+                sq_reset(st);
+                return None;
+            }
+            created[..CREATED_LEN].copy_from_slice(stamp);
+            // The row is the statement's only one; the step after it reports
+            // whether the insert finished cleanly.
+            let end = sq_step(st);
+            sq_reset(st);
+            if end != SQLITE_DONE {
+                return None;
+            }
+            id
+        };
+        // Keep the tail-plan invariant honest: the row before this one must exist
+        // (dense ids) and must not be newer (monotonic created_at); read it back.
+        if self.tail_ok {
+            let prev = self.st.prev;
+            let mut ok = false;
+            // SAFETY: as above; the column is dropped before the reset.
+            unsafe {
+                if sq_bind_int(prev, 1, id - 1) == 0 && sq_step(prev) == SQLITE_ROW {
+                    let before = column(prev, 0);
+                    ok = before.len() == CREATED_LEN && !later(before, &created[..CREATED_LEN]);
+                }
+                sq_reset(prev);
+            }
+            if !ok {
+                self.tail_ok = false;
+            }
+        }
+        Some(id)
+    }
+
+    /// LIKE_MISSING, LIKE_NEW, LIKE_DUP or LIKE_ERR
+    pub fn like(&mut self, user_id: i64, post_id: i64) -> i32 {
+        if !self.begin() {
+            return LIKE_ERR;
+        }
+        // SAFETY: both are prepared statements, reset before returning.
+        unsafe {
+            if sq_bind_int(self.st.post_exists, 1, post_id) != 0 {
+                return LIKE_ERR;
+            }
+            let found = sq_step(self.st.post_exists);
+            sq_reset(self.st.post_exists);
+            if found == SQLITE_DONE {
+                return LIKE_MISSING;
+            }
+            if found != SQLITE_ROW {
+                return LIKE_ERR;
+            }
+            if sq_bind_int(self.st.insert_like, 1, user_id) != 0 || sq_bind_int(self.st.insert_like, 2, post_id) != 0 {
+                return LIKE_ERR;
+            }
+            let rc = sq_step(self.st.insert_like);
+            sq_reset(self.st.insert_like);
+            if rc != SQLITE_DONE {
+                return LIKE_ERR;
+            }
+            if sq_changes(self.h) == 1 { LIKE_NEW } else { LIKE_DUP }
+        }
+    }
+}
+
+/// True if `a` sorts after `b` as bytes (equal lengths).
+fn later(a: &[u8], b: &[u8]) -> bool {
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return a[i] > b[i];
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The tail plan is valid iff post ids are dense (1..n) and created_at never
+/// decreases with id. Then "ORDER BY created_at DESC, id DESC LIMIT 20" is exactly
+/// the last 20 rows of the posts B-tree. Checked once here by SQL, and after every
+/// insert by reading the previous row back from SQLite. Nothing about the data is
+/// remembered: the answer only says which plan to use, and the SQL plan takes over
+/// for good if the check ever fails.
+fn check_invariant(db: Handle) -> bool {
+    let dense = scalar(db, b"SELECT max(id) = count(*) FROM posts\0");
+    let mono_bad = scalar(
+        db,
+        b"SELECT count(*) FROM (SELECT created_at < lag(created_at) OVER (ORDER BY id) AS bad FROM posts) WHERE bad\0",
+    );
+    dense == 1 && mono_bad == 0
+}

@@ -1,0 +1,218 @@
+//! Byte helpers and the bounded output writer every module shares.
+
+pub fn eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn lower(b: u8) -> u8 {
+    if b >= 0x41 && b <= 0x5A { b + 0x20 } else { b }
+}
+
+/// Case-insensitive compare with an all-lowercase literal.
+pub fn eq_ci(a: &[u8], lowercase: &[u8]) -> bool {
+    if a.len() != lowercase.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if lower(a[i]) != lowercase[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Index of byte `c` in `p[start..end]`.
+pub fn find_byte(p: &[u8], start: usize, end: usize, c: u8) -> Option<usize> {
+    let mut i = start;
+    while i < end {
+        if p[i] == c {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Index of the first CRLF at or after `start`.
+pub fn find_crlf(p: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    while i + 1 < p.len() {
+        if p[i] == 13 && p[i + 1] == 10 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn is_digit(c: u8) -> bool {
+    c >= 0x30 && c <= 0x39
+}
+
+pub fn is_ws(b: u8) -> bool {
+    b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == 0x0B || b == 0x0C
+}
+
+pub fn hex_digit(d: u8) -> u8 {
+    if d < 10 { 0x30 + d } else { 0x57 + d }
+}
+
+/// A non-negative decimal integer of at most 18 digits (leading zeros allowed); -1 if not digits.
+pub fn parse_uint(p: &[u8]) -> i64 {
+    if p.len() == 0 || p.len() > 18 {
+        return -1;
+    }
+    let mut v: i64 = 0;
+    let mut i = 0;
+    while i < p.len() {
+        let c = p[i];
+        if !is_digit(c) {
+            return -1;
+        }
+        v = v * 10 + (c - 0x30) as i64;
+        i += 1;
+    }
+    v
+}
+
+/// The same, but positive with no sign and no leading zero (a post id).
+pub fn parse_pos_int(p: &[u8]) -> i64 {
+    if p.len() > 0 && p[0] == 0x30 {
+        return -1;
+    }
+    parse_uint(p)
+}
+
+fn load_le64(p: &[u8], at: usize) -> u64 {
+    let lanes = &p[at..at + 8];
+    // One bounds check above, then one unaligned load of the eight bytes it covers.
+    u64::from_le(unsafe { core::ptr::read_unaligned(lanes.as_ptr() as *const u64) })
+}
+
+/// Sequential writer over a fixed region. A write that does not fit is dropped and
+/// `full` is set, so an oversized response becomes a 500 and never an overrun.
+pub struct Out<'a> {
+    pub buf: &'a mut [u8],
+    pub n: usize,
+    pub full: bool,
+}
+
+impl<'a> Out<'a> {
+    pub fn new(buf: &'a mut [u8]) -> Out<'a> {
+        Out { buf, n: 0, full: false }
+    }
+
+    /// Drops what was written so far.
+    pub fn clear(&mut self) {
+        self.n = 0;
+        self.full = false;
+    }
+
+    pub fn put(&mut self, b: u8) {
+        if self.n >= self.buf.len() {
+            self.full = true;
+            return;
+        }
+        self.buf[self.n] = b;
+        self.n += 1;
+    }
+
+    pub fn put_bytes(&mut self, src: &[u8]) {
+        let end = self.n + src.len();
+        if end > self.buf.len() {
+            self.full = true;
+            return;
+        }
+        self.buf[self.n..end].copy_from_slice(src);
+        self.n = end;
+    }
+
+    pub fn put_int(&mut self, v: i64) {
+        let mut digits = [0u8; 20];
+        let mut at = 20;
+        // i64::MIN has no positive counterpart, so work on the magnitude as u64.
+        let mut m: u64 = if v < 0 { (!(v as u64)).wrapping_add(1) } else { v as u64 };
+        loop {
+            at -= 1;
+            digits[at] = 0x30 + (m % 10) as u8;
+            m /= 10;
+            if m == 0 {
+                break;
+            }
+        }
+        if v < 0 {
+            self.put(0x2D);
+        }
+        self.put_bytes(&digits[at..]);
+    }
+
+    /// JSON string contents (without quotes): escapes `"`, `\` and control characters only.
+    /// Runs of clean bytes are found 8 at a time and copied in one piece.
+    pub fn put_json(&mut self, src: &[u8]) {
+        let n = src.len();
+        let mut i = 0;
+        while i < n {
+            let mut j = i;
+            while j + 8 <= n {
+                let w = load_le64(src, j);
+                // A byte below 0x20, equal to '"' or equal to '\' sets the high bit of its lane.
+                let lt20 = w.wrapping_sub(0x2020202020202020) & !w;
+                let q = w ^ 0x2222222222222222;
+                let isq = q.wrapping_sub(0x0101010101010101) & !q;
+                let b = w ^ 0x5C5C5C5C5C5C5C5C;
+                let isb = b.wrapping_sub(0x0101010101010101) & !b;
+                if ((lt20 | isq | isb) & 0x8080808080808080) != 0 {
+                    break;
+                }
+                j += 8;
+            }
+            while j < n {
+                let c = src[j];
+                if c < 0x20 || c == 0x22 || c == 0x5C {
+                    break;
+                }
+                j += 1;
+            }
+            if j > i {
+                self.put_bytes(&src[i..j]);
+                i = j;
+            }
+            if i >= n {
+                break;
+            }
+            let c = src[i];
+            if c == 0x22 {
+                self.put_bytes(b"\\\"");
+            } else if c == 0x5C {
+                self.put_bytes(b"\\\\");
+            } else if c == 0x0A {
+                self.put_bytes(b"\\n");
+            } else if c == 0x0D {
+                self.put_bytes(b"\\r");
+            } else if c == 0x09 {
+                self.put_bytes(b"\\t");
+            } else if c == 0x08 {
+                self.put_bytes(b"\\b");
+            } else if c == 0x0C {
+                self.put_bytes(b"\\f");
+            } else {
+                self.put_bytes(b"\\u00");
+                self.put(hex_digit(c >> 4));
+                self.put(hex_digit(c & 0xF));
+            }
+            i += 1;
+        }
+    }
+}

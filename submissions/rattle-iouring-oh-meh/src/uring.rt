@@ -1,0 +1,80 @@
+//! The shim's io_uring and libc entry points (src/shim.c). The shim handles a full
+//! submission queue itself: it flushes and retries once before reporting failure.
+use std::ffi::{c_char, c_int};
+
+// CQE flag bits (linux/io_uring.h)
+pub const CQE_F_BUFFER: u32 = 1;
+pub const CQE_F_MORE: u32 = 2;
+pub const CQE_BUFFER_SHIFT: u32 = 16;
+
+pub const EINTR: i32 = -4;
+pub const EAGAIN: i32 = -11;
+pub const ENOBUFS: i32 = -105;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Cqe {
+    pub res: i32,
+    pub flags: u32,
+    pub user_data: u64,
+}
+
+unsafe extern "C" {
+    /// The usable fixed-file table size under the hard descriptor limit.
+    pub safe fn sh_table_size() -> u32;
+    pub safe fn sh_init(sq_entries: u32, table: u32, nbufs: u32, bufsize: u32) -> c_int;
+    pub safe fn sh_ring_open(i: c_int) -> c_int;
+    /// Registers ring i's eventfd, which the loop needs before it can sleep in epoll on it.
+    pub safe fn sh_ring_enable_efd(i: c_int) -> c_int;
+    pub safe fn sh_buf_base(i: c_int) -> *mut u8;
+    pub safe fn sh_buf_return(i: c_int, bid: u32);
+    pub safe fn sh_buf_flush(i: c_int) -> c_int;
+    pub fn sh_listen(host: *const c_char, port: c_int, backlog: c_int) -> c_int;
+    pub safe fn sh_submit(i: c_int) -> c_int;
+    pub safe fn sh_wait(timeout_ms: c_int) -> u32;
+    /// Submits and waits on one ring in a single enter; negative on error.
+    pub safe fn sh_wait_one(i: c_int) -> c_int;
+    pub safe fn sh_wait_one_batch(i: c_int, want: u32, timeout_us: u32) -> c_int;
+    pub safe fn sh_settle(sleep_us: u32);
+    pub fn sh_reap(i: c_int, out: *mut Cqe, max: u32) -> u32;
+    pub safe fn sh_prep_accept(i: c_int, lfd: c_int, ud: u64) -> c_int;
+    pub safe fn sh_prep_recv(i: c_int, slot: c_int, ud: u64) -> c_int;
+    /// The bytes must stay in place until the send's completion arrives.
+    pub fn sh_prep_send(i: c_int, slot: c_int, buf: *const u8, len: u32, ud: u64) -> c_int;
+    pub safe fn sh_prep_close(i: c_int, slot: c_int, ud_shutdown: u64, ud: u64) -> c_int;
+
+    pub safe fn sh_malloc(n: usize) -> *mut u8;
+    pub safe fn sh_calloc(n: usize, size: usize) -> *mut u8;
+    pub fn sh_realloc(p: *mut u8, n: usize) -> *mut u8;
+    pub fn sh_free(p: *mut u8);
+    /// Null if the variable is unset.
+    pub fn sh_getenv(name: *const c_char) -> *const c_char;
+    pub safe fn sh_now_ms() -> i64;
+    pub safe fn sh_unix_time() -> i64;
+    pub safe fn sh_mem_available_kb() -> i64;
+    pub fn sh_lock_code(binary_ok: *mut c_int) -> i64;
+    pub fn sh_checkpointer_start(path: *const c_char, interval_ms: c_int) -> c_int;
+}
+
+/// `n` zeroed bytes that are never freed, so a slice over them is initialized.
+/// The process exits if the allocation fails.
+pub fn alloc_bytes(n: usize) -> *mut u8 {
+    let p = sh_calloc(n, 1);
+    if p.is_null() {
+        eprintln!("out of memory allocating {} bytes", n);
+        std::process::exit(1);
+    }
+    p
+}
+
+/// A NUL-terminated copy of `s` for a C call.
+pub fn c_string(s: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(s.len() + 1);
+    v.extend_from_slice(s);
+    v.push(0);
+    v
+}
+
+pub fn c_ptr(s: &[u8]) -> *const c_char {
+    s.as_ptr() as *const c_char
+}

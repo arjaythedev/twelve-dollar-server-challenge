@@ -85,6 +85,7 @@ struct ring {
   struct io_uring_cqe *cqes;
   unsigned sq_local;   /* our tail: entries written but not yet published to the kernel */
   unsigned sq_pushed;  /* the tail last published */
+  uint64_t sq_retry_enters; /* enters which include a previously published, unconsumed SQE */
   int no_sqarray;
   /* direct descriptors */
   unsigned nslots;
@@ -236,13 +237,16 @@ static inline int ring_register_eventfd(struct ring *r) {
   }
   return efd;
 }
-static inline unsigned ring_pending_submit(const struct ring *r) { return r->sq_local - r->sq_pushed; }
+/* Publishing SQEs makes them visible. Only the kernel's head says how many it consumed. */
+static inline unsigned ring_pending_submit(const struct ring *r) { return r->sq_local - LOAD_ACQ(r->sq_head); }
 
 /* Publishes the SQEs written so far and enters the kernel: submits them, runs the ring's
  * deferred task work (GETEVENTS), and waits for min completions or timeout_ns (0: no wait). */
 static long ring_enter(struct ring *r, unsigned min, uint64_t timeout_ns) {
-  unsigned n = r->sq_local - r->sq_pushed;
-  if (n) {
+  unsigned n = ring_pending_submit(r);
+  unsigned unpublished = r->sq_local - r->sq_pushed;
+  if (n != unpublished) r->sq_retry_enters++;
+  if (unpublished) {
     STORE_REL(r->sq_tail, r->sq_local);
     r->sq_pushed = r->sq_local;
   }

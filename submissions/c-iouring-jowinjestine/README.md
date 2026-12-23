@@ -407,3 +407,37 @@ seed and PGO binary, preferably from a separate k6 host, and collect
 p95/p99, errors, CPU/request, RAM, `enobufs`, retransmissions and TCP
 memory. A smaller receive window may hurt throughput, so **do not enable
 without an A/B win**. No performance claim until the official benchmark.
+
+
+## December 2026 isolated experiment: isolate #540 rowid lookup optimization
+
+Port only ff0311b: validated parent-key leaf probes, lazy page bounds and reciprocal interpolation; use the same descent for single-post reads. A guessed cell is used only after checking its actual rowid, with normal searches and existing SQL fallbacks retained. No page-reference retention or #540 transport/scheduler changes.
+
+Build default `BT_LOOKUP=1 bash build.sh`; original lookup control `BT_LOOKUP=0 bash build.sh`.
+
+The starting runtime is merged #486 (`5b6bfd3`, official 300,000 users),
+on a branch from current upstream main. No official capacity gain is claimed.
+Treat each experiment as independent; do not stack these branches for the first comparison.
+
+Validate 42/42 conformance first. Then alternate control/candidate on the same
+1-vCPU / 2-GB server, with a separate load generator, the official `bench/load.js`,
+60-second ramps and full 5-minute holds at 300K, 310K and 320K. Start each run
+on a fresh seed copy and record PGO success, effective settings, p95/p99,
+errors, CPU/request, RAM, queue lengths and checkpoint/recovery counters.
+Repeat close comparisons; a short probe or one low-p99 run is not a capacity result.
+
+Additional read-path verification on a disposable seed copy:
+
+```bash
+cd submissions/c-iouring-jowinjestine
+mkdir -p bin
+gcc -std=gnu11 -O1 -DSQLITE_THREADSAFE=2 -DSQLITE_OMIT_SHARED_CACHE \
+  -Ivendor/sqlite-amalgamation-3540100 -Isrc tests/read_parity.c \
+  -o bin/read-parity -lpthread -lm
+cp /path/to/pristine/feed.db /tmp/read-parity.db
+bin/read-parity /tmp/read-parity.db
+```
+
+The parity program changes its disposable database. It checks sparse/large ids,
+missing posts, new posts and likes, and byte-for-byte SQL equivalence within each
+transaction. It is a correctness test, not a throughput benchmark.

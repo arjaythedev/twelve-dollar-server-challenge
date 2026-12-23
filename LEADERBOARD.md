@@ -155,7 +155,7 @@ CPU % and µs/request are the app's own cgroup over the scored hold (µs = app C
 | 25 | c-iouring-Londopy | #438 | C (io_uring, SQLite B-tree reads and writes) | **270,000** ᶫ | 25,837 | 173.6 | 392.7 | 0.00 | 82 | 29 | 863 | 2026-11-15 |
 | 25 | goose-iouring-anthknee | #473 | Goose (compiles to C, io_uring, SQLite B-tree reads) | **270,000** ᶹ | 25,802 | 142.3 | 749.7 | 0.00 | 81 | 28 | 1,354 | 2026-11-17 |
 | 25 | julia-iouring_btree-amanica | #608 | Julia (juliac AOT, io_uring, SQLite B-tree reads, PGO) | **270,000** | 25,868 | 39.4 | 178.9 | 0.00 | 80 | 28 | 1,298 | 2026-12-13 |
-| 25 | blood-iouring-oh-meh | #645 | Blood (io_uring, SQLite B-tree reads) | **270,000** | 25,874 | 45.8 | 263.7 | 0.00 | 79 | 28 | 981 | 2026-12-23 |
+| 25 | blood-iouring-oh-meh | #645 | Blood (io_uring, SQLite B-tree reads) | **270,000** ᵗ | 25,874 | 45.8 | 263.7 | 0.00 | 79 | 28 | 981 | 2026-12-23 |
 | 37 | rust-epoll-scooter1337 | #82 | Rust (io_uring) | **264,000** ˣ | 25,147 | 259 | 499 | 0.00 | 84 | 30 | 630 | 2026-10-21 |
 | 38 | csharp-kestrel-mbobka | #316 | C# (.NET 10 ReadyToRun, Kestrel host, io_uring) | **260,000** | 24,980 | 134 | 286 | 0.00 | 82 | 30 | 692 | 2026-11-05 |
 | 38 | julia-iouring-amanica | #609 | Julia (juliac AOT, io_uring, SQLite, PGO) | **260,000** ᶰ | 25,014 | 20.2 | 35.0 | 0.00 | 75 | 27 | 825 | 2026-12-13 |
@@ -409,6 +409,13 @@ ports). It passed 240,000 at 79 % CPU, so it was re-searched with 3 extra IPv4s 
 conflicts with the merged #82 folder) scored **230,000** on the standard 4-source-IP setup (22,384 req/s, p95 14 / p99
 62 ms, 0 err, 91 % CPU, 37 µs/req, 931 MB, 2026-10-28) and is CPU-bound, not source-port-bound: 240,000 failed at 95 % CPU
 (p99 1.5 s). The row above stays on #82's merged code until #141 is rebased and merged.
+
+ᵗ **Blood** is scored at **#645** (`06cab59`, merged 2026-12-23). Its follow-up **#646** (`8ff27b3`, spare provided
+buffers after ENOBUFS, capped receive dispatch per pass, oldest-first re-arms; open, not merged because it scored
+lower) held **266,000** (25,526 req/s, p95 41.0 / p99 253.4 ms, 0 err, 78 % CPU, 28 µs/req, 1,449 MB, 2026-12-23);
+280,000 passed the 2-minute probe but failed the 5-minute hold on p95/p99 (381 ms / 1.1 s, 85 % CPU), 290,000 failed
+the 2-minute probe on p95/p99 (389 ms / 1.2 s), 300,000 on p95/p99 (627 ms / 1.3 s) and 320,000 on p95/p99 (1.8 /
+2.5 s, 95 % CPU).
 
 ᵘ **HolyPHP** is scored at its follow-up **#640** at commit **`2d77cfb`** (HolyPHP source re-pinned to `4058fd2`,
 2-bit CLOCK page-cache eviction, huge-page response arena, a `raw_cmp` builtin, smaller buffer ring; merged

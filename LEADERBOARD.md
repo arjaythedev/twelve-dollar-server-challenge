@@ -424,7 +424,10 @@ p99 47.2 ms, 0 err, 58 % CPU, 23 µs/req, 660 MB, 2026-12-22); 250,000, 260,000 
 on p99 (1.6–5.8 s, 0 err) at only 66–80 % CPU. Its follow-up **#644** (`58dca13`, HolyPHP source re-pinned to
 `3639cc9`, #642's builtins; open, not merged because it scored lower) held **290,000** (27,547 req/s, p95 154.1 / p99
 493.6 ms, 0 err, 74 % CPU, 24 µs/req, 798 MB, 2026-12-23); 300,000 failed the 2-minute probe on p95/p99 (627 ms /
-1.0 s, 76 % CPU) and 320,000 on p95/p99 (1.1 / 2.3 s, 85 % CPU). Before that it was scored at
+1.0 s, 76 % CPU) and 320,000 on p95/p99 (1.1 / 2.3 s, 85 % CPU); at its newer commit **`1017b65`** (same pin, start.sh
+defaults only: head-of-line SLO salvage on, 64 MiB page cache) it held **280,000** (26,666 req/s, p95 22.1 / p99
+614.4 ms, 0 err, 70 % CPU, 24 µs/req, 680 MB, 2026-12-23); 290,000, 300,000 and 320,000 failed the 2-minute probe on
+p99 (2.0–3.0 s, 0 err, 77–82 % CPU). Before that it was scored at
 **#636** at commit **`ad9e7d2`** (**285,000**, HolyPHP source re-pinned to `31acfdc`,
 150 MiB custom page cache, index warmup at startup, the periodic full-DB page-cache drop off by default; merged
 2026-12-22, above #490's 270,000 row). The 285,000 hold had 0 errors (30,093 req/s during the hold); 300,000 passed

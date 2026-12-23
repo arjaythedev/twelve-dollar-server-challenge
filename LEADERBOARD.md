@@ -442,7 +442,11 @@ it held **270,000** (25,880 req/s, p95 22.6 / p99 165.2 ms, 0 err, 68 % CPU, 24 
 280,000 failed the 2-minute probe on p95/p99 (686 ms / 1.1 s, 77 % CPU) and 320,000 on p95/p99 (2.5 / 3.2 s, 95 %
 CPU); at its newer commit **`e805b37`** (HolyPHP source re-pinned to `deda7f4`, answer budget 384) it held **300,000**
 (28,339 req/s, p95 362.6 / p99 713.3 ms, 0 err, 77 % CPU, 24 µs/req, 1,339 MB, 2026-12-23); 310,000 failed the
-2-minute probe on p95/p99 (1.4 / 1.6 s, 82 % CPU) and 320,000 on p95/p99 (1.2 / 1.9 s, 88 % CPU). Before that it was scored at
+2-minute probe on p95/p99 (1.4 / 1.6 s, 82 % CPU) and 320,000 on p95/p99 (1.2 / 1.9 s, 88 % CPU); at its newer
+commit **`91febda`** (HolyPHP source re-pinned to `8f2734a`, `posix_fadvise(DONTNEED)` on its own checkpoint
+slices/WAL) it held **280,000** (26,675 req/s, p95 236.4 / p99 573.1 ms, 0 err, 73 % CPU, 25 µs/req, 822 MB,
+2026-12-23); 290,000 and 300,000 failed the 2-minute probe on p95/p99 (236 / 393 ms, 1.2 / 4.5 s, 76–80 % CPU) and
+320,000 on p95/p99 (991 ms / 1.4 s, 82 % CPU). Before that it was scored at
 **#636** at commit **`ad9e7d2`** (**285,000**, HolyPHP source re-pinned to `31acfdc`,
 150 MiB custom page cache, index warmup at startup, the periodic full-DB page-cache drop off by default; merged
 2026-12-22, above #490's 270,000 row). The 285,000 hold had 0 errors (30,093 req/s during the hold); 300,000 passed

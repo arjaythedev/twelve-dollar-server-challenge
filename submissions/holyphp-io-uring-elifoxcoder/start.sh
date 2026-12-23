@@ -22,10 +22,10 @@ export HPHP_RCVBUF="${HPHP_RCVBUF:-16384}"
 export HPHP_SOCKET_RCVBUF="${HPHP_SOCKET_RCVBUF:-16384}"
 export HPHP_SOCKET_SNDBUF="${HPHP_SOCKET_SNDBUF:-0}"
 
-# Split-phase TX-coalesced multi-ring loop / adaptive FIFO->LIFO DelACK-shield SLO salvage
+# Split-phase TX-coalesced multi-ring loop / pure FIFO scheduling
 export HPHP_DEFER_ALL="${HPHP_DEFER_ALL:-1}"
 export HPHP_DRAIN_RR="${HPHP_DRAIN_RR:-1}"
-export HPHP_SLO_SALVAGE="${HPHP_SLO_SALVAGE:-1}"
+export HPHP_SLO_SALVAGE="${HPHP_SLO_SALVAGE:-0}"
 export HPHP_SELF_HEAL_QA="${HPHP_SELF_HEAL_QA:-0}"
 export HPHP_RING0_WAIT="${HPHP_RING0_WAIT:-1}"
 export HPHP_RING0_BUSY="${HPHP_RING0_BUSY:-1}"

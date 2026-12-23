@@ -190,19 +190,66 @@ static int pcache_install(void) {
 struct wfile {
   sqlite3_file base;
   sqlite3_file *real;
-  int is_wal, commit, len;
+  int is_wal, is_main, commit, len, ck_error;
   sqlite3_int64 off, last_end;
   unsigned char *buf;
 };
 static sqlite3_vfs *vfs_real;
 static uint64_t wal_frames_written, wal_pwrites;
 
+static int checkpoint_stream = 1;
+struct ck_slice { sqlite3_int64 lo, hi; uint64_t bytes; };
+static _Thread_local struct {
+  int active, fd;
+  struct ck_slice slice[3];
+  void (*tick)(void *);
+  void *tick_arg;
+} CS;
+static void ck_slice_evict(struct ck_slice *s) {
+  if (!s->bytes || CS.fd < 0) return;
+  sqlite3_int64 lo = s->lo & ~4095LL, hi = (s->hi + 4095) & ~4095LL;
+  if (sync_file_range(CS.fd, lo, hi - lo, SYNC_FILE_RANGE_WAIT_BEFORE) == 0)
+    (void)posix_fadvise(CS.fd, lo, hi - lo, POSIX_FADV_DONTNEED);
+}
+static void ck_slice_kick(struct ck_slice *s) {
+  if (!s->bytes || CS.fd < 0) return;
+  sqlite3_int64 lo = s->lo & ~4095LL, hi = (s->hi + 4095) & ~4095LL;
+  (void)sync_file_range(CS.fd, lo, hi - lo, SYNC_FILE_RANGE_WRITE);
+}
+static void ck_slice_roll(void) {
+  ck_slice_evict(&CS.slice[2]);
+  ck_slice_kick(&CS.slice[0]);
+  CS.slice[2] = CS.slice[1]; CS.slice[1] = CS.slice[0];
+  memset(&CS.slice[0], 0, sizeof CS.slice[0]);
+  if (CS.tick) CS.tick(CS.tick_arg);
+}
+static void ck_record_write(sqlite3_int64 off, int n) {
+  if (!CS.active || n <= 0) return;
+  struct ck_slice *s = &CS.slice[0];
+  if (s->bytes && (off > s->hi + (2 << 20) || off + n < s->lo - (2 << 20))) ck_slice_roll();
+  if (!s->bytes) { s->lo = off; s->hi = off + n; }
+  else { if (off < s->lo) s->lo = off; if (off + n > s->hi) s->hi = off + n; }
+  s->bytes += (unsigned)n;
+  if (s->bytes >= (1u << 20)) ck_slice_roll();
+}
+static void ck_stream_finish(void) {
+  ck_slice_kick(&CS.slice[0]);
+  for (int i = 2; i >= 0; i--) ck_slice_evict(&CS.slice[i]);
+  memset(CS.slice, 0, sizeof CS.slice);
+}
+
 static int wf_flush(struct wfile *f) {
+  if (f->is_main && f->ck_error) return f->ck_error;
   if (!f->len) return SQLITE_OK;
   int n = f->len;
   f->len = 0;
-  wal_pwrites++;
-  return f->real->pMethods->xWrite(f->real, f->buf, n, f->off);
+  if (f->is_wal) wal_pwrites++;
+  int rc = f->real->pMethods->xWrite(f->real, f->buf, n, f->off);
+  if (f->is_main && CS.active) {
+    if (rc == SQLITE_OK) ck_record_write(f->off, n);
+    else f->ck_error = rc;
+  }
+  return rc;
 }
 #define WF(p) ((struct wfile *)(p))
 #define WF_FLUSH(p) do { int rc_ = wf_flush(WF(p)); if (rc_ != SQLITE_OK) return rc_; } while (0)
@@ -217,7 +264,21 @@ static int wf_close(sqlite3_file *p) {
 static int wf_read(sqlite3_file *p, void *b, int n, sqlite3_int64 off) { WF_FLUSH(p); return WF(p)->real->pMethods->xRead(WF(p)->real, b, n, off); }
 static int wf_write(sqlite3_file *p, const void *b, int n, sqlite3_int64 off) {
   struct wfile *f = WF(p);
-  if (!f->is_wal) return f->real->pMethods->xWrite(f->real, b, n, off);
+  if (!f->is_wal) {
+    if (!checkpoint_stream || !CS.active || !f->is_main) return f->real->pMethods->xWrite(f->real, b, n, off);
+    if (f->ck_error) return f->ck_error;
+    if (f->len && (off != f->off + f->len || f->len + n > 124 * 1024)) { WF_FLUSH(p); }
+    if (n <= 0 || n > 124 * 1024 || (!f->buf && !(f->buf = sqlite3_malloc(WAL_BUF_CAP)))) {
+      WF_FLUSH(p);
+      int rc = f->real->pMethods->xWrite(f->real, b, n, off);
+      if (rc == SQLITE_OK) ck_record_write(off, n); else f->ck_error = rc;
+      return rc;
+    }
+    if (!f->len) f->off = off;
+    memcpy(f->buf + f->len, b, (size_t)n);
+    f->len += n;
+    return f->len >= 124 * 1024 ? wf_flush(f) : SQLITE_OK;
+  }
   /* A write that does not continue the buffered run (the first after open, the first after
    * another connection restarted the log, a header rewrite) starts a new run: the old one goes
    * out first and no commit is pending. A write that continues the run but does not fit flushes
@@ -259,7 +320,15 @@ static int wf_filesize(sqlite3_file *p, sqlite3_int64 *size) { WF_FLUSH(p); retu
 static int wf_lock(sqlite3_file *p, int l) { WF_FLUSH(p); return WF(p)->real->pMethods->xLock(WF(p)->real, l); }
 static int wf_unlock(sqlite3_file *p, int l) { WF_FLUSH(p); return WF(p)->real->pMethods->xUnlock(WF(p)->real, l); }
 static int wf_check_reserved(sqlite3_file *p, int *out) { return WF(p)->real->pMethods->xCheckReservedLock(WF(p)->real, out); }
-static int wf_file_control(sqlite3_file *p, int op, void *arg) { WF_FLUSH(p); return WF(p)->real->pMethods->xFileControl(WF(p)->real, op, arg); }
+static int wf_file_control(sqlite3_file *p, int op, void *arg) {
+  struct wfile *f = WF(p);
+  if (op == SQLITE_FCNTL_CKPT_START && f->is_main && !f->len) f->ck_error = 0;
+  WF_FLUSH(p);
+  if (op == SQLITE_FCNTL_CKPT_DONE && f->is_main && CS.active) ck_stream_finish();
+  /* Return this wrapper for FILE_POINTER, so the caller can flush its buffer. */
+  if (op == SQLITE_FCNTL_FILE_POINTER) { *(sqlite3_file **)arg = p; return SQLITE_OK; }
+  return f->real->pMethods->xFileControl(f->real, op, arg);
+}
 static int wf_sector_size(sqlite3_file *p) { return WF(p)->real->pMethods->xSectorSize(WF(p)->real); }
 static int wf_device_chars(sqlite3_file *p) { return WF(p)->real->pMethods->xDeviceCharacteristics(WF(p)->real); }
 static int wf_shm_map(sqlite3_file *p, int pg, int sz, int extend, void volatile **out) { return WF(p)->real->pMethods->xShmMap(WF(p)->real, pg, sz, extend, out); }
@@ -281,6 +350,7 @@ static int wv_open(sqlite3_vfs *vfs, sqlite3_filename name, sqlite3_file *p, int
   int rc = vfs_real->xOpen(vfs_real, name, f->real, flags, out_flags);
   if (f->real->pMethods == NULL) return rc;
   f->is_wal = (flags & SQLITE_OPEN_WAL) != 0;
+  f->is_main = (flags & SQLITE_OPEN_MAIN_DB) != 0;
   if (f->real->pMethods->iVersion < 3) { f->real->pMethods->xClose(f->real); return SQLITE_CANTOPEN; }
   p->pMethods = &wf_methods;
   return rc;
@@ -356,6 +426,8 @@ struct ck_thread {
   int urgent;        /* bulk threads: 1 = the nice-10 one, for a log past ckpt_urgent */
   int db_fd;         /* the bulk thread's descriptor on the database file, for DB_DROP_MS */
   uint64_t dropped_at;
+  int stream_fd;
+  struct wfile *stream_file;
   int last_frames;   /* log size after the tail thread's last commit (1 = it restarted the log) */
 };
 static int tail_wal_hook(void *ud, sqlite3 *c, const char *name, int frames) {
@@ -419,6 +491,7 @@ static void wb_kick(struct ck_thread *t) {
   if (end - t->wb_kicked < (int64_t)(64 * 4120)) return;
   if (sync_file_range(t->wal_fd, t->wb_kicked, end - t->wb_kicked, SYNC_FILE_RANGE_WRITE) == 0) t->wb_kicked = end;
 }
+static void ck_stream_wal_tick(void *arg) { wb_kick((struct ck_thread *)arg); }
 static void *ck_main(void *arg) {
   struct ck_thread *t = arg;
   struct db *d = t->d;
@@ -441,7 +514,22 @@ static void *ck_main(void *arg) {
     pthread_mutex_unlock(&d->mu);
     if (t->state == CK_BULK && wal_ra_on) wal_readahead(t);
     int nlog = -1, ndone = -2;
+    CS.active = checkpoint_stream && t->stream_file != NULL;
+    CS.fd = t->stream_fd;
+    CS.tick = ck_stream_wal_tick;
+    CS.tick_arg = t;
+    memset(CS.slice, 0, sizeof CS.slice);
     int rc = sqlite3_wal_checkpoint_v2(t->c, "main", SQLITE_CHECKPOINT_PASSIVE, &nlog, &ndone);
+    if (CS.active) {
+      /* Cached at startup: even an early SQLite checkpoint error must flush
+       * or report every buffer before this connection publishes its result. */
+      int flushed = wf_flush(t->stream_file);
+      if (rc == SQLITE_OK && flushed != SQLITE_OK) rc = flushed;
+      /* Error is sticky only within this pass; SQLite may retry later. */
+      t->stream_file->ck_error = 0;
+      ck_stream_finish();
+    }
+    CS.active = 0;
     int restarted = t->state == CK_TAIL && rc == SQLITE_OK && nlog > 0 && nlog == ndone && tail_restart_on && tail_restart(t);
     pthread_mutex_lock(&d->mu);
     d->tail_restarted = restarted;
@@ -462,7 +550,14 @@ static int ck_start(struct db *d, const char *path, int state, int nice, int urg
   t->urgent = urgent;
   t->wal_fd = -1;
   t->db_fd = -1;
+  t->stream_fd = checkpoint_stream ? open(path, O_RDWR | O_CLOEXEC) : -1;
   if (db_open_conn(&t->c, path, 64) < 0) return -1;
+  if (checkpoint_stream) {
+    sqlite3_file *file = NULL;
+    if (sqlite3_file_control(t->c, "main", SQLITE_FCNTL_FILE_POINTER, &file) == SQLITE_OK && file && file->pMethods == &wf_methods)
+      t->stream_file = WF(file);
+    else fprintf(stderr, "checkpoint: wrapper unavailable; streaming disabled on this worker\n");
+  }
   if (state == CK_TAIL) sqlite3_wal_hook(t->c, tail_wal_hook, t);
   pthread_t th;
   pthread_attr_t a;

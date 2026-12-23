@@ -7,6 +7,7 @@
 #define BTREE_H
 
 #define FEED_N 20
+#define AUTHOR_SLOTS 32
 #define LIKES_SPAN 512 /* count likes with one index walk when the feed's ids lie within this span */
 static const int opt_tail = 1, opt_batch = 1; /* the two read-path variants (both measured; see README) */
 static inline int cell_pid_rowid(MemPage *pg, int i, i64 *pid, i64 *rowid);
@@ -18,6 +19,11 @@ struct bt {
   Pgno root[NCUR];
   KeyInfo *ki_feed, *ki_likes;
   BtCursor *cur[NCUR];
+  BtCursor author[AUTHOR_SLOTS];       /* SQLite cursor storage, reused across transactions */
+  uint32_t author_open_mask;
+  uint8_t author_open_order[AUTHOR_SLOTS];
+  unsigned n_author_open;
+  int use_author_slots;
   int open; /* cursors are open in the current transaction */
   int ok;   /* the schema matches; plans are enabled */
   uint8_t *spill;
@@ -59,6 +65,8 @@ static KeyInfo *bt_keyinfo(sqlite3 *c, int nkey, int nextra, int desc) {
 
 static int bt_init(struct bt *b, sqlite3 *c) {
   memset(b, 0, sizeof *b);
+  const char *mode = getenv("AUTHOR_CURSORS");
+  b->use_author_slots = !mode || strcmp(mode, "0") != 0;
   b->bt = c->aDb[0].pBt;
   int ok = bt_layout(c, "SELECT name || ':' || type || ':' || pk FROM pragma_table_info('users')", "id:INTEGER:1,username:TEXT:0,created_at:TEXT:0") &&
            bt_layout(c, "SELECT name || ':' || type || ':' || pk FROM pragma_table_info('posts')",
@@ -100,6 +108,11 @@ static int bt_open(struct bt *b) {
 }
 static void bt_close(struct bt *b) {
   if (!b->open) return;
+  while (b->n_author_open) {
+    unsigned slot = b->author_open_order[--b->n_author_open];
+    sqlite3BtreeCloseCursor(&b->author[slot]);
+  }
+  b->author_open_mask = 0;
   for (int i = 0; i < NCUR; i++) sqlite3BtreeCloseCursor(b->cur[i]);
   b->open = 0;
 }
@@ -461,10 +474,27 @@ static int bt_user_names(struct bt *b, const i64 *uid, int n, struct bt_hit *hit
   return 0;
 }
 
+/* The post id selects a cursor, never a result. Colliding posts just move the
+ * same cursor. SQLite resolves the current user's rowid on every lookup. */
+static BtCursor *bt_author_cursor(struct bt *b, i64 post_id) {
+  if (!b->use_author_slots) return b->cur[CUR_USERS];
+  unsigned slot = (unsigned)((u64)post_id % AUTHOR_SLOTS);
+  uint32_t bit = UINT32_C(1) << slot;
+  BtCursor *c = &b->author[slot];
+  if (!(b->author_open_mask & bit)) {
+    sqlite3BtreeCursorZero(c);
+    if (sqlite3BtreeCursor(b->bt, b->root[CUR_USERS], 0, NULL, c) != SQLITE_OK)
+      return b->cur[CUR_USERS];
+    b->author_open_mask |= bit;
+    b->author_open_order[b->n_author_open++] = (uint8_t)slot;
+  }
+  return c;
+}
+
 /* username by rowid: 0 found (name points into the page: use it before the cursor moves),
  * 1 absent, -1 error */
-static int bt_user_name(struct bt *b, i64 uid, const u8 **name, u32 *len) {
-  BtCursor *c = b->cur[CUR_USERS];
+static int bt_user_name(struct bt *b, i64 post_id, i64 uid, const u8 **name, u32 *len) {
+  BtCursor *c = bt_author_cursor(b, post_id);
   int rc = cur_seek(c, uid);
   if (rc) return rc;
   u32 n;
@@ -588,11 +618,11 @@ static int bt_feed(struct bt *b, struct ob *o) {
   struct bt_hit hits[FEED_N];
   const u8 *name[FEED_N];
   u32 name_n[FEED_N];
-  rc = bt_user_names(b, uid, n, hits, name, name_n);
+  rc = b->use_author_slots ? -1 : bt_user_names(b, uid, n, hits, name, name_n);
   if (rc > 0) { bt_unpin(pinned, npinned); return -1; } /* an author is missing: the JOIN drops the post; SQL decides */
   ob_lit(o, "{\"posts\":[");
   for (int i = 0; i < n; i++) {
-    if (rc < 0 && bt_user_name(b, uid[i], &name[i], &name_n[i])) { bt_unpin(pinned, npinned); return -1; }
+    if (rc < 0 && bt_user_name(b, ids[i], uid[i], &name[i], &name_n[i])) { bt_unpin(pinned, npinned); return -1; }
     if (i) ob_char(o, ',');
     ob_post_obj(o, ids[i], row[i].body, row[i].body_n, row[i].created, row[i].created_n, name[i], name_n[i], likes[i]);
   }
@@ -614,7 +644,7 @@ static int bt_post(struct bt *b, struct ob *o, i64 id) {
   if (bt_post_row(b, &row, pinned, &npinned)) { bt_unpin(pinned, npinned); return -1; }
   const u8 *name;
   u32 name_n;
-  if (bt_user_name(b, row.uid, &name, &name_n)) { bt_unpin(pinned, npinned); return -1; } /* an absent author: let SQL decide */
+  if (bt_user_name(b, id, row.uid, &name, &name_n)) { bt_unpin(pinned, npinned); return -1; } /* an absent author: let SQL decide */
   ob_lit(o, "{\"post\":");
   ob_post_obj(o, id, row.body, row.body_n, row.created, row.created_n, name, name_n, likes);
   ob_char(o, '}');

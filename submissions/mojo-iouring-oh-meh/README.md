@@ -25,8 +25,13 @@ bash build.sh          # fetches + verifies SQLite and liburing, builds bin/serv
 SQLITE_PATH=... JWT_SECRET=... HOST=0.0.0.0 PORT=80 bash start.sh
 ```
 
-`start.sh` runs in the foreground and reads only the SPEC.md variables (plus
-`MOJO_TABLE_OVERRIDE`, a test-only knob for forcing tiny descriptor tables; never set on the box).
+`start.sh` runs in the foreground. The server uses the SPEC.md variables. Two local
+test overrides force small descriptor tables or frequent WAL restarts.
+
+After building, run `python3 test_batch.py` here with the challenge seed present.
+It uses a private database copy and checks multibuffer posts, mixed pipelines, repeat
+likes, and the committed feed after killing the server. Repeat with
+`MOJO_WAL_HOLD_OVERRIDE=12 python3 test_batch.py` to exercise frequent restarts.
 
 ## Design
 
@@ -39,9 +44,12 @@ SQLITE_PATH=... JWT_SECRET=... HOST=0.0.0.0 PORT=80 bash start.sh
   more than the current ring has free slots; accepting moves to the next ring when one fills. I
   started with multishot accept and it lost one connection per ring: a burst overruns the table and
   the overflow is accepted then dropped with `ENFILE`.
-- **Receive** is multishot into provided buffers, 2,048 × 2 KB per ring. Requests are parsed in
+- **Receive** is multishot into provided buffers, 2,048 × 512 bytes per ring. Requests are parsed in
   place and the buffer goes back at the end of the batch, in contiguous runs with the completion
-  skipped. Idle connections hold no buffer. A connection record is 64 bytes in a `calloc`ed table.
+  skipped. Idle connections hold no buffer. A connection record is 48 bytes in a `calloc`ed table.
+  Larger requests use the existing fragment assembly path. Five rings at 320,000 connections
+  use about 20 MiB less space for these two structures than the previous 2 KiB buffers
+  and padded 64-byte records.
 - **Send** is one `SEND` per response from an arena the batch writes into; the arena is reused once
   its last send completes. Pipelined requests are answered in order, one send in flight per
   connection. Constant error responses are built once at startup.
@@ -53,17 +61,20 @@ SQLITE_PATH=... JWT_SECRET=... HOST=0.0.0.0 PORT=80 bash start.sh
   pause after epoll, then every ring's task work), so one wake-up and its `BEGIN`/`COMMIT` and
   submits are shared by more requests. It delays only when responses leave, never what they
   contain, and only while the server is busy. Locally it cut CPU per request by about 15 %.
-- **Batches.** Everything from one wake-up is one batch: reads are answered from one `BEGIN`, with
-  B-tree cursors opened once per batch; then cursors close, writes run as prepared statements, then
-  `COMMIT`, then the sends are submitted (read responses can go out earlier if the submission queue
-  fills mid-batch; they are built from committed state either way). A write's response is only built
+- **Group commit.** After a write commit, writes arriving in the next 5 ms can share
+  a transaction. At 64 queued writes the loop flushes the group early, subject to the WAL
+  hold below. An isolated write after the window commits immediately. Both the single-ring
+  wait and the multi-ring wait have a timer whenever writes are queued, even if traffic stops.
+  Reads can continue from committed state within that transaction. Cursors close before
+  the prepared writes run. A write's response is only built
   after the commit, and it holds its place in the connection's response queue from the moment it is
   parsed, so a pipelined write and read are answered in request order. A failed commit turns the
   batch's writes into 500s.
 - **Closing.** Healthy keep-alive connections are never closed by the server. When it does close
   (HTTP/1.0, `Connection: close`, a bad request, or after the peer's EOF once queued responses are
   out), it is a `SHUTDOWN` hard-linked to the direct-descriptor `CLOSE`, so the outstanding
-  multishot receive completes instead of keeping the socket alive. A guard pauses accepting when
+  multishot receive completes instead of keeping the socket alive. The server ignores later
+  input while the terminal response drains. A guard pauses accepting when
   `MemAvailable` drops under 160 MB and resumes above 256 MB.
 
 ## SQLite
@@ -77,6 +88,9 @@ SQLITE_PATH=... JWT_SECRET=... HOST=0.0.0.0 PORT=80 bash start.sh
   (`sqlite3BtreeTableMoveto`, `IndexMoveto`, `Next`, `Previous`, `PayloadFetch`), through its
   pager, WAL and locking, inside the batch's transaction; only the bytecode engine is skipped, as
   the organizer allowed for the Lean entry. Record decoding is `src/record.mojo`.
+  Each feed position has its own SQLite author cursor, opened on the first feed in the
+  transaction. A repeated seek can use SQLite's current position. Every request still
+  seeks and decodes every author. Single-post reads have their own author cursor.
 - The feed plan is only right when post ids are dense and `created_at` never decreases with id
   (then `ORDER BY created_at DESC, id DESC` is reverse rowid order). The server checks both with
   SQL at startup, and after every insert by reading the previous row back from SQLite and
@@ -106,7 +120,7 @@ SQLITE_PATH=... JWT_SECRET=... HOST=0.0.0.0 PORT=80 bash start.sh
   is a test-only knob that lowers the threshold so the probes can exercise a hold.
   Measured on a 1 vCPU / 2 GB droplet with 1.1 GB pinned and 120,000 users of the benchmark's
   model, 3-minute holds: `ef45beb` ran 69 loop-thread `TRUNCATE`s (51 ms average, 215 ms worst);
-  this version 62 holds, 62 restarts, 0 expired, 0 truncates; the reads' p99 over 10-second
+  `a9df151` ran 62 holds, 62 restarts, 0 expired, 0 truncates; the reads' p99 over 10-second
   windows went from 54 ms (median window) and 314 ms (worst window) to 11 ms and 72 ms, p99 over
   all requests from 161 to 35 ms, and the writes' p99 from 55 ms (median window) and 400 ms (worst)
   to 28-37 ms and 319 ms: a write caught in a hold waits for the pass, the rest do not.
@@ -135,7 +149,19 @@ SQLITE_PATH=... JWT_SECRET=... HOST=0.0.0.0 PORT=80 bash start.sh
   by `realloc` from 512 bytes to a 16 KB cap (413 past it). HTTP/1.0 or `Connection: close` closes
   after the response.
 
-## Measurements
+## Local check of the cursor and write-window changes
+
+Three Python clients on loopback simulated the user sequence in `bench/load.js`,
+with a 60 s ramp, a 300 s hold and no ramp down. Ubuntu 24.04 arm64, 5 GiB RAM
+shared with the clients, server pinned to one of four CPUs. Setting
+`MOJO_TABLE_OVERRIDE=65471` reproduced the five rings used with a 65,535 file limit.
+
+At 320,000 connections the clients recorded 11,342,006 responses and zero errors.
+The highest of their three whole-run request p99s was 16.3 ms, excluding TCP setup.
+This checks the multi-ring code at scale. It gives no score prediction for the
+organizer's 2 GB Xeon, network and k6 clients.
+
+## Earlier measurements (before the cursor and write-window changes)
 
 No user-count score is claimed. Two machines, neither the organizer's.
 
@@ -166,12 +192,9 @@ onto eight 64-slot rings.
 
 ## Honesty notes
 
-- Ubuntu's 6.8 kernels reject `IORING_REGISTER_PBUF_RING` (EINVAL for any argument set; checked
-  with strace), so this uses the older `IORING_OP_PROVIDE_BUFFERS` op instead.
-- The multi-ring path was exercised with 64-slot tables, not by filling a 65,471-slot table with
-  real connections. The table limit itself is the kernel's `RLIMIT_NOFILE` check in
-  `io_sqe_files_register`.
-- Nothing above 20,000 simultaneous connections has been run.
+- The Ubuntu 6.8 kernel used for development returned EINVAL for the buffer-ring
+  registration we tried, so this uses `IORING_OP_PROVIDE_BUFFERS`.
+- The table limit comes from the kernel's `RLIMIT_NOFILE` check in `io_sqe_files_register`.
 - Two rounds of independent review (a second model, read-only) found six lifecycle defects the
   suite cannot see, because loopback delivers every test request in one segment and the suite
   never pipelines: a use-after-realloc on fragmented requests, reversed responses when a write and

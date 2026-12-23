@@ -1,8 +1,8 @@
 # The server: one thread, one event loop over several io_uring rings.
 #
-# A batch is one wake-up: reap every ring, answer reads straight from the
-# batch's SQLite transaction, queue writes, run them, COMMIT, then submit all
-# sends. No response leaves before its batch commits.
+# A pass reaps every ring and answers reads from committed SQLite state.
+# Nearby writes share a transaction across passes. No write reply leaves
+# before COMMIT, and pipelined replies stay behind their write placeholder.
 #
 # Convention: opaque C handles (ring, db, cursor) travel as Int addresses, which
 # is ABI-identical to void* and sidesteps origin typing for memory Mojo never owns.
@@ -26,7 +26,7 @@ comptime MAX_RINGS = 16
 
 comptime SQ_ENTRIES = 4096
 comptime NBUFS = 2048
-comptime BUFSIZE = 2048
+comptime BUFSIZE = 512
 comptime CQ_BATCH = 4096
 comptime TARGET_CONNS = 1_000_000
 comptime PARTIAL_MIN = 512
@@ -49,6 +49,10 @@ comptime BATCH_US = 250
 # While writes are held for a WAL restart the wait is bounded, so the hold ends
 # (backfilled, or expired) even if no completion arrives to wake the loop.
 comptime HOLD_POLL_US = 2000
+# A sparse write goes straight through. Under load, share the next commit
+# until this much time since the previous commit, or one full batch.
+comptime WRITE_WINDOW_MS = 5
+comptime WRITE_BATCH = 64
 
 # connection flags
 comptime F_OPEN: UInt8 = 1
@@ -66,7 +70,7 @@ def mk_ud(op: UInt64, ring: Int, gen: UInt32, slot: Int) -> UInt64:
     return (op << 60) | (UInt64(ring) << 56) | (UInt64(gen & 0xFFFFFF) << 32) | UInt64(slot)
 
 
-# Everything the loop knows about one connection, one cache line, in a
+# Everything the loop knows about one connection, 48 bytes, in a
 # calloc'ed table indexed by ring * table + slot (untouched slots cost nothing).
 @fieldwise_init
 struct Conn(ImplicitlyCopyable, Copyable, Movable):
@@ -80,8 +84,6 @@ struct Conn(ImplicitlyCopyable, Copyable, Movable):
     var q_tail: Int32
     var gen: UInt32
     var flags: UInt8
-    var _pad: Int64
-    var _pad2: Int32
 
 
 @fieldwise_init
@@ -545,7 +547,9 @@ struct Server:
         var f = self.conns[unsafe_offset=conn].flags
         var has_buf = (cflags & CQE_F_BUFFER) != 0
         var bid = Int(cflags >> CQE_BUFFER_SHIFT)
-        if (f & F_OPEN) == 0 or (f & F_CLOSING) != 0:
+        # A later receive must not reparse a retained fragment or execute
+        # another request while a terminal reply is waiting to be sent.
+        if (f & F_OPEN) == 0 or (f & (F_CLOSING | F_CLOSE_AFTER)) != 0:
             if has_buf:
                 buf_return(ring, bid)
             return
@@ -564,7 +568,7 @@ struct Server:
             return
         var data = buf_base(ring).unsafe_offset(bid * BUFSIZE)
         var n = res
-        var consumed = 0
+        var consumed: Int
         if self.conns[unsafe_offset=conn].partial != 0:
             # continue a request that spans receives: append, then parse the whole
             var have = Int(self.conns[unsafe_offset=conn].plen)
@@ -749,16 +753,24 @@ struct Server:
     def run(mut self) raises:
         var single = self.single_mode()
         var busy = False
+        var next_commit = 0
         if not single:
             for r in range(self.nrings):
                 _ = submit(r)
         while True:
+            # An otherwise idle connection must still get its queued reply.
+            # Keep the normal busy wait when it is shorter than the deadline.
+            var timeout_ms = 0
+            if self.db.writes_held:
+                timeout_ms = HOLD_POLL_US // 1000
+            elif len(self.writes) > 0:
+                timeout_ms = max(1, next_commit - now_ms())
             if single:
                 var rc: Int
-                if self.db.writes_held:
-                    rc = wait_one_batch(0, 1, HOLD_POLL_US)
-                elif busy:
+                if busy:
                     rc = wait_one_batch(0, BATCH_WANT, BATCH_US)
+                elif timeout_ms > 0:
+                    rc = wait_one_batch(0, 1, timeout_ms * 1000)
                 else:
                     rc = wait_one(0)
                 if rc < 0 and rc != EAGAIN and rc != -4:
@@ -770,7 +782,7 @@ struct Server:
                         self.efd0_ready = True
                     else:
                         log("eventfd registration failed; epoll waits will time out instead")
-                _ = wait(HOLD_POLL_US // 1000 if self.db.writes_held else (100 if not self.efd0_ready else 1000))
+                _ = wait(timeout_ms if timeout_ms > 0 else (100 if not self.efd0_ready else 1000))
                 if busy:
                     settle(BATCH_US)
             self.now = unix_time()
@@ -788,10 +800,13 @@ struct Server:
                     if n < CQ_BATCH:
                         break
             busy = handled >= BUSY_MIN
-            if len(self.writes) > 0 and not self.db.writes_held:
-                self.run_writes()
-            else:
+            if self.db.writes_held or len(self.writes) == 0:
                 _ = self.db.commit()
+            elif len(self.writes) >= WRITE_BATCH or now_ms() >= next_commit:
+                self.run_writes()
+                next_commit = now_ms() + WRITE_WINDOW_MS
+            # Otherwise keep the read transaction open until this bounded
+            # group commits. Only this loop writes to the database.
             # hand buffers back before re-arming receives that ran out of them
             for r in range(self.nrings):
                 _ = buf_flush(r)
@@ -799,7 +814,7 @@ struct Server:
                 for i in range(len(self.rearm)):
                     var conn = self.rearm[i]
                     var f = self.conns[unsafe_offset=conn].flags
-                    if (f & F_OPEN) != 0 and (f & F_CLOSING) == 0:
+                    if (f & F_OPEN) != 0 and (f & (F_CLOSING | F_CLOSE_AFTER)) == 0:
                         self.arm_recv(conn // self.table, conn % self.table, conn)
                 self.rearm.clear()
             if len(self.close_retry) > 0:

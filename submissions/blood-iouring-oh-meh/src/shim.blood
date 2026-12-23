@@ -1,0 +1,98 @@
+/// The C shim's entry points (src/shim.c). Handles and foreign addresses cross as plain
+/// `u64` words. The shim deals with a full submission queue itself: it flushes and
+/// retries once before it reports a failure.
+namespace feed
+
+/// Completion flags (linux/io_uring.h).
+pub const CQE_F_BUFFER: u32 = 1
+pub const CQE_F_MORE: u32 = 2
+pub const CQE_BUFFER_SHIFT: u32 = 16
+
+pub const EINTR: i32 = -4
+pub const EAGAIN: i32 = -11
+pub const ENOBUFS: i32 = -105
+
+@derive(Copy)
+@repr(C)
+pub struct Cqe {
+    res: i32
+    flags: u32
+    user_data: u64
+}
+
+pub extern service Shim {
+    /// The usable fixed-file table size under the hard descriptor limit.
+    fn table_size() -> u32 = "sh_table_size";
+    fn init(sq_entries: u32, table: u32, nbufs: u32, bufsize: u32) -> i32 = "sh_init";
+    fn ring_open(i: i32) -> i32 = "sh_ring_open";
+    /// Registers ring `i`'s eventfd, which the loop needs before it can sleep in epoll on it.
+    fn ring_enable_efd(i: i32) -> i32 = "sh_ring_enable_efd";
+    /// Copies the first `n` bytes of receive buffer `bid`; `n` is at most `dst.len` and the
+    /// buffer size.
+    fn buf_read(i: i32, bid: u32, @ptr mut dst: [u8], n: std.ffi.CSize) = "sh_buf_read";
+    fn buf_return(i: i32, bid: u32) = "sh_buf_return";
+    fn buf_flush(i: i32) -> i32 = "sh_buf_flush";
+    /// `host` is NUL-terminated.
+    fn listen(@ptr host: [u8], port: i32, backlog: i32) -> i32 = "sh_listen";
+    fn submit(i: i32) -> i32 = "sh_submit";
+    fn wait(timeout_ms: i32) -> u32 = "sh_wait";
+    /// Submits and waits on one ring in a single enter; negative on error.
+    fn wait_one(i: i32) -> i32 = "sh_wait_one";
+    fn wait_one_batch(i: i32, want: u32, timeout_us: u32) -> i32 = "sh_wait_one_batch";
+    fn settle(sleep_us: u32) = "sh_settle";
+    fn reap(i: i32, @ptr mut out: [Cqe], max: u32) -> u32 = "sh_reap";
+    fn prep_accept(i: i32, lfd: i32, ud: u64) -> i32 = "sh_prep_accept";
+    fn prep_recv(i: i32, slot: i32, ud: u64) -> i32 = "sh_prep_recv";
+    /// The bytes must stay in place until the send's completion arrives.
+    fn prep_send(i: i32, slot: i32, addr: u64, len: u32, ud: u64) -> i32 = "sh_prep_send";
+    fn prep_close(i: i32, slot: i32, ud_shutdown: u64, ud: u64) -> i32 = "sh_prep_close";
+
+    /// Zeroed memory whose untouched pages cost nothing; 0 if there is none.
+    fn calloc(n: std.ffi.CSize, size: std.ffi.CSize) -> u64 = "sh_calloc";
+    fn copy_in(dst: std.ffi.MutPtr<u8>, @ptr src: [u8], n: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "memcpy";
+    fn copy(dst: std.ffi.MutPtr<u8>, src: std.ffi.Ptr<u8>, n: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "memcpy";
+    fn now_ms() -> i64 = "sh_now_ms";
+    fn unix_time() -> i64 = "sh_unix_time";
+    fn mem_available_kb() -> i64 = "sh_mem_available_kb";
+    fn lock_code(mut binary_ok: i32) -> i64 = "sh_lock_code";
+    /// Copies `path` before it returns.
+    fn checkpointer_start(@ptr path: [u8], interval_ms: i32) -> i32 = "sh_checkpointer_start";
+
+    /// `path` is NUL-terminated here and below; a handle is 0 on failure.
+    fn open(@ptr path: [u8]) -> u64 = "sq_open";
+    fn open_plain(@ptr path: [u8]) -> u64 = "sq_open_plain";
+    fn close(db: u64) -> i32 = "sq_close";
+    fn drop_file_cache(@ptr path: [u8]) = "sh_drop_file_cache";
+    fn prepare(db: u64, sql: std.ffi.CStr) -> u64 = "sq_prepare";
+    fn step(st: u64) -> i32 = "sq_step";
+    fn reset(st: u64) -> i32 = "sq_reset";
+    fn finalize(st: u64) -> i32 = "sq_finalize";
+    fn col_int(st: u64, i: i32) -> i64 = "sq_col_int";
+    fn col_text(st: u64, i: i32) -> u64 = "sq_col_text";
+    fn col_bytes(st: u64, i: i32) -> i32 = "sq_col_bytes";
+    fn bind_int(st: u64, i: i32, v: i64) -> i32 = "sq_bind_int";
+    /// SQLite copies the text, so it need not outlive the call.
+    fn bind_text(st: u64, i: i32, addr: u64, n: i32) -> i32 = "sq_bind_text";
+    /// 0 inside a transaction.
+    fn autocommit(db: u64) -> i32 = "sq_autocommit";
+    fn changes(db: u64) -> i32 = "sq_changes";
+    fn wal_frames(db: u64) -> i64 = "sq_wal_frames";
+    fn wal_backfilled(db: u64) -> i32 = "sq_wal_backfilled";
+    fn wal_truncate(db: u64) -> i32 = "sq_wal_truncate";
+    fn wal_want_restart(on: i32) = "sq_wal_want_restart";
+
+    fn begin_read(db: u64) -> i32 = "bt_begin_read";
+    fn cursor_alloc(db: u64, nkey: i32) -> u64 = "bt_cursor_alloc";
+    fn cursor_open(db: u64, cur: u64, root: i32) -> i32 = "bt_open";
+    fn cursor_close(cur: u64) = "bt_close";
+    fn last(cur: u64, mut empty: i32) -> i32 = "bt_last";
+    fn prev(cur: u64) -> i32 = "bt_prev";
+    fn next(cur: u64) -> i32 = "bt_next";
+    fn moveto(cur: u64, rowid: i64, mut res: i32) -> i32 = "bt_moveto";
+    fn idx_seek_int(cur: u64, key: i64, mut res: i32) -> i32 = "bt_idx_seek_int";
+    fn rowid(cur: u64) -> i64 = "bt_rowid";
+    /// Where the record under a cursor starts on its page: its size, and how many of its
+    /// bytes are there.
+    fn record(cur: u64, mut size: u32, mut here: u32) -> u64 = "bt_record";
+    fn payload(cur: u64, off: u32, n: u32, dst: u64) -> i32 = "bt_payload";
+}

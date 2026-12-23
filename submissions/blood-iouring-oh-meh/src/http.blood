@@ -1,0 +1,105 @@
+/// HTTP/1.1 request parsing: the request line, the headers the API needs and a
+/// Content-Length body. Everything else is skipped.
+namespace feed
+
+@derive(Copy)
+pub enum Method { Get, Post, Other }
+
+@derive(Copy)
+pub enum Parsed {
+    Incomplete
+    Complete
+    Bad
+    /// The head is over MAX_HEAD or the declared body over MAX_BODY.
+    TooLarge
+}
+
+pub const MAX_HEAD: u64 = 8192
+pub const MAX_BODY: u64 = 16384
+
+/// A `from..to` range of the buffer that was parsed.
+@derive(Copy)
+pub struct Range {
+    from: u64 = 0
+    to: u64 = 0
+}
+
+/// One complete request.
+@derive(Copy)
+pub struct Req {
+    method: Method = .Other
+    path: Range = Range {}
+    /// The Authorization header starts with "Bearer ".
+    bearer: bool = false
+    token: Range = Range {}
+    body: Range = Range {}
+    close: bool = false
+    /// Total bytes of this request.
+    consumed: u64 = 0
+}
+
+fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' }
+
+/// Index of the first CRLF at or after `start`.
+fn find_crlf(p: [u8], start: u64) -> Option<u64> {
+    let i = start
+    while index_of(p, i, p.len, '\r') is .Some(at) {
+        if at + 1 < p.len && p[at + 1] == '\n' { return .Some(at) }
+        i = at + 1
+    }
+    .None
+}
+
+/// What to answer when no line end has arrived yet.
+fn unfinished(p: [u8]) -> Parsed { if p.len > MAX_HEAD { .TooLarge } else { .Incomplete } }
+
+/// Parses the request at the start of `p` into `r`, which holds one only on `Complete`.
+pub fn parse_request(p: [u8], mut r: Req) -> Parsed {
+    r = Req {}
+    // request line
+    let .Some(eol) = find_crlf(p, 0) else { return unfinished(p) }
+    let .Some(sp1) = index_of(p, 0, eol, ' ') else { return .Bad }
+    let .Some(sp2) = index_of(p, sp1 + 1, eol, ' ') else { return .Bad }
+    if same(p[..sp1], "GET") { r.method = .Get } else if same(p[..sp1], "POST") { r.method = .Post }
+    // drop a query string
+    let path_end = index_of(p, sp1 + 1, sp2, '?') ?? sp2
+    r.path = Range { from: sp1 + 1, to: path_end }
+    let http10 = same(p[sp2 + 1..eol], "HTTP/1.0")
+    if !http10 && !same(p[sp2 + 1..eol], "HTTP/1.1") { return .Bad }
+    r.close = http10
+    let content_length: i64 = 0
+    let i = eol + 2
+    while true {
+        let .Some(e) = find_crlf(p, i) else { return unfinished(p) }
+        if e == i { break }
+        let .Some(colon) = index_of(p, i, e, ':') else { return .Bad }
+        let vs = colon + 1
+        while vs < e && is_blank(p[vs]) { vs += 1 }
+        let ve = e
+        while ve > vs && is_blank(p[ve - 1]) { ve -= 1 }
+        if std.bytes.eq_ignore_ascii_case(p, i, colon, "authorization") {
+            if ve - vs >= 7 && std.bytes.eq_ignore_ascii_case(p, vs, vs + 7, "bearer ") {
+                let ts = vs + 7
+                while ts < ve && p[ts] == ' ' { ts += 1 }
+                r.bearer = true
+                r.token = Range { from: ts, to: ve }
+            }
+        } else if std.bytes.eq_ignore_ascii_case(p, i, colon, "content-length") {
+            content_length = parse_uint(p[vs..ve])
+            if content_length < 0 { return .Bad }
+        } else if std.bytes.eq_ignore_ascii_case(p, i, colon, "connection") {
+            if std.bytes.eq_ignore_ascii_case(p, vs, ve, "close") { r.close = true }
+            else if std.bytes.eq_ignore_ascii_case(p, vs, ve, "keep-alive") { r.close = false }
+        } else if std.bytes.eq_ignore_ascii_case(p, i, colon, "transfer-encoding") {
+            return .Bad
+        }
+        i = e + 2
+    }
+    i += 2
+    let length = content_length.to_u64()
+    if i > MAX_HEAD || length > MAX_BODY { return .TooLarge }
+    if p.len - i < length { return .Incomplete }
+    r.body = Range { from: i, to: i + length }
+    r.consumed = i + length
+    .Complete
+}

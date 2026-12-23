@@ -1,0 +1,4 @@
+bin/
+build/
+third_party/
+.blood/

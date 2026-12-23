@@ -22,6 +22,13 @@ const SQ_ENTRIES: u32 = 4096
 const NBUFS: u32 = 2048
 const BUFSIZE: u64 = 512
 const CQ_BATCH: u64 = 4096
+// Receives a ring handles in one pass. Under a backlog the rest wait their turn in `arrived`,
+// so that accepts, commits and finished sends still come round often.
+const PASS_RECVS: u64 = 1024
+// How long a ring keeps its spare buffers in use after a receive last found none.
+const SPARE_SECS: i64 = 2
+// Receives a ring may arm again in a pass that gave the kernel fewer buffers than this.
+const REARM_MIN: u64 = 256
 const TARGET_CONNS: u64 = 1_000_000
 // The largest request the parser takes, and the receive that completed it.
 const PARTIAL_MAX: u64 = MAX_HEAD + MAX_BODY + BUFSIZE
@@ -79,6 +86,14 @@ struct Ring {
     live: u64 = 0
     /// Accepts outstanding.
     inflight: u64 = 0
+    /// Receives reaped and not handled yet, in order from `next` on. Empty but for a backlog.
+    arrived: Vec<Cqe> = []
+    next: u64 = 0
+    /// Receives to arm again, oldest first, as their user_data: a connection that has gone
+    /// since is recognized by its life.
+    rearm: Vec<u64> = []
+    /// Unix time until which the kernel also gets the ring's spare buffers.
+    spare_until: i64 = 0
 }
 
 @derive(Copy)
@@ -253,8 +268,6 @@ pub struct Server {
     nodes: Vec<Node>
     free_nodes: Vec<u64>
     writes: Vec<Write>
-    /// Connections whose receive must be armed again.
-    rearm: Vec<Id>
     /// Connections whose close could not get its two SQEs.
     close_retry: Vec<Id>
     /// Where a post's body is unescaped; it never grows.
@@ -289,7 +302,6 @@ pub fn Server.new(c: Config) -> Server needs { Io } fails { Fatal } {
         nodes: []
         free_nodes: []
         writes: []
-        rearm: []
         close_retry: []
         body: Vec.zeroed_u8(MAX_BODY)
         start_ms
@@ -642,7 +654,8 @@ fn Server.on_recv(mut s: Server, mut inbox: Inbox, id: Id, res: i32, cflags: u32
     if !open { return }
     if n == 0 {
         if res == ENOBUFS {
-            s.rearm.push(id)
+            s.rings[id.ring].rearm.push(tag(OP_RECV, id, c.life))
+            s.rings[id.ring].spare_until = s.now + SPARE_SECS
         } else if (c.flags & F_SENDING) != 0 || c.q_head != 0 {
             // EOF or an error: let anything queued (including writes waiting for their
             // commit) go out first, then close.
@@ -671,7 +684,28 @@ fn Server.on_recv(mut s: Server, mut inbox: Inbox, id: Id, res: i32, cflags: u32
             inbox.partials[at].consume(used)
         }
     }
-    if (cflags & CQE_F_MORE) == 0 { s.rearm.push(id) }
+    if (cflags & CQE_F_MORE) == 0 { s.rings[id.ring].rearm.push(tag(OP_RECV, id, c.life)) }
+}
+
+/// Hands the ring's buffers back, then arms receives that ended, oldest first and no more than
+/// the kernel was given buffers: with none left each would only fail again, several times for
+/// every answer once tens of thousands wait. Returns whether some are left.
+fn Server.rearm(mut s: Server, ring: u64) -> bool needs { Shim } {
+    let spare: i32 = if s.now < s.rings[ring].spare_until { 1 } else { 0 }
+    let given = std.num.max(Shim.buf_flush(ring.to_i32(), spare), 0).to_u64()
+    let room = std.num.max(given, REARM_MIN)
+    let ended = move std.mem.take(mut s.rings[ring].rearm)
+    for k in 0..ended.len() {
+        let ud = ended[k]
+        if k >= room {
+            s.rings[ring].rearm.push(ud)
+            continue
+        }
+        let id = Id { ring, slot: ud & 0xFFFF_FFFF }
+        let c = s.conn(id)
+        if tag(OP_RECV, id, c.life) == ud && (c.flags & (F_OPEN | F_CLOSING | F_CLOSE_AFTER)) == F_OPEN { s.arm_recv(id) }
+    }
+    s.rings[ring].rearm.len() > 0
 }
 
 fn Server.on_send(mut s: Server, id: Id, res: i32) needs { Shim } {
@@ -776,6 +810,25 @@ fn Server.dispatch(mut s: Server, mut inbox: Inbox, c: Cqe) needs { Io } fails {
     else if op == OP_CLOSE { s.on_close(mut inbox, id) }
 }
 
+/// Whether a completion brings something from a client. Only these may wait: a finished send
+/// or close frees memory, and a receive that found no buffer has to be armed again.
+fn is_arrival(c: Cqe) -> bool { c.user_data >> 60 == OP_RECV && c.res != ENOBUFS }
+
+/// Handles the ring's oldest waiting receives, up to a pass's share. Returns whether some are left.
+fn Server.serve_arrived(mut s: Server, mut inbox: Inbox, ring: u64) -> bool needs { Io } fails { Fatal } {
+    let count = s.rings[ring].arrived.len()
+    if count == 0 { return false }
+    let end = std.num.min(s.rings[ring].next + PASS_RECVS, count)
+    for k in s.rings[ring].next..end { s.dispatch(mut inbox, s.rings[ring].arrived[k])? }
+    s.rings[ring].next = end
+    if end * 2 < count { return true }
+    // At least half is done: keep only the rest, so the list does not grow without end.
+    let all = move std.mem.take(mut s.rings[ring].arrived)
+    for k in end..count { s.rings[ring].arrived.push(all[k]) }
+    s.rings[ring].next = 0
+    end < count
+}
+
 /// Once a second: checks free memory, and every minute logs how the WAL has been kept short
 /// (restarts should do it all).
 fn Server.tick(mut s: Server) needs { Io } {
@@ -809,9 +862,11 @@ fn Server.submit_all(s: Server) needs { Shim } {
 }
 
 /// Submits what is queued and waits for completions, `timeout_ms` at most if it is not 0.
-fn Server.wait(mut s: Server, busy: bool, timeout_ms: i64) needs { Io } {
+/// Does not wait if the last pass left `more` to do.
+fn Server.wait(mut s: Server, busy: bool, more: bool, timeout_ms: i64) needs { Io } {
     if s.single_mode() {
-        let rc = if busy { Shim.wait_one_batch(0, BATCH_WANT, BATCH_US) }
+        let rc = if more { Shim.wait_one_batch(0, 1, 0) }
+            else if busy { Shim.wait_one_batch(0, BATCH_WANT, BATCH_US) }
             else if timeout_ms > 0 { Shim.wait_one_batch(0, 1, (timeout_ms * 1000).to_u32()) }
             else { Shim.wait_one(0) }
         if rc < 0 && rc != EAGAIN && rc != EINTR {
@@ -826,6 +881,7 @@ fn Server.wait(mut s: Server, busy: bool, timeout_ms: i64) needs { Io } {
         if !s.efd0_ready { std.sys.Stdio.eprintln("eventfd registration failed; epoll waits will time out instead") }
     }
     s.submit_all()
+    if more { return Shim.settle(0) }
     let idle_ms: i64 = if s.efd0_ready { 1000 } else { 100 }
     let _ = Shim.wait((if timeout_ms > 0 { timeout_ms } else { idle_ms }).to_i32())
     if busy { Shim.settle(BATCH_US) }
@@ -835,6 +891,7 @@ fn Server.wait(mut s: Server, busy: bool, timeout_ms: i64) needs { Io } {
 pub fn Server.run(mut s: Server, mut inbox: Inbox) needs { Io } fails { Fatal } {
     let cq = Vec.filled(CQ_BATCH, Cqe { res: 0, flags: 0, user_data: 0 })
     let busy = false
+    let more = false
     let next_commit: i64 = 0
     s.pump_accepts()
     while true {
@@ -845,19 +902,24 @@ pub fn Server.run(mut s: Server, mut inbox: Inbox) needs { Io } fails { Fatal } 
             // A close that could not be queued produces no completion to wake on.
             else if s.close_retry.len() > 0 { 1 }
             else { 0 }
-        s.wait(busy, timeout_ms)
+        s.wait(busy, more, timeout_ms)
         s.now = Shim.unix_time()
         s.db.release_hold()
         // held writes keep their names and bodies in scratch across batches
         if s.writes.len() == 0 { s.scratch.reset() }
         let handled: u64 = 0
+        more = false
         for r in 0..s.rings.len() {
             while true {
                 let n = Shim.reap(r.to_i32(), mut cq.view_of_mut(), CQ_BATCH.to_u32()).to_u64()
                 handled += n
-                for i in 0..n { s.dispatch(mut inbox, cq[i])? }
+                let direct = n <= PASS_RECVS && s.rings[r].arrived.len() == 0
+                for i in 0..n {
+                    if direct || !is_arrival(cq[i]) { s.dispatch(mut inbox, cq[i])? } else { s.rings[r].arrived.push(cq[i]) }
+                }
                 if n < CQ_BATCH { break }
             }
+            if s.serve_arrived(mut inbox, r)? { more = true }
         }
         busy = handled >= BUSY_MIN
         if s.db.writes_held || s.writes.len() == 0 {
@@ -869,12 +931,7 @@ pub fn Server.run(mut s: Server, mut inbox: Inbox) needs { Io } fails { Fatal } 
         // Otherwise the read transaction stays open until this bounded group commits. Only
         // this loop writes to the database.
 
-        // Hand buffers back before re-arming receives that ran out of them.
-        for r in 0..s.rings.len() { let _ = Shim.buf_flush(r.to_i32()) }
-        for id in move std.mem.take(mut s.rearm) {
-            let f = s.conn(id).flags
-            if (f & F_OPEN) != 0 && (f & (F_CLOSING | F_CLOSE_AFTER)) == 0 { s.arm_recv(id) }
-        }
+        for r in 0..s.rings.len() { if s.rearm(r) { more = true } }
         // A close that still finds no room is queued again for the next pass.
         for id in move std.mem.take(mut s.close_retry) {
             if (s.conn(id).flags & F_OPEN) != 0 { s.close(id) }

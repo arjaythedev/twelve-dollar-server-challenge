@@ -8,7 +8,7 @@ One thread of Blood on io_uring, with SQLite compiled into a small C shim. Direc
 | Framework | none: hand-written HTTP/1.1, JSON and JWT; HMAC-SHA256 is Blood's `std.crypto` |
 | io_uring | liburing 2.15, built from the pinned tarball; needs Linux 6.1+ |
 | SQLite | 3.54.1 amalgamation, SHA-256 pinned, compiled into `src/shim.c` with GCC 13 (`-O3 -march=native`), not patched |
-| C | `src/shim.c`, 625 lines: wrappers for liburing's inline prep helpers, SQLite's file-private B-tree calls, a checkpoint thread, the code lock. No request logic |
+| C | `src/shim.c`, 632 lines: wrappers for liburing's inline prep helpers, SQLite's file-private B-tree calls, a checkpoint thread, the code lock. No request logic |
 | **Nginx or direct** | **Direct** on `HOST:PORT` (`0.0.0.0:80` on the box) |
 
 This is the design of [mojo-iouring-oh-meh](../mojo-iouring-oh-meh) and
@@ -36,8 +36,9 @@ validation, the writer, record decoding) and stops if a test fails.
 
 After building, `python3 test_batch.py` here, with the challenge seed present, drives the
 server over a socket on a private copy of the database: multi-buffer posts, repeat likes, mixed
-pipelines, input after a terminal request, rows on overflow pages, and the committed feed after
-killing the server.
+pipelines, input after a terminal request, rows on overflow pages, 3,000 requests waiting at
+once, and the committed feed after killing the server. It does so twice, the second time with
+16 receive buffers.
 `FEED_WAL_HOLD_OVERRIDE=12 python3 test_batch.py` does the same through frequent WAL restarts.
 
 ## How Blood does this
@@ -82,6 +83,13 @@ short:
 - **Connections** take 40 bytes each in a per-ring table that grows with the highest slot in use.
 - **Receive** is multishot into provided buffers, 2,048 × 512 bytes per ring. Idle connections
   hold no buffer. Requests that span receives are assembled in a per-connection buffer.
+- **A backlog waits in the server, not in its sockets.** An unread request costs about 4 KB of
+  kernel memory in its socket and 512 bytes in a receive buffer. When a receive finds no buffer,
+  its ring hands the kernel 10,240 spare ones (5 MB) until two seconds after the last such miss;
+  before that their pages are never touched. A pass handles at most 1,024 receives per ring, and
+  the rest wait in arrival order while finished sends, closes and accepts go ahead of them.
+  Receives that found no buffer are armed again oldest first, no more per pass than buffers were
+  handed back (or 256). The first revision armed all of them each pass, and most failed again.
 - **Send** is normally one `SEND` per response from an arena the batch writes into; if the
   kernel takes only part, the rest is sent again. Pipelined requests are answered in order, one
   send in flight per connection. Constant error responses are built once.
@@ -147,10 +155,12 @@ short:
 ## Measurements
 
 None of this was measured on the benchmark's own hardware, so there is no estimate of a score here.
-The probes and load generators behind these numbers are not part of this folder.
+The first revision, before backlogs waited in the server (#645), scored 270,000 there. The probes
+and load generators behind these numbers are not part of this folder.
 
-On x86-64: rented servers with one shared Intel vCPU, 1,967 MB and no swap (Ubuntu 24.04), with
-nine separate load generators running the benchmark's user model in Python over real connections.
+The first revision on x86-64 (this one has not run there outside CI): rented servers with one
+shared Intel vCPU, 1,967 MB and no swap (Ubuntu 24.04), with nine separate load generators running
+the benchmark's user model in Python over real connections.
 
 - `install.sh` on a clean machine: 36 s. `build.sh`: 74 s with its downloads, peak 492 MiB.
   `test/run.sh`: 42/42.
@@ -163,23 +173,35 @@ nine separate load generators running the benchmark's user model in Python over 
   machines ran out of CPU, requests queued up, and in seven of the eight runs memory then ran out.
 - The stall probe and a 40 s malformed-input run described below also passed here.
 
-In a 4-vCPU arm64 virtual machine (Ubuntu 24.04):
+In a 4-vCPU arm64 virtual machine (Ubuntu 24.04); the clean build, the idle connections and the
+comparison with the Mojo entry are the first revision's:
 
 - Clean `build.sh` held to one CPU and 1,900 MB without swap: 18 to 34 s, peak 363 to 384 MB (GCC
   compiling SQLite; the Blood steps peak lower).
 - `test/run.sh`: 42/42.
+- A backlog against the first revision, server on one core, 80,000 connections that always have a
+  request waiting, three runs each: 53 to 74 MB of socket memory against 274 to 281, 62 to 63 MB
+  of process memory against 43 to 47, 5.2 to 5.7 µs of CPU per request against 5.7 to 6.5.
+- Overload against the first revision, four runs each: 120,000 connections, 45,000 requests/s for
+  14 s, the server held to 20% of one core and 555 MB for the process and its sockets. The first
+  revision was killed for memory after 3 or 4 s every time. This one lasted the 14 s every time.
+  In two runs the clients then waited: every request was answered, and it had caught up after 5 s.
+  In the other two they all hung up at once, and it was killed for memory too.
+- Normal load against the first revision, eight alternating runs each: with 512 connections and
+  no pauses 5.46 µs of CPU per request against 5.44; at 30,000 requests/s over 4,000 connections
+  12.7 against 13.4 on one ring and 13.7 against 13.3 on five, both within the runs' spread.
 - Lifecycle probes (fragmented 500-character POST, mixed pipelines, half-close, pipelined
   `Connection: close`, a POST during a forced WAL hold): all pass.
 - Stall probe with exact accounting (every connection sends while the server is `SIGSTOP`ped;
   some half-close, some send a like ahead of a GET, some a POST then a `Connection: close` GET
   then trailing bytes; responses are identified by post id): 6,000 connections on one ring,
-  1,000 over 16 rings of 64 slots with 16 buffers each, and 900 over 16 rings of 64 slots: all
-  exact.
+  6,000 with 16 buffers, 1,000 over 16 rings of 64 slots with 16 buffers each, and 900 over 16
+  rings of 64 slots: all exact.
 - 24,000 idle keep-alive connections over loopback: all answered, twice; the process grew from
   5.0 to 9.0 MB on one ring and to 12 MB over three.
 - Malformed input: two servers (one with tiny tables and early WAL holds) for 45 s, sending
   extreme and mutated requests, whole and in pieces, weighted half towards nearly valid posts and
-  likes: 19,100 connections and 400 posts created; both servers stayed up and both databases
+  likes: 15,200 connections and 319 posts created; both servers stayed up and both databases
   passed `integrity_check`.
 - Saturation with the benchmark's mix of requests, server pinned to one core, 512 connections
   over loopback, alternating with the Mojo entry of PR #319 on the same machine: 5.1 to 5.2 µs of

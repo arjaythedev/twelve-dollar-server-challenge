@@ -1,12 +1,15 @@
 """Drives bin/server over a socket: multi-buffer posts, repeat likes, mixed pipelines, input
-after a terminal request, rows on overflow pages, and the committed feed after a hard stop.
+after a terminal request, rows on overflow pages, more waiting requests than receive buffers,
+and the committed feed after a hard stop.
 
 Run after build.sh with the challenge seed. Only a temporary copy of the database is written."""
 import contextlib
 import json
 import os
 from pathlib import Path
+import resource
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -29,6 +32,8 @@ def request(path, token=None, body=b"", close=False):
 
 
 class BatchTest(unittest.TestCase):
+    env = {}
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -46,7 +51,7 @@ class BatchTest(unittest.TestCase):
             self.addr = probe.getsockname()
         self.server = subprocess.Popen([HERE / "bin/server"], env=dict(
             os.environ, HOST=self.addr[0], PORT=str(self.addr[1]), SQLITE_PATH=str(self.db),
-            JWT_SECRET="twelve-dollar-challenge"))
+            JWT_SECRET="twelve-dollar-challenge", **self.env))
         self.addCleanup(self.stop)
         for _ in range(200):
             try:
@@ -67,15 +72,48 @@ class BatchTest(unittest.TestCase):
             self.server.kill()
             self.server.wait(timeout=5)
 
-    def reply(self, status):
-        self.assertEqual(self.reader.readline().split()[1], str(status).encode())
+    def reply(self, status, reader=None):
+        reader = reader or self.reader
+        self.assertEqual(reader.readline().split()[1], str(status).encode())
         length = None
-        while (line := self.reader.readline()) != b"\r\n":
+        while (line := reader.readline()) != b"\r\n":
             self.assertTrue(line)
             if line.lower().startswith(b"content-length:"):
                 length = int(line.split(b":")[1])
         self.assertIsNotNone(length)
-        return json.loads(self.reader.read(length))
+        return json.loads(reader.read(length))
+
+    def test_backlog(self):
+        # 3,000 connections send while the server is stopped, so it finds more requests than it
+        # has receive buffers or handles in one pass. Some requests end in a later receive, and
+        # some connections are closed for writing right behind theirs.
+        count = 3000
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        socks = []
+        for _ in range(count):
+            socks.append(socket.create_connection(self.addr, timeout=10))
+            self.addCleanup(socks[-1].close)
+        socks[-1].sendall(request("/health"))
+        with socks[-1].makefile("rb") as last:
+            self.reply(200, last)  # accepted in order, so all of them are
+        self.server.send_signal(signal.SIGSTOP)
+        second = [request(f"/posts/{i + 2}") for i in range(count)]
+        for i, sock in enumerate(socks):
+            sock.sendall(request(f"/posts/{i + 1}") + (second[i][:20] if i % 3 == 0 else b""))
+            if i % 3 == 1:
+                sock.shutdown(socket.SHUT_WR)
+        self.server.send_signal(signal.SIGCONT)
+        for i in range(0, count, 3):
+            socks[i].sendall(second[i][20:])
+        for i, sock in enumerate(socks):
+            with sock.makefile("rb") as reader:
+                self.assertEqual(self.reply(200, reader)["post"]["id"], i + 1)
+                if i % 3 == 0:
+                    self.assertEqual(self.reply(200, reader)["post"]["id"], i + 2)
+                elif i % 3 == 1:
+                    self.assertEqual(reader.read(1), b"")
 
     def test_long_row(self):
         # One request at a time, so that each read is in a new transaction.
@@ -121,6 +159,12 @@ class BatchTest(unittest.TestCase):
             FROM posts p JOIN users u ON p.user_id=u.id
             ORDER BY p.created_at DESC, p.id DESC LIMIT 21""")
         self.assertEqual([dict(row) for row in rows], [last] + feed)
+
+
+class FewBuffersTest(BatchTest):
+    """The same with 16 receive buffers (96 with the spare ones), so that in test_backlog more
+    receives wait to be armed again than one pass may arm."""
+    env = {"FEED_NBUFS_OVERRIDE": "16"}
 
 
 if __name__ == "__main__":

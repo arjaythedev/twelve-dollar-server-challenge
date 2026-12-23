@@ -449,7 +449,12 @@ slices/WAL) it held **280,000** (26,675 req/s, p95 236.4 / p99 573.1 ms, 0 err, 
 320,000 on p95/p99 (991 ms / 1.4 s, 82 % CPU); at its newer commit **`963c3de`** (HolyPHP source re-pinned to
 `5f8fd26`, start.sh tuning: TCP quick-ack, answer budget 192, write batch cap 96, 64 MiB page cache) it held
 **270,000** (25,892 req/s, p95 17.3 / p99 78.3 ms, 0 err, 66 % CPU, 23 µs/req, 698 MB, 2026-12-23); 280,000 failed
-the 2-minute probe on p95/p99 (692 ms / 1.1 s, 70 % CPU) and 320,000 on p95/p99 (1.3 / 2.5 s, 89 % CPU). Before that
+the 2-minute probe on p95/p99 (692 ms / 1.1 s, 70 % CPU) and 320,000 on p95/p99 (1.3 / 2.5 s, 89 % CPU); at its newer
+commit **`0b1dcf7`** (HolyPHP source re-pinned to `2110186`, deferred compaction, quick-ack off, 96 MiB page cache,
+warmup query tweaks) it held **219,000** (21,377 req/s, p95 18.9 / p99 309.2 ms, 0 err, 63 % CPU, 27 µs/req, 564 MB,
+2026-12-23); 230,000 passed the 2-minute probe but failed the 5-minute hold on p95/p99 (261 ms / 3.3 s, 63 % CPU),
+240,000 failed the 2-minute probe on p95/p99 (447 ms / 1.7 s, 69 % CPU) and 320,000 on p95/p99 (3.5 / 4.7 s, 95 %
+CPU). Before that
 it was scored at
 **#636** at commit **`ad9e7d2`** (**285,000**, HolyPHP source re-pinned to `31acfdc`,
 150 MiB custom page cache, index warmup at startup, the periodic full-DB page-cache drop off by default; merged

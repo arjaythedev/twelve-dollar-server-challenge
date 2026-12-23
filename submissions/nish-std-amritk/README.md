@@ -17,12 +17,23 @@ scored 295,000 (#606), and earlier changes since 240,000, each measured on a
 replica of the box (same CPU model, kernel and limits, load from a separate
 machine) or in instructions a request:
 
+- **Requests gather for up to 2 ms or 128 events (`BATCH_US=2000`,
+  `BATCH_MIN=128`; were 1000 and 64)** (`src/main.ts`): fewer waits and
+  wakes a request. On the replica, one server alternating the two settings
+  every 4 s: 218 ± 51 fewer user and 412 ± 276 fewer kernel cycles a request
+  at 300,000 users, of about 41,000; 203 ± 95 and 806 ± 420 at 250,000.
+- **Connection rows read ahead of the batch** (`warm` in `src/server.ts`):
+  each wait's connections have their rows read once before any is served, so
+  the cache misses overlap instead of queueing. Same method: 428 to 471
+  fewer user cycles a request in three runs, about 3% of the user cycles.
+- **Post heads and numbers written in one go** (`src/out.ts`): a post object
+  is written with one bounds check, and numbers eight digits at a time.
+  About 6% fewer user instructions a request, and little time. Responses
+  are byte-identical to the previous build's over 2,002 requests.
 - **Nish 0.74.0** (`install.sh`): each ring connection's state sits in its
   slot's own 128-byte record, so a completion touches one or two cache lines
-  instead of several arrays. On the replica at 300,000 users, alternated
-  with 0.73.0 over two rounds: p95 over the hold 156/116 ms down to
-  74/36 ms, p99 422/435 ms down to 328/297 ms, app CPU about the same
-  (56.3/53.3% vs 57.5/49.6%).
+  instead of several arrays. On the replica at 300,000 users, app CPU is
+  within the run-to-run spread of 0.73.0's (57.5/49.6% vs 56.3/53.3%).
 - **Nish 0.73.0**: the cursors are reopened with
   `reopenCursorCode`, whose answer packs into a word. `reopenCursor` left
   32 bytes in the serving loop's arena on every call, about 17,000 a second
@@ -354,7 +365,7 @@ SQLITE_PATH=/path/to/feed.db JWT_SECRET=twelve-dollar-challenge HOST=0.0.0.0 POR
   behind a write waits for that write's commit. An idle connection is never
   closed.
 - **Passes that gather.** Each wait for events, once its first event is in,
-  waits up to `BATCH_US` (250 µs) more for `BATCH_MIN` (64) events, in one
+  waits up to `BATCH_US` (2 ms) more for `BATCH_MIN` (128) events, in one
   io_uring enter (`pollWaitBatchUs`). Requests that arrive meanwhile are
   served together: fewer waits and system calls a request, and one COMMIT
   for more writes. With `BATCH_US=0` the loop instead waits `BATCH_MS` (1 ms)
@@ -455,14 +466,14 @@ process only raises its own soft descriptor limit to the hard one.
 
 Optional settings, with their defaults: `RING` (1; 0 keeps descriptors),
 `CURSORS` (1; 0 reads posts through SQL), `ONE_TX` (1; 0 commits reads before
-writes), `BATCH_MIN` (64), `BATCH_MS`
+writes), `BATCH_MIN` (128), `BATCH_MS`
 (1; 0 never waits), `PASS_ROUNDS` (1; extra non-blocking waits per pass), `WORKERS` (1 on rings, 5 on descriptors), `SLOTS`
 (350000 on rings, 60000 on descriptors) per process, `CACHE_KIB` (65536 on
 rings, 16384 on descriptors) SQLite page cache per process, `PAGE_DROP` (0;
 1 drops the database file's pages from the page cache after a checkpoint
 that copied the whole log), `WAL_LIMIT_KIB` (-1, the WAL file kept whole;
 otherwise the size it is cut to when it starts again), `MMAP_MIB` (0),
-`BATCH_US` (1000; 0 uses `BATCH_MS`),
+`BATCH_US` (2000; 0 uses `BATCH_MS`),
 `CHECKPOINT_MS` (250), `RESTART_FRAMES` (16384), `AUTOCHECKPOINT` (4 × `RESTART_FRAMES`),
 `CHECKPOINT_NICE` (10; the checkpointer's `nice`), `CKPT_SPLIT` (1; 0 runs the
 RESTART in the checkpointer), `AUTHOR_CURSORS` and `POST_CURSORS` (1; 0 reads

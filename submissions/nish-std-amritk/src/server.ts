@@ -28,6 +28,7 @@ import {
   C_OUT_OFF,
   C_PEND,
   C_REQ,
+  C_STRIDE,
   BufPool,
   Conns,
   F_CLOSE,
@@ -402,6 +403,8 @@ export class FeedServer {
   qHead: i32 = 0
   qLen: i32 = 0
   lifo: boolean = false
+  /** What `warm` read, kept so that the reads are. */
+  warmed: i32 = 0
   lifoDepth: i32
   queueAlways: boolean
   lifoPasses: i64 = 0
@@ -639,6 +642,7 @@ export class FeedServer {
       if (queued) {
         this.gather(ready, n)
       } else {
+        this.warm(ready, n)
         for (let k: i32 = 0; k < n; k++) {
           this.ready(ready[2 * k], ready[2 * k + 1])
         }
@@ -653,6 +657,7 @@ export class FeedServer {
       let rounds: i32 = 1
       while (!queued && more >= WAIT_CHUNK && rounds < this.passRounds) {
         more = pollWait(this.loop, ready, 0)
+        this.warm(ready, more)
         for (let k: i32 = 0; k < more; k++) {
           this.ready(ready[2 * k], ready[2 * k + 1])
         }
@@ -793,6 +798,24 @@ export class FeedServer {
         }
       }
     }
+  }
+
+  /**
+   * Reads the row of every connection a wait reports, before the first is
+   * served. The rows are 32 bytes in a table of some 10 MB, so nearly every
+   * one is a cache miss: read one after another in a short loop the misses
+   * overlap, where each at its own request's start waits for memory alone.
+   */
+  warm(ready: i32[], n: i32): void {
+    const rows: i32[] = this.conns.state
+    let sum: i32 = 0
+    for (let k: i32 = 0; k < n && 2 * k < toI32(ready.length); k++) {
+      const c: i32 = ready[2 * k]
+      if (c >= 0 && c < this.conns.size && c * C_STRIDE < toI32(rows.length)) {
+        sum = sum ^ rows[c * C_STRIDE]
+      }
+    }
+    this.warmed = sum
   }
 
   ready(token: i32, events: i32): void {
@@ -1588,18 +1611,7 @@ export class FeedServer {
 
   /** Post `id`'s object from its record and its author's, into `out`, up to and including `"like_count":`. */
   writePostHead(id: i64, pr: Rec, ur: Rec, out: Out): void {
-    if (!out.roomForHead(textLen(pr.t2), textLen(pr.t3), textLen(ur.t1))) {
-      return
-    }
-    out.putIdOpen()
-    out.int(id)
-    out.putBodyKey()
-    out.string(pr.buf, pr.o2, textLen(pr.t2))
-    out.putCreatedKey()
-    out.string(pr.buf, pr.o3, textLen(pr.t3))
-    out.putAuthorKey()
-    out.string(ur.buf, ur.o1, textLen(ur.t1))
-    out.putLikeKey()
+    out.postHead(id, pr.buf, pr.o2, textLen(pr.t2), pr.o3, textLen(pr.t3), ur.buf, ur.o1, textLen(ur.t1))
   }
 
   /**
@@ -1941,12 +1953,11 @@ export class FeedServer {
     out.open()
     out.bytes(this.feedOpen, 0, 10)
     for (let k: i32 = 0; k < n && k < toI32(ids.length) && k < toI32(prs.length) && k < toI32(urs.length) && k < toI32(lkOut.length); k++) {
-      if (k > 0) {
-        out.byte(44)
-      }
       this.writePostHead(ids[k], prs[k], urs[k], out)
-      out.int(lkOut[k])
-      out.byte(125)
+      out.intClose(lkOut[k])
+    }
+    if (n > 0) {
+      out.dropComma()
     }
     out.byte(93)
     out.byte(125)

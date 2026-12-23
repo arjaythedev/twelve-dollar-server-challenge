@@ -365,7 +365,7 @@ export const main = (): i32 => {
   cfg.authorAfter = (getenv("AUTHOR_AFTER") ?? "0") === "0" ? 0 : envInt("AUTHOR_AFTER", 0)
   cfg.idSlots = (getenv("ID_SLOTS") ?? "1") !== "0"
   cfg.stats = (getenv("STATS") ?? "0") === "1"
-  cfg.batchMin = envInt("BATCH_MIN", 64)
+  cfg.batchMin = envInt("BATCH_MIN", 128)
   cfg.passRounds = envInt("PASS_ROUNDS", 1)
   cfg.acceptMax = (getenv("ACCEPT_MAX") ?? "0") === "0" ? 0 : envInt("ACCEPT_MAX", 0)
   cfg.exitAfterMs = envInt("EXIT_AFTER_MS", 0)
@@ -373,7 +373,7 @@ export const main = (): i32 => {
   cfg.queueAlways = (getenv("QUEUE_ALWAYS") ?? "0") === "1"
   cfg.lifoAgeMs = envInt("LIFO_AGE_MS", 0)
   cfg.queueAgeMs = (getenv("QUEUE_AGE_MS") ?? "8000") === "0" ? 0 : envInt("QUEUE_AGE_MS", 8000)
-  cfg.batchUs = (getenv("BATCH_US") ?? "1000") === "0" ? 0 : envInt("BATCH_US", 1000)
+  cfg.batchUs = (getenv("BATCH_US") ?? "2000") === "0" ? 0 : envInt("BATCH_US", 2000)
   cfg.batchMs = (getenv("BATCH_MS") ?? "1") === "0" ? 0 : envInt("BATCH_MS", 1)
   const mmapMib: i32 = envInt("MMAP_MIB", 0)
   // RING=0 keeps the descriptors. Otherwise a child probes for rings; the

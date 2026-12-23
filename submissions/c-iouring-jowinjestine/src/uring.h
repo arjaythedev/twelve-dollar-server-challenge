@@ -76,6 +76,8 @@ static inline uint64_t now_ns(void) {
   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+static int taskrun_harvest = 1;
+
 struct ring {
   int fd;
   unsigned sq_entries, cq_entries, sq_mask, cq_mask;
@@ -86,6 +88,7 @@ struct ring {
   unsigned sq_local;   /* our tail: entries written but not yet published to the kernel */
   unsigned sq_pushed;  /* the tail last published */
   int no_sqarray;
+  int harvest_supported;
   /* direct descriptors */
   unsigned nslots;
   /* provided buffers (group 0) */
@@ -166,6 +169,8 @@ static int ring_init(struct ring *r, unsigned sq_entries, unsigned cq_entries, u
   memset(&p, 0, sizeof p);
   p.flags = IORING_SETUP_SINGLE_ISSUER | (defer_taskrun ? IORING_SETUP_DEFER_TASKRUN : 0) |
             IORING_SETUP_SUBMIT_ALL | IORING_SETUP_CQSIZE | IORING_SETUP_NO_SQARRAY;
+  if (defer_taskrun && taskrun_harvest)
+    p.flags |= IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
   p.cq_entries = cq_entries;
   int fd = sys_io_uring_setup(sq_entries, &p);
   if (fd < 0 && errno == EINVAL) { /* a kernel before 6.6: no NO_SQARRAY */
@@ -177,6 +182,7 @@ static int ring_init(struct ring *r, unsigned sq_entries, unsigned cq_entries, u
   if (fd < 0) { *err = "io_uring_setup"; return -1; }
   r->fd = fd;
   r->no_sqarray = (p.flags & IORING_SETUP_NO_SQARRAY) != 0;
+  r->harvest_supported = defer_taskrun && taskrun_harvest;
   if (!(p.features & IORING_FEAT_SINGLE_MMAP)) { *err = "no single mmap"; goto fail; }
   size_t sq_sz = p.sq_off.array + p.sq_entries * sizeof(unsigned);
   size_t cq_sz = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
@@ -257,6 +263,37 @@ static long ring_enter(struct ring *r, unsigned min, uint64_t timeout_ns) {
     rc = sys_io_uring_enter(r->fd, n, min, IORING_ENTER_GETEVENTS, NULL, 0);
   }
   return rc < 0 ? -errno : rc;
+}
+
+/* Inspired by #592's zero-timeout harvest. Some kernels bound local task
+ * work by max(default_budget, min_complete). Request another 256 completions,
+ * but use an explicit ZERO timeout: this call must not wait for new traffic.
+ * No SQEs are submitted here, so EINVAL fallback cannot duplicate a send. */
+static void ring_harvest(struct ring *r) {
+  if (!taskrun_harvest || !r->harvest_supported) return;
+  for (unsigned attempt = 0; attempt < 4; attempt++) {
+    unsigned flags = LOAD_ACQ(r->sq_flags);
+    if (!(flags & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW))) break;
+    unsigned ready = LOAD_ACQ(r->cq_tail) - LOAD_RLX(r->cq_head);
+    unsigned wanted = ready < r->cq_entries && r->cq_entries - ready > 256 ? ready + 256 : r->cq_entries;
+    struct __kernel_timespec ts = {0, 0};
+    struct io_uring_getevents_arg arg;
+    memset(&arg, 0, sizeof arg);
+    arg.ts = (uint64_t)(uintptr_t)&ts;
+    long rc = sys_io_uring_enter(r->fd, 0, wanted,
+        IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, &arg, sizeof arg);
+    if (rc < 0 && (errno == EINVAL || errno == EOPNOTSUPP)) {
+      r->harvest_supported = 0;
+      fprintf(stderr, "ring %d: zero-timeout harvest unavailable; using original enters\n", r->fd);
+      break;
+    }
+    if (rc < 0 && errno != ETIME && errno != EINTR && errno != EBUSY && errno != EAGAIN) {
+      fprintf(stderr, "ring %d: harvest: %s\n", r->fd, strerror(errno));
+      r->harvest_supported = 0;
+      break;
+    }
+    if (ready == r->cq_entries) break; /* reap must return CQ space first */
+  }
 }
 
 /* The next free SQE, zeroed. If the queue is full, what is queued is submitted first. */

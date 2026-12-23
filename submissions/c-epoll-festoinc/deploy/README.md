@@ -55,10 +55,10 @@ journalctl -u feed-server -n 20 --no-pager
 ```
 
 The service runs 3 workers on `0.0.0.0:80` by default (see the unit file).
-Each worker can hold about 60k connections under `LimitNOFILE=65535`, so three
-workers give roughly 195k connection slots. A fourth process only adds context
-switches on one vCPU. If you put Nginx in front instead, set
-`HOST=127.0.0.1 PORT=3000 WORKERS=1`.
+Each worker can hold about 65k connections under `LimitNOFILE=65535`. Each
+worker also creates four `SO_REUSEPORT` listeners, so three workers give 12
+accept queues and a ~49k aggregate backlog. If you put Nginx in front instead,
+set `HOST=127.0.0.1 PORT=3000 WORKERS=1`.
 
 ## 4. Run the official test suite
 

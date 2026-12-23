@@ -418,9 +418,12 @@ probe on p95/p99 (1.6 / 3.5 s, 0 err) and 340,000 on errors (11.6 %, connection 
 #642, not merged) held **300,000** (28,304 req/s, p95 474.4 / p99 990.6 ms, 0 err, 77 % CPU, 24 µs/req, 879 MB,
 2026-12-22); 310,000 failed the 2-minute probe on p95/p99 (1.2 / 1.5 s, 86 % CPU) and 320,000 on p95/p99 (804 ms /
 1.3 s, 84 % CPU). Its follow-up **#642** (`cf33fc9`, HolyPHP source re-pinned to `334debe`, fused `sb_kv_*` and
-`bt_records_check_mono` builtins; open, not merged because it scored lower) held **240,000** (23,266 req/s, p95 14.6 /
+`bt_records_check_mono` builtins; not merged because it scored lower, then closed by its author) held **240,000** (23,266 req/s, p95 14.6 /
 p99 47.2 ms, 0 err, 58 % CPU, 23 µs/req, 660 MB, 2026-12-22); 250,000, 260,000 and 280,000 failed the 2-minute probe
-on p99 (1.6–5.8 s, 0 err) at only 66–80 % CPU. Before that it was scored at
+on p99 (1.6–5.8 s, 0 err) at only 66–80 % CPU. Its follow-up **#644** (`58dca13`, HolyPHP source re-pinned to
+`3639cc9`, #642's builtins; open, not merged because it scored lower) held **290,000** (27,547 req/s, p95 154.1 / p99
+493.6 ms, 0 err, 74 % CPU, 24 µs/req, 798 MB, 2026-12-23); 300,000 failed the 2-minute probe on p95/p99 (627 ms /
+1.0 s, 76 % CPU) and 320,000 on p95/p99 (1.1 / 2.3 s, 85 % CPU). Before that it was scored at
 **#636** at commit **`ad9e7d2`** (**285,000**, HolyPHP source re-pinned to `31acfdc`,
 150 MiB custom page cache, index warmup at startup, the periodic full-DB page-cache drop off by default; merged
 2026-12-22, above #490's 270,000 row). The 285,000 hold had 0 errors (30,093 req/s during the hold); 300,000 passed

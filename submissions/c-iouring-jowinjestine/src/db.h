@@ -190,12 +190,35 @@ static int pcache_install(void) {
 struct wfile {
   sqlite3_file base;
   sqlite3_file *real;
-  int is_wal, commit, len;
+  int is_wal, is_main, commit, len;
   sqlite3_int64 off, last_end;
   unsigned char *buf;
 };
 static sqlite3_vfs *vfs_real;
 static uint64_t wal_frames_written, wal_pwrites;
+static unsigned ckpt_pace_mib = 64; /* 0 restores the unpaced #486 checkpoint */
+static _Thread_local int ckpt_pace_fd = -1;
+static _Thread_local uint64_t ckpt_pace_t0, ckpt_pace_bytes, ckpt_pace_next;
+static _Thread_local sqlite3_int64 ckpt_pace_lo, ckpt_pace_hi;
+static void ckpt_pace(int n, sqlite3_int64 off) {
+  if (ckpt_pace_fd < 0 || !ckpt_pace_mib) return;
+  ckpt_pace_bytes += (unsigned)n;
+  if (off < ckpt_pace_lo) ckpt_pace_lo = off;
+  if (off + n > ckpt_pace_hi) ckpt_pace_hi = off + n;
+  if (ckpt_pace_bytes < ckpt_pace_next) return;
+  ckpt_pace_next = ckpt_pace_bytes + (1u << 20);
+  /* Only our database file: no sysctls, other files or loop-thread sleeps. */
+  (void)sync_file_range(ckpt_pace_fd, ckpt_pace_lo, ckpt_pace_hi - ckpt_pace_lo, SYNC_FILE_RANGE_WRITE);
+  ckpt_pace_lo = INT64_MAX;
+  ckpt_pace_hi = 0;
+  uint64_t target = ckpt_pace_t0 + ckpt_pace_bytes * 1000000000ULL / ((uint64_t)ckpt_pace_mib << 20);
+  uint64_t now = now_ns();
+  if (now < target) {
+    uint64_t ns = target - now;
+    struct timespec ts = {(time_t)(ns / 1000000000ULL), (long)(ns % 1000000000ULL)};
+    while (nanosleep(&ts, &ts) < 0 && errno == EINTR) {}
+  }
+}
 
 static int wf_flush(struct wfile *f) {
   if (!f->len) return SQLITE_OK;
@@ -217,7 +240,11 @@ static int wf_close(sqlite3_file *p) {
 static int wf_read(sqlite3_file *p, void *b, int n, sqlite3_int64 off) { WF_FLUSH(p); return WF(p)->real->pMethods->xRead(WF(p)->real, b, n, off); }
 static int wf_write(sqlite3_file *p, const void *b, int n, sqlite3_int64 off) {
   struct wfile *f = WF(p);
-  if (!f->is_wal) return f->real->pMethods->xWrite(f->real, b, n, off);
+  if (!f->is_wal) {
+    int rc = f->real->pMethods->xWrite(f->real, b, n, off);
+    if (rc == SQLITE_OK && f->is_main) ckpt_pace(n, off);
+    return rc;
+  }
   /* A write that does not continue the buffered run (the first after open, the first after
    * another connection restarted the log, a header rewrite) starts a new run: the old one goes
    * out first and no commit is pending. A write that continues the run but does not fit flushes
@@ -281,6 +308,7 @@ static int wv_open(sqlite3_vfs *vfs, sqlite3_filename name, sqlite3_file *p, int
   int rc = vfs_real->xOpen(vfs_real, name, f->real, flags, out_flags);
   if (f->real->pMethods == NULL) return rc;
   f->is_wal = (flags & SQLITE_OPEN_WAL) != 0;
+  f->is_main = (flags & SQLITE_OPEN_MAIN_DB) != 0;
   if (f->real->pMethods->iVersion < 3) { f->real->pMethods->xClose(f->real); return SQLITE_CANTOPEN; }
   p->pMethods = &wf_methods;
   return rc;
@@ -356,6 +384,7 @@ struct ck_thread {
   int urgent;        /* bulk threads: 1 = the nice-10 one, for a log past ckpt_urgent */
   int db_fd;         /* the bulk thread's descriptor on the database file, for DB_DROP_MS */
   uint64_t dropped_at;
+  int pace_fd;
   int last_frames;   /* log size after the tail thread's last commit (1 = it restarted the log) */
 };
 static int tail_wal_hook(void *ud, sqlite3 *c, const char *name, int frames) {
@@ -441,7 +470,14 @@ static void *ck_main(void *arg) {
     pthread_mutex_unlock(&d->mu);
     if (t->state == CK_BULK && wal_ra_on) wal_readahead(t);
     int nlog = -1, ndone = -2;
+    ckpt_pace_fd = t->state == CK_BULK ? t->pace_fd : -1;
+    ckpt_pace_t0 = now_ns();
+    ckpt_pace_bytes = 0;
+    ckpt_pace_next = 1u << 20;
+    ckpt_pace_lo = INT64_MAX;
+    ckpt_pace_hi = 0;
     int rc = sqlite3_wal_checkpoint_v2(t->c, "main", SQLITE_CHECKPOINT_PASSIVE, &nlog, &ndone);
+    ckpt_pace_fd = -1;
     int restarted = t->state == CK_TAIL && rc == SQLITE_OK && nlog > 0 && nlog == ndone && tail_restart_on && tail_restart(t);
     pthread_mutex_lock(&d->mu);
     d->tail_restarted = restarted;
@@ -462,6 +498,7 @@ static int ck_start(struct db *d, const char *path, int state, int nice, int urg
   t->urgent = urgent;
   t->wal_fd = -1;
   t->db_fd = -1;
+  t->pace_fd = state == CK_BULK && ckpt_pace_mib ? open(path, O_RDWR | O_CLOEXEC) : -1;
   if (db_open_conn(&t->c, path, 64) < 0) return -1;
   if (state == CK_TAIL) sqlite3_wal_hook(t->c, tail_wal_hook, t);
   pthread_t th;

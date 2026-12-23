@@ -312,9 +312,9 @@ class Server {
          * still evicts every written checkpoint slice & copied WAL range. */
         if (getenv("HPHP_SQLITE_WARM") == "1") {
             sqlite_exec($db, "SELECT sum(user_id) FROM likes INDEXED BY sqlite_autoindex_likes_1");
-            sqlite_exec($db, "SELECT sum(post_id) FROM likes INDEXED BY likes_post_id_idx");
+            sqlite_exec($db, "SELECT sum(post_id) FROM (SELECT post_id FROM likes INDEXED BY likes_post_id_idx ORDER BY post_id DESC LIMIT 20000)");
             sqlite_exec($db, "SELECT sum(user_id) FROM posts INDEXED BY posts_user_id_idx");
-            sqlite_exec($db, "SELECT sum(length(username)) FROM users");
+            sqlite_exec($db, "SELECT sum(length(username)) FROM users NOT INDEXED");
             sqlite_exec($db, "SELECT sum(length(body)) FROM (SELECT body FROM posts ORDER BY id DESC LIMIT 2000)");
             sqlite_exec($db, "SELECT sum(id) FROM (SELECT id FROM posts INDEXED BY posts_created_at_id_idx ORDER BY created_at DESC, id DESC LIMIT 2000)");
             $dbDropEnv = getenv("HPHP_DBDROP_MS");

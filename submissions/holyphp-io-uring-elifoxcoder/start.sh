@@ -35,7 +35,7 @@ export HPHP_BATCH_N="${HPHP_BATCH_N:-128}"
 export HPHP_BATCH_US="${HPHP_BATCH_US:-2000}"
 
 # Storage & 2 GB memory-wall immunity:
-# - Custom SQLITE_CONFIG_PCACHE2 direct-mapped L2 + 2-bit CLOCK over 64 MiB THP slab
+# - Custom SQLITE_CONFIG_PCACHE2 direct-mapped L2 + 2-bit CLOCK over 150 MiB THP slab
 # - 2 MiB anonymous THP .text.hot mremap (scripts/hot.lds) + cold code & libc mlock
 # - unix-excl + WAL commit coalescing + passive streaming checkpointer (zero 135 MiB write holds)
 # - HPHP_DBDROP_MS=0 keeps read-side feed.db pages warm in OS cache (streaming ckpt still evicts written slices)
@@ -50,8 +50,8 @@ export HPHP_CKPT_NICE="${HPHP_CKPT_NICE:-19}"
 export HPHP_CKPT_FRAMES="${HPHP_CKPT_FRAMES:-8000}"
 export HPHP_CKPT_HOLD_FRAMES="${HPHP_CKPT_HOLD_FRAMES:-2097152}"
 export HPHP_CKPT_FORCE_FRAMES="${HPHP_CKPT_FORCE_FRAMES:-0}"
-export HPHP_SQLITE_PCACHE_SLOTS="${HPHP_SQLITE_PCACHE_SLOTS:-15360}"
-export HPHP_SQLITE_CACHE_PAGES="${HPHP_SQLITE_CACHE_PAGES:-15344}"
+export HPHP_SQLITE_PCACHE_SLOTS="${HPHP_SQLITE_PCACHE_SLOTS:-35616}"
+export HPHP_SQLITE_CACHE_PAGES="${HPHP_SQLITE_CACHE_PAGES:-35600}"
 export HPHP_WALKICK_MB="${HPHP_WALKICK_MB:-2}"
 export HPHP_DBDROP_MS="${HPHP_DBDROP_MS:-0}"
 export HPHP_SQLITE_WARM="${HPHP_SQLITE_WARM:-1}"

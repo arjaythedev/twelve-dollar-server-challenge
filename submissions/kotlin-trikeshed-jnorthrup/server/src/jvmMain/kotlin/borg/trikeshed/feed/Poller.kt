@@ -144,6 +144,10 @@ actual class Poller actual constructor(host: String, port: Int) {
 
     actual fun ready(w: BufferedWrite) = write.enqueue(w)
 
+    actual fun view(h: Handle, out: IntArray): ByteArray? = null
+
+    actual fun consumed(h: Handle, n: Int) {}
+
     actual fun read(h: Handle, dst: ByteArray, off: Int, len: Int): Int {
         rx.clear().limit(minOf(len, rx.capacity()))
         val n = try { h.channel.read(rx) } catch (_: IOException) { return -1 }

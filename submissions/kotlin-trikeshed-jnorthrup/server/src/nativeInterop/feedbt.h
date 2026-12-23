@@ -4,6 +4,8 @@
 
 /* 1 when the schema is the one the plans read (else every call returns -1). Call once, after the connection is open. */
 int feedbt_init(sqlite3 *db);
+/* Installs the page-cache wrapper: call once before the first sqlite3_open_v2. 0 on success. */
+int feedbt_preinit(void);
 
 /* GET /feed's JSON at dst: the bytes written; -1 when the SQL path must answer; below -1, minus the room to call again with. */
 int feedbt_feed(char *dst, int cap);

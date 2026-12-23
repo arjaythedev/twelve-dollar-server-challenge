@@ -35,10 +35,10 @@ export HPHP_BATCH_N="${HPHP_BATCH_N:-128}"
 export HPHP_BATCH_US="${HPHP_BATCH_US:-2000}"
 
 # Storage & 2 GB memory-wall immunity:
-# - Custom SQLITE_CONFIG_PCACHE2 direct-mapped L2 + L1 bitset CLOCK over 150 MiB THP slab
-# - 2 MiB anonymous THP .text.hot mremap (scripts/hot.lds)
+# - Custom SQLITE_CONFIG_PCACHE2 direct-mapped L2 + L1 bitset CLOCK over exact 64 MiB (32 x 2 MiB) THP slab
+# - 2 MiB anonymous THP .text.hot mremap (scripts/hot.lds) + full mlock() of cold .text/.rodata/libc + t=15s/45s re-pin
 # - unix-excl + WAL commit coalescing + passive streaming checkpointer (zero 135 MiB write holds)
-# - HPHP_DBDROP_MS=0 keeps read-side feed.db pages warm in OS cache (streaming ckpt still evicts written slices)
+# - HPHP_DBDROP_MS=2000 evicts read-side feed.db OS page cache from t=0 and every 2 s off-loop
 export HPHP_MLOCK="${HPHP_MLOCK:-1}"
 export HPHP_THP_TEXT="${HPHP_THP_TEXT:-1}"
 export HPHP_CUSTOM_PCACHE2="${HPHP_CUSTOM_PCACHE2:-1}"
@@ -50,15 +50,15 @@ export HPHP_CKPT_NICE="${HPHP_CKPT_NICE:-19}"
 export HPHP_CKPT_FRAMES="${HPHP_CKPT_FRAMES:-8000}"
 export HPHP_CKPT_HOLD_FRAMES="${HPHP_CKPT_HOLD_FRAMES:-2097152}"
 export HPHP_CKPT_FORCE_FRAMES="${HPHP_CKPT_FORCE_FRAMES:-0}"
-export HPHP_SQLITE_PCACHE_SLOTS="${HPHP_SQLITE_PCACHE_SLOTS:-35616}"
-export HPHP_SQLITE_CACHE_PAGES="${HPHP_SQLITE_CACHE_PAGES:-35600}"
+export HPHP_SQLITE_PCACHE_SLOTS="${HPHP_SQLITE_PCACHE_SLOTS:-15196}"
+export HPHP_SQLITE_CACHE_PAGES="${HPHP_SQLITE_CACHE_PAGES:-15180}"
 export HPHP_WALKICK_MB="${HPHP_WALKICK_MB:-2}"
-export HPHP_DBDROP_MS="${HPHP_DBDROP_MS:-0}"
+export HPHP_DBDROP_MS="${HPHP_DBDROP_MS:-2000}"
 export HPHP_SQLITE_WARM="${HPHP_SQLITE_WARM:-1}"
 
 # Durable group commit write window (WWIN) & batch cap
 export HPHP_WRITE_GROUP_MS="${HPHP_WRITE_GROUP_MS:-12}"
-export HPHP_WRITE_BATCH_CAP="${HPHP_WRITE_BATCH_CAP:-192}"
+export HPHP_WRITE_BATCH_CAP="${HPHP_WRITE_BATCH_CAP:-96}"
 
 # Keep-alive idle sweep (disabled by default; connections close on EOF/error/Connection: close)
 export HPHP_IDLE_SWEEP="${HPHP_IDLE_SWEEP:-0}"

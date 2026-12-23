@@ -21,7 +21,6 @@ export HPHP_SOCKET_BUFFERS="${HPHP_SOCKET_BUFFERS:-1}"
 export HPHP_RCVBUF="${HPHP_RCVBUF:-16384}"
 export HPHP_SOCKET_RCVBUF="${HPHP_SOCKET_RCVBUF:-16384}"
 export HPHP_SOCKET_SNDBUF="${HPHP_SOCKET_SNDBUF:-0}"
-export HPHP_QUICKACK="${HPHP_QUICKACK:-0}"
 
 # Split-phase TX-coalesced multi-ring loop / pure FIFO / bounded self-healing QUICKACK
 export HPHP_DEFER_ALL="${HPHP_DEFER_ALL:-1}"
@@ -36,8 +35,8 @@ export HPHP_BATCH_N="${HPHP_BATCH_N:-128}"
 export HPHP_BATCH_US="${HPHP_BATCH_US:-2000}"
 
 # Storage & 2 GB memory-wall immunity:
-# - Custom SQLITE_CONFIG_PCACHE2 direct-mapped L2 + 2-bit CLOCK over 150 MiB THP slab
-# - 2 MiB anonymous THP .text.hot mremap (scripts/hot.lds) + cold code & libc mlock
+# - Custom SQLITE_CONFIG_PCACHE2 direct-mapped L2 + L1 bitset CLOCK over 150 MiB THP slab
+# - 2 MiB anonymous THP .text.hot mremap (scripts/hot.lds)
 # - unix-excl + WAL commit coalescing + passive streaming checkpointer (zero 135 MiB write holds)
 # - HPHP_DBDROP_MS=0 keeps read-side feed.db pages warm in OS cache (streaming ckpt still evicts written slices)
 export HPHP_MLOCK="${HPHP_MLOCK:-1}"

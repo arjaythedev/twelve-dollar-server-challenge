@@ -31,7 +31,9 @@ pub extern service Shim {
     /// buffer size.
     fn buf_read(i: i32, bid: u32, @ptr mut dst: [u8], n: std.ffi.CSize) = "sh_buf_read";
     fn buf_return(i: i32, bid: u32) = "sh_buf_return";
-    fn buf_flush(i: i32) -> i32 = "sh_buf_flush";
+    /// Hands the returned buffers back to the kernel, the spare ones only if `spare` is not 0.
+    /// Returns how many, or -1 if the submission queue stayed full.
+    fn buf_flush(i: i32, spare: i32) -> i32 = "sh_buf_flush";
     /// `host` is NUL-terminated.
     fn listen(@ptr host: [u8], port: i32, backlog: i32) -> i32 = "sh_listen";
     fn submit(i: i32) -> i32 = "sh_submit";

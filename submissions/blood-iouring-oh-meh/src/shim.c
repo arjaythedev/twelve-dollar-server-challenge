@@ -34,11 +34,16 @@
 // 16 because the Blood side packs the ring index into 4 bits of user_data.
 #define MAX_RINGS 16
 
+// Each ring has SPARE more receive buffers for every one it normally uses. The kernel gets
+// them only while requests outnumber the usual ones: a request read into a buffer takes
+// 512 bytes, one left in its socket about 4 KB. Until then their pages are never touched.
+#define SPARE 5
+
 struct ring {
   struct io_uring ring;
-  unsigned char *bufs;   // nbufs * bufsize, contiguous
-  uint64_t *pending;     // bitmap of buffer ids returned since the last flush
-  unsigned nbufs, bufsize, npending;
+  unsigned char *bufs;   // nall * bufsize, contiguous
+  uint64_t *pending;     // bitmap of the buffer ids the kernel does not have
+  unsigned nbufs, nall, bufsize;
   int efd;
   int efd_registered;
   int live;
@@ -144,10 +149,12 @@ int sh_ring_open(int i) {
   // kernels reject an ordinary IORING_REGISTER_PBUF_RING call, and this works with
   // multishot recv on every 6.x.
   r->nbufs = cfg_nbufs;
+  r->nall = cfg_nbufs * (1 + SPARE);
   r->bufsize = cfg_bufsize;
-  r->bufs = aligned_alloc(4096, (size_t)cfg_nbufs * cfg_bufsize);
-  r->pending = calloc((cfg_nbufs + 63) / 64, sizeof(uint64_t));
+  r->bufs = aligned_alloc(4096, (size_t)r->nall * cfg_bufsize);
+  r->pending = calloc((r->nall + 63) / 64, sizeof(uint64_t));
   if (!r->bufs || !r->pending) return ring_abandon(r, -ENOMEM);
+  for (unsigned b = r->nbufs; b < r->nall; b++) r->pending[b >> 6] |= 1ull << (b & 63);
   struct io_uring_sqe *s = io_uring_get_sqe(&r->ring);
   io_uring_prep_provide_buffers(s, r->bufs, (int)cfg_bufsize, (int)cfg_nbufs, 0, 0);
   rc = io_uring_submit_and_wait(&r->ring, 1);
@@ -172,23 +179,23 @@ void sh_buf_read(int i, unsigned bid, void *dst, size_t n) {
 
 // Mark buffer bid as free; sh_buf_flush hands the batch back to the kernel.
 void sh_buf_return(int i, unsigned bid) {
-  struct ring *r = &rings[i];
-  r->pending[bid >> 6] |= 1ull << (bid & 63);
-  r->npending++;
+  rings[i].pending[bid >> 6] |= 1ull << (bid & 63);
 }
 
-// Re-provide every returned buffer, one SQE per contiguous run of ids. Buffers are
-// consumed FIFO, so a batch's returns are mostly one or two runs. Returns 0, or -1 if
-// the SQ was full even after a submit (the buffers stay pending for the next flush).
-int sh_buf_flush(int i) {
+// Re-provide the returned buffers, one SQE per contiguous run of ids; the spare ones only
+// if `spare` is set, else they stay here as they come back. Buffers are consumed FIFO, so a
+// batch's returns are mostly one or two runs. Returns how many the kernel was given, or -1
+// if the SQ was full even after a submit (the rest stay pending for the next flush).
+int sh_buf_flush(int i, int spare) {
   struct ring *r = &rings[i];
-  if (!r->npending) return 0;
-  unsigned words = (r->nbufs + 63) / 64;
-  for (unsigned w = 0; w < words; w++) {
+  unsigned limit = spare ? r->nall : r->nbufs;
+  int given = 0;
+  for (unsigned w = 0; w * 64 < limit; w++) {
     while (r->pending[w]) {
       unsigned start = w * 64 + (unsigned)__builtin_ctzll(r->pending[w]);
+      if (start >= limit) break;
       unsigned end = start;
-      while (end + 1 < r->nbufs && (r->pending[(end + 1) >> 6] >> ((end + 1) & 63) & 1)) end++;
+      while (end + 1 < limit && (r->pending[(end + 1) >> 6] >> ((end + 1) & 63) & 1)) end++;
       SQE_OR_FAIL(i);
       io_uring_prep_provide_buffers(s, r->bufs + (size_t)start * r->bufsize, (int)r->bufsize,
                                     (int)(end - start + 1), 0, (int)start);
@@ -197,10 +204,10 @@ int sh_buf_flush(int i) {
       // ignored there and never taken for whatever this entry carried before.
       io_uring_sqe_set_data64(s, 0);
       for (unsigned b = start; b <= end; b++) r->pending[b >> 6] &= ~(1ull << (b & 63));
-      r->npending -= end - start + 1;
+      given += (int)(end - start + 1);
     }
   }
-  return 0;
+  return given;
 }
 
 int sh_listen(const char *host, int port, int backlog) {

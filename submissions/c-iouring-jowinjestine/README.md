@@ -407,3 +407,21 @@ seed and PGO binary, preferably from a separate k6 host, and collect
 p95/p99, errors, CPU/request, RAM, `enobufs`, retransmissions and TCP
 memory. A smaller receive window may hurt throughput, so **do not enable
 without an A/B win**. No performance claim until the official benchmark.
+
+
+## December 2026 isolated experiment: bound held-write release after checkpoint holds
+
+The merged code already has a separate held-write queue, but drains all of it after fresh work. Release at most 1,024 held connections at the beginning of a pass, charging them to the existing 2,048-answer budget. Leave the remaining held references in FIFO order for subsequent passes. Per-connection order, authentication and commit-before-response stay intact.
+
+`HELD_ANSWERS=1024` (default); `HELD_ANSWERS=0` restores the original unbounded release after arrivals.
+
+The starting runtime is merged #486 (`5b6bfd3`, official 300,000 users),
+on a branch from current upstream main. No official capacity gain is claimed.
+Treat each experiment as independent; do not stack these branches for the first comparison.
+
+Validate 42/42 conformance first. Then alternate control/candidate on the same
+1-vCPU / 2-GB server, with a separate load generator, the official `bench/load.js`,
+60-second ramps and full 5-minute holds at 300K, 310K and 320K. Start each run
+on a fresh seed copy and record PGO success, effective settings, p95/p99,
+errors, CPU/request, RAM, queue lengths and checkpoint/recovery counters.
+Repeat close comparisons; a short probe or one low-p99 run is not a capacity result.

@@ -11,11 +11,11 @@
 // `COMMIT` returns (rule 6); if it fails, every write in the group answers
 // 500 and none is retried, since none committed.
 import { netClose, netRead, netWrite, pollAdd, pollCreate, pollModify, pollWait, pollWaitBatchUs, tcpAccept } from "nish:net"
-import { fileOpen, fileReadAt } from "nish:fs"
+import { openFd, readAt } from "./fd"
 import { monotonicNanos } from "nish:process"
 import { copyBytes } from "nish/bytes"
 import { Cursor, Database, SQLITE_BUSY, SQLITE_DONE, SQLITE_INTEGER, SQLITE_TEXT, Statement } from "nish/sqlite"
-import { Rec } from "./rec"
+import { isInt, isText, Rec, textLen } from "./rec"
 import { Stamp } from "./stamp"
 import { BODY_MALFORMED, BODY_OK, BODY_REQUIRED, BodyReader } from "./body"
 import { JWT_BAD_PAYLOAD, JWT_OK, Jwt } from "./jwt"
@@ -28,9 +28,11 @@ import {
   C_OUT_OFF,
   C_PEND,
   C_REQ,
+  C_STRIDE,
   BufPool,
   Conns,
   F_CLOSE,
+  F_QUEUED,
   F_WRITE,
   HEAD_BAD,
   HEAD_MORE,
@@ -38,6 +40,8 @@ import {
   Heads,
   M_GET,
   M_POST,
+  POOL_BUF,
+  POOL_TINY,
   parseHead,
 } from "./http"
 
@@ -53,6 +57,13 @@ const R_LIKE: i32 = 5
 
 /** The most events one `pollWait` answers (the runtime's chunk). */
 const WAIT_CHUNK: i32 = 256
+
+/** Waits one overloaded pass takes to read what has arrived before it serves (`gather`). */
+const GATHER_ROUNDS: i32 = 8
+/** Requests one overloaded pass serves from the queue before it reads arrivals again. */
+const QUEUE_BUDGET: i32 = 256
+/** The overload queue's slots (a power of two); with it full, arrivals are served as they are read. */
+const QUEUE_CAP: i32 = 262144
 
 /** `pollWait`'s token for the listener; a connection's is its index in `conns`. */
 const TOKEN_LISTENER: i32 = -1
@@ -111,6 +122,8 @@ export class ServerConfig {
   authorCursors: boolean = false
   /** A read transaction's feeds that use the shared users cursor before the per-position ones (`AUTHOR_AFTER`). */
   authorAfter: i32 = 2
+  /** Key the per-position cursors by post id (`id & 31`) instead of feed position (`ID_SLOTS`). */
+  idSlots: boolean = false
   /** One posts cursor per feed position (`POST_CURSORS`). */
   postCursors: boolean = false
   /** Print the loop's pass counters every 10 s (`STATS`, off by default). */
@@ -133,6 +146,22 @@ export class ServerConfig {
   writeWinMs: i32 = 0
   /** Keep a read transaction open across read-only passes up to this many ms (`KEEP_READ_MS`, 0 disables). */
   keepReadMs: i32 = 0
+  /**
+   * Queued requests past which an overloaded loop serves the newest first
+   * (`LIFO_DEPTH`; 0 serves every pass as it is read, with no queue).
+   */
+  lifoDepth: i32 = 0
+  /** Every pass goes through the queue, as an overloaded one does (`QUEUE_ALWAYS`, for tests). */
+  queueAlways: boolean = false
+  /** Once the oldest queued request has waited this long, newest-first passes give it a share (`QUEUE_AGE_MS`, 0 never). */
+  queueAgeMs: i32 = 8000
+  /**
+   * Once the oldest queued request has waited this many ms, an overloaded
+   * loop serves the newest first as it does past `lifoDepth` (`LIFO_AGE_MS`,
+   * 0 never): answering most requests inside the 40 ms before the kernel
+   * acknowledges them on its own keeps an ACK packet per request off the wire.
+   */
+  lifoAgeMs: i32 = 0
   /**
    * Return from the loop this many ms after it starts, so the process exits
    * normally (`EXIT_AFTER_MS`; 0, the default, never). Only build.sh's
@@ -322,6 +351,7 @@ export class FeedServer {
    */
   passFeeds: i32 = 0
   authorAfter: i32
+  idSlots: boolean = false
   rollback: Statement
   jwt: Jwt
   bodies: BodyReader
@@ -352,6 +382,33 @@ export class FeedServer {
   walHolds: i64 = 0
   walHoldExpired: i64 = 0
   walMaxHoldMs: i64 = 0
+  /**
+   * The overload queue: connections whose input is read (`stash`) and not yet
+   * served, oldest at `qHead`, each with the generation it was queued under.
+   * A pass that comes back full, or finds the queue holding any, reads all
+   * that has arrived into it and then serves `QUEUE_BUDGET` of them: oldest
+   * first while it is short, newest first once it holds more than `lifoDepth`
+   * or its oldest has waited `lifoAgeMs`, and until it is nearly empty and its
+   * oldest is younger than that again. A loop that fell behind (a stall of
+   * the machine, a burst) would otherwise make every later request wait its
+   * whole backlog out, for as long as the backlog takes to clear; served
+   * newest first, requests that arrive are answered at once and only the
+   * backlog itself waits for the spare time that clears it.
+   */
+  qConn: i32[]
+  qGen: i32[]
+  qAt: i64[]
+  queueAgeMs: i32
+  lifoAgeMs: i32
+  qHead: i32 = 0
+  qLen: i32 = 0
+  lifo: boolean = false
+  /** What `warm` read, kept so that the reads are. */
+  warmed: i32 = 0
+  lifoDepth: i32
+  queueAlways: boolean
+  lifoPasses: i64 = 0
+  qPeak: i32 = 0
   /** The answer being written for a read. */
   out: Out
   /** A text column's bytes, between SQLite and `out`. */
@@ -396,8 +453,9 @@ export class FeedServer {
     this.useCursors = cfg.cursors
     this.authorPerPos = cfg.authorCursors
     this.authorAfter = cfg.authorAfter
-    this.authorOpen = new Array<boolean>(20)
-    this.postCurOpen = new Array<boolean>(20)
+    this.idSlots = cfg.idSlots
+    this.authorOpen = new Array<boolean>(32)
+    this.postCurOpen = new Array<boolean>(32)
     this.postPerPos = cfg.postCursors
     this.batchMin = cfg.batchMin
     this.passRounds = cfg.passRounds
@@ -406,6 +464,13 @@ export class FeedServer {
     this.batchUs = cfg.batchUs
     this.exitAfterMs = cfg.exitAfterMs
     this.stats = cfg.stats
+    this.lifoDepth = cfg.lifoDepth
+    this.queueAlways = cfg.queueAlways && cfg.lifoDepth > 0
+    this.qConn = new Array<i32>(cfg.lifoDepth > 0 ? QUEUE_CAP : 1)
+    this.qGen = new Array<i32>(cfg.lifoDepth > 0 ? QUEUE_CAP : 1)
+    this.qAt = new Array<i64>(cfg.lifoDepth > 0 ? QUEUE_CAP : 1)
+    this.queueAgeMs = cfg.queueAgeMs
+    this.lifoAgeMs = cfg.lifoAgeMs
     this.feed = db.prepare(`${POST_SQL} ORDER BY p.created_at DESC, p.id DESC LIMIT 20`).expect("feed")
     this.post = db.prepare(`${POST_SQL} WHERE p.id = ?1`).expect("post")
     this.insertPost = db
@@ -548,9 +613,12 @@ export class FeedServer {
         const rem: i64 = toI64(this.keepReadMs) - (this.passMs - this.readStartMs)
         waitMs = rem <= toI64(1) ? 1 : toI32(rem)
       }
-      const n: i32 = this.batchUs > 0
-        ? pollWaitBatchUs(this.loop, ready, waitMs, this.batchMin, this.batchUs)
-        : pollWait(this.loop, ready, waitMs)
+      // With requests queued the loop does not sleep: it reads what has come and serves on.
+      const n: i32 = this.qLen > 0
+        ? pollWait(this.loop, ready, 0)
+        : this.batchUs > 0
+          ? pollWaitBatchUs(this.loop, ready, waitMs, this.batchMin, this.batchUs)
+          : pollWait(this.loop, ready, waitMs)
       if (n < 0) {
         if (n === -4 || n === -11 || n === -12 || n === -16) {
           continue
@@ -570,8 +638,14 @@ export class FeedServer {
         return 0
       }
       const t0: i64 = this.stats ? monotonicNanos() : toI64(0)
-      for (let k: i32 = 0; k < n; k++) {
-        this.ready(ready[2 * k], ready[2 * k + 1])
+      const queued: boolean = this.lifoDepth > 0 && (n >= WAIT_CHUNK || this.qLen > 0 || (this.queueAlways && n > 0))
+      if (queued) {
+        this.gather(ready, n)
+      } else {
+        this.warm(ready, n)
+        for (let k: i32 = 0; k < n; k++) {
+          this.ready(ready[2 * k], ready[2 * k + 1])
+        }
       }
       // A wait answers at most 64 events. One that came back full is taken
       // again at once, up to `passRounds` waits, so a loop that has fallen
@@ -581,8 +655,9 @@ export class FeedServer {
       let total: i32 = n
       let more: i32 = n
       let rounds: i32 = 1
-      while (more >= WAIT_CHUNK && rounds < this.passRounds) {
+      while (!queued && more >= WAIT_CHUNK && rounds < this.passRounds) {
         more = pollWait(this.loop, ready, 0)
+        this.warm(ready, more)
         for (let k: i32 = 0; k < more; k++) {
           this.ready(ready[2 * k], ready[2 * k + 1])
         }
@@ -590,6 +665,19 @@ export class FeedServer {
           total += more
         }
         rounds++
+      }
+      if (queued) {
+        // Everything that has arrived is read into the queue, a few waits'
+        // worth at most, and then the pass serves its share of the queue.
+        while (more >= WAIT_CHUNK && rounds < GATHER_ROUNDS) {
+          more = pollWait(this.loop, ready, 0)
+          if (more > 0) {
+            this.gather(ready, more)
+            total += more
+          }
+          rounds++
+        }
+        this.serveQueued()
       }
       const wantCommitNow: boolean =
         !this.walHolding &&
@@ -603,7 +691,7 @@ export class FeedServer {
         this.walCheckMs = this.passMs
         const dur: i64 = this.passMs - this.walHoldStartMs
         let done: boolean = false
-        if (this.shmFd >= 0 && fileReadAt(this.shmFd, this.shmHead, 0, 104, toI64(0)) === 104) {
+        if (this.shmFd >= 0 && readAt(this.shmFd, this.shmHead, 0, 104, toI64(0)) === 104) {
           const b: u8[] = this.shmHead
           const mx: i64 = toI64(b[16]) | (toI64(b[17]) << toI64(8)) | (toI64(b[18]) << toI64(16)) | (toI64(b[19]) << toI64(24))
           const fl: i64 = toI64(b[96]) | (toI64(b[97]) << toI64(8)) | (toI64(b[98]) << toI64(16)) | (toI64(b[99]) << toI64(24))
@@ -644,9 +732,9 @@ export class FeedServer {
       if (!this.walHolding && this.walHoldFrames > toI64(0) && this.passMs >= this.walHoldCooldownUntil && this.passMs - this.walCheckMs >= toI64(50)) {
         this.walCheckMs = this.passMs
         if (this.shmFd < 0) {
-          this.shmFd = fileOpen(this.shmPath)
+          this.shmFd = openFd(this.shmPath)
         }
-        if (this.shmFd >= 0 && fileReadAt(this.shmFd, this.shmHead, 0, 104, toI64(0)) === 104) {
+        if (this.shmFd >= 0 && readAt(this.shmFd, this.shmHead, 0, 104, toI64(0)) === 104) {
           const b: u8[] = this.shmHead
           const mx: i64 = toI64(b[16]) | (toI64(b[17]) << toI64(8)) | (toI64(b[18]) << toI64(16)) | (toI64(b[19]) << toI64(24))
           const fl: i64 = toI64(b[96]) | (toI64(b[97]) << toI64(8)) | (toI64(b[98]) << toI64(16)) | (toI64(b[99]) << toI64(24))
@@ -689,7 +777,9 @@ export class FeedServer {
         if (this.writes.length > 0) sWrites++
         if (n <= 0) sEmpty++
         if (this.passMs - sAt >= toI64(10000)) {
-          console.log(`stats passes=${sPasses} events=${sEvents} naps=${sNaps} big=${sBig} writesLeft=${sWrites} empty=${sEmpty} busyMs=${sBusyNs / toI64(1000000)} commitMs=${sCommitNs / toI64(1000000)} maxCommitMs=${sMaxCommitNs / toI64(1000000)} maxPassMs=${sMaxPassNs / toI64(1000000)} maxHeldMs=${this.maxHeldMs} walHolds=${this.walHolds} walExp=${this.walHoldExpired} walMaxMs=${this.walMaxHoldMs}`)
+          console.log(`stats passes=${sPasses} events=${sEvents} naps=${sNaps} big=${sBig} writesLeft=${sWrites} empty=${sEmpty} busyMs=${sBusyNs / toI64(1000000)} commitMs=${sCommitNs / toI64(1000000)} maxCommitMs=${sMaxCommitNs / toI64(1000000)} maxPassMs=${sMaxPassNs / toI64(1000000)} maxHeldMs=${this.maxHeldMs} walHolds=${this.walHolds} walExp=${this.walHoldExpired} walMaxMs=${this.walMaxHoldMs} q=${this.qLen} qPeak=${this.qPeak} lifoPasses=${this.lifoPasses}`)
+          this.qPeak = 0
+          this.lifoPasses = 0
           this.maxHeldMs = 0
           this.walHolds = 0
           this.walHoldExpired = 0
@@ -710,6 +800,24 @@ export class FeedServer {
     }
   }
 
+  /**
+   * Reads the row of every connection a wait reports, before the first is
+   * served. The rows are 32 bytes in a table of some 10 MB, so nearly every
+   * one is a cache miss: read one after another in a short loop the misses
+   * overlap, where each at its own request's start waits for memory alone.
+   */
+  warm(ready: i32[], n: i32): void {
+    const rows: i32[] = this.conns.state
+    let sum: i32 = 0
+    for (let k: i32 = 0; k < n && 2 * k < toI32(ready.length); k++) {
+      const c: i32 = ready[2 * k]
+      if (c >= 0 && c < this.conns.size && c * C_STRIDE < toI32(rows.length)) {
+        sum = sum ^ rows[c * C_STRIDE]
+      }
+    }
+    this.warmed = sum
+  }
+
   ready(token: i32, events: i32): void {
     if (token >= 0) {
       if (this.conns.get(token, C_FD) >= 0) {
@@ -723,6 +831,137 @@ export class FeedServer {
     } else if (token === TOKEN_LISTENER) {
       this.acceptAll()
     }
+  }
+
+  /** An overloaded pass's events: input is read into the queue rather than served; the rest is handled as `ready` does. */
+  gather(ready: i32[], n: i32): void {
+    for (let k: i32 = 0; k < n && 2 * k + 1 < toI32(ready.length); k++) {
+      const token: i32 = ready[2 * k]
+      const events: i32 = ready[2 * k + 1]
+      if (token >= 0) {
+        if (this.conns.get(token, C_FD) >= 0) {
+          if ((events & WRITABLE) !== 0) {
+            this.writable(token)
+          }
+          if ((events & READABLE) !== 0 && this.conns.get(token, C_FD) >= 0) {
+            this.stash(token)
+          }
+        }
+      } else if (token === TOKEN_LISTENER) {
+        this.acceptAll()
+      }
+    }
+  }
+
+  /**
+   * Reads what `c`'s socket holds into `conns.pend[c]` without serving it,
+   * and queues `c` if it is not queued. A connection whose write waits for
+   * its commit, and any connection once the queue is full, is read and
+   * served as `readable` does.
+   */
+  stash(c: i32): void {
+    const conns: Conns = this.conns
+    if (conns.get(c, C_REQ) >= 0 || this.qLen >= QUEUE_CAP - 1) {
+      this.readable(c)
+      return
+    }
+    while (true) {
+      const kept: i32 = conns.get(c, C_PEND)
+      let buf: u8[] = conns.pend[c]
+      if (kept === 0) {
+        buf = this.pool.takeTiny()
+        conns.pend[c] = buf
+      } else if (kept + 64 > toI32(buf.length)) {
+        buf = this.grow(buf, kept, kept + POOL_TINY <= POOL_BUF ? POOL_BUF : kept + POOL_BUF)
+        conns.pend[c] = buf
+      }
+      const want: i32 = toI32(buf.length) - kept
+      const n: i32 = netRead(conns.get(c, C_FD), buf, kept, want)
+      if (n <= 0) {
+        if (kept === 0) {
+          this.pool.give(buf)
+          conns.pend[c] = conns.empty
+        }
+        if (n !== -11) {
+          this.closeConn(c)
+        }
+        return
+      }
+      conns.set(c, C_PEND, kept + n)
+      if (n < want) {
+        break
+      }
+    }
+    const flags: i32 = conns.get(c, C_FLAGS)
+    if ((flags & F_QUEUED) === 0) {
+      conns.set(c, C_FLAGS, flags | F_QUEUED)
+      const at: i32 = (this.qHead + this.qLen) & (QUEUE_CAP - 1)
+      this.qConn[at] = c
+      this.qGen[at] = conns.get(c, C_GEN)
+      this.qAt[at] = this.passMs
+      this.qLen = this.qLen + 1
+      if (this.qLen > this.qPeak) {
+        this.qPeak = this.qLen
+      }
+    }
+  }
+
+  /**
+   * Serves up to `QUEUE_BUDGET` queued connections: the oldest first, or,
+   * from when the queue passes `lifoDepth` or its oldest entry has waited
+   * `lifoAgeMs` until it is down to a sixteenth of that depth and its oldest
+   * is younger than that, the newest first (with an eighth of the pass for the oldest once
+   * they have waited `queueAgeMs`). An entry whose connection closed since, or was
+   * served by a later read, is passed over.
+   */
+  serveQueued(): void {
+    const late: boolean = this.lifoAgeMs > 0 && this.qLen > 0 && this.passMs - this.qAt[this.qHead] >= toI64(this.lifoAgeMs)
+    if (!this.lifo && (this.qLen > this.lifoDepth || late)) {
+      this.lifo = true
+    } else if (this.lifo && this.qLen <= this.lifoDepth / 16 && !late) {
+      this.lifo = false
+    }
+    if (this.lifo) {
+      this.lifoPasses = this.lifoPasses + toI64(1)
+    }
+    let served: i32 = 0
+    while (served < QUEUE_BUDGET && this.qLen > 0) {
+      let at: i32 = this.qHead
+      // Newest first would leave the oldest waiting for as long as the
+      // overload lasts: once the oldest has waited `queueAgeMs`, an eighth
+      // of each pass goes to the front of the queue.
+      const aged: boolean = this.lifo && this.queueAgeMs > 0 && served < QUEUE_BUDGET / 8 && this.passMs - this.qAt[at] >= toI64(this.queueAgeMs)
+      if (this.lifo && !aged) {
+        at = (this.qHead + this.qLen - 1) & (QUEUE_CAP - 1)
+      } else {
+        this.qHead = (this.qHead + 1) & (QUEUE_CAP - 1)
+      }
+      this.qLen = this.qLen - 1
+      served += this.serveSlot(at)
+    }
+  }
+
+  /**
+   * Serves the connection queued in slot `at` if it is still queued there
+   * (not closed, reused or served since): 1 if it was served, else 0.
+   */
+  serveSlot(at: i32): i32 {
+    const conns: Conns = this.conns
+    const c: i32 = this.qConn[at]
+    if (conns.get(c, C_FD) < 0 || conns.get(c, C_GEN) !== this.qGen[at]) {
+      return 0
+    }
+    const flags: i32 = conns.get(c, C_FLAGS)
+    if ((flags & F_QUEUED) === 0) {
+      return 0
+    }
+    conns.set(c, C_FLAGS, flags & ~F_QUEUED)
+    const len: i32 = conns.get(c, C_PEND)
+    if (len > 0 && conns.get(c, C_REQ) < 0) {
+      this.serve(c, conns.pend[c], len)
+      return 1
+    }
+    return 0
   }
 
   acceptAll(): void {
@@ -775,7 +1014,11 @@ export class FeedServer {
       if (kept > 0) {
         buf = conns.pend[c]
         at = kept
-        if (at + 4096 > toI32(buf.length)) {
+        // Room for the rest of a head: a queued request's small buffer moves to a pooled one.
+        if (toI32(buf.length) < POOL_BUF) {
+          buf = this.grow(buf, at, POOL_BUF)
+          conns.pend[c] = buf
+        } else if (at + 4096 > toI32(buf.length)) {
           buf = this.grow(buf, at, at + 4096)
           conns.pend[c] = buf
         }
@@ -1232,10 +1475,10 @@ export class FeedServer {
     const d = this.likeCur
     if (a !== null && b !== null && c !== null && d !== null) {
       this.cursorsOpen =
-        (this.useTail || this.db.reopenCursor(a, "posts_created_at_id_idx", "created_at DESC,id DESC,rowid").isOk()) &&
-        this.db.reopenCursor(b, "posts", "id,user_id,body,created_at").isOk() &&
-        this.db.reopenCursor(c, "users", "id,username,created_at").isOk() &&
-        this.db.reopenCursor(d, "likes_post_id_idx", "post_id,rowid").isOk()
+        (this.useTail || this.db.reopenCursorCode(a, "posts_created_at_id_idx", "created_at DESC,id DESC,rowid").isOk()) &&
+        this.db.reopenCursorCode(b, "posts", "id,user_id,body,created_at").isOk() &&
+        this.db.reopenCursorCode(c, "users", "id,username,created_at").isOk() &&
+        this.db.reopenCursorCode(d, "likes_post_id_idx", "post_id,rowid").isOk()
       return this.cursorsOpen
     }
     const na = this.db.openCursor("posts_created_at_id_idx", "created_at DESC,id DESC,rowid")
@@ -1261,10 +1504,10 @@ export class FeedServer {
    * reference query, which compares it as SQL does, answers then), -1 when
    * SQLite failed.
    */
-  readPostRecord(id: i64, step: boolean, pr: Rec, k: i32): i32 {
+  readPostRecord(id: i64, step: boolean, pr: Rec, k: i32, anyPass: boolean): i32 {
     let posts = this.postCur
     let own: boolean = false
-    if (k >= 0 && k < 20 && this.postPerPos && this.cursorsOpen && this.passFeeds > this.authorAfter) {
+    if (k >= 0 && k < 32 && this.postPerPos && this.cursorsOpen && (anyPass || this.passFeeds > this.authorAfter)) {
       const c = this.positionCursor(this.postCurs, this.postCurOpen, k, "posts", "id,user_id,body,created_at")
       if (c !== null) {
         posts = c
@@ -1296,7 +1539,7 @@ export class FeedServer {
     if (!pr.read(posts)) {
       return -1
     }
-    return pr.type(1) === SQLITE_INTEGER ? 1 : 0
+    return isInt(pr.t1) ? 1 : 0
   }
 
   /**
@@ -1305,19 +1548,19 @@ export class FeedServer {
    * failed or a column is not the text the schema says. `k` is the post's
    * feed position, whose own cursor `authorCursor` picks; -1 for none.
    */
-  readAuthorRecord(pr: Rec, ur: Rec, k: i32): i32 {
-    const users = k >= 0 ? this.authorCursor(k) : this.userCur
+  readAuthorRecord(pr: Rec, ur: Rec, k: i32, anyPass: boolean): i32 {
+    const users = k >= 0 ? this.authorCursor(k, anyPass) : this.userCur
     if (users === null) {
       return -1
     }
-    const u = users.seekRowid(pr.int(1))
+    const u = users.seekRowid(pr.int1())
     if (u.isErr()) {
       return -1
     }
     if (!u.value) {
       return 0
     }
-    if (!ur.read(users) || pr.type(2) !== SQLITE_TEXT || pr.type(3) !== SQLITE_TEXT || ur.type(1) !== SQLITE_TEXT) {
+    if (!ur.read(users) || !isText(pr.t2) || !isText(pr.t3) || !isText(ur.t1)) {
       return -1
     }
     return 1
@@ -1327,8 +1570,8 @@ export class FeedServer {
    * The users cursor for feed position `k`: its own when `AUTHOR_CURSORS` is
    * on and it can be opened in this read transaction, else the shared one.
    */
-  authorCursor(k: i32): Cursor | null {
-    if (!this.authorPerPos || !this.cursorsOpen || k >= 20 || this.passFeeds <= this.authorAfter) {
+  authorCursor(k: i32, anyPass: boolean): Cursor | null {
+    if (!this.authorPerPos || !this.cursorsOpen || k >= 32 || (!anyPass && this.passFeeds <= this.authorAfter)) {
       return this.userCur
     }
     const c = this.positionCursor(this.authorCurs, this.authorOpen, k, "users", "id,username,created_at")
@@ -1347,17 +1590,20 @@ export class FeedServer {
       return curs[k]
     }
     if (k < have) {
-      if (this.db.reopenCursor(curs[k], table, columns).isErr()) {
+      if (this.db.reopenCursorCode(curs[k], table, columns).isErr()) {
         return null
       }
-    } else if (k === have) {
-      const c = this.db.openCursor(table, columns)
-      if (c.isErr()) {
-        return null
-      }
-      curs.push(c.value)
     } else {
-      return null
+      // Slots keyed by post id are first used out of order: make every
+      // slot up to `k`, each opened in this read transaction.
+      while (toI32(curs.length) <= k) {
+        const c = this.db.openCursor(table, columns)
+        if (c.isErr()) {
+          return null
+        }
+        open[toI32(curs.length)] = true
+        curs.push(c.value)
+      }
     }
     open[k] = true
     return curs[k]
@@ -1365,15 +1611,7 @@ export class FeedServer {
 
   /** Post `id`'s object from its record and its author's, into `out`, up to and including `"like_count":`. */
   writePostHead(id: i64, pr: Rec, ur: Rec, out: Out): void {
-    out.putIdOpen()
-    out.int(id)
-    out.putBodyKey()
-    out.string(pr.buf, pr.start(2), pr.size(2))
-    out.putCreatedKey()
-    out.string(pr.buf, pr.start(3), pr.size(3))
-    out.putAuthorKey()
-    out.string(ur.buf, ur.start(1), ur.size(1))
-    out.putLikeKey()
+    out.postHead(id, pr.buf, pr.o2, textLen(pr.t2), pr.o3, textLen(pr.t3), ur.buf, ur.o1, textLen(ur.t1))
   }
 
   /**
@@ -1385,11 +1623,14 @@ export class FeedServer {
   postHeadCursor(id: i64, step: boolean, out: Out): i32 {
     const pr: Rec = this.postRec
     const ur: Rec = this.userRec
-    const a: i32 = this.readPostRecord(id, step, pr, -1)
+    // With `ID_SLOTS` a single post reads through the slot its id picks, the
+    // one a feed in this read transaction left on the same post and author.
+    const slot: i32 = this.idSlots ? toI32(id & toI64(31)) : -1
+    const a: i32 = this.readPostRecord(id, step, pr, slot, true)
     if (a <= 0) {
       return a
     }
-    const b: i32 = this.readAuthorRecord(pr, ur, -1)
+    const b: i32 = this.readAuthorRecord(pr, ur, slot, true)
     if (b <= 0) {
       return b
     }
@@ -1585,7 +1826,7 @@ export class FeedServer {
         ids[0] = posts.rowid()
         if (!prs[0].read(posts)) {
           ok = false
-        } else if (prs[0].type(1) !== SQLITE_INTEGER) {
+        } else if (!isInt(prs[0].t1)) {
           this.readFeedReference(r)
           return true
         }
@@ -1597,7 +1838,7 @@ export class FeedServer {
           ids[n] = p.value
           if (!prs[n].read(posts)) {
             ok = false
-          } else if (prs[n].type(1) !== SQLITE_INTEGER) {
+          } else if (!isInt(prs[n].t1)) {
             this.readFeedReference(r)
             return true
           }
@@ -1682,7 +1923,7 @@ export class FeedServer {
     this.passFeeds = this.passFeeds + 1
     if (!this.useTail) {
       for (let k: i32 = 0; k < n && k < toI32(ids.length) && k < toI32(prs.length); k++) {
-        const w: i32 = this.readPostRecord(ids[k], k > 0 && ids[k] === ids[k - 1] - 1, prs[k], k)
+        const w: i32 = this.readPostRecord(ids[k], k > 0 && ids[k] === ids[k - 1] - 1, prs[k], k, false)
         if (w < 0) {
           this.fail(r, E_INTERNAL)
           return true
@@ -1694,7 +1935,10 @@ export class FeedServer {
       }
     }
     for (let k: i32 = 0; k < n && k < toI32(prs.length) && k < toI32(urs.length); k++) {
-      const w: i32 = this.readAuthorRecord(prs[k], urs[k], k)
+      // With `ID_SLOTS` a post keeps its author's cursor while newer posts
+      // push it down the feed, so a repeat read skips the descent.
+      const slot: i32 = this.idSlots ? toI32(ids[k] & toI64(31)) : k
+      const w: i32 = this.readAuthorRecord(prs[k], urs[k], slot, false)
       if (w < 0) {
         this.fail(r, E_INTERNAL)
         return true
@@ -1709,12 +1953,11 @@ export class FeedServer {
     out.open()
     out.bytes(this.feedOpen, 0, 10)
     for (let k: i32 = 0; k < n && k < toI32(ids.length) && k < toI32(prs.length) && k < toI32(urs.length) && k < toI32(lkOut.length); k++) {
-      if (k > 0) {
-        out.byte(44)
-      }
       this.writePostHead(ids[k], prs[k], urs[k], out)
-      out.int(lkOut[k])
-      out.byte(125)
+      out.intClose(lkOut[k])
+    }
+    if (n > 0) {
+      out.dropComma()
     }
     out.byte(93)
     out.byte(125)

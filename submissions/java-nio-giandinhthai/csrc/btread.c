@@ -21,6 +21,7 @@ typedef struct {
   BtCursor *cPostsIdx, *cPosts, *cUsers, *cLikes;
   UnpackedRecord *probe;
   int ok;
+  int posValid; i64 lastUid;   /* per request: cPosts / cUsers sit on a row we may reuse */
 } BT;
 static BT g;
 
@@ -136,8 +137,13 @@ static i64 countLikes(i64 postId){
 
 /* Writes one post object. Returns 0, or -1 when anything looks unexpected (caller falls back to SQL). */
 static int emitPost(Out *o, i64 id){
-  int res = 0;
-  if (sqlite3BtreeTableMoveto(g.cPosts, id, 0, &res) != SQLITE_OK || res != 0) return -1;
+  int res = 0, hit = 0;
+  if (g.posValid) {          /* feed posts come newest first, ids are usually consecutive: the previous row is the next post */
+    int rc = sqlite3BtreePrevious(g.cPosts, 0);
+    if (rc == SQLITE_OK && sqlite3BtreeIntegerKey(g.cPosts) == id) hit = 1;
+    else if (rc != SQLITE_OK && rc != SQLITE_DONE) return -1;
+  }
+  if (!hit && (sqlite3BtreeTableMoveto(g.cPosts, id, 0, &res) != SQLITE_OK || res != 0)) return -1;
   u32 len; const u8 *p = payload(g.cPosts, 1, &len); if (!p) return -1;
   Fld f[4]; if (split(p, (int)len, f, 4) < 4) return -1;      /* id(null), user_id, body, created_at */
   if (!isText(&f[2]) || !isText(&f[3])) return -1;
@@ -145,7 +151,10 @@ static int emitPost(Out *o, i64 id){
   /* copy: the next cursor move may reuse the page */
   const char *body = (const char*)f[2].p, *created = (const char*)f[3].p;      /* cPosts stays on this row until the next post */
   int bl = f[2].n, cl = f[3].n;
-  if (sqlite3BtreeTableMoveto(g.cUsers, uid, 0, &res) != SQLITE_OK || res != 0) return -1;
+  if (!(g.lastUid == uid && uid > 0)) {
+    if (sqlite3BtreeTableMoveto(g.cUsers, uid, 0, &res) != SQLITE_OK || res != 0) { g.lastUid = 0; return -1; }
+    g.lastUid = uid;
+  }
   const u8 *q = payload(g.cUsers, 2, &len); if (!q) return -1;
   Fld u[3]; if (split(q, (int)len, u, 3) < 2 || !isText(&u[1])) return -1;     /* id(null), username, created_at */
   i64 lc = countLikes(id); if (lc < 0) return -1;
@@ -162,6 +171,7 @@ static void closeAll(void){
   sqlite3BtreeCloseCursor(g.cUsers); sqlite3BtreeCloseCursor(g.cLikes);
 }
 static int openAll(void){
+  g.posValid = 0; g.lastUid = 0;
   if (sqlite3BtreeBeginTrans(g.bt, 0, 0) != SQLITE_OK) return -1;
   if (openC(g.cPosts, g.rPosts, 0) || openC(g.cUsers, g.rUsers, 0)) return -1;
   if (openC(g.cLikes, g.rLikesIdx, g.kiLikesIdx) || openC(g.cPostsIdx, g.rPostsIdx, g.kiPostsIdx)) return -1;
@@ -180,6 +190,7 @@ int bt_feed(char *out, int cap){
     i64 id = f[k - 1].i;                                         /* last column of an index entry is the rowid */
     if (n) putS(&o, ",");
     if (emitPost(&o, id)) { rc = -1; break; }
+    g.posValid = 1;
     n++;
     int r2 = sqlite3BtreeNext(g.cPostsIdx, 0);
     if (r2 == SQLITE_DONE) break; if (r2) { rc = -1; break; }

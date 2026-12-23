@@ -37,7 +37,7 @@ case "$(uname -m)" in aarch64|arm64) CFLAGS=${CFLAGS//-mprefer-vector-width=256/
 [ "${PROFILE:-0}" = 1 ] && CFLAGS="${CFLAGS//-fomit-frame-pointer/} -g -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer"
 LDFLAGS="-static -lpthread -lm"
 # Keep potentially toolchain-sensitive LTO opt-in until a controlled A/B result.
-CFLAGS="$CFLAGS -DSHA256_ROLLING16=${SHA256_ROLLING16:-1}"
+CFLAGS="$CFLAGS -DSHA256_ROLLING16=${SHA256_ROLLING16:-1} -DBT_HOLD=${BT_HOLD:-1}"
 if [ "${LTO:-0}" = 1 ]; then
   CFLAGS="$CFLAGS -flto"
   LDFLAGS="-flto $LDFLAGS"

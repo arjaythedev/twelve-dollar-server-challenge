@@ -36,11 +36,12 @@ const CQ_ENTRIES: u32 = 65536;
 /// one round puts in flight on the ring.
 const BUF_SIZE: usize = 2048;
 const BUF_COUNT: u16 = 1024;
-/// Drain first: a pass reads up to READS_PER_PASS times but answers at most ANSWERS_PER_PASS
-/// reads; the rest wait on the connection (in `partial`) on the ready list. A request read costs a
+/// A pass reads up to READS_PER_PASS times but answers at most ANSWERS_PER_PASS reads (the
+/// ready list first, oldest first); the rest wait on the connection (in `partial`) on the ready
+/// list. A request read costs a
 /// copy the size of the request; one left in its socket costs a 3-4 KB socket buffer.
 const READS_PER_PASS: usize = 16384;
-const ANSWERS_PER_PASS: u32 = 2048;
+const ANSWERS_PER_PASS: u32 = 1024;
 const MAX_RINGS: usize = 16;
 /// Each pass waits on ring 0 for this many completions or WAIT_NS, whichever comes first.
 /// Larger passes share one COMMIT. Newer kernels cap the deferred task work one enter runs
@@ -759,21 +760,28 @@ impl Server {
             }
             self.answers_left = ANSWERS_PER_PASS;
             let mut n = 0;
+            // Oldest first: what earlier passes left waiting is answered before what just
+            // arrived, so no request waits behind later arrivals. With a full pass the old order
+            // (new first) gave a wide tail; this one keeps p95 and p99 close together.
+            self.run_ready();
             for ri in 0..self.rings.len() {
                 n += self.drain(ri);
             }
-            // Oldest first: what earlier passes read, then what this pass reads.
+            // Anything that became ready during the drain and still fits in this pass, then what
+            // this pass reads.
             self.run_ready();
             n += self.read_rounds();
             let _ = n;
             #[cfg(feature = "stats")]
             stats::queues(self.rq.len(), self.ready.len());
+            self.app.db.win_expire();
             if !self.held.is_empty() && !self.app.db.writes_held() {
                 self.release_held();
             }
             #[cfg(feature = "stats")]
             stats::batch(n, self.touched.len(), self.app.wrote);
             self.end_batch();
+            self.app.db.win_end_pass();
         }
     }
 }
@@ -873,7 +881,7 @@ fn serve(app: &mut App, pool: &mut Vec<Box<Vec<u8>>>, touched: &mut Vec<(u8, u32
     loop {
         match http::parse(&buf[off..]) {
             http::Parsed::Done(req, used) => {
-                if req.method == b"POST" && app.db.writes_held() {
+                if req.method == b"POST" && app.db.hold_write() {
                     if !c.held {
                         c.held = true;
                         held.push((ri as u8, slot, c.gen));

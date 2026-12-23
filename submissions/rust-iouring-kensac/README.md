@@ -25,6 +25,12 @@ unmodified, writes go through SQL, and there's a SQL fallback.
   records already hold `created_at` and `id`. The 20 posts are then looked up in ascending id
   order. Consecutive ids land on the next cell of the same leaf (SQLite's own `TableMoveto`
   fast path), so no root-to-leaf descent is needed per row. Next come the 20 authors in `users`.
+  `users` has three levels at 50k rows, and the 20 authors are random rows, so `td_t_get` pins the
+  table's root page for the whole feed, keeps the last middle and leaf page, guesses each level's
+  slot from where the id falls between the bounds (checked against the neighbouring keys, so it
+  only has to be right when rowids are dense) and otherwise does a branch-free binary search. More
+  than three levels, an overflow payload or a page that isn't an integer-key b-tree: the cursor
+  answers that row as before.
   The like counts take one range walk of `likes_post_id_idx` when the ids fall within 512 of each
   other, and a seek per post otherwise.
 - **No assumptions about the data:** the plan doesn't need dense ids, timestamps in id order, or
@@ -47,7 +53,9 @@ unmodified, writes go through SQL, and there's a SQL fallback.
   and the WAL index lives in heap memory shared by the process's two connections (no `-shm`
   file, no file locks per transaction).
 - Each event-loop pass is one SQLite transaction. Its reads share a snapshot, and its writes are
-  group-committed (rule 6). **No response from a pass is handed to the kernel until its COMMIT
+  group-committed (rule 6): a write waits up to 10 ms (a "window", opened by the first write and
+  closed by `win_expire`, using the same held-write path as the checkpoint hold) so that more of them
+  share one COMMIT. **No response from a pass is handed to the kernel until its COMMIT
   returns.** If a commit fails, every response from that pass is replaced with a 500 and the
   connection is closed, so a 201 never claims a write that didn't land. Reads that see this
   pass's own writes are also held until COMMIT, and become 500s if it fails, so no client ever
@@ -122,9 +130,11 @@ sockets under `LimitNOFILE=65535`.
   `DEFER_TASKRUN` they complete inside the non-blocking enter), in rounds while the queue is
   longer than the buffers. A read that fills its buffer is queued again. A shorter read, or
   EAGAIN, means the socket is drained, and the multishot receive is armed again.
-- **Drain first.** A pass reads up to 16,384 times but answers at most 2,048 reads. The rest are
-  kept on the connection, next to a partial request, and go on a ready list that later passes
-  answer first, oldest first. While anything is queued, ring 0 doesn't wait. Reading costs a
+- **Oldest first.** A pass reads up to 16,384 times but answers at most 1,024 reads. The rest are
+  kept on the connection, next to a partial request, and go on a ready list. The next pass answers
+  that list first, oldest first, and only then what has just arrived. (The other order, new first,
+  lets a deferred request wait behind every later arrival: at the limit that gave p50 ~70 ms but
+  p99 ~600-750 ms. Oldest first trades a higher median, ~300 ms there, for a p99 within ~1.2x of p95.) While anything is queued, ring 0 doesn't wait. Reading costs a
   copy the size of the request, while a request left in its socket costs a 3–4 KB socket buffer.
   So the socket queues empty as fast as the reads can run, instead of building up toward TCP's
   memory limit. In a 40k-user run with four 2 s stalls, receives ended with ENOBUFS about once

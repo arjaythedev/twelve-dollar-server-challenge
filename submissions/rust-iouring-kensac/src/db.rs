@@ -12,6 +12,9 @@ unsafe extern "C" {
     fn td_commit() -> c_int;
     fn td_tick();
     fn td_writes_held() -> c_int;
+    fn td_t_begin(w: c_int) -> c_int;
+    fn td_t_get(w: c_int, id: i64, rec: *mut *const u8, len: *mut u32) -> c_int;
+    fn td_t_end(w: c_int);
     fn td_cursor(i: c_int) -> Cur;
     fn td_seek(c: Cur, id: i64) -> c_int;
     fn td_seek_ge(c: Cur, k: i64) -> c_int;
@@ -38,6 +41,8 @@ const POSTS: c_int = 0;
 const USERS: c_int = 1;
 const LIKES_IDX: c_int = 3;
 const FEED_LEN: usize = 20;
+/// How long a write waits for others to share its COMMIT.
+const WRITE_WINDOW_MS: u64 = 10;
 /// Count likes with one index range walk when the feed's ids span at most this many ids.
 const RANGE_SPAN: i64 = 512;
 
@@ -189,6 +194,49 @@ struct Row {
     likes: i64,
 }
 
+/// A table's pinned pages (see td_t_begin): released when this goes out of scope, on any path.
+struct Pin {
+    w: c_int,
+    on: bool,
+}
+
+impl Pin {
+    fn new(w: c_int) -> Result<Pin, DbError> {
+        match unsafe { td_t_begin(w) } {
+            1 => Ok(Pin { w, on: true }),
+            0 => Ok(Pin { w, on: false }),
+            _ => Err(DbError),
+        }
+    }
+
+    /// The record of row `id`: from the pinned pages when they can answer, else through the cursor.
+    /// None if there is no such row. The bytes are valid until the next lookup on this table.
+    fn row<'a>(&self, cur: Cur, id: i64) -> Result<Option<&'a [u8]>, DbError> {
+        if self.on {
+            let (mut rec, mut n) = (std::ptr::null::<u8>(), 0u32);
+            match unsafe { td_t_get(self.w, id, &mut rec, &mut n) } {
+                1 => return Ok(Some(unsafe { std::slice::from_raw_parts(rec, n as usize) })),
+                0 => return Ok(None),
+                2 => {}
+                _ => return Err(DbError),
+            }
+        }
+        match unsafe { td_seek(cur, id) } {
+            1 => Ok(Some(payload(cur)?)),
+            0 => Ok(None),
+            _ => Err(DbError),
+        }
+    }
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        if self.on {
+            unsafe { td_t_end(self.w) };
+        }
+    }
+}
+
 pub struct Db {
     in_tx: bool,
     cursors: [Cur; 4],
@@ -196,6 +244,10 @@ pub struct Db {
     /// Copies of the feed rows' text, so each cursor can move on.
     text: Vec<u8>,
     order: Vec<usize>,
+    /// Write window: the first write opens it and waits; when it expires every held write runs
+    /// in one transaction, so one COMMIT covers the whole window.
+    win_t0: Option<std::time::Instant>,
+    win_flush: bool,
 }
 
 impl Db {
@@ -207,7 +259,7 @@ impl Db {
             return Err(msg.to_string_lossy().into_owned());
         }
         let cursors = [0, 1, 2, 3].map(|i| unsafe { td_cursor(i) });
-        Ok(Db { in_tx: false, cursors, rows: Vec::with_capacity(FEED_LEN), text: Vec::with_capacity(16384), order: Vec::with_capacity(FEED_LEN) })
+        Ok(Db { in_tx: false, cursors, rows: Vec::with_capacity(FEED_LEN), text: Vec::with_capacity(16384), order: Vec::with_capacity(FEED_LEN), win_t0: None, win_flush: false })
     }
 
     /// Joins the batch's transaction, starting it if needed. Called by every request that
@@ -240,7 +292,41 @@ impl Db {
     /// Writes must wait: the checkpoint thread is copying the log's last frames.
     #[inline]
     pub fn writes_held(&self) -> bool {
-        unsafe { td_writes_held() != 0 }
+        unsafe { td_writes_held() != 0 || self.win_t0.is_some() }
+    }
+
+    /// Whether a write that arrives now must wait: a checkpoint hold, or an open write window
+    /// (the first write opens it). Held writes are answered, after their COMMIT, when the hold
+    /// or the window ends.
+    #[inline]
+    pub fn hold_write(&mut self) -> bool {
+        if unsafe { td_writes_held() != 0 } {
+            return true;
+        }
+        if self.win_flush {
+            return false;
+        }
+        if self.win_t0.is_none() {
+            self.win_t0 = Some(std::time::Instant::now());
+        }
+        true
+    }
+
+    /// Closes the window once it has run its time; the writes it held are served this pass.
+    #[inline]
+    pub fn win_expire(&mut self) {
+        if let Some(t) = self.win_t0 {
+            if t.elapsed().as_millis() as u64 >= WRITE_WINDOW_MS {
+                self.win_t0 = None;
+                self.win_flush = true;
+            }
+        }
+    }
+
+    /// A pass that flushed the window is over: writes that arrive next open a new one.
+    #[inline]
+    pub fn win_end_pass(&mut self) {
+        self.win_flush = false;
     }
 
     pub fn health(&mut self) -> Result<(), String> {
@@ -358,18 +444,20 @@ impl Db {
             t.extend_from_slice(text(body)?);
             rows[i].body = (s, t.len() as u32);
         }
-        // 3. Authors.
+        // 3. Authors. 20 random rows of a three-level table: the pinned pages and the guesses of
+        // td_t_get beat the cursor here (not for the posts, whose consecutive ids the cursor
+        // already walks one step at a time).
+        let pins_u = Pin::new(0)?;
         for row in rows.iter_mut() {
-            match unsafe { td_seek(cu, row.user_id) } {
-                1 => {}
-                0 => return Ok(false), // a post without a user: the JOIN drops it
-                _ => return Err(DbError),
-            }
-            let [_, name] = columns::<2>(payload(cu)?)?;
+            let Some(rec) = pins_u.row(cu, row.user_id)? else {
+                return Ok(false); // a post without a user: the JOIN drops it
+            };
+            let [_, name] = columns::<2>(rec)?;
             let s = t.len() as u32;
             t.extend_from_slice(text(name)?);
             row.author = (s, t.len() as u32);
         }
+        drop(pins_u);
         // 4. Like counts: one walk over likes_post_id_idx when the ids are close together.
         if let (Some(&lo), Some(&hi)) = (self.order.first(), self.order.last()) {
             let (lo, hi) = (rows[lo].id, rows[hi].id);

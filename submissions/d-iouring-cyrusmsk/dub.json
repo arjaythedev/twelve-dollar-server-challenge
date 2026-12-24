@@ -6,7 +6,7 @@
   "description": "The $12 server challenge API with io_uring, in-tree SQLite and a hand-written JSON path",
   "license": "MIT",
   "dependencies": {
-    "during": "~>0.6.0"
+    "during": "~>0.8.0"
   },
   "sourcePaths": [
     "source"
@@ -18,6 +18,8 @@
     "-boundscheck=off"
   ],
   "lflags": [
-    "sqlite_lib/sqlite3.o"
+    "sqlite_lib/sqlite3.o",
+    "-lpthread",
+    "-lm"
   ]
 }

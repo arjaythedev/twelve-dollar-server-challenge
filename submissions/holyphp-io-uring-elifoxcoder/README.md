@@ -1,6 +1,6 @@
 # HolyPHP v2 — Direct-Mode Native x86-64 + io_uring Feed API
 
-- **Language & Compiler**: **HolyPHP v2** (`2.4.0`, self-hosted native x86-64 ELF compiler with `-O3` SSA optimizer, zero-GCC user builds). Bootstrapped cleanly from C source (Stage-0 → Stage-1 → Stage-2 == Stage-3 bit-for-bit) in `install.sh` from pinned commit `4058fd22861d8c79d5c1bd0684030823b3259e60`.
+- **Language & Compiler**: **HolyPHP v2** (`2.4.0`, self-hosted native x86-64 ELF compiler with `-O3` SSA optimizer, zero-GCC user builds). Bootstrapped cleanly from C source (Stage-0 → Stage-1 → Stage-2 == Stage-3 bit-for-bit) in `install.sh` from pinned commit `27a6ecf11987afa0ed1b5f12183eca2f9b4f53a5` (Round 8 with the queued EOF fix).
 - **SQLite**: Stock unmodified **SQLite 3.54.1** amalgamation (SHA-256 + `cmp -s` verified against `sqlite.org`), compiled with unified cross-archive GCC LTO (`HPHP_LTO_BUNDLE=1`) + symbol internalization + Rule-10 compliant on-box synthetic PGO in `build.sh`.
 - **Serving Mode**: **Direct** (`HOST=0.0.0.0`, `PORT=80`, no Nginx in the request path; falls back cleanly to `127.0.0.1:3000` if `:80` is occupied).
 

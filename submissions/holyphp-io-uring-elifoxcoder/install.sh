@@ -6,10 +6,10 @@
 set -euo pipefail
 
 HPHP_PREFIX="${HPHP_PREFIX:-/opt/holyphp}"
-HPHP_COMMIT="4058fd22861d8c79d5c1bd0684030823b3259e60"
+HPHP_COMMIT="27a6ecf11987afa0ed1b5f12183eca2f9b4f53a5"
 HPHP_TAR="holyphp-${HPHP_COMMIT}.tar.gz"
 HPHP_URL="https://github.com/Elifoxcoder/holyphp/archive/${HPHP_COMMIT}.tar.gz"
-HPHP_SHA256="da213601278534b3497b5c344d848785e78d302a5bbcfeb3fcb68ba208e7520e"
+HPHP_SHA256="e735a72fec3c7423f7e7675f77c6d9de1c8e1b745343e8bb86e2efcfa01f31da"
 
 if [ "$(id -u)" -eq 0 ] && [ "${SKIP_APT:-0}" != "1" ]; then
   export DEBIAN_FRONTEND=noninteractive

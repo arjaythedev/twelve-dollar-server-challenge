@@ -302,6 +302,8 @@ export const C_STRIDE: i32 = 8
 export const F_CLOSE: i32 = 1
 /** `C_FLAGS`: the loop watches the socket for room to write. */
 export const F_WRITE: i32 = 2
+/** `C_FLAGS`: the connection's input is read and waits in the overload queue to be served. */
+export const F_QUEUED: i32 = 4
 
 /**
  * Every connection's state, by index: one row of `C_STRIDE` i32s each, so a
@@ -342,6 +344,8 @@ export class Conns {
 /** The size of a pooled buffer; a larger one is pooled apart, a few at a time. */
 export const POOL_BUF: i32 = 4096
 const POOL_BIG_MAX: i32 = 64
+/** The size of a queued request's buffer (`BufPool.takeTiny`): most requests fit, a longer one moves to a `POOL_BUF`. */
+export const POOL_TINY: i32 = 512
 
 /**
  * The buffers connections keep input and output in while they have any.
@@ -352,10 +356,22 @@ const POOL_BIG_MAX: i32 = 64
 export class BufPool {
   small: u8[][]
   big: u8[][]
+  tiny: u8[][]
 
   constructor() {
     this.small = []
     this.big = []
+    this.tiny = []
+  }
+
+  /** A `POOL_TINY` buffer, for a request read ahead of its turn. */
+  takeTiny(): u8[] {
+    if (this.tiny.length > 0) {
+      const b: u8[] = this.tiny[this.tiny.length - 1]
+      this.tiny.pop()
+      return b
+    }
+    return new Array<u8>(POOL_TINY)
   }
 
   /** A buffer of at least `n` bytes. */
@@ -390,6 +406,8 @@ export class BufPool {
     }
     if (toI32(b.length) === POOL_BUF) {
       this.small.push(b)
+    } else if (toI32(b.length) === POOL_TINY) {
+      this.tiny.push(b)
     } else if (toI32(this.big.length) < POOL_BIG_MAX) {
       this.big.push(b)
     }

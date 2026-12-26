@@ -9,6 +9,18 @@
 // would, and its answers are copied in: the two decode every record alike.
 import { Cursor, RowRecord, SQLITE_BLOB, SQLITE_FLOAT, SQLITE_INTEGER, SQLITE_NULL, SQLITE_TEXT } from "nish/sqlite"
 
+/** Whether serial type `t` is TEXT. */
+export const isText = (t: i32): boolean => t >= 13 && (t & 1) === 1
+
+/** A TEXT or BLOB serial type's length in bytes. */
+export const textLen = (t: i32): i32 => (t >= 12 ? (t - 12) >> 1 : 0)
+
+/** Whether serial type `t` is an INTEGER: 1 to 6, 8, 9, or -1 (one RowRecord decoded). */
+export const isInt = (t: i32): boolean => (t >= 1 && t <= 6) || t === 8 || t === 9 || t === -1
+
+/** The bytes a field of serial type `t` takes. */
+const serialSize = (t: i32): i32 => (t >= 12 ? (t - 12) >> 1 : t < 5 ? t : t === 5 ? 6 : t < 8 ? 8 : 0)
+
 export class Rec {
   /** The record's bytes, from 0 to `length`. */
   buf: u8[]
@@ -16,14 +28,17 @@ export class Rec {
   /** How many fields were read: at most `maxFields`, fewer when the record has fewer. */
   fields: i32 = 0
   private maxFields: i32
-  private t0: i32 = 0
-  private t1: i32 = 0
-  private t2: i32 = 0
-  private t3: i32 = 0
-  private o0: i32 = 0
-  private o1: i32 = 0
-  private o2: i32 = 0
-  private o3: i32 = 0
+  // Field k's serial type and start, read straight by the hot paths: a field
+  // the record does not have keeps type 0 (NULL), which is neither text nor
+  // an integer; -1 is an integer RowRecord decoded (read it through `int`).
+  t0: i32 = 0
+  t1: i32 = 0
+  t2: i32 = 0
+  t3: i32 = 0
+  o0: i32 = 0
+  o1: i32 = 0
+  o2: i32 = 0
+  o3: i32 = 0
   private slow: RowRecord
 
   /** A decoder of at most `maxFields` (1 to 4) fields, with a buffer of `capacity` bytes. */
@@ -114,39 +129,87 @@ export class Rec {
     if (h >= 128 || h > n) {
       return false
     }
-    let i: i32 = 1
-    let d: i32 = h
-    let k: i32 = 0
-    this.t0 = 0
+    // Unrolled by field, so each field's slot is known where it is set.
+    const m: i32 = this.maxFields
     this.t1 = 0
     this.t2 = 0
     this.t3 = 0
-    while (k < this.maxFields && i < h) {
-      let t: i32 = toI32(b[i])
-      if (t < 128) {
-        i += 1
-      } else {
-        if (i + 1 >= h) {
-          return false
-        }
-        const c: i32 = toI32(b[i + 1])
-        if (c >= 128) {
-          return false
-        }
-        t = ((t & 127) << 7) | c
-        i += 2
-      }
-      const sz: i32 = t >= 12 ? (t - 12) >> 1 : t < 5 ? t : t === 5 ? 6 : t < 8 ? 8 : 0
-      this.set(k, t, d)
-      d += sz
-      // A field past the record's end: RowRecord's rule for it is the one kept.
-      if (d > n) {
-        return false
-      }
-      k += 1
+    this.fields = 0
+    let i: i32 = 1
+    let d: i32 = h
+    if (m < 1 || i >= h) {
+      return true
     }
-    this.fields = k
+    let t: i32 = this.serialAt(b, i, h)
+    if (t < 0) {
+      return false
+    }
+    i += t < 128 ? 1 : 2
+    this.t0 = t
+    this.o0 = d
+    d += serialSize(t)
+    if (d > n) {
+      return false
+    }
+    this.fields = 1
+    if (m < 2 || i >= h) {
+      return true
+    }
+    t = this.serialAt(b, i, h)
+    if (t < 0) {
+      return false
+    }
+    i += t < 128 ? 1 : 2
+    this.t1 = t
+    this.o1 = d
+    d += serialSize(t)
+    if (d > n) {
+      return false
+    }
+    this.fields = 2
+    if (m < 3 || i >= h) {
+      return true
+    }
+    t = this.serialAt(b, i, h)
+    if (t < 0) {
+      return false
+    }
+    i += t < 128 ? 1 : 2
+    this.t2 = t
+    this.o2 = d
+    d += serialSize(t)
+    if (d > n) {
+      return false
+    }
+    this.fields = 3
+    if (m < 4 || i >= h) {
+      return true
+    }
+    t = this.serialAt(b, i, h)
+    if (t < 0) {
+      return false
+    }
+    this.t3 = t
+    this.o3 = d
+    d += serialSize(t)
+    if (d > n) {
+      return false
+    }
+    this.fields = 4
     return true
+  }
+
+  /** The serial type at `b[i]`, of one or two bytes ending before `h`; -1 for a longer one. */
+  private serialAt(b: u8[], i: i32, h: i32): i32 {
+    const t: i32 = toI32(b[i])
+    if (t < 128) {
+      return t
+    }
+    if (i + 1 >= h) {
+      return -1
+    }
+    const c: i32 = toI32(b[i + 1])
+    return c >= 128 ? -1 : ((t & 127) << 7) | c
   }
 
   private serial(k: i32): i32 {
@@ -186,6 +249,22 @@ export class Rec {
     }
     const t: i32 = this.serial(k)
     return t >= 12 ? (t - 12) >> 1 : 0
+  }
+
+  /** Field 1's integer when its serial type is a plain one (1 to 6, 8, 9), else through `int`. */
+  int1(): i64 {
+    const t: i32 = this.t1
+    const at: i32 = this.o1
+    const b: u8[] = this.buf
+    if (t >= 1 && t <= 4 && at >= 0 && at + t <= this.length && at + t <= toI32(b.length)) {
+      const first: i32 = toI32(b[at])
+      let v: i64 = first >= 128 ? toI64(first - 256) : toI64(first)
+      for (let i: i32 = at + 1; i < at + t; i++) {
+        v = (v << toI64(8)) | toI64(b[i])
+      }
+      return v
+    }
+    return this.int(1)
   }
 
   /** Field `k`'s integer, as `RowRecord.int` answers it. */

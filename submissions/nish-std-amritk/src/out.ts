@@ -14,6 +14,11 @@ export const bytesOf = (s: string): u8[] => {
   return b
 }
 
+// `Out.int`'s word: the lanes of two and of four quotients, and eight '0's.
+const LANES_2: u64 = 0x7f0000007f
+const LANES_4: u64 = 0x0f000f000f000f
+const ASCII_0: u64 = 0x3030303030303030
+
 /** Appends to `buf` from 0; `end` is where the next byte goes. */
 export class Out {
   buf: u8[]
@@ -97,29 +102,29 @@ export class Out {
       this.end = o + 2
       return
     }
-    if (v >= 100 && v <= 2147483647) {
-      let n32: i32 = toI32(v)
-      let digits: i32 = 3
-      let bound: i32 = 1000
-      while (digits < 10 && n32 >= bound) {
-        digits++
-        if (digits < 10) {
-          bound = bound * 10
-        }
-      }
-      let k: i32 = o + digits - 1
-      while (n32 >= 10) {
-        const q: i32 = n32 / 10
-        if (k >= 0 && k < toI32(buf.length)) {
-          buf[k] = toU8(48 + n32 - q * 10)
-        }
-        n32 = q
-        k--
-      }
-      if (k >= 0 && k < toI32(buf.length)) {
-        buf[k] = toU8(48 + n32)
-      }
-      this.end = o + digits
+    if (v >= 100 && v < 100000000) {
+      // All eight digits at once, in the bytes of one word, first digit
+      // lowest: split into 4 + 4, then 2 + 2, then 1 + 1 digits, each a
+      // multiply by a rounded-up reciprocal that is exact in its range.
+      const n: u64 = toU64(v)
+      const hi: u64 = n / toU64(10000)
+      const four: u64 = hi | ((n - hi * toU64(10000)) << toU64(32))
+      const h2: u64 = ((four * toU64(5243)) >> toU64(19)) & LANES_2
+      const two: u64 = h2 | ((four - h2 * toU64(100)) << toU64(16))
+      const h1: u64 = ((two * toU64(103)) >> toU64(10)) & LANES_4
+      const one: u64 = h1 | ((two - h1 * toU64(10)) << toU64(8))
+      // The zeros in front are the word's lowest bytes: shifted out.
+      const lead: u64 = toU64(Math.ctz64(one) >> 3)
+      const w: u64 = (one | ASCII_0) >> (lead << toU64(3))
+      buf[o] = toU8(w)
+      buf[o + 1] = toU8(w >> toU64(8))
+      buf[o + 2] = toU8(w >> toU64(16))
+      buf[o + 3] = toU8(w >> toU64(24))
+      buf[o + 4] = toU8(w >> toU64(32))
+      buf[o + 5] = toU8(w >> toU64(40))
+      buf[o + 6] = toU8(w >> toU64(48))
+      buf[o + 7] = toU8(w >> toU64(56))
+      this.end = o + 8 - toI32(lead)
       return
     }
     let n: i64 = v
@@ -151,11 +156,30 @@ export class Out {
     this.end = o + digits
   }
 
-  /** Appends the literal `{"id":` directly without a runtime memcpy call. */
-  putIdOpen(): void {
-    if (!this.room(6)) {
+  /** `v` in decimal, then `},`: the end of one object in an array (`dropComma` after the last). */
+  intClose(v: i64): void {
+    if (!this.room(23)) {
       return
     }
+    this.int(v)
+    const buf: u8[] = this.buf
+    const o: i32 = this.end
+    if (o >= 0 && o + 2 <= toI32(buf.length)) {
+      buf[o] = 125
+      buf[o + 1] = 44
+      this.end = o + 2
+    }
+  }
+
+  /** Takes back the last `intClose`'s comma. */
+  dropComma(): void {
+    if (this.end > 0 && !this.failed) {
+      this.end -= 1
+    }
+  }
+
+  /** Appends the literal `{"id":` directly without a runtime memcpy call. */
+  putIdOpen(): void {
     const buf: u8[] = this.buf
     const o: i32 = this.end
     if (o >= 0 && o + 6 <= toI32(buf.length)) {
@@ -169,98 +193,95 @@ export class Out {
     }
   }
 
-  /** Appends `,"body":` directly. */
-  putBodyKey(): void {
-    if (!this.room(8)) {
-      return
-    }
-    const buf: u8[] = this.buf
-    const o: i32 = this.end
-    if (o >= 0 && o + 8 <= toI32(buf.length)) {
-      buf[o] = 44
-      buf[o + 1] = 34
-      buf[o + 2] = 98
-      buf[o + 3] = 111
-      buf[o + 4] = 100
-      buf[o + 5] = 121
-      buf[o + 6] = 34
-      buf[o + 7] = 58
-      this.end = o + 8
-    }
+  /**
+   * Room for a post object's head (`writePostHead`): its keys, an id, and
+   * three strings of these lengths at their longest escaped, so its writers
+   * need no check of their own. The fixed-key writers make none; a key that
+   * still found no room writes nothing, and `failed` is already set.
+   */
+  roomForHead(body: i32, created: i32, name: i32): boolean {
+    return this.room(6 + 21 + 8 + 14 + 10 + 14 + 6 * (body + created + name) + 6)
   }
 
-  /** Appends `,"created_at":` directly. */
-  putCreatedKey(): void {
-    if (!this.room(14)) {
+  /**
+   * One post object up to and including `"like_count":`, its three strings
+   * `body`, `at` (of `pb`) and `name` (of `ub`) each an offset and a length.
+   * The cursor stays in a local throughout: `roomForHead`'s one check covers
+   * the longest escape of all three.
+   */
+  postHead(id: i64, pb: u8[], bodyAt: i32, bodyLen: i32, atAt: i32, atLen: i32, ub: u8[], nameAt: i32, nameLen: i32): void {
+    if (!this.roomForHead(bodyLen, atLen, nameLen)) {
       return
     }
+    this.putIdOpen()
+    this.int(id)
     const buf: u8[] = this.buf
-    const o: i32 = this.end
-    if (o >= 0 && o + 14 <= toI32(buf.length)) {
-      buf[o] = 44
-      buf[o + 1] = 34
-      buf[o + 2] = 99
-      buf[o + 3] = 114
-      buf[o + 4] = 101
-      buf[o + 5] = 97
-      buf[o + 6] = 116
-      buf[o + 7] = 101
-      buf[o + 8] = 100
-      buf[o + 9] = 95
-      buf[o + 10] = 97
-      buf[o + 11] = 116
-      buf[o + 12] = 34
-      buf[o + 13] = 58
-      this.end = o + 14
-    }
-  }
-
-  /** Appends `,"author":` directly. */
-  putAuthorKey(): void {
-    if (!this.room(10)) {
+    let o: i32 = this.end
+    if (o < 0 || o + 8 > toI32(buf.length)) {
       return
     }
-    const buf: u8[] = this.buf
-    const o: i32 = this.end
-    if (o >= 0 && o + 10 <= toI32(buf.length)) {
-      buf[o] = 44
-      buf[o + 1] = 34
-      buf[o + 2] = 97
-      buf[o + 3] = 117
-      buf[o + 4] = 116
-      buf[o + 5] = 104
-      buf[o + 6] = 111
-      buf[o + 7] = 114
-      buf[o + 8] = 34
-      buf[o + 9] = 58
-      this.end = o + 10
-    }
-  }
-
-  /** Appends `,"like_count":` directly. */
-  putLikeKey(): void {
-    if (!this.room(14)) {
+    buf[o] = 44
+    buf[o + 1] = 34
+    buf[o + 2] = 98
+    buf[o + 3] = 111
+    buf[o + 4] = 100
+    buf[o + 5] = 121
+    buf[o + 6] = 34
+    buf[o + 7] = 58
+    o = jsonPutString(buf, o + 8, pb, bodyAt, bodyLen)
+    if (o < 0 || o + 14 > toI32(buf.length)) {
+      this.failed = true
       return
     }
-    const buf: u8[] = this.buf
-    const o: i32 = this.end
-    if (o >= 0 && o + 14 <= toI32(buf.length)) {
-      buf[o] = 44
-      buf[o + 1] = 34
-      buf[o + 2] = 108
-      buf[o + 3] = 105
-      buf[o + 4] = 107
-      buf[o + 5] = 101
-      buf[o + 6] = 95
-      buf[o + 7] = 99
-      buf[o + 8] = 111
-      buf[o + 9] = 117
-      buf[o + 10] = 110
-      buf[o + 11] = 116
-      buf[o + 12] = 34
-      buf[o + 13] = 58
-      this.end = o + 14
+    buf[o] = 44
+    buf[o + 1] = 34
+    buf[o + 2] = 99
+    buf[o + 3] = 114
+    buf[o + 4] = 101
+    buf[o + 5] = 97
+    buf[o + 6] = 116
+    buf[o + 7] = 101
+    buf[o + 8] = 100
+    buf[o + 9] = 95
+    buf[o + 10] = 97
+    buf[o + 11] = 116
+    buf[o + 12] = 34
+    buf[o + 13] = 58
+    o = jsonPutString(buf, o + 14, pb, atAt, atLen)
+    if (o < 0 || o + 10 > toI32(buf.length)) {
+      this.failed = true
+      return
     }
+    buf[o] = 44
+    buf[o + 1] = 34
+    buf[o + 2] = 97
+    buf[o + 3] = 117
+    buf[o + 4] = 116
+    buf[o + 5] = 104
+    buf[o + 6] = 111
+    buf[o + 7] = 114
+    buf[o + 8] = 34
+    buf[o + 9] = 58
+    o = jsonPutString(buf, o + 10, ub, nameAt, nameLen)
+    if (o < 0 || o + 14 > toI32(buf.length)) {
+      this.failed = true
+      return
+    }
+    buf[o] = 44
+    buf[o + 1] = 34
+    buf[o + 2] = 108
+    buf[o + 3] = 105
+    buf[o + 4] = 107
+    buf[o + 5] = 101
+    buf[o + 6] = 95
+    buf[o + 7] = 99
+    buf[o + 8] = 111
+    buf[o + 9] = 117
+    buf[o + 10] = 110
+    buf[o + 11] = 116
+    buf[o + 12] = 34
+    buf[o + 13] = 58
+    this.end = o + 14
   }
 
   /** `src[off, off + len)`, UTF-8, as a JSON string with its quotes. */

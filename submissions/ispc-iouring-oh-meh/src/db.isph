@@ -1,0 +1,530 @@
+// SQLite access: one connection, one transaction per batch.
+//
+// Reads walk SQLite's B-tree cursors (through the shim's bt_* calls) and decode the record
+// format here (https://www.sqlite.org/fileformat2.html#record_format); writes are ordinary
+// prepared statements, group-committed by the caller. Every request reads its rows from
+// SQLite inside the batch's transaction; nothing is cached across requests.
+//
+// A record or column is SQLite's own bytes. It is used before its cursor moves or closes,
+// or its statement is stepped or reset, and never kept.
+
+typedef void *uniform Handle;
+
+extern "C" i64 sh_now_ms();
+extern "C" void sh_drop_file_cache(Text path);
+extern "C" Handle sq_open(Text path);
+extern "C" Handle sq_open_plain(Text path);
+extern "C" i32 sq_close(Handle db);
+extern "C" Handle sq_prepare(Handle db, Text sql);
+extern "C" i32 sq_step(Handle st);
+extern "C" i32 sq_reset(Handle st);
+extern "C" i32 sq_finalize(Handle st);
+extern "C" i64 sq_col_int(Handle st, i32 i);
+extern "C" Text sq_col_text(Handle st, i32 i);
+extern "C" i32 sq_col_bytes(Handle st, i32 i);
+extern "C" i32 sq_bind_int(Handle st, i32 i, i64 v);
+extern "C" i32 sq_bind_text(Handle st, i32 i, Text p, i32 n);
+extern "C" i32 sq_autocommit(Handle db);
+extern "C" i32 sq_changes(Handle db);
+extern "C" i64 sq_wal_frames(Handle db);
+extern "C" i32 sq_wal_backfilled(Handle db);
+extern "C" i32 sq_wal_truncate(Handle db);
+extern "C" void sq_wal_want_restart(i32 on);
+extern "C" i32 bt_begin_read(Handle db);
+extern "C" Handle bt_cursor_alloc(Handle db, i32 index);
+extern "C" i32 bt_open(Handle db, Handle cursor, i32 root);
+extern "C" void bt_close(Handle cursor);
+extern "C" i32 bt_last(Handle cursor);
+extern "C" i32 bt_prev(Handle cursor);
+extern "C" i32 bt_moveto(Handle cursor, i64 rowid, uniform int32 *uniform res);
+extern "C" i32 bt_seek_le(Handle cursor, i64 key);
+extern "C" i32 bt_seek_before(Handle cursor, i64 key, i64 rowid);
+struct Page { Text data; Text cells; u32 size; };  // cells: a big-endian two-byte offset each
+extern "C" i32 bt_leaf(Handle cursor, uniform Page *uniform page);
+extern "C" i64 bt_rowid(Handle cursor);
+extern "C" Text bt_record(Handle cursor, uniform uint32 *uniform size, uniform uint32 *uniform here);
+extern "C" i32 bt_payload(Handle cursor, u32 off, u32 n, Bytes dst);
+
+#define SQLITE_OK 0
+#define SQLITE_ROW 100
+#define SQLITE_DONE 101
+
+#define FEED_N 20
+#define CREATED_N 24
+// The WAL is kept short by restarting it, not by a checkpoint on the loop: past
+// WAL_HOLD_FRAMES the loop holds its writes (reads go on) until the checkpoint thread
+// reports every frame backfilled, and the next write then restarts the log at frame 1
+// inside SQLite's own frame write. A hold lasts one passive pass, at most WAL_HOLD_MS.
+// Only if the log still reaches WAL_MAX_FRAMES (the thread starved, a reader pinned the
+// old log) does the loop fall back to a TRUNCATE of its own.
+#define WAL_HOLD_FRAMES 8192  // 32 MB at 4 KB pages: at most 2 hash segments to search
+#define WAL_HOLD_MS 1000
+#define WAL_MAX_FRAMES 16384
+#define WAL_BUSY_SKIP 64  // batches to wait after a BUSY truncate before trying again
+#define RECORD_SCRATCH 65536
+
+enum Found { FOUND, MISSING, FAILED };
+
+struct Db {
+  void *uniform h;
+  i32 posts_root;
+  i32 users_root;
+  i32 likes_root;
+  // Cursors on posts, users and likes_post_id_idx, and one users cursor per feed row.
+  void *uniform cp;
+  void *uniform cu;
+  void *uniform cl;
+  void *uniform feed_users[FEED_N];
+  flag feed_users_open;
+  flag cursors_open;
+  flag in_txn;
+  void *uniform insert_post;
+  void *uniform insert_like;
+  void *uniform post_exists;
+  void *uniform health;
+  void *uniform feed_sql;
+  void *uniform begin;
+  void *uniform commit;
+  void *uniform rollback;
+  void *uniform created_at;
+  // Which feed plan to use; see db_open.
+  flag tail_ok;
+  u32 wal_skip;
+  i64 hold_frames;
+  flag writes_held;
+  i64 hold_since;
+  flag expect_restart;
+  i64 frames_at_release;
+  i64 holds;
+  i64 restarts;
+  i64 holds_expired;
+  i64 truncates;
+  // Where a record that spills to overflow pages is put together.
+  Bytes scratch;
+};
+static uniform Db db;
+
+// Steps a statement that returns at most one row nobody reads, and resets it.
+FN i32 run(Handle st) {
+  i32 rc = sq_step(st);
+  sq_reset(st);
+  return rc;
+}
+
+FN Handle prepare(Text sql) {
+  Handle st = sq_prepare(db.h, sql);
+  if (st == NULL) sh_die(DIE_PREPARE);
+  return st;
+}
+// The first column of a one-row query, or -1.
+FN i64 scalar(Handle h, Text sql) {
+  Handle st = sq_prepare(h, sql);
+  if (st == NULL) return -1;
+  i64 v = sq_step(st) == SQLITE_ROW ? sq_col_int(st, 0) : -1;
+  sq_finalize(st);
+  return v;
+}
+FN i32 root_page(Text sql) {
+  i64 page = scalar(db.h, sql);
+  if (page <= 0) sh_die(DIE_SCHEMA);
+  return (i32)page;
+}
+FN Handle new_cursor(i32 index) {
+  Handle c = bt_cursor_alloc(db.h, index);
+  if (c == NULL) sh_die(DIE_CURSOR);
+  return c;
+}
+
+// Opens the database for serving. `hold_frames` is WAL_HOLD_FRAMES except in tests, where a
+// small number makes WAL holds happen early.
+FN void db_open(Text path, i64 hold_frames) {
+  // The tail plan is valid iff post ids are dense (1..n) and created_at never decreases with
+  // id. Then "ORDER BY created_at DESC, id DESC LIMIT 20" is exactly the last 20 rows of the
+  // posts B-tree. Checked once here by SQL, and after every insert by reading the previous
+  // row back from SQLite. Nothing about the data is remembered: the answer only says which
+  // plan to use, and the SQL plan takes over for good if the check ever fails.
+  //
+  // This scan reads the whole posts table once. Do it on a connection with a tiny cache,
+  // then drop those pages from the page cache, so the server does not start with ~100 MB
+  // charged to it.
+  Handle plain = sq_open_plain(path);
+  if (plain == NULL) sh_die(DIE_OPEN);
+  db.tail_ok = scalar(plain, SQL_DENSE) == 1 && scalar(plain, SQL_UNSORTED) == 0;
+  sq_close(plain);
+  sh_drop_file_cache(path);
+  db.h = sq_open(path);
+  if (db.h == NULL) sh_die(DIE_OPEN);
+  db.posts_root = root_page(SQL_POSTS_ROOT);
+  db.users_root = root_page(SQL_USERS_ROOT);
+  db.likes_root = root_page(SQL_LIKES_ROOT);
+  db.cp = new_cursor(0);
+  db.cu = new_cursor(0);
+  db.cl = new_cursor(1);
+  for (i32 k = 0; k < FEED_N; k++) db.feed_users[k] = new_cursor(0);
+  db.insert_post = prepare(SQL_INSERT_POST);
+  db.insert_like = prepare(SQL_INSERT_LIKE);
+  db.post_exists = prepare(SQL_POST_EXISTS);
+  db.health = prepare(SQL_HEALTH);
+  db.feed_sql = prepare(SQL_FEED);
+  db.begin = prepare(SQL_BEGIN);
+  db.commit = prepare(SQL_COMMIT);
+  db.rollback = prepare(SQL_ROLLBACK);
+  db.created_at = prepare(SQL_CREATED_AT);
+  db.hold_frames = hold_frames;
+  db.scratch = (Bytes)sh_alloc(RECORD_SCRATCH);
+}
+
+// ---- transactions
+
+FN flag db_begin() {
+  // An I/O error or lack of memory makes SQLite roll the whole batch back by itself. A write
+  // after that would be saved on its own, while the batch's commit fails and answers 500.
+  if (db.in_txn) return sq_autocommit(db.h) == 0;
+  if (run(db.begin) != SQLITE_DONE) return false;
+  if (bt_begin_read(db.h) != SQLITE_OK) {
+    // No read transaction on the B-tree: end the SQL one so the next request starts clean.
+    run(db.rollback);
+    return false;
+  }
+  db.in_txn = true;
+  return true;
+}
+
+FN void close_cursors() {
+  if (!db.cursors_open) return;
+  if (db.feed_users_open)
+    for (i32 k = 0; k < FEED_N; k++) bt_close(db.feed_users[k]);
+  db.feed_users_open = false;
+  bt_close(db.cl);
+  bt_close(db.cu);
+  bt_close(db.cp);
+  db.cursors_open = false;
+}
+
+FN flag open_cursors() {
+  if (db.cursors_open) return true;
+  if (!db_begin()) return false;
+  // Closing ignores a cursor that did not open, so a partial open is undone the usual way.
+  db.cursors_open = true;
+  if (bt_open(db.h, db.cp, db.posts_root) == SQLITE_OK && bt_open(db.h, db.cu, db.users_root) == SQLITE_OK &&
+      bt_open(db.h, db.cl, db.likes_root) == SQLITE_OK)
+    return true;
+  close_cursors();
+  return false;
+}
+
+// Opens the feed's own users cursors. Each stays where its row's author seek left it until
+// the write phase; a single-post lookup uses `cu` and cannot displace any of them.
+FN flag open_feed_users() {
+  if (db.feed_users_open) return true;
+  for (i32 k = 0; k < FEED_N; k++) {
+    if (bt_open(db.h, db.feed_users[k], db.users_root) != SQLITE_OK) {
+      // Undo the ones that did open, so the next feed starts over and never seeks a cursor
+      // that is not open.
+      for (i32 i = 0; i < k; i++) bt_close(db.feed_users[i]);
+      return false;
+    }
+  }
+  db.feed_users_open = true;
+  return true;
+}
+
+// Commits the batch. False means its writes were rolled back.
+FN flag db_commit() {
+  close_cursors();
+  if (!db.in_txn) return true;
+  db.in_txn = false;
+  if (run(db.commit) != SQLITE_DONE) {
+    run(db.rollback);
+    return false;
+  }
+  // Keep the WAL bounded: SQLite only restarts it on its own when a write begins with
+  // the log fully backfilled, and group commit never leaves such a moment unless the
+  // loop makes one by holding its writes (see the top).
+  i64 frames = sq_wal_frames(db.h);
+  if (db.expect_restart && frames != db.frames_at_release) {
+    // the first write after a hold: a restarted log has few frames
+    if (frames < db.frames_at_release) db.restarts++;
+    db.expect_restart = false;
+  }
+  if (!db.writes_held && frames > db.hold_frames) {
+    db.writes_held = true;
+    db.hold_since = sh_now_ms();
+    db.holds++;
+    sq_wal_want_restart(1);
+  }
+  if (db.wal_skip > 0) {
+    db.wal_skip--;
+  } else if (frames > WAL_MAX_FRAMES) {
+    db.truncates++;
+    if (sq_wal_truncate(db.h) != SQLITE_OK) db.wal_skip = WAL_BUSY_SKIP;
+  }
+  return true;
+}
+
+// Called before each batch starts its transaction: ends a hold once the log is fully
+// backfilled (this batch's write restarts it) or once it has lasted too long.
+FN void release_hold() {
+  if (!db.writes_held) return;
+  if (sq_wal_backfilled(db.h) != 0) {
+    db.writes_held = false;
+    db.expect_restart = true;
+    db.frames_at_release = sq_wal_frames(db.h);
+  } else if (sh_now_ms() - db.hold_since > WAL_HOLD_MS) {
+    db.writes_held = false;
+    db.holds_expired++;
+    sq_wal_want_restart(0);
+  }
+}
+
+// ---- records
+
+FN flag long_varint(Text p, i64 n, uniform int64 &i, uniform uint64 &v) {
+  v = 0;
+  for (i32 k = 0; k < 9; k++) {
+    if (i >= n) return false;
+    u64 b = p[i++];
+    if (k == 8) {  // the ninth byte gives all eight of its bits
+      v = (v << 8) | b;
+      return true;
+    }
+    v = (v << 7) | (b & 0x7F);
+    if (b < 0x80) return true;
+  }
+  return true;
+}
+// Reads a varint of p[0..n] at `i` and moves `i` past it; false if it runs past the end.
+// Most are one byte.
+FNI flag varint(Text p, i64 n, uniform int64 &i, uniform uint64 &v) {
+  if (i < n && p[i] < 0x80) {
+    v = p[i++];
+    return true;
+  }
+  return long_varint(p, n, i, v);
+}
+
+// The byte length of a value of serial type `t`; never negative.
+FNI i64 serial_len(u64 t) {
+  if (t >= 12) return (i64)((t - 12) >> 1);
+  if (t <= 4) return (i64)t;
+  if (t == 5) return 6;
+  return t <= 7 ? 8 : 0;
+}
+
+// The first `want` columns of a record.
+struct Columns {
+  uint64 type[4];
+  Text at[4];
+};
+
+// False if the header or a column does not fit the record p[0..n], or it has fewer columns.
+FNI flag decode(Text p, i64 n, i32 want, uniform Columns &c) {
+  uniform int64 i = 0;
+  uniform uint64 head;
+  if (p == NULL || !varint(p, n, i, head) || head > (u64)n) return false;
+  i64 at = (i64)head;
+  for (i32 k = 0; k < want; k++) {
+    if (i >= (i64)head || !varint(p, n, i, c.type[k])) return false;
+    i64 len = serial_len(c.type[k]);
+    if (len > n - at) return false;
+    c.at[k] = p + at;
+    at += len;
+  }
+  return true;
+}
+
+// Column k as an integer; any other type reads as 0.
+FNI i64 int_column(uniform Columns &c, i32 k) {
+  if (c.type[k] > 6) return c.type[k] == 9 ? 1 : 0;
+  i64 n = serial_len(c.type[k]);
+  if (n == 0) return 0;
+  u64 v = 0;
+  for (i64 i = 0; i < n; i++) v = (v << 8) | c.at[k][i];
+  i64 unused = 64 - n * 8;
+  return ((i64)(v << unused)) >> unused;
+}
+
+// The first `want` columns of the row under a cursor: in SQLite's own page, or copied to
+// the scratch buffer if the row spills to overflow pages.
+FNI flag read_row(Handle cursor, i32 want, uniform Columns &c) {
+  uniform uint32 size = 0, here = 0;
+  Text p = bt_record(cursor, &size, &here);
+  if (here != size) {
+    if (size > RECORD_SCRATCH || bt_payload(cursor, 0, size, db.scratch) != SQLITE_OK) return false;
+    p = db.scratch;
+  }
+  return decode(p, size, want, c);
+}
+
+// ---- a post as JSON
+
+// A post as the API shows it is its id, then this, its author, its like count and a brace.
+FNI void put_text_columns(uniform Out &o, Text body, i64 body_n, Text created, i64 created_n) {
+  PUT(o, T_BODY);
+  put_json(o, body, body_n);
+  PUT(o, T_CREATED);
+  put_bytes(o, created, created_n);
+  PUT(o, T_AUTHOR);
+}
+
+// Writes the row under `cp` from its id's end to its like count, reading its author's row
+// through the cursor `users`.
+FNI uniform Found put_row(uniform Out &o, Handle users) {
+  uniform Columns post, user;
+  if (!read_row(db.cp, 4, post)) return FAILED;
+  put_text_columns(o, post.at[2], serial_len(post.type[2]), post.at[3], serial_len(post.type[3]));
+  uniform int32 res = 0;
+  if (bt_moveto(users, int_column(post, 1), &res) != SQLITE_OK) return FAILED;
+  if (res != 0) return MISSING;
+  if (!read_row(users, 2, user)) return FAILED;
+  put_json(o, user.at[1], serial_len(user.type[1]));
+  PUT(o, T_LIKES);
+  return FOUND;
+}
+
+// ---- counting likes
+
+FNI varying uint32 swap_bytes(varying uint32 x) {
+  return (x >> 24) | ((x >> 8) & 0xFF00) | ((x << 8) & 0xFF0000) | (x << 24);
+}
+
+FNI u32 cell_at(Text cells, i32 i) { return ((u32)cells[2 * i] << 8) | cells[2 * i + 1]; }
+
+// Counts the likes among the first `n` cells of a leaf of likes_post_id_idx, from the last
+// one back: those of post `newest - k` in count[k], for the posts oldest..newest. A gang
+// decodes as many cells as it has lanes; they are in order, so each post's are a run, and
+// only the runs' ends are looked at one by one. Returns how many cells are left: 0, more if
+// a cell has a form not handled here, or -1 if one of an older post says there are no more.
+FN i32 count_leaf(const uniform Page &page, i32 n, i64 oldest, i64 newest, uniform int64 *uniform count) {
+  while (n > 0) {
+    const i32 lanes = n < programCount ? n : programCount;
+    Text cells = page.cells + 2 * (n - lanes);
+    // The first eight bytes of each cell: the record's size, its header (its own size, the
+    // types of post id and rowid), and the post id. Loaded one by one, as gathers are slow
+    // on processors that need the fix for CVE-2022-40982.
+    uniform uint64 cell[programCount];
+    for (i32 k = 0; k < programCount; k++) {
+      u32 at = cell_at(cells, k < lanes ? k : lanes - 1);
+      if (at > page.size - 8) return n;
+      const uniform uint64 *uniform p = (const uniform uint64 *uniform)(page.data + at);
+      cell[k] = *p;
+    }
+    varying uint64 bytes = cell[programIndex];
+    varying uint32 head = (varying uint32)bytes;
+    varying uint32 type = (head >> 16) & 0xFF;
+    // one-byte sizes and types, and an integer post id of 1 to 4 bytes that fits the record
+    varying bool plain = ((head & 0x8000FF80) == 0x0300) & (type >= 1) & (type <= 4) & ((head & 0x7F) >= type + 3);
+    if (!all(plain)) return n;
+    varying int32 id = ((varying int32)swap_bytes((varying uint32)(bytes >> 32))) >> (32 - 8 * type);
+    uniform int32 ids[programCount + 1];
+    uniform int32 *uniform next = &ids[1];
+    ids[programIndex] = id;
+    ids[programCount] = 0;
+    u64 ends = (packmask(id != next[programIndex]) | ((u64)1 << (lanes - 1))) & (((u64)2 << (lanes - 1)) - 1);
+    for (i32 start = 0; ends != 0; ends &= ends - 1) {
+      i32 end = (i32)count_trailing_zeros(ends) + 1;
+      i64 post_id = ids[end - 1];
+      if (post_id >= oldest && post_id <= newest) count[newest - post_id] += end - start;
+      start = end;
+    }
+    if (ids[0] < oldest) return -1;
+    n -= lanes;
+  }
+  return 0;
+}
+
+// Adds up the likes of the posts oldest..newest, those of post `newest - k` in count[k],
+// going back from the entry under the likes cursor. `rc` says how the cursor got there.
+// False if a read failed.
+FN flag count_likes(i32 rc, i64 oldest, i64 newest, uniform int64 *uniform count) {
+  uniform Columns c;
+  while (rc == SQLITE_OK) {
+    uniform Page page;
+    const i32 n = bt_leaf(db.cl, &page);
+    const i32 left = count_leaf(page, n, oldest, newest, count);
+    if (left < 0) return true;
+    if (left < n) {
+      // On to the entry before the last one counted: on this page, or up in the tree.
+      u32 at = cell_at(page.cells, left);
+      if (!decode(page.data + at + 1, page.data[at], 2, c)) return false;
+      rc = bt_seek_before(db.cl, int_column(c, 0), int_column(c, 1));
+      continue;
+    }
+    // An interior page, or a cell of another form: this entry by itself.
+    if (!read_row(db.cl, 1, c)) return false;
+    i64 post_id = int_column(c, 0);
+    if (post_id < oldest) return true;
+    if (post_id <= newest) count[newest - post_id]++;
+    rc = bt_prev(db.cl);
+  }
+  return rc == SQLITE_DONE;
+}
+
+// {"post":{...}}. A post whose author has no row is MISSING: the reference query joins users.
+FN uniform Found put_post(uniform Out &o, i64 id) {
+  if (!open_cursors()) return FAILED;
+  uniform int32 res = 0;
+  if (bt_moveto(db.cp, id, &res) != SQLITE_OK) return FAILED;
+  if (res != 0) return MISSING;
+  PUT(o, T_POST);
+  PUT(o, T_ID);
+  put_int(o, id);
+  uniform Found found = put_row(o, db.cu);
+  if (found != FOUND) return found;
+  uniform int64 likes = 0;
+  if (!count_likes(bt_seek_le(db.cl, id), id, id, &likes)) return FAILED;
+  put_int(o, likes);
+  put(o, CH_RBRACE);
+  put(o, CH_RBRACE);
+  return FOUND;
+}
+
+// ---- writes (call close_cursors() first; the caller commits)
+
+// Inserts a post. Returns its id and writes created_at to created[0..CREATED_N]; -1 if it failed.
+FN i64 insert_post(i64 user_id, Text body, i64 body_n, Bytes created) {
+  if (!db_begin()) return -1;
+  Handle st = db.insert_post;
+  if (sq_bind_int(st, 1, user_id) != SQLITE_OK || sq_bind_text(st, 2, body, (i32)body_n) != SQLITE_OK) return -1;
+  i64 id = -1;
+  if (sq_step(st) == SQLITE_ROW) {
+    i64 row = sq_col_int(st, 0);
+    Text stamp = sq_col_text(st, 1);
+    if (stamp != NULL && sq_col_bytes(st, 1) == CREATED_N) {
+      for (i32 i = 0; i < CREATED_N; i++) created[i] = stamp[i];
+      // The row is the statement's only one; the step after it reports whether the insert
+      // finished cleanly.
+      if (sq_step(st) == SQLITE_DONE) id = row;
+    }
+  }
+  sq_reset(st);
+  // Keep the tail plan honest: the row before this one must exist (dense ids) and must not
+  // be newer (created_at never decreases); read it back.
+  if (id >= 0 && db.tail_ok) {
+    Handle prev = db.created_at;
+    db.tail_ok = false;
+    if (sq_bind_int(prev, 1, id - 1) == SQLITE_OK && sq_step(prev) == SQLITE_ROW) {
+      Text before = sq_col_text(prev, 0);
+      if (before != NULL && sq_col_bytes(prev, 0) == CREATED_N) {
+        i32 i = 0;
+        while (i < CREATED_N && before[i] == created[i]) i++;
+        db.tail_ok = i == CREATED_N || before[i] < created[i];
+      }
+    }
+    sq_reset(prev);
+  }
+  return id;
+}
+
+enum Liked { LIKED_NEW, LIKED_ALREADY, LIKED_MISSING, LIKED_FAILED };
+
+FN uniform Liked insert_like(i64 user_id, i64 post_id) {
+  if (!db_begin() || sq_bind_int(db.post_exists, 1, post_id) != SQLITE_OK) return LIKED_FAILED;
+  i32 rc = run(db.post_exists);
+  if (rc == SQLITE_DONE) return LIKED_MISSING;
+  if (rc != SQLITE_ROW) return LIKED_FAILED;
+  Handle st = db.insert_like;
+  if (sq_bind_int(st, 1, user_id) != SQLITE_OK || sq_bind_int(st, 2, post_id) != SQLITE_OK) return LIKED_FAILED;
+  if (run(st) != SQLITE_DONE) return LIKED_FAILED;
+  return sq_changes(db.h) == 1 ? LIKED_NEW : LIKED_ALREADY;
+}

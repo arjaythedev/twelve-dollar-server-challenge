@@ -1,0 +1,95 @@
+// HTTP/1.1 request parsing: the request line, the headers the API needs and a
+// Content-Length body. Everything else is skipped.
+
+#define MAX_HEAD 8192
+#define MAX_BODY 16384
+
+enum Method { GET, POST, OTHER };
+enum Parsed {
+  COMPLETE,
+  INCOMPLETE,
+  BAD,
+  TOO_LARGE  // the head is over MAX_HEAD or the declared body over MAX_BODY
+};
+
+// One complete request; the texts lie in the buffer that was parsed.
+struct Req {
+  uniform Method method;
+  Text path;
+  i64 path_n;
+  Text token;  // NULL unless the Authorization header starts with "Bearer "
+  i64 token_n;
+  Text body;
+  i64 body_n;
+  flag close;
+  i64 consumed;  // total bytes of this request
+};
+
+FNI flag is_blank(u8 c) { return c == CH_SPACE || c == CH_TAB; }
+
+// The index of the first CRLF in p[from..n], or -1.
+FNI i64 find_crlf(Text p, i64 from, i64 n) {
+  for (i64 i = find(p, from, n, CH_CR); i + 1 < n; i = find(p, i + 1, n, CH_CR))
+    if (p[i + 1] == CH_LF) return i;
+  return -1;
+}
+
+// Parses the request at the start of p[0..n] into `r`, which holds one only on COMPLETE.
+FN uniform Parsed parse_request(Text p, i64 n, uniform Req &r) {
+  const uniform Parsed unfinished = n > MAX_HEAD ? TOO_LARGE : INCOMPLETE;
+  i64 eol = find_crlf(p, 0, n);
+  if (eol < 0) return unfinished;
+  i64 sp1 = find(p, 0, eol, CH_SPACE);
+  if (sp1 == eol) return BAD;
+  i64 sp2 = find(p, sp1 + 1, eol, CH_SPACE);
+  if (sp2 == eol) return BAD;
+  r.method = IS(p, sp1, T_GET) ? GET : IS(p, sp1, T_METHOD_POST) ? POST : OTHER;
+  r.path = p + sp1 + 1;
+  r.path_n = find(r.path, 0, sp2 - sp1 - 1, CH_QUESTION);  // without a query string
+  r.close = IS(p + sp2 + 1, eol - sp2 - 1, T_HTTP10);
+  if (!r.close && !IS(p + sp2 + 1, eol - sp2 - 1, T_HTTP11)) return BAD;
+  r.token = NULL;
+  r.token_n = 0;
+  i64 length = -1;
+  i64 i = eol + 2;
+  while (true) {
+    i64 e = find_crlf(p, i, n);
+    if (e < 0) return unfinished;
+    if (e == i) break;
+    i64 colon = find(p, i, e, CH_COLON);
+    if (colon == e) return BAD;
+    i64 from = colon + 1, to = e;
+    while (from < to && is_blank(p[from])) from++;
+    while (to > from && is_blank(p[to - 1])) to--;
+    Text name = p + i;
+    Text value = p + from;
+    i64 value_n = to - from;
+    if (IS_HEADER(name, colon - i, T_AUTHORIZATION)) {
+      if (value_n >= T_BEARER_N && same_ignoring_case(value, T_BEARER, T_BEARER_N)) {
+        i64 skip = T_BEARER_N;
+        while (skip < value_n && value[skip] == CH_SPACE) skip++;
+        r.token = value + skip;
+        r.token_n = value_n - skip;
+      }
+    } else if (IS_HEADER(name, colon - i, T_CONTENT_LENGTH)) {
+      // Two that differ would leave it open where the request ends.
+      i64 v = parse_uint(value, value_n);
+      if (v < 0 || (length >= 0 && v != length)) return BAD;
+      length = v;
+    } else if (IS_HEADER(name, colon - i, T_CONNECTION)) {
+      if (IS_HEADER(value, value_n, T_CLOSE)) r.close = true;
+      else if (IS_HEADER(value, value_n, T_KEEP_ALIVE)) r.close = false;
+    } else if (IS_HEADER(name, colon - i, T_TRANSFER_ENCODING)) {
+      return BAD;
+    }
+    i = e + 2;
+  }
+  i += 2;
+  length = max64(length, 0);
+  if (i > MAX_HEAD || length > MAX_BODY) return TOO_LARGE;
+  if (n - i < length) return INCOMPLETE;
+  r.body = p + i;
+  r.body_n = length;
+  r.consumed = i + length;
+  return COMPLETE;
+}

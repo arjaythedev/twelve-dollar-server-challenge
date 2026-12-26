@@ -1,0 +1,103 @@
+// Response arenas. A batch writes its responses back to back into an arena; each send
+// points into it (no copy) and holds a reference until its completion arrives. An arena
+// is reused once nothing in flight points into it.
+
+#define HEAD_ROOM 128
+#define ARENA_SIZE 1048576
+
+// Upper bounds for the variable-size responses, so an arena is reserved tightly: a post
+// object is at most ~3 KB (500 code points escaped as \u00XX) plus a username; the feed is
+// 20 of them; a created post echoes a token's username.
+#define SMALL_MAX 128
+#define POST_MAX 32768
+#define FEED_MAX 98304
+#define CREATE_MAX 65536
+
+// Resp.arena of a constant response, which no arena holds.
+#define NO_ARENA 0xFFFFFFFF
+
+// Bytes ready to send, and the arena that holds them.
+struct Resp {
+  Text p;
+  u32 n;
+  u32 arena;
+};
+
+struct Arena { Bytes p; i64 used; i64 inflight; };
+VEC(ArenaList, Arena)
+static uniform ArenaList arenas;
+static uniform int64 cur_arena;
+
+// Writes the header so that it ends exactly where the body starts, and returns where it starts.
+FN Bytes put_head(Bytes body, i64 body_n, i32 status) {
+  Text head = T_H500;
+  i32 n = T_H500_N;
+  switch (status) {
+    case 200: head = T_H200; n = T_H200_N; break;
+    case 201: head = T_H201; n = T_H201_N; break;
+    case 400: head = T_H400; n = T_H400_N; break;
+    case 401: head = T_H401; n = T_H401_N; break;
+    case 404: head = T_H404; n = T_H404_N; break;
+    case 413: head = T_H413; n = T_H413_N; break;
+    case 503: head = T_H503; n = T_H503_N; break;
+    default: break;
+  }
+  i32 digits = 1;
+  for (i64 left = body_n / 10; left > 0; left /= 10) digits++;
+  Bytes start = body - (n + digits + T_END_HEAD_N);
+  uniform Out o = { start, body, false };
+  put_exact(o, head, n);
+  put_int(o, body_n);
+  put_exact(o, T_END_HEAD, T_END_HEAD_N);
+  return start;
+}
+
+// A constant response, built once and never freed.
+#define CONST_RESP(status, T) const_resp(status, T, T##_N)
+FN uniform Resp const_resp(i32 status, Text text, i64 n) {
+  Bytes body = (Bytes)sh_alloc(HEAD_ROOM + n) + HEAD_ROOM;
+  uniform Out o = { body, body + n, false };
+  put_exact(o, text, n);
+  Bytes start = put_head(body, n, status);
+  uniform Resp r = { start, (u32)(body + n - start), NO_ARENA };
+  return r;
+}
+
+FN void next_arena() {
+  for (i64 i = 0; i < arenas.n; i++) {
+    if (arenas.p[i].inflight == 0) {
+      arenas.p[i].used = 0;
+      cur_arena = i;
+      return;
+    }
+  }
+  uniform Arena a = { (Bytes)sh_alloc(ARENA_SIZE), 0, 0 };
+  cur_arena = arenas.n;
+  push(arenas, a);
+}
+
+// Starts a response body of at most `max_n` bytes. Each begin_body is followed by its
+// end_body (or dropped) before the next.
+FN uniform Out begin_body(i64 max_n) {
+  if (arenas.n == 0 || arenas.p[cur_arena].used + HEAD_ROOM + max_n > ARENA_SIZE) next_arena();
+  uniform Arena *uniform a = &arenas.p[cur_arena];
+  Bytes body = a->p + a->used + HEAD_ROOM;
+  uniform Out o = { body, body + max_n, false };
+  return o;
+}
+
+// Finishes that body: writes the header just before it and accounts the send. `o.full` must
+// not be set.
+FN uniform Resp end_body(const uniform Out &o, i32 status) {
+  uniform Arena *uniform a = &arenas.p[cur_arena];
+  Bytes body = a->p + a->used + HEAD_ROOM;
+  Bytes start = put_head(body, o.p - body, status);
+  uniform Resp r = { start, (u32)(o.p - start), (u32)cur_arena };
+  a->used = o.p - a->p;
+  a->inflight++;
+  return r;
+}
+
+FNI void release(u32 arena) {
+  if (arena != NO_ARENA) arenas.p[arena].inflight--;
+}

@@ -1,0 +1,239 @@
+// A small JSON scanner, used two ways:
+//   - find_key finds a top-level key in an object, for the token's header and payload;
+//   - validate_body validates a whole document and extracts the top-level "body"
+//     member as unescaped UTF-8 (POST /posts).
+// A function that scans returns the index after what it read, or -1.
+
+#define MAX_DEPTH 64
+#define MAX_BODY_CHARS 500
+
+struct Range { i64 from; i64 to; };
+
+FNI i64 skip_ws(Text p, i64 n, i64 i) {
+  while (i < n && (p[i] == CH_SPACE || p[i] == CH_LF || p[i] == CH_CR || p[i] == CH_TAB)) i++;
+  return i;
+}
+
+// The byte at `i`, or 0, which no JSON token starts with, past the end.
+FNI u8 peek(Text p, i64 n, i64 i) { return i < n ? p[i] : CH(0); }
+
+// Four hex digits; -1 if they are not.
+FN i64 hex4(Text p, i64 n, i64 i) {
+  if (n - i < 4) return -1;
+  i64 v = 0;
+  for (i32 k = 0; k < 4; k++) {
+    u8 c = p[i + k];
+    if (is_digit(c)) v = v * 16 + (c - CH_0);
+    else if (c >= CH_a && c <= CH_f) v = v * 16 + (c - CH_a) + 10;
+    else if (c >= CH_A && c <= CH(70)) v = v * 16 + (c - CH_A) + 10;
+    else return -1;
+  }
+  return v;
+}
+
+// The character that the escape at p[i], a backslash, stands for. Half a surrogate pair is none.
+FN i64 decode_escape(Text p, i64 n, i64 i, uniform uint32 &cp) {
+  u8 c = peek(p, n, i + 1);
+  if (c == CH_QUOTE || c == CH_BACKSLASH || c == CH_SLASH) cp = c;
+  else if (c == CH_b) cp = 8;
+  else if (c == CH_f) cp = 12;
+  else if (c == CH_n) cp = CH_LF;
+  else if (c == CH_r) cp = CH_CR;
+  else if (c == CH_t) cp = CH_TAB;
+  else if (c == CH_u) {
+    i64 high = hex4(p, n, i + 2);
+    if (high < 0 || (high >= 0xDC00 && high < 0xE000)) return -1;
+    if (high < 0xD800 || high >= 0xE000) {
+      cp = (u32)high;
+      return i + 6;
+    }
+    if (peek(p, n, i + 6) != CH_BACKSLASH || peek(p, n, i + 7) != CH_u) return -1;
+    i64 low = hex4(p, n, i + 8);
+    if (low < 0xDC00 || low >= 0xE000) return -1;
+    cp = (u32)(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00));
+    return i + 12;
+  } else return -1;
+  return i + 2;
+}
+
+FN void put_utf8(uniform Out &o, u32 cp) {
+  if (cp < 0x80) {
+    put(o, (u8)cp);
+  } else if (cp < 0x800) {
+    put(o, (u8)(0xC0 | (cp >> 6)));
+    put(o, (u8)(0x80 | (cp & 0x3F)));
+  } else if (cp < 0x10000) {
+    put(o, (u8)(0xE0 | (cp >> 12)));
+    put(o, (u8)(0x80 | ((cp >> 6) & 0x3F)));
+    put(o, (u8)(0x80 | (cp & 0x3F)));
+  } else {
+    put(o, (u8)(0xF0 | (cp >> 18)));
+    put(o, (u8)(0x80 | ((cp >> 12) & 0x3F)));
+    put(o, (u8)(0x80 | ((cp >> 6) & 0x3F)));
+    put(o, (u8)(0x80 | (cp & 0x3F)));
+  }
+}
+
+// Scans the string that starts at the quote p[i] and writes it, unescaped, to `o`. Whether
+// it fitted is in o.full.
+FN i64 scan_string(Text p, i64 n, i64 i, uniform Out &o) {
+  i++;
+  while (i < n) {
+    u8 c = p[i];
+    if (c == CH_QUOTE) return i + 1;
+    if (c < 0x20) return -1;
+    if (c == CH_BACKSLASH) {
+      uniform uint32 cp;
+      i = decode_escape(p, n, i, cp);
+      if (i < 0) return -1;
+      put_utf8(o, cp);
+      continue;
+    }
+    put(o, c);
+    i++;
+  }
+  return -1;
+}
+FN i64 skip_string(Text p, i64 n, i64 i) {
+  uniform Out nowhere = { NULL, NULL, false };
+  return scan_string(p, n, i, nowhere);
+}
+
+FN i64 skip_digits(Text p, i64 n, i64 i) {
+  while (i < n && is_digit(p[i])) i++;
+  return i;
+}
+// One or more digits.
+FN i64 some_digits(Text p, i64 n, i64 i) {
+  i64 end = skip_digits(p, n, i);
+  return end == i ? -1 : end;
+}
+FN i64 scan_number(Text p, i64 n, i64 i) {
+  if (peek(p, n, i) == CH_MINUS) i++;
+  i = peek(p, n, i) == CH_0 ? i + 1 : some_digits(p, n, i);
+  if (i < 0) return -1;
+  if (peek(p, n, i) == CH_DOT) {
+    i = some_digits(p, n, i + 1);
+    if (i < 0) return -1;
+  }
+  if (peek(p, n, i) == CH_e || peek(p, n, i) == CH_E) {
+    i++;
+    if (peek(p, n, i) == CH_PLUS || peek(p, n, i) == CH_MINUS) i++;
+    i = some_digits(p, n, i);
+  }
+  return i;
+}
+
+FN i64 scan_member(Text p, i64 n, i64 i, i32 depth, uniform Range &key, uniform Range &value);
+
+// Validates any JSON value.
+FN i64 scan_value(Text p, i64 n, i64 i, i32 depth) {
+  if (depth > MAX_DEPTH) return -1;
+  i = skip_ws(p, n, i);
+  u8 c = peek(p, n, i);
+  if (c == CH_QUOTE) return skip_string(p, n, i);
+  if (c == CH_LBRACE || c == CH_LBRACKET) {
+    u8 close = c == CH_LBRACE ? CH_RBRACE : CH_RBRACKET;
+    i = skip_ws(p, n, i + 1);
+    if (peek(p, n, i) == close) return i + 1;
+    while (true) {
+      if (c == CH_LBRACE) {
+        uniform Range key, value;
+        i = scan_member(p, n, i, depth + 1, key, value);
+      } else {
+        i = scan_value(p, n, i, depth + 1);
+      }
+      if (i < 0) return -1;
+      i = skip_ws(p, n, i);
+      if (peek(p, n, i) == close) return i + 1;
+      if (peek(p, n, i) != CH_COMMA) return -1;
+      i++;
+    }
+  }
+  if (c == CH_t) return n - i >= T_TRUE_N && same(p + i, T_TRUE, T_TRUE_N) ? i + T_TRUE_N : -1;
+  if (c == CH_f) return n - i >= T_FALSE_N && same(p + i, T_FALSE, T_FALSE_N) ? i + T_FALSE_N : -1;
+  if (c == CH_n) return n - i >= T_NULL_N && same(p + i, T_NULL, T_NULL_N) ? i + T_NULL_N : -1;
+  return scan_number(p, n, i);
+}
+
+// Validates one "key": value member; `key` includes its quotes.
+FN i64 scan_member(Text p, i64 n, i64 i, i32 depth, uniform Range &key, uniform Range &value) {
+  key.from = skip_ws(p, n, i);
+  if (peek(p, n, key.from) != CH_QUOTE) return -1;
+  key.to = skip_string(p, n, key.from);
+  if (key.to < 0) return -1;
+  i64 colon = skip_ws(p, n, key.to);
+  if (peek(p, n, colon) != CH_COLON) return -1;
+  value.from = skip_ws(p, n, colon + 1);
+  value.to = scan_value(p, n, value.from, depth);
+  return value.to;
+}
+
+// Unescapes the string at `v` into dst[0..cap] and returns its length; -1 if the value is
+// not a string or does not fit.
+FN i64 string_value(Text p, uniform Range v, Bytes dst, i64 cap) {
+  if (p[v.from] != CH_QUOTE) return -1;
+  uniform Out o = { dst, dst + cap, false };
+  if (scan_string(p, v.to, v.from, o) < 0 || o.full) return -1;
+  return o.p - dst;
+}
+
+// If p[0..n] is one JSON object (and nothing else) that has the top-level `key`, finds its
+// value; the last occurrence wins. Keys are compared unescaped.
+FN flag find_key(Text p, i64 n, Text key, i64 key_n, uniform Range &found) {
+  i64 i = skip_ws(p, n, 0);
+  if (peek(p, n, i) != CH_LBRACE) return false;
+  flag any = false;
+  do {
+    uniform Range k, v;
+    uniform uint8 plain[16 + SLACK];  // no key looked for is longer than 16
+    i = scan_member(p, n, i + 1, 1, k, v);
+    if (i < 0) return false;
+    if (string_value(p, k, plain, 16) == key_n && same(plain, key, key_n)) {
+      found = v;
+      any = true;
+    }
+    i = skip_ws(p, n, i);
+  } while (peek(p, n, i) == CH_COMMA);
+  return any && peek(p, n, i) == CH_RBRACE && skip_ws(p, n, i + 1) == n;
+}
+
+// The integer part of a non-negative JSON number value; -1 for anything else, including a
+// number with an exponent, whose integer part is not its digits.
+FN i64 number_int(Text p, uniform Range r) {
+  i64 end = skip_digits(p, r.to, r.from);
+  if (end == r.from) return -1;
+  if (find(p, end, r.to, CH_e) < r.to || find(p, end, r.to, CH_E) < r.to) return -1;
+  // Past 18 digits the value is far beyond any clock, and the first 18 say so.
+  return parse_uint(p + r.from, min64(end - r.from, 18));
+}
+
+FNI flag is_trimmed(u8 c) { return c == CH_SPACE || (c >= CH_TAB && c <= CH_CR); }
+
+// Not an enum: ISPC's are unsigned, and these are told from a length by their sign.
+#define BODY_MALFORMED ((i64)-1)
+#define BODY_REQUIRED ((i64)-2)
+#define BODY_TOO_LONG ((i64)-3)
+
+// Validates the whole document, then extracts and trims "body". Returns the length of the
+// trimmed text at `dst`, which has room for MAX_BODY bytes, or one of these.
+FN i64 validate_body(Text p, i64 n, Bytes dst) {
+  // JSON text is UTF-8. Counting characters below relies on it, and so does the size of a post.
+  if (!valid_utf8(p, n)) return BODY_MALFORMED;
+  i64 end = scan_value(p, n, 0, 0);
+  if (end < 0 || skip_ws(p, n, end) != n) return BODY_MALFORMED;
+  uniform Range v;
+  if (!find_key(p, n, T_KEY_BODY, T_KEY_BODY_N, v) || p[v.from] != CH_QUOTE) return BODY_REQUIRED;
+  i64 b = string_value(p, v, dst, MAX_BODY);
+  if (b < 0) return BODY_MALFORMED;
+  i64 a = 0;
+  while (a < b && is_trimmed(dst[a])) a++;
+  while (b > a && is_trimmed(dst[b - 1])) b--;
+  if (a == b) return BODY_REQUIRED;
+  i64 chars = 0;
+  for (i64 i = a; i < b; i++) chars += (dst[i] & 0xC0) != 0x80 ? 1 : 0;
+  if (chars > MAX_BODY_CHARS) return BODY_TOO_LONG;
+  if (a > 0)
+    for (i64 i = a; i < b; i++) dst[i - a] = dst[i];
+  return b - a;
+}

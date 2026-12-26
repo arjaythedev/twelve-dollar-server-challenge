@@ -1,0 +1,298 @@
+// Types, byte helpers and the bounded writer every response goes through.
+//
+// ISPC runs a function on a gang of lanes, one per byte here (32 on x86-64 with AVX2).
+// `uniform` data is one value shared by the gang, `varying` data has a value per lane, and
+// programIndex is the lane's number. Most of a server is uniform. The varying parts are
+// find, same, valid_utf8, copy_clean and put_text below, count_leaf in db.isph and to_digits in feed.isph.
+
+typedef uniform int64 i64;
+typedef uniform uint64 u64;
+typedef uniform int32 i32;
+typedef uniform uint32 u32;
+typedef uniform uint8 u8;
+typedef uniform bool flag;
+typedef uniform uint8 *uniform Bytes;
+typedef const uniform uint8 *uniform Text;
+
+// `unmasked`: every caller has all its lanes on, so loads and stores need no mask.
+#define FN static unmasked
+#define FNI static inline unmasked
+
+#define TEXT(name, n, s) extern const uniform uint8 name[(uniform int)(n) + SLACK_BYTES + 1]; static const uniform int name##_N = n;
+#include "text.h"
+
+// ISPC has no character constants either. For a target with byte lanes it gives a number
+// the smallest type that holds it, so constant arithmetic that leaves the byte needs a cast.
+#define CH(n) ((uniform uint8)(n))
+#define CH_TAB CH(9)
+#define CH_LF CH(10)
+#define CH_CR CH(13)
+#define CH_SPACE CH(32)
+#define CH_QUOTE CH(34)
+#define CH_PLUS CH(43)
+#define CH_COMMA CH(44)
+#define CH_MINUS CH(45)
+#define CH_DOT CH(46)
+#define CH_SLASH CH(47)
+#define CH_0 CH(48)
+#define CH_9 CH(57)
+#define CH_COLON CH(58)
+#define CH_QUESTION CH(63)
+#define CH_A CH(65)
+#define CH_E CH(69)
+#define CH_Z CH(90)
+#define CH_LBRACKET CH(91)
+#define CH_BACKSLASH CH(92)
+#define CH_RBRACKET CH(93)
+#define CH_UNDERSCORE CH(95)
+#define CH_a CH(97)
+#define CH_b CH(98)
+#define CH_e CH(101)
+#define CH_f CH(102)
+#define CH_n CH(110)
+#define CH_r CH(114)
+#define CH_t CH(116)
+#define CH_u CH(117)
+#define CH_LBRACE CH(123)
+#define CH_RBRACE CH(125)
+
+#define SLACK ((uniform int)SLACK_BYTES)  // see text.h
+
+extern "C" void sh_die(Text why);
+extern "C" void sh_log(Text format, i64 a, i64 b, i64 c, i64 d);
+extern "C" void *uniform sh_alloc(i64 n);
+extern "C" void *uniform sh_grow(void *uniform p, uniform int64 *uniform cap, i64 need, i64 size);
+extern "C" void sh_free(void *uniform p);
+
+// A growing array of T.
+#define VEC(Name, T)                                                                        \
+  struct Name { uniform T *uniform p; i64 n; i64 cap; };                                    \
+  FNI void push(uniform Name &v, const uniform T &x) {                                      \
+    if (v.n == v.cap) v.p = (uniform T *uniform)sh_grow(v.p, &v.cap, 0, sizeof(uniform T)); \
+    v.p[v.n++] = x;                                                                         \
+  }                                                                                         \
+  FNI void drop_front(uniform Name &v, i64 k) {                                             \
+    v.n -= k;                                                                               \
+    if (k > 0) memmove64(v.p, v.p + k, v.n * sizeof(uniform T));                            \
+  }
+VEC(U64s, uint64)
+VEC(U32s, uint32)
+
+FNI i64 min64(i64 a, i64 b) { return a < b ? a : b; }
+FNI i64 max64(i64 a, i64 b) { return a > b ? a : b; }
+
+// The index of the first `c` in p[from..to], or `to`.
+FNI i64 find(Text p, i64 from, i64 to, u8 c) {
+  for (i64 i = from; i < to; i += programCount) {
+    Text q = p + i;
+    varying uint8 v = q[programIndex];
+    u64 hits = packmask(v == c);
+    if (hits != 0) return min64(i + count_trailing_zeros(hits), to);
+  }
+  return to;
+}
+
+// Whether the n bytes at a and b are the same.
+FNI flag same(Text a, Text b, i64 n) {
+  for (i64 i = 0; i < n; i += programCount) {
+    Text q = a + i;
+    Text r = b + i;
+    varying uint8 v = q[programIndex], w = r[programIndex];
+    u64 differ = packmask(v != w);
+    if (differ != 0) return i + count_trailing_zeros(differ) >= n;
+  }
+  return true;
+}
+#define IS(p, n, T) ((n) == T##_N && same(p, T, T##_N))
+
+// The same for a header, whose letters may be capitals; `b` has none.
+FNI flag same_ignoring_case(Text a, Text b, i64 n) {
+  for (i64 i = 0; i < n; i++) {
+    u8 c = a[i];
+    if (c >= CH_A && c <= CH_Z) c += 32;
+    if (c != b[i]) return false;
+  }
+  return true;
+}
+#define IS_HEADER(p, n, T) ((n) == T##_N && same_ignoring_case(p, T, T##_N))
+
+FNI flag is_digit(u8 c) { return c >= CH_0 && c <= CH_9; }
+
+// A non-negative decimal integer of at most 18 digits (leading zeros allowed); -1 if not digits.
+FN i64 parse_uint(Text p, i64 n) {
+  if (n <= 0 || n > 18) return -1;
+  i64 v = 0;
+  for (i64 i = 0; i < n; i++) {
+    if (!is_digit(p[i])) return -1;
+    v = v * 10 + (p[i] - CH_0);
+  }
+  return v;
+}
+// The same, but with no leading zero (a post or user id).
+FN i64 parse_pos_int(Text p, i64 n) {
+  if (n > 0 && p[0] == CH_0) return -1;
+  return parse_uint(p, n);
+}
+
+// Whether p is UTF-8: no overlong forms, no surrogates, nothing past U+10FFFF.
+FN flag valid_utf8(Text p, i64 n) {
+  i64 i = 0;
+  while (i < n) {
+    if (p[i] < 0x80) {
+      Text q = p + i;
+      varying uint8 v = q[programIndex];
+      u64 high = packmask(v >= (uniform uint8)0x80);
+      i += high == 0 ? programCount : count_trailing_zeros(high);
+      continue;
+    }
+    u32 c = p[i], cp, least;
+    i32 more;
+    if ((c & 0xE0) == 0xC0) { more = 1; cp = c & 0x1F; least = 0x80; }
+    else if ((c & 0xF0) == 0xE0) { more = 2; cp = c & 0x0F; least = 0x800; }
+    else if ((c & 0xF8) == 0xF0) { more = 3; cp = c & 0x07; least = 0x10000; }
+    else return false;
+    if (n - i <= more) return false;
+    for (i32 k = 1; k <= more; k++) {
+      if ((p[i + k] & 0xC0) != 0x80) return false;
+      cp = (cp << 6) | (p[i + k] & 0x3F);
+    }
+    if (cp < least || cp > 0x10FFFF || (cp >= 0xD800 && cp < 0xE000)) return false;
+    i += more + 1;
+  }
+  return true;
+}
+
+// Whether a JSON string may hold the byte as it is.
+#define IS_PLAIN(c) (((c) >= CH(0x20)) & ((c) != CH_QUOTE) & ((c) != CH_BACKSLASH))
+
+// Copies n bytes a vector at a time and returns whether none of them needs an escape in a
+// JSON string. Writes up to a vector past dst + n. Reads past src + n only within a page,
+// so `src` may be anywhere.
+FNI flag copy_clean(Bytes dst, Text src, i64 n) {
+  varying bool clean = true;
+  i64 i = 0;
+  for (; i + programCount <= n; i += programCount) {
+    Text q = src + i;
+    Bytes d = dst + i;
+    varying uint8 c = q[programIndex];
+    d[programIndex] = c;
+    clean = clean & IS_PLAIN(c);
+  }
+  if (i < n) {
+    Text q = src + i;
+    Bytes d = dst + i;
+    if (((u64)q & 4095) > 4096 - programCount) {
+      flag ok = true;
+      for (i64 k = 0; k < n - i; k++) {
+        u8 c = q[k];
+        d[k] = c;
+        ok = ok & IS_PLAIN(c);
+      }
+      return ok && all(clean);
+    }
+    varying uint8 c = q[programIndex];
+    d[programIndex] = c;
+    clean = clean & (IS_PLAIN(c) | (programIndex >= (i32)(n - i)));
+  }
+  return all(clean);
+}
+
+// Sequential writer over a fixed range. A write that does not fit is dropped and `full` is
+// set, so an oversized response becomes a 500 and never an overrun.
+struct Out {
+  Bytes p;
+  Bytes end;
+  flag full;
+};
+
+FNI void put(uniform Out &o, u8 c) {
+  if (o.p < o.end) *o.p++ = c;
+  else o.full = true;
+}
+
+FN void put_exact(uniform Out &o, Text s, i64 n) {
+  if (n > o.end - o.p) {
+    o.full = true;
+    return;
+  }
+  for (i64 i = 0; i < n; i++) o.p[i] = s[i];
+  o.p += n;
+}
+
+// A text constant.
+#define PUT(o, T) put_text(o, T, T##_N)
+FNI void put_text(uniform Out &o, Text s, uniform int n) {
+  if (o.end - o.p < n + SLACK) {
+    put_exact(o, s, n);
+    return;
+  }
+  for (uniform int i = 0; i < n; i += programCount) {
+    Text q = s + i;
+    Bytes d = o.p + i;
+    varying uint8 c = q[programIndex];
+    d[programIndex] = c;
+  }
+  o.p += n;
+}
+
+// Bytes from anywhere, as they are.
+FNI void put_bytes(uniform Out &o, Text s, i64 n) {
+  if (o.end - o.p < n + SLACK) {
+    put_exact(o, s, n);
+    return;
+  }
+  copy_clean(o.p, s, n);
+  o.p += n;
+}
+
+FN void put_int(uniform Out &o, i64 v) {
+  uniform uint8 digits[24];
+  i32 at = 24;
+  u64 u = v < 0 ? 0 - (u64)v : (u64)v;
+  do {
+    digits[--at] = CH_0 + (u8)(u % 10);
+    u /= 10;
+  } while (u != 0);
+  if (v < 0) digits[--at] = CH_MINUS;
+  put_exact(o, &digits[at], 24 - at);
+}
+
+FNI u8 hex_digit(u8 v) { return v < 10 ? CH_0 + v : CH_a + (v - CH(10)); }
+
+FN void put_escaped(uniform Out &o, Text s, i64 n) {
+  for (i64 i = 0; i < n; i++) {
+    u8 c = s[i], e = 0;
+    if (c == CH_QUOTE || c == CH_BACKSLASH) e = c;
+    else if (c == CH_LF) e = CH_n;
+    else if (c == CH_CR) e = CH_r;
+    else if (c == CH_TAB) e = CH_t;
+    else if (c == 8) e = CH_b;
+    else if (c == 12) e = CH_f;
+    if (e == 0 && c >= 0x20) {
+      put(o, c);
+      continue;
+    }
+    if (o.end - o.p < 6) {
+      o.full = true;
+      return;
+    }
+    o.p[0] = CH_BACKSLASH;
+    if (e != 0) {
+      o.p[1] = e;
+      o.p += 2;
+      continue;
+    }
+    o.p[1] = CH_u;
+    o.p[2] = CH_0;
+    o.p[3] = CH_0;
+    o.p[4] = hex_digit(c >> 4);
+    o.p[5] = hex_digit(c & CH(15));
+    o.p += 6;
+  }
+}
+
+// JSON string contents (without quotes): escapes quotes, backslashes and control characters only.
+FNI void put_json(uniform Out &o, Text s, i64 n) {
+  if (o.end - o.p >= n + SLACK && copy_clean(o.p, s, n)) o.p += n;
+  else put_escaped(o, s, n);
+}

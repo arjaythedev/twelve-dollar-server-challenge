@@ -1,0 +1,166 @@
+// SHA-256 (FIPS 180-4), and JWT HS256 verification: base64url, the signature check, then
+// the header and payload checks. The results follow SPEC.md's error table. Every token is
+// verified afresh.
+
+static const uniform uint32 SHA_K[64] = {
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+};
+struct Sha { uint32 h[8]; };
+static const uniform Sha SHA_START = { {
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+} };
+
+FNI u32 rotr(u32 x, uniform int n) { return (x >> n) | (x << (32 - n)); }
+
+FN void sha_block(uniform Sha &s, Text p) {
+  uniform uint32 w[64];
+  for (uniform int t = 0; t < 16; t++)
+    w[t] = ((u32)p[4 * t] << 24) | ((u32)p[4 * t + 1] << 16) | ((u32)p[4 * t + 2] << 8) | (u32)p[4 * t + 3];
+  for (uniform int t = 16; t < 64; t++) {
+    u32 x = w[t - 15], y = w[t - 2];
+    w[t] = w[t - 16] + w[t - 7] + (rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3)) + (rotr(y, 17) ^ rotr(y, 19) ^ (y >> 10));
+  }
+  u32 a = s.h[0], b = s.h[1], c = s.h[2], d = s.h[3], e = s.h[4], f = s.h[5], g = s.h[6], h = s.h[7];
+  for (uniform int t = 0; t < 64; t++) {
+    u32 t1 = h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + SHA_K[t] + w[t];
+    u32 t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+    h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+  }
+  s.h[0] += a; s.h[1] += b; s.h[2] += c; s.h[3] += d; s.h[4] += e; s.h[5] += f; s.h[6] += g; s.h[7] += h;
+}
+
+// Hashes the last n bytes of a message, after `before` bytes (whole blocks) already in `s`,
+// and writes the digest.
+FN void sha_finish(uniform Sha &s, i64 before, Text p, i64 n, Bytes digest) {
+  u64 bits = (u64)(before + n) * 8;
+  for (; n >= 64; n -= 64, p += 64) sha_block(s, p);
+  uniform uint8 last[128];
+  for (uniform int i = 0; i < 128; i++) last[i] = i < n ? p[i] : CH(0);
+  last[n] = 0x80;
+  uniform int size = n < 56 ? 64 : 128;
+  for (uniform int i = 0; i < 8; i++) last[size - 1 - i] = (u8)(bits >> (8 * i));
+  sha_block(s, last);
+  if (size == 128) sha_block(s, last + 64);
+  for (uniform int i = 0; i < 32; i++) digest[i] = (u8)(s.h[i >> 2] >> (24 - 8 * (i & 3)));
+}
+
+#define MAX_TOKEN 4096
+
+enum Verdict {
+  TOKEN_OK,
+  TOKEN_INVALID,     // "invalid or expired token"
+  TOKEN_BAD_PAYLOAD  // "invalid token payload"
+};
+
+// Verifier state. After TOKEN_OK, user_id and name[0..name_n] describe the token.
+struct Jwt {
+  // SHA-256 of the key's inner and outer pads, computed once and copied for each token.
+  Sha inner;
+  Sha outer;
+  uint8 base64[256];  // the value of a base64url character, or 255
+  uint8 part[MAX_TOKEN + SLACK];
+  uint8 name[MAX_TOKEN + SLACK];
+  i64 name_n;
+  i64 user_id;
+};
+
+FN void jwt_init(uniform Jwt &j, Text secret, i64 n) {
+  uniform uint8 key[64], pad[64];
+  for (uniform int i = 0; i < 64; i++) key[i] = 0;
+  if (n > 64) {
+    uniform Sha s = SHA_START;
+    sha_finish(s, 0, secret, n, key);
+  } else {
+    for (i64 i = 0; i < n; i++) key[i] = secret[i];
+  }
+  j.inner = SHA_START;
+  j.outer = SHA_START;
+  for (uniform int i = 0; i < 64; i++) pad[i] = key[i] ^ CH(0x36);
+  sha_block(j.inner, pad);
+  for (uniform int i = 0; i < 64; i++) pad[i] = key[i] ^ CH(0x5C);
+  sha_block(j.outer, pad);
+  for (uniform int i = 0; i < 256; i++) j.base64[i] = 255;
+  for (uniform int i = 0; i < 26; i++) {
+    j.base64[CH_A + i] = i;
+    j.base64[CH_a + i] = 26 + i;
+  }
+  for (uniform int i = 0; i < 10; i++) j.base64[CH_0 + i] = 52 + i;
+  j.base64[CH_MINUS] = 62;
+  j.base64[CH_UNDERSCORE] = 63;
+}
+
+// Decodes unpadded base64url with no stray bits in its last character, the only form a
+// compact JWT allows; returns the byte count, or -1.
+FN i64 base64url(uniform Jwt &j, Text p, i64 n, Bytes dst) {
+  if ((n & 3) == 1) return -1;
+  i64 o = 0;
+  u32 acc = 0;
+  i32 bits = 0;
+  for (i64 i = 0; i < n; i++) {
+    u32 v = j.base64[p[i]];
+    if (v == 255) return -1;
+    acc = (acc << 6) | v;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      dst[o++] = (u8)(acc >> bits);
+    }
+  }
+  if ((acc & (((u32)1 << bits) - 1)) != 0) return -1;
+  return o;
+}
+
+// Whether `sig`, still in base64url, is the HMAC of p[0..n].
+FN flag signature_ok(uniform Jwt &j, Text p, i64 n, Text sig, i64 sig_n) {
+  uniform uint8 given[32], digest[32];
+  // 32 bytes are 43 characters, so nothing longer or shorter can match.
+  if (sig_n != 43 || base64url(j, sig, sig_n, given) != 32) return false;
+  uniform Sha s = j.inner;
+  sha_finish(s, 64, p, n, digest);
+  s = j.outer;
+  sha_finish(s, 64, digest, 32, digest);
+  // Every byte is looked at, so the time taken does not tell how many matched.
+  u32 differ = 0;
+  for (uniform int i = 0; i < 32; i++) differ |= given[i] ^ digest[i];
+  return differ == 0;
+}
+
+#define FIND_KEY(p, n, KEY, v) find_key(p, n, KEY, KEY##_N, v)
+
+FN uniform Verdict jwt_verify(uniform Jwt &j, Text t, i64 n, i64 now) {
+  if (n > MAX_TOKEN) return TOKEN_INVALID;
+  i64 d1 = find(t, 0, n, CH_DOT);
+  if (d1 == 0 || d1 == n) return TOKEN_INVALID;
+  i64 d2 = find(t, d1 + 1, n, CH_DOT);
+  if (d2 == d1 + 1 || d2 == n) return TOKEN_INVALID;
+  // Signature first: the cheapest rejection of garbage, and no header check ever runs on
+  // an unsigned token. A third dot is not base64url, so it fails here too.
+  if (!signature_ok(j, t, d2, t + d2 + 1, n - d2 - 1)) return TOKEN_INVALID;
+
+  // Header: JSON with "alg":"HS256".
+  uniform uint8 short_text[20 + SLACK];  // enough for "HS256" and for the 18 digits of a user id
+  uniform Range v;
+  i64 part_n = base64url(j, t, d1, j.part);
+  if (part_n < 0 || !FIND_KEY(j.part, part_n, T_KEY_ALG, v)) return TOKEN_INVALID;
+  i64 alg_n = string_value(j.part, v, short_text, 20);
+  if (!IS(short_text, alg_n, T_HS256)) return TOKEN_INVALID;
+
+  // Payload: exp (a number later than now), sub (a positive integer string), username (a string).
+  part_n = base64url(j, t + d1 + 1, d2 - d1 - 1, j.part);
+  if (part_n < 0 || !FIND_KEY(j.part, part_n, T_KEY_EXP, v)) return TOKEN_INVALID;
+  if (number_int(j.part, v) <= now) return TOKEN_INVALID;
+  if (!FIND_KEY(j.part, part_n, T_KEY_SUB, v)) return TOKEN_BAD_PAYLOAD;
+  j.user_id = parse_pos_int(short_text, string_value(j.part, v, short_text, 20));
+  if (j.user_id <= 0) return TOKEN_BAD_PAYLOAD;
+  if (!FIND_KEY(j.part, part_n, T_KEY_USERNAME, v)) return TOKEN_BAD_PAYLOAD;
+  // The username is used as written, so take its unescaped form.
+  j.name_n = string_value(j.part, v, j.name, MAX_TOKEN);
+  return j.name_n < 0 ? TOKEN_BAD_PAYLOAD : TOKEN_OK;
+}

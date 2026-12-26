@@ -1,0 +1,119 @@
+// GET /feed. SQLite's rows are read one by one, but the text around them is made in parallel:
+// strings are copied and checked for escapes a vector of bytes at a time (copy_clean), likes
+// are counted a vector of index entries at a time (count_leaf), and the feed's 40 numbers,
+// 20 ids and 20 like counts, become digits together, one per lane.
+
+#define NUMBERS (2 * FEED_N)
+
+// Up to eight ASCII digits each, at the high end of `text`, and how many there are; 0 if
+// the number is negative or longer. The arrays have room for a whole last vector.
+struct Digits {
+  int64 value[NUMBERS + SLACK];
+  uint64 text[NUMBERS + SLACK];
+  int32 n[NUMBERS + SLACK];
+};
+
+FN void to_digits(uniform Digits &d) {
+  for (uniform int from = 0; from < NUMBERS; from += programCount) {
+    const uniform int64 *uniform value = &d.value[from];
+    uniform uint64 *uniform text = &d.text[from];
+    uniform int32 *uniform n = &d.n[from];
+    varying int64 v = value[programIndex];
+    // Split eight digits into fours, pairs and ones; the halves of a word are worked together.
+    varying uint32 x = (varying uint32)v;
+    varying uint32 high = x / 10000;
+    varying uint32 low = x - high * 10000;
+    varying uint32 high_pairs = high / 100, low_pairs = low / 100;
+    high_pairs |= (high - high_pairs * 100) << 16;
+    low_pairs |= (low - low_pairs * 100) << 16;
+    varying uint32 high_tens = ((high_pairs * 103) >> 10) & 0x000F000F;
+    varying uint32 low_tens = ((low_pairs * 103) >> 10) & 0x000F000F;
+    varying uint32 first = high_tens | ((high_pairs - high_tens * 10) << 8);
+    varying uint32 last = low_tens | ((low_pairs - low_tens * 10) << 8);
+    text[programIndex] = (((varying uint64)last << 32) | first) + 0x3030303030303030;
+    varying int32 count = 1;
+    for (uniform uint32 ten = 10; ten <= 10000000; ten *= 10) count += select(x >= ten, (varying int32)1, (varying int32)0);
+    n[programIndex] = select(v < 0 || v > 99999999, (varying int32)0, count);
+  }
+}
+
+FNI void put_digits(uniform Out &o, uniform Digits &d, uniform int k) {
+  if (d.n[k] == 0 || o.end - o.p < 8) {
+    put_int(o, d.value[k]);
+    return;
+  }
+  uniform uint64 *uniform p = (uniform uint64 *uniform)o.p;
+  *p = d.text[k] >> (64 - 8 * d.n[k]);
+  o.p += d.n[k];
+}
+
+// The feed object from the reference query. False if it stopped on an error.
+FN flag put_feed_sql(uniform Out &o) {
+  Handle st = db.feed_sql;
+  PUT(o, T_POSTS);
+  flag first = true;
+  i32 rc;
+  while ((rc = sq_step(st)) == SQLITE_ROW) {
+    if (!first) put(o, CH_COMMA);
+    first = false;
+    PUT(o, T_ID);
+    put_int(o, sq_col_int(st, 0));
+    // The text before its size, which SQLite only knows once it has the text.
+    Text body = sq_col_text(st, 1), created = sq_col_text(st, 2), author = sq_col_text(st, 3);
+    put_text_columns(o, body, sq_col_bytes(st, 1), created, sq_col_bytes(st, 2));
+    put_json(o, author, sq_col_bytes(st, 3));
+    PUT(o, T_LIKES);
+    put_int(o, sq_col_int(st, 4));
+    put(o, CH_RBRACE);
+  }
+  sq_reset(st);
+  PUT(o, T_POSTS_END);
+  return rc == SQLITE_DONE;
+}
+
+// The feed object from the last 20 rows of posts. MISSING if there are not 20 with an author
+// each; the reference query then has the answer.
+FN uniform Found put_feed_tail(uniform Out &o) {
+  i32 rc = bt_last(db.cp);
+  if (rc != SQLITE_OK) return rc == SQLITE_DONE ? MISSING : FAILED;
+  const i64 newest = bt_rowid(db.cp);
+  const i64 oldest = newest - (FEED_N - 1);
+  if (oldest < 1) return MISSING;
+  // Ids are dense while this plan is in use, and the last entries of likes_post_id_idx are
+  // these posts' likes, so every number is known before the first row is read.
+  uniform Digits d;
+  for (uniform int k = 0; k < NUMBERS + SLACK; k++) d.value[k] = k < FEED_N ? newest - k : 0;
+  if (!count_likes(bt_last(db.cl), oldest, newest, &d.value[FEED_N])) return FAILED;
+  to_digits(d);
+  if (!open_feed_users()) return FAILED;
+  PUT(o, T_POSTS);
+  for (uniform int k = 0; k < FEED_N; k++) {
+    if (k > 0) {
+      rc = bt_prev(db.cp);
+      if (rc == SQLITE_DONE) return MISSING;
+      if (rc != SQLITE_OK) return FAILED;
+      put(o, CH_COMMA);
+    }
+    if (bt_rowid(db.cp) != newest - k) return MISSING;
+    PUT(o, T_ID);
+    put_digits(o, d, k);
+    uniform Found found = put_row(o, db.feed_users[k]);
+    if (found != FOUND) return found;
+    put_digits(o, d, FEED_N + k);
+    put(o, CH_RBRACE);
+  }
+  PUT(o, T_POSTS_END);
+  return FOUND;
+}
+
+// Writes the feed object. False if a read failed; what `o` holds is then dropped.
+FN flag put_feed(uniform Out &o) {
+  if (!open_cursors()) return false;
+  if (db.tail_ok) {
+    const uniform Out start = o;
+    uniform Found found = put_feed_tail(o);
+    if (found != MISSING) return found == FOUND;
+    o = start;
+  }
+  return put_feed_sql(o);
+}

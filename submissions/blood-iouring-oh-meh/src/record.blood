@@ -1,0 +1,95 @@
+/// SQLite record format: a header of varint serial types, then the values.
+/// https://www.sqlite.org/fileformat2.html#record_format
+namespace feed
+
+/// Reads a varint at `i` and moves `i` past it; `None` if it runs past the end. Most are
+/// one byte.
+@inline(always)
+pub fn varint(p: Mem, mut i: u64) -> Option<u64> needs { std.Unsafe } {
+    if i >= p.len { return .None }
+    let b = p.at(i)
+    if b >= 0x80 { return long_varint(p, mut i) }
+    i += 1
+    .Some(b.to_u64())
+}
+
+fn long_varint(p: Mem, mut i: u64) -> Option<u64> needs { std.Unsafe } {
+    let v: u64 = 0
+    for k in 0..9u64 {
+        if i >= p.len { return .None }
+        let b = p.at(i).to_u64()
+        i += 1
+        // The ninth byte gives all eight of its bits.
+        if k == 8 { return .Some((v << 8) | b) }
+        v = (v << 7) | (b & 0x7F)
+        if b < 0x80 { break }
+    }
+    .Some(v)
+}
+
+/// The byte length of a value of serial type `t`.
+@inline
+fn serial_len(t: u64) -> u64 {
+    if t >= 12 { return (t - 12) >> 1 }
+    if t <= 4 { return t }
+    if t == 5 { return 6 }
+    if t <= 7 { 8 } else { 0 }
+}
+
+/// The serial types and offsets of a record's first four columns.
+@derive(Copy)
+pub struct Rec {
+    ncols: u64 = 0
+    types: [u64; 4] = [0; 4]
+    at: [u64; 4] = [0; 4]
+}
+
+/// Decodes up to four columns of the record `p`. False if the header or a column does not
+/// fit the record, in which case no column may be read.
+pub fn Rec.decode(mut r: Rec, p: Mem) -> bool needs { std.Unsafe } {
+    r.ncols = 0
+    let i: u64 = 0
+    let .Some(hdr) = varint(p, mut i) else { return false }
+    if hdr > p.len { return false }
+    let off = hdr
+    let n: u64 = 0
+    while i < hdr && n < 4 {
+        let .Some(t) = varint(p, mut i) else { return false }
+        if serial_len(t) > p.len - off { return false }
+        r.types[n] = t
+        r.at[n] = off
+        off += serial_len(t)
+        n += 1
+    }
+    r.ncols = n
+    true
+}
+
+@inline
+pub fn Rec.int_at(r: Rec, p: Mem, col: u64) -> i64 needs { std.Unsafe } requires col < r.ncols {
+    int_value(p, r.types[col], r.at[col])
+}
+
+/// The integer of serial type `t` at `at`; any other type reads as 0.
+@inline(always)
+fn int_value(p: Mem, t: u64, at: u64) -> i64 needs { std.Unsafe } {
+    if t > 6 { return if t == 9 { 1 } else { 0 } }
+    p.int_be(at, serial_len(t))
+}
+
+/// The first column of the record `p` as an integer, without decoding the rest. `None` if
+/// it does not fit the record.
+@inline(always)
+pub fn first_int(p: Mem) -> Option<i64> needs { std.Unsafe } {
+    let i: u64 = 0
+    let hdr = varint(p, mut i)?
+    if i >= hdr || hdr > p.len { return .None }
+    let t = varint(p, mut i)?
+    if serial_len(t) > p.len - hdr { return .None }
+    .Some(int_value(p, t, hdr))
+}
+
+@inline
+pub fn Rec.bytes_at(r: Rec, p: Mem, col: u64) -> Mem requires col < r.ncols {
+    p.sub(r.at[col], r.at[col] + serial_len(r.types[col]))
+}

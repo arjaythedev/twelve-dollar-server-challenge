@@ -9,14 +9,13 @@ fn database(env: &Env) -> Database {
     // they wait for the write lock instead of failing with "database is locked".
     let path: String = env.require("SQLITE_PATH");
     database.default = "sqlite".to_owned();
-    database
-        .add_connection(
-            "sqlite",
-            ConnectionConfig::new(format!(
-                "sqlite://{path}?journal_mode=wal&synchronous=normal&busy_timeout=5000"
-            )),
-        )
-        .apply_env(env);
+    // Map the file once. Each connection keeps a 512 KB private cache instead of SQLite's 2 MB default.
+    let connection = ConnectionConfig::new(format!(
+        "sqlite://{path}?journal_mode=wal&synchronous=normal&busy_timeout=5000"
+    ))
+    .initialize("PRAGMA mmap_size = 268435456")
+    .initialize("PRAGMA cache_size = -512");
+    database.add_connection("sqlite", connection).apply_env(env);
 
     database
 }

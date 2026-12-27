@@ -1,0 +1,57 @@
+/// Reads the environment, starts the server and its checkpoint thread, and runs the loop.
+namespace feed
+
+const CKPT_INTERVAL_MS: i32 = 250
+
+/// An environment variable's bytes, or `default` if it is unset. They are taken as they are,
+/// so a secret need not be UTF-8.
+fn env_or(name: str, default: str) -> Vec<u8> needs { std.sys.Env } {
+    if std.os.env_bytes(name) is .Some(b) { std.slice.to_vec<u8>(b.view_of()) } else { std.slice.to_vec<u8>(default) }
+}
+
+/// The same with a trailing NUL, for C.
+fn env_c(name: str, default: str) -> Vec<u8> needs { std.sys.Env } {
+    let text = env_or(name, default)
+    text.push(0)
+    text
+}
+
+/// A test-only override, if it is set to a number.
+fn override(name: str) -> Option<i64> needs { std.sys.Env } {
+    let v = parse_uint(env_or(name, ""))
+    if v < 0 { .None } else { .Some(v) }
+}
+
+fn serve() needs { Io, std.sys.Env } fails { Fatal } {
+    let port = parse_uint(env_or("PORT", "3000"))
+    if port < 1 || port > 65_535 { fail Fatal { why: "PORT must be a number from 1 to 65535" } }
+    let c = Config {
+        db_path: env_c("SQLITE_PATH", "")
+        host: env_c("HOST", "127.0.0.1")
+        port: port.to_i32()
+        secret: env_or("JWT_SECRET", "twelve-dollar-challenge")
+        wal_hold: override("FEED_WAL_HOLD_OVERRIDE")
+        table: override("FEED_TABLE_OVERRIDE")
+        nbufs: override("FEED_NBUFS_OVERRIDE")
+    }
+    if c.db_path.len() == 1 { fail Fatal { why: "SQLITE_PATH is required" } }
+    let s = Server.new(c)?
+    if Shim.checkpointer_start(c.db_path, CKPT_INTERVAL_MS) != 0 { fail Fatal { why: "cannot start the checkpoint thread" } }
+    let binary_ok: i32 = 0
+    let kb = Shim.lock_code(mut binary_ok) / 1024
+    let partly = if binary_ok != 0 { "" } else { " (the binary itself only partly: RLIMIT_MEMLOCK)" }
+    std.sys.Stdio.eprintln("locked $kb KB of code and read-only data$partly")
+    let plan = if s.db.tail_ok { "on" } else { "off" }
+    std.sys.Stdio.eprintln(
+        "blood server listening on port $port (descriptor table ${s.table} x up to ${s.max_rings} rings, tail plan $plan)",
+    )
+    let inbox = Inbox.new()
+    s.run(mut inbox)?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    provide { std.Unsafe, Shim } {
+        try { serve()? } catch { Fatal { why } => std.sys.Stdio.eprintln(why) }
+    }
+    1
+}

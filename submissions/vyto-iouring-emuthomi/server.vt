@@ -1,0 +1,1126 @@
+// The twelve-dollar-server-challenge feed API in Vyto, on io_uring.
+//
+// One process drives every socket itself through vyto/net/uring: no HTTP
+// framework, no epoll, no file descriptor per connection. SQLite runs inline
+// through vyto/db/sqlite, one transaction per batch of completions.
+//
+// Config comes from the environment, as SPEC.md says: SQLITE_PATH,
+// JWT_SECRET, HOST and PORT.
+//
+// The loop, once per pass:
+//   1. wait on the rings, then take every completion they have;
+//   2. accepts get a receive armed; each received chunk is parsed where the
+//      kernel put it, and each complete request is answered into one shared
+//      output buffer. The first request that touches the database opens a
+//      transaction (BEGIN), and every later one in the pass runs inside it;
+//   3. COMMIT, once, for the whole pass;
+//   4. only then are the responses handed to the kernel to send. A 201 is
+//      never sent before its row is committed (rule 6). If COMMIT fails,
+//      nothing from the pass is sent and its connections are closed.
+import { Ring, bufferId, CQE_F_MORE, CQE_F_BUFFER, ENOBUFS, EAGAIN, ECANCELED, raiseFileLimit } from "vyto/net/uring";
+import { socket_listen_reuseport, Socket } from "vyto/net/socket";
+import { Db, Stmt, STEP_ROW, STEP_DONE, dbInt, dbText } from "vyto/db";
+import { sqlite } from "vyto/db/sqlite";
+import { StringBuilder, charCount } from "vyto/util/text";
+import { json_parse, json_quote, json_quote_into } from "vyto/util/json";
+import { hmac_sha256 } from "vyto/crypto";
+import { base64url_encode, base64_decode, mime_bytes } from "vyto/util/mime";
+import { unixSec, monoMs, sleepMs } from "vyto/util/time";
+import { date_from_unix, date_format } from "vyto/util/date";
+import { getenv, pid, pidAlive, spawnDetached, exit } from "vyto/os";
+
+const POST_SQL: string = "SELECT p.id, p.body, p.created_at, u.username, (SELECT count(*) FROM likes l WHERE l.post_id = p.id) FROM posts p JOIN users u ON u.id = p.user_id";
+const MAX_BODY_CHARS: int = 500;
+
+// ---- tags ---------------------------------------------------------------
+// Every operation carries a 64-bit tag, and its completion hands it back:
+//   bits 0-3 kind, 4-8 ring, 9-28 slot (or listener), 29-36 output buffer
+//   (sends), 37 and up the slot's generation.
+// The generation changes when a slot is closed, so a completion meant for
+// the slot's previous connection is recognised and dropped.
+const K_ACCEPT: int = 1;
+const K_RECV: int = 2;
+const K_SEND: int = 3;
+const K_CLOSE: int = 4;
+const K_CANCEL: int = 5;
+const OWN_BUF: int = 255;    // a send from the connection's own buffer, not a shared one
+
+fn tag(kind: int, ring: int, slot: int, ob: int, gen: int): int {
+    return kind | (ring << 4) | (slot << 9) | (ob << 29) | (gen << 37);
+}
+
+// ---- transport limits ----------------------------------------------------
+const LISTENERS: int = 8;          // SO_REUSEPORT queues: each is capped at somaxconn
+const BACKLOG: int = 4096;
+const ACCEPTS_EACH: int = 16;      // accepts kept in flight per listener
+const MAX_RINGS: int = 16;
+const SQ_ENTRIES: int = 4096;
+const CQ_ENTRIES: int = 32768;
+const BUF_COUNT: int = 2048;       // provided receive buffers per ring
+const BUF_SIZE: int = 2048;
+const MAX_HEAD: int = 8192;        // request line and headers
+const MAX_BODY: int = 65536;
+const PAUSE_AT: int = 262144;      // unsent output at which a connection stops being read
+const MAX_QUEUED: int = 4194304;   // and at which it is closed (one chunk can overshoot the pause)
+
+// Connection flags.
+const F_CLOSE_AFTER: int = 1;      // close once what is owed has been sent
+const F_NEED_RECV: int = 2;        // the receive ended (ENOBUFS): arm it again
+const F_CONTINUED: int = 4;        // "100 Continue" already sent for this request
+const F_PAUSED: int = 8;           // too much output unsent: not reading until it drains
+const F_RECV_ARMED: int = 16;      // a receive is pending on the slot
+
+// Slot states.
+const S_FREE: int = 0;
+const S_OPEN: int = 1;
+const S_CLOSING: int = 2;
+
+// ---- the application -----------------------------------------------------
+
+class App {
+    db: Db;
+    feed: Stmt; one: Stmt; ins: Stmt; like: Stmt; exists: Stmt; ping: Stmt;
+    begin_st: Stmt; commit_st: Stmt; rollback_st: Stmt;
+    in_txn: bool;
+    key: byte[];
+    path: string;
+    started_ms: int;
+    uid: int; uname: string;
+
+    fn init(path: string, secret: string, checkpointer: bool) {
+        this.path = path;
+        this.key = mime_bytes(secret);
+        this.started_ms = monoMs() as int;
+        this.db = new Db(sqlite(path).wal(true).busyTimeout(5000));
+        // WAL with synchronous=NORMAL: a 201 means the row is committed.
+        let _ = this.db.execRaw("PRAGMA synchronous=NORMAL");
+        // Checkpoints write and fsync the database file. With the helper
+        // running they happen there; this process only checkpoints itself if
+        // the helper falls far behind (65,536 pages, 256 MB of WAL).
+        if (checkpointer) { let _c = this.db.execRaw("PRAGMA wal_autocheckpoint=65536"); }
+        // One process, so one page cache: 64 MB keeps the hot part of the
+        // posts and likes indexes in it, where each miss would be a pread
+        // that copies a page. mmap measured worse: SQLite then makes a page
+        // object on every access instead of finding one in its cache.
+        let _k = this.db.execRaw("PRAGMA cache_size=-65536");
+        let cn = this.db.conn();
+        this.feed = cn.prepare(POST_SQL + " ORDER BY p.created_at DESC, p.id DESC LIMIT 20");
+        this.one = cn.prepare(POST_SQL + " WHERE p.id = ?");
+        this.ins = cn.prepare("INSERT INTO posts (user_id, body) VALUES (?, ?) RETURNING id, created_at");
+        this.like = cn.prepare("INSERT INTO likes (user_id, post_id) VALUES (?, ?) ON CONFLICT (user_id, post_id) DO NOTHING");
+        this.exists = cn.prepare("SELECT 1 FROM posts WHERE id = ?");
+        this.ping = cn.prepare("SELECT 1");
+        this.begin_st = cn.prepare("BEGIN");
+        this.commit_st = cn.prepare("COMMIT");
+        this.rollback_st = cn.prepare("ROLLBACK");
+        // A database without the challenge's tables prepares nothing, and a
+        // null statement would fault on the first request. Refuse to start.
+        if (this.feed == null || this.one == null || this.ins == null || this.like == null
+            || this.exists == null || this.ping == null || this.begin_st == null
+            || this.commit_st == null || this.rollback_st == null) {
+            print("cannot prepare the queries on " + path + ": is it the seeded challenge database?");
+            exit(1);
+        }
+    }
+
+    // Opens the pass's transaction, on the first request that needs one.
+    // Every statement is reset as soon as its rows are read, as before: a
+    // statement left on a row would hold the transaction's snapshot past
+    // COMMIT.
+    fn begin() {
+        if (this.in_txn) { return; }
+        let st = this.begin_st;
+        st.reset();
+        let rc = st.step();
+        st.reset();
+        this.in_txn = rc == STEP_DONE;
+    }
+
+    // Ends the pass's transaction. False if it could not commit, and then
+    // nothing written in it may be reported.
+    fn commit(): bool {
+        if (!this.in_txn) { return true; }
+        this.in_txn = false;
+        let st = this.commit_st;
+        st.reset();
+        let ok = st.step() == STEP_DONE;
+        st.reset();
+        if (!ok) {
+            let rb = this.rollback_st;
+            rb.reset();
+            let _ = rb.step();
+            rb.reset();
+        }
+        return ok;
+    }
+
+    fn post_json(sb: StringBuilder, st: Stmt) {
+        // The direct readers: no Value per cell. created_at never needs
+        // escaping, so its bytes go from SQLite's buffer straight into sb.
+        sb.append("{\"id\":").appendInt(st.columnInt(0)).append(",\"body\":");
+        json_quote_into(sb, st.columnText(1));
+        sb.append(",\"created_at\":\"");
+        st.appendText(2, sb);
+        sb.append("\",\"author\":");
+        json_quote_into(sb, st.columnText(3));
+        sb.append(",\"like_count\":").appendInt(st.columnInt(4)).append("}");
+    }
+
+    // Checks a bearer token: "" when it is good (and sets uid and uname),
+    // otherwise the 401's message. HS256 only; the signature and exp are
+    // checked on every request.
+    fn auth(h: string): string {
+        if (!h.starts_with("Bearer ")) { return "missing bearer token"; }
+        let t = h.slice(7, h.len);
+        let d1 = t.index_of(".");
+        if (d1 <= 0) { return "invalid or expired token"; }
+        let rest = t.slice(d1 + 1, t.len);
+        let d2 = rest.index_of(".");
+        if (d2 <= 0) { return "invalid or expired token"; }
+        let sig = rest.slice(d2 + 1, rest.len);
+        if (sig.len == 0 || sig.index_of(".") >= 0) { return "invalid or expired token"; }
+        let want = base64url_encode(hmac_sha256(this.key, mime_bytes(t.slice(0, d1 + 1 + d2))));
+        if (!same_text(want, sig)) { return "invalid or expired token"; }
+        let hb = base64_decode(t.slice(0, d1));
+        let head = json_parse(strbytes(hb, hb.len));
+        let alg = head.get("alg");
+        if (head.parseError() != "" || !alg.isStr() || alg.asString() != "HS256") {
+            return "invalid or expired token";
+        }
+        let pb = base64_decode(rest.slice(0, d2));
+        let p = json_parse(strbytes(pb, pb.len));
+        if (p.parseError() != "" || !p.isObj()) { return "invalid or expired token"; }
+        let exp = p.get("exp");
+        if (!exp.isNum() || exp.asInt() <= unixSec() as int) { return "invalid or expired token"; }
+        let sub = p.get("sub");
+        let name = p.get("username");
+        if (!sub.isStr() || !name.isStr()) { return "invalid token payload"; }
+        let id = positive_int(sub.asString());
+        if (id <= 0) { return "invalid token payload"; }
+        this.uid = id;
+        this.uname = name.asString();
+        return "";
+    }
+}
+
+// A positive decimal integer made only of digits ("0", "-1", "abc", "1.5" and
+// "" are not), or -1. Up to 18 digits, so it cannot overflow.
+fn positive_int(s: string): int {
+    if (s.len == 0 || s.len > 18) { return -1; }
+    let v = 0;
+    for (let i in 0..s.len) {
+        let c = s[i];
+        if (c < 48 || c > 57) { return -1; }
+        v = v * 10 + (c - 48);
+    }
+    if (v <= 0) { return -1; }
+    return v;
+}
+
+// The same, over bytes [lo, hi) of a request.
+fn positive_int_at(b: byte[], lo: int, hi: int): int {
+    if (hi <= lo || hi - lo > 18) { return -1; }
+    let v = 0;
+    for (let i in lo..hi) {
+        let c = b[i] as int;
+        if (c < 48 || c > 57) { return -1; }
+        v = v * 10 + (c - 48);
+    }
+    if (v <= 0) { return -1; }
+    return v;
+}
+
+// Equal, compared in time that does not depend on where they first differ,
+// so the signature check does not tell an attacker how much of a guess was
+// right.
+fn same_text(a: string, b: string): bool {
+    if (a.len != b.len) { return false; }
+    let diff = 0;
+    for (let i in 0..a.len) { diff = diff | (a[i] ^ b[i]); }
+    return diff == 0;
+}
+
+// ---- HTTP requests --------------------------------------------------------
+
+const M_OTHER: int = 0;
+const M_GET: int = 1;
+const M_POST: int = 2;
+
+// One parsed request: offsets into the bytes it was parsed from, which stay
+// put until it has been answered.
+class Req {
+    meth: int;
+    path_lo: int; path_hi: int;
+    auth_lo: int; auth_hi: int;    // auth_lo < 0: no Authorization header
+    clen: int;
+    body_lo: int;
+    head_done: bool;               // the head is complete (the body may not be)
+    http10: bool;
+    conn_close: bool;
+    conn_keep: bool;
+    expect: bool;                  // Expect: 100-continue
+    fn keepAlive(): bool {
+        if (this.http10) { return this.conn_keep; }
+        return !this.conn_close;
+    }
+}
+
+// b[lo, lo + lit.len) equals lit, ASCII case ignored (lit is lower case).
+fn ieq(b: byte[], lo: int, len: int, lit: string): bool {
+    if (len != lit.len) { return false; }
+    for (let k in 0..len) {
+        let c = b[lo + k] as int;
+        if (c >= 65 && c <= 90) { c = c + 32; }
+        if (c != lit[k]) { return false; }
+    }
+    return true;
+}
+
+fn same_at(b: byte[], lo: int, lit: string): bool {
+    for (let k in 0..lit.len) {
+        if (b[lo + k] as int != lit[k]) { return false; }
+    }
+    return true;
+}
+
+// Parses one request from b[lo, hi). Returns where it ends when it is all
+// there, 0 when more bytes are needed, or minus the status to refuse it with
+// (the connection is then closed).
+fn parse(b: byte[], lo: int, hi: int, q: Req): int {
+    q.head_done = false;
+    // The head ends at the first empty line.
+    let end = -1;
+    let i = lo;
+    while (i + 3 < hi) {
+        if (b[i + 3] as int == 10) {
+            if (b[i] as int == 13 && b[i + 1] as int == 10 && b[i + 2] as int == 13) { end = i + 4; break; }
+            i += 1;
+        } else if (b[i + 3] as int == 13) {
+            i += 1;
+        } else {
+            i += 4;
+        }
+    }
+    if (end < 0) {
+        if (hi - lo > MAX_HEAD) { return -431; }
+        return 0;
+    }
+    if (end - lo > MAX_HEAD) { return -431; }
+    // Request line: METHOD SP TARGET SP HTTP/1.x CRLF
+    let sp = lo;
+    while (sp < end && b[sp] as int != 32) { sp += 1; }
+    q.meth = M_OTHER;
+    if (sp - lo == 3 && same_at(b, lo, "GET")) { q.meth = M_GET; }
+    else if (sp - lo == 4 && same_at(b, lo, "POST")) { q.meth = M_POST; }
+    let t = sp + 1;
+    let sp2 = t;
+    while (sp2 < end && b[sp2] as int != 32) { sp2 += 1; }
+    if (sp2 >= end || sp2 == t) { return -400; }
+    q.path_lo = t;
+    let ph = t;
+    while (ph < sp2 && b[ph] as int != 63) { ph += 1; }   // up to '?'
+    q.path_hi = ph;
+    let v = sp2 + 1;
+    if (v + 10 > end || !same_at(b, v, "HTTP/1.")) { return -400; }
+    let minor = b[v + 7] as int;
+    if (minor != 48 && minor != 49) { return -400; }
+    q.http10 = minor == 48;
+    if (b[v + 8] as int != 13 || b[v + 9] as int != 10) { return -400; }
+    // Headers.
+    q.auth_lo = -1;
+    q.auth_hi = -1;
+    q.clen = 0;
+    q.conn_close = false;
+    q.conn_keep = false;
+    q.expect = false;
+    let ls = v + 10;
+    while (ls < end - 2) {
+        let le = ls;
+        while (b[le] as int != 13) { le += 1; }
+        let colon = ls;
+        while (colon < le && b[colon] as int != 58) { colon += 1; }
+        if (colon == le || colon == ls) { return -400; }
+        let vs = colon + 1;
+        while (vs < le && (b[vs] as int == 32 || b[vs] as int == 9)) { vs += 1; }
+        let ve = le;
+        while (ve > vs && (b[ve - 1] as int == 32 || b[ve - 1] as int == 9)) { ve -= 1; }
+        let nlen = colon - ls;
+        let c0 = (b[ls] as int) | 32;
+        if (c0 == 97 && ieq(b, ls, nlen, "authorization")) {
+            q.auth_lo = vs;
+            q.auth_hi = ve;
+        } else if (c0 == 99 && ieq(b, ls, nlen, "content-length")) {
+            if (ve == vs || ve - vs > 9) { return -400; }
+            let n = 0;
+            for (let k in vs..ve) {
+                let c = b[k] as int;
+                if (c < 48 || c > 57) { return -400; }
+                n = n * 10 + (c - 48);
+            }
+            q.clen = n;
+        } else if (c0 == 99 && ieq(b, ls, nlen, "connection")) {
+            if (ieq(b, vs, ve - vs, "close")) { q.conn_close = true; }
+            else if (ieq(b, vs, ve - vs, "keep-alive")) { q.conn_keep = true; }
+        } else if (c0 == 116 && ieq(b, ls, nlen, "transfer-encoding")) {
+            return -501;                 // no chunked bodies; nothing here sends one
+        } else if (c0 == 101 && ieq(b, ls, nlen, "expect")) {
+            q.expect = ieq(b, vs, ve - vs, "100-continue");
+        }
+        ls = le + 2;
+    }
+    if (q.clen > MAX_BODY) { return -413; }
+    q.head_done = true;
+    q.body_lo = end;
+    if (end + q.clen > hi) { return 0; }
+    return end + q.clen;
+}
+
+// ---- the server ------------------------------------------------------------
+
+// One ring and the connections in its direct-descriptor table, as parallel
+// arrays indexed by slot: no object per connection.
+class Shard {
+    ring: Ring;
+    idx: int;
+    table: int;
+    open: int;            // slots holding a connection, closing ones included
+    accepts: int;         // accepts in flight: each will take a slot
+    gen: int[];
+    state: int[];
+    flags: int[];
+    inb: byte[][];        // a request still arriving; EMPTY otherwise
+    inlen: int[];
+    sending: int[];       // the output buffer a send in flight reads, -1 for none
+    soff: int[];          // that send's range
+    send_end: int[];
+    own: StringBuilder[]; // output this connection holds itself (after a short send)
+    queue: StringBuilder[]; // output waiting behind the send in flight
+    // Own buffers of closed connections that a send may still be reading,
+    // kept until its completion, by that send's tag.
+    dead_tag: int[]; dead_buf: StringBuilder[];
+
+    fn init(idx: int, table: int, empty: byte[]) {
+        this.idx = idx;
+        this.table = table;
+        this.ring = new Ring(SQ_ENTRIES, cq: CQ_ENTRIES, files: table);
+        if (!this.ring.ok()) { return; }
+        let rc = this.ring.provideBuffers(0, BUF_COUNT, BUF_SIZE);
+        if (rc < 0) { panic("io_uring buffer ring: " + str(rc)); }
+        this.gen = []; this.state = []; this.flags = []; this.inb = []; this.inlen = [];
+        this.sending = []; this.soff = []; this.send_end = []; this.own = []; this.queue = [];
+        this.dead_tag = []; this.dead_buf = [];
+        for (let i in 0..table) {
+            this.gen.push(0); this.state.push(S_FREE); this.flags.push(0);
+            this.inb.push(empty); this.inlen.push(0);
+            this.sending.push(-1); this.soff.push(0); this.send_end.push(0);
+            this.own.push(null); this.queue.push(null);
+        }
+    }
+    fn free(): int { return this.table - this.open - this.accepts; }
+}
+
+class Server {
+    app: App;
+    shards: Shard[];
+    listeners: Socket[];
+    armed: int[];         // accepts in flight per listener
+    empty: byte[];
+    files: int;           // slots per ring
+    q: Req;
+    body: StringBuilder;  // the response body being built
+    arenas: StringBuilder[];   // output buffers; a pass writes every response into one
+    refs: int[];          // sends in flight reading each
+    cur: int;             // the pass's output buffer
+    // Responses written this pass, sent after COMMIT: ring, slot, range.
+    r_shard: int[]; r_slot: int[]; r_lo: int[]; r_hi: int[];
+    // Connections to look at once the pass's sends are out.
+    later_shard: int[]; later_slot: int[];
+    date_sec: int;
+    date_line: string;
+    last_n: int;
+    conns: int;
+
+    fn init(app: App, host: string, port: int) {
+        this.app = app;
+        this.empty = bytes(0);
+        this.q = new Req();
+        this.body = new StringBuilder(8192);
+        this.arenas = []; this.refs = [];
+        this.r_shard = []; this.r_slot = []; this.r_lo = []; this.r_hi = [];
+        this.later_shard = []; this.later_slot = [];
+        this.date_sec = -1;
+        this.date_line = "";
+        // A direct-descriptor table may be as large as the file limit.
+        let lim = raiseFileLimit();
+        this.files = 65535;
+        if (lim > 0 && lim < this.files) { this.files = lim; }
+        this.shards = [];
+        this.add_shard();
+        this.listeners = [];
+        this.armed = [];
+        for (let i in 0..LISTENERS) {
+            let s = socket_listen_reuseport(host, port, BACKLOG);
+            if (s == null || !s.isValid()) { panic("cannot listen on " + host + ":" + str(port)); }
+            this.listeners.push(s);
+            this.armed.push(0);
+        }
+    }
+
+    fn add_shard(): bool {
+        if (this.shards.len >= MAX_RINGS) { return false; }
+        let sh = new Shard(this.shards.len, this.files, this.empty);
+        if (!sh.ring.ok()) {
+            if (this.shards.len == 0) { panic("io_uring is unavailable: error " + str(sh.ring.error())); }
+            return false;
+        }
+        this.shards.push(sh);
+        return true;
+    }
+
+    // The ring new connections go to: the first with room, adding one when
+    // every table is nearly full.
+    fn accepting(): Shard? {
+        for (let sh in this.shards) {
+            if (sh.free() > ACCEPTS_EACH * LISTENERS) { return sh; }
+        }
+        if (this.add_shard()) { return this.shards[this.shards.len - 1]; }
+        return null;
+    }
+
+    // Keeps ACCEPTS_EACH accepts in flight on every listener. Single-shot
+    // accepts, so a table never fills under a multishot accept that would
+    // take a connection off the queue only to reset it.
+    fn arm_accepts() {
+        for (let l in 0..this.listeners.len) {
+            while (this.armed[l] < ACCEPTS_EACH) {
+                let sh = this.accepting();
+                if (sh == null) { return; }
+                if (!sh.ring.accept(this.listeners[l].fd, tag(K_ACCEPT, sh.idx, l, 0, 0))) { return; }
+                sh.accepts += 1;
+                this.armed[l] += 1;
+            }
+        }
+    }
+
+    fn refresh_date() {
+        let now = unixSec() as int;
+        if (now == this.date_sec) { return; }
+        this.date_sec = now;
+        this.date_line = "Date: " + date_format(date_from_unix(now as i64), "%a, %d %b %Y %H:%M:%S GMT") + "\r\n";
+    }
+
+    // An output buffer no send is reading, for this pass.
+    fn pick_arena() {
+        if (this.cur >= 0 && this.cur < this.arenas.len && this.refs[this.cur] == 0) {
+            this.arenas[this.cur].clear();
+            return;
+        }
+        for (let i in 0..this.arenas.len) {
+            if (this.refs[i] == 0) { this.cur = i; this.arenas[i].clear(); return; }
+        }
+        if (this.arenas.len >= OWN_BUF) { panic("too many output buffers in flight"); }
+        this.arenas.push(new StringBuilder(1 << 20));
+        this.refs.push(0);
+        this.cur = this.arenas.len - 1;
+    }
+
+    fn run() {
+        this.cur = -1;
+        this.arm_accepts();
+        while (true) {
+            this.wait();
+            this.refresh_date();
+            this.pick_arena();
+            let n = 0;
+            for (let sh in this.shards) {
+                while (true) {
+                    let got = sh.ring.reap();
+                    for (let i in 0..got) { this.complete(sh, sh.ring.tagAt(i), sh.ring.resAt(i), sh.ring.flagsAt(i)); }
+                    n += got;
+                    if (got < 4096) { break; }
+                }
+            }
+            this.last_n = n;
+            this.finish_pass();
+        }
+    }
+
+    // Waits for work. Busy, it asks for a batch (a third of the connections,
+    // at most 64) or 1 ms, whichever comes first, so the syscalls and the
+    // COMMIT are shared by more requests; idle, it wakes on the first
+    // completion. Other rings get a non-blocking pass each, and while there
+    // is more than one the wait is always timed.
+    fn wait() {
+        for (let i in 1..this.shards.len) { let _ = this.shards[i].ring.submit(); }
+        let want = 1;
+        let timeout = -1;
+        if (this.last_n >= 4) {
+            want = this.conns / 3;
+            if (want > 64) { want = 64; }
+            if (want < 1) { want = 1; }
+            timeout = 1000;
+        }
+        if (this.shards.len > 1) { timeout = 1000; }
+        let _w = this.shards[0].ring.wait(want, timeout);
+    }
+
+    fn complete(sh: Shard, t: int, res: int, fl: int) {
+        let kind = t & 15;
+        let slot = (t >> 9) & 0xFFFFF;
+        if (kind == K_RECV) {
+            // A buffer goes back whatever the generation: it was taken.
+            let gen = t >> 37;
+            if (gen != sh.gen[slot] || sh.state[slot] != S_OPEN) {
+                if ((fl & CQE_F_BUFFER) != 0) { sh.ring.putBuffer(0, bufferId(fl)); }
+                return;
+            }
+            this.on_recv(sh, slot, res, fl);
+        } else if (kind == K_SEND) {
+            this.on_send(sh, slot, (t >> 29) & 255, t >> 37, res);
+        } else if (kind == K_ACCEPT) {
+            this.on_accept(sh, slot, res);
+        } else if (kind == K_CLOSE) {
+            sh.state[slot] = S_FREE;
+            sh.open -= 1;
+            this.conns -= 1;
+        }
+    }
+
+    fn on_accept(sh: Shard, l: int, res: int) {
+        sh.accepts -= 1;
+        this.armed[l] -= 1;
+        if (res < 0) { return; }       // ENFILE etc.: arm_accepts tries elsewhere
+        let slot = res;
+        sh.open += 1;
+        this.conns += 1;
+        sh.gen[slot] = (sh.gen[slot] + 1) & 0x3FFFFFF;
+        sh.state[slot] = S_OPEN;
+        sh.flags[slot] = 0;
+        sh.inlen[slot] = 0;
+        sh.sending[slot] = -1;
+        this.arm_recv(sh, slot);
+    }
+
+    fn arm_recv(sh: Shard, slot: int) {
+        if (sh.ring.recv(slot, 0, tag(K_RECV, sh.idx, slot, 0, sh.gen[slot]))) {
+            sh.flags[slot] = sh.flags[slot] | F_RECV_ARMED;
+        }
+    }
+
+    fn on_recv(sh: Shard, slot: int, res: int, fl: int) {
+        if ((fl & CQE_F_MORE) == 0) { sh.flags[slot] = sh.flags[slot] & (0 - 1 - F_RECV_ARMED); }
+        if (res == ECANCELED) {
+            // Cancelled by a pause. If the pause has already ended, arm again.
+            if ((sh.flags[slot] & (F_PAUSED | F_CLOSE_AFTER)) == 0) {
+                sh.flags[slot] = sh.flags[slot] | F_NEED_RECV;
+                this.later(sh, slot);
+            }
+            return;
+        }
+        if (res <= 0) {
+            if (res == ENOBUFS) {
+                sh.flags[slot] = sh.flags[slot] | F_NEED_RECV;
+                this.later(sh, slot);
+                return;
+            }
+            // EOF or an error: close once what is owed has gone out.
+            sh.flags[slot] = sh.flags[slot] | F_CLOSE_AFTER;
+            this.later(sh, slot);
+            return;
+        }
+        let id = bufferId(fl);
+        let mem = sh.ring.buffers(0);
+        let lo = id * BUF_SIZE;
+        if ((sh.flags[slot] & F_CLOSE_AFTER) != 0) {
+            sh.ring.putBuffer(0, id);       // a request after Connection: close is ignored
+        } else if ((sh.flags[slot] & F_PAUSED) != 0) {
+            // Arrived before the pause's cancel took effect: kept, not parsed.
+            this.append_input(sh, slot, mem, lo, res);
+            sh.ring.putBuffer(0, id);
+        } else if (sh.inlen[slot] == 0) {
+            // The usual case: whole requests, parsed where the kernel put them.
+            let used = this.serve(sh, slot, mem, lo, lo + res);
+            let left = lo + res - used;
+            if (left > 0) { this.keep_input(sh, slot, mem, used, left); }
+            sh.ring.putBuffer(0, id);
+        } else {
+            // The rest of a request that began in an earlier chunk.
+            this.append_input(sh, slot, mem, lo, res);
+            sh.ring.putBuffer(0, id);
+            this.serve_input(sh, slot);
+        }
+        if ((fl & CQE_F_MORE) == 0 && (sh.flags[slot] & (F_CLOSE_AFTER | F_PAUSED)) == 0) {
+            // The receive is no longer armed.
+            sh.flags[slot] = sh.flags[slot] | F_NEED_RECV;
+            this.later(sh, slot);
+        }
+    }
+
+    fn append_input(sh: Shard, slot: int, src: byte[], at: int, n: int) {
+        let have = sh.inlen[slot];
+        let buf = sh.inb[slot];
+        if (have + n > buf.len) {
+            let grown = bytes(have + n + 1024);
+            for (let k in 0..have) { grown[k] = buf[k]; }
+            buf = grown;
+            sh.inb[slot] = buf;
+        }
+        for (let k in 0..n) { buf[have + k] = src[at + k]; }
+        sh.inlen[slot] = have + n;
+    }
+
+    // Answers what the connection's own input buffer holds.
+    fn serve_input(sh: Shard, slot: int) {
+        let buf = sh.inb[slot];
+        let total = sh.inlen[slot];
+        let used = this.serve(sh, slot, buf, 0, total);
+        let left = total - used;
+        if (left == 0) {
+            sh.inb[slot] = this.empty;
+            sh.inlen[slot] = 0;
+        } else if (used > 0) {
+            for (let k in 0..left) { buf[k] = buf[used + k]; }
+            sh.inlen[slot] = left;
+        }
+    }
+
+    fn keep_input(sh: Shard, slot: int, src: byte[], at: int, n: int) {
+        let cap = n + 1024;
+        if (cap < 4096) { cap = 4096; }
+        let buf = bytes(cap);
+        for (let k in 0..n) { buf[k] = src[at + k]; }
+        sh.inb[slot] = buf;
+        sh.inlen[slot] = n;
+    }
+
+    fn later(sh: Shard, slot: int) {
+        this.later_shard.push(sh.idx);
+        this.later_slot.push(slot);
+    }
+
+    // Answers every complete request in b[lo, hi) and returns where the
+    // unanswered bytes start.
+    fn serve(sh: Shard, slot: int, b: byte[], lo: int, hi: int): int {
+        let out = this.arenas[this.cur];
+        let start = out.len();
+        let pos = lo;
+        let q = this.q;
+        while (pos < hi) {
+            let qb = sh.queue[slot];
+            if (qb != null && qb.len() >= PAUSE_AT) {
+                // The client is not reading what it asked for. Stop reading
+                // what it sends until that drains; the rest waits unparsed.
+                this.pause(sh, slot);
+                break;
+            }
+            let e = parse(b, pos, hi, q);
+            if (e == 0) {
+                if (q.head_done && q.expect && (sh.flags[slot] & F_CONTINUED) == 0) {
+                    out.append("HTTP/1.1 100 Continue\r\n\r\n");
+                    sh.flags[slot] = sh.flags[slot] | F_CONTINUED;
+                }
+                break;
+            }
+            if (e < 0) {
+                sh.flags[slot] = sh.flags[slot] | F_CLOSE_AFTER;
+                this.reply_error(out, -e, true);
+                pos = hi;
+                break;
+            }
+            sh.flags[slot] = sh.flags[slot] & (0 - 1 - F_CONTINUED);
+            let keep = q.keepAlive();
+            if (!keep) { sh.flags[slot] = sh.flags[slot] | F_CLOSE_AFTER; }
+            this.handle(out, b, q, !keep);
+            pos = e;
+            if (!keep) { pos = hi; break; }
+        }
+        let end = out.len();
+        if (end > start) {
+            this.r_shard.push(sh.idx); this.r_slot.push(slot);
+            this.r_lo.push(start); this.r_hi.push(end);
+        }
+        return pos;
+    }
+
+    fn reply_error(out: StringBuilder, code: int, close: bool) {
+        let msg = "bad request";
+        if (code == 413) { msg = "request body too large"; }
+        else if (code == 431) { msg = "request header fields too large"; }
+        else if (code == 501) { msg = "not implemented"; }
+        this.body.clear();
+        this.body.append("{\"error\":\"").append(msg).append("\"}");
+        this.reply(out, code, close);
+    }
+
+    // Writes the response whose body is in this.body.
+    fn reply(out: StringBuilder, code: int, close: bool) {
+        out.append(status_line(code));
+        out.append("Content-Type: application/json\r\nContent-Length: ").appendInt(this.body.len()).append("\r\n");
+        out.append(this.date_line);
+        if (close) { out.append("Connection: close\r\n"); }
+        else if (this.q.http10) { out.append("Connection: keep-alive\r\n"); }
+        out.append("\r\n");
+        out.appendFrom(this.body, 0, this.body.len());
+    }
+
+    fn fail(out: StringBuilder, code: int, msg: string, close: bool) {
+        this.body.clear();
+        this.body.append("{\"error\":\"").append(msg).append("\"}");
+        this.reply(out, code, close);
+    }
+
+    // Routes one request. GET /health, GET /feed, GET /posts/:id,
+    // POST /posts, POST /posts/:id/like; anything else is 404.
+    fn handle(out: StringBuilder, b: byte[], q: Req, close: bool) {
+        let lo = q.path_lo;
+        let hi = q.path_hi;
+        let n = hi - lo;
+        if (q.meth == M_GET) {
+            if (n == 5 && same_at(b, lo, "/feed")) { this.get_feed(out, close); return; }
+            if (n > 7 && same_at(b, lo, "/posts/")) {
+                this.get_post(out, positive_int_at(b, lo + 7, hi), close);
+                return;
+            }
+            if (n == 7 && same_at(b, lo, "/health")) { this.get_health(out, close); return; }
+        } else if (q.meth == M_POST) {
+            if (n == 6 && same_at(b, lo, "/posts")) { this.new_post(out, b, q, close); return; }
+            if (n > 12 && same_at(b, lo, "/posts/") && same_at(b, hi - 5, "/like")) {
+                let id_hi = hi - 5;
+                let ok = true;
+                for (let k in lo + 7..id_hi) { if (b[k] as int == 47) { ok = false; } }
+                if (ok) { this.like(out, b, q, lo + 7, id_hi, close); return; }
+            }
+        }
+        this.fail(out, 404, "not found", close);
+    }
+
+    fn bearer(b: byte[], q: Req): string {
+        if (q.auth_lo < 0) { return ""; }
+        return strbytes(b, q.auth_lo, q.auth_hi);
+    }
+
+    fn get_health(out: StringBuilder, close: bool) {
+        let app = this.app;
+        app.begin();
+        let st = app.ping;
+        st.reset();
+        this.body.clear();
+        if (st.step() != STEP_ROW) {
+            let why = app.db.error();
+            st.reset();
+            this.body.append("{\"status\":\"degraded\",\"db\":\"unreachable\",\"error\":").append(json_quote(why)).append("}");
+            this.reply(out, 503, close);
+            return;
+        }
+        st.reset();
+        let up = ((monoMs() as int) - app.started_ms) / 1000;
+        this.body.append("{\"status\":\"ok\",\"db\":\"ok\",\"uptime_s\":").appendInt(up).append("}");
+        this.reply(out, 200, close);
+    }
+
+    fn get_feed(out: StringBuilder, close: bool) {
+        let app = this.app;
+        app.begin();
+        let st = app.feed;
+        st.reset();
+        let sb = this.body;
+        sb.clear();
+        sb.append("{\"posts\":[");
+        let n = 0;
+        while (st.step() == STEP_ROW) {
+            if (n > 0) { sb.append(","); }
+            app.post_json(sb, st);
+            n += 1;
+        }
+        st.reset();
+        sb.append("]}");
+        this.reply(out, 200, close);
+    }
+
+    fn get_post(out: StringBuilder, id: int, close: bool) {
+        if (id <= 0) { this.fail(out, 400, "invalid post id", close); return; }
+        let app = this.app;
+        app.begin();
+        let st = app.one;
+        st.reset();
+        let _ = st.bind(1, dbInt(id));
+        if (st.step() != STEP_ROW) { st.reset(); this.fail(out, 404, "post not found", close); return; }
+        let sb = this.body;
+        sb.clear();
+        sb.append("{\"post\":");
+        app.post_json(sb, st);
+        st.reset();
+        sb.append("}");
+        this.reply(out, 200, close);
+    }
+
+    fn like(out: StringBuilder, b: byte[], q: Req, id_lo: int, id_hi: int, close: bool) {
+        let app = this.app;
+        // Auth first, then the id (SPEC.md).
+        let a = app.auth(this.bearer(b, q));
+        if (a != "") { this.fail(out, 401, a, close); return; }
+        let id = positive_int_at(b, id_lo, id_hi);
+        if (id <= 0) { this.fail(out, 400, "invalid post id", close); return; }
+        app.begin();
+        let ex = app.exists;
+        ex.reset();
+        let _ = ex.bind(1, dbInt(id));
+        let found = ex.step() == STEP_ROW;
+        ex.reset();
+        if (!found) { this.fail(out, 404, "post not found", close); return; }
+        let lk = app.like;
+        lk.reset();
+        let _b = lk.bind(1, dbInt(app.uid));
+        let _c = lk.bind(2, dbInt(id));
+        let rc = lk.step();
+        lk.reset();
+        if (rc != STEP_DONE) { this.fail(out, 500, "internal server error", close); return; }
+        let fresh = app.db.changes() > 0;
+        let code = 200;
+        if (fresh) { code = 201; }
+        let sb = this.body;
+        sb.clear();
+        sb.append("{\"liked\":true,\"already_liked\":").append(str(!fresh)).append(",\"post_id\":").appendInt(id).append("}");
+        this.reply(out, code, close);
+    }
+
+    fn new_post(out: StringBuilder, b: byte[], q: Req, close: bool) {
+        let app = this.app;
+        let a = app.auth(this.bearer(b, q));
+        if (a != "") { this.fail(out, 401, a, close); return; }
+        let doc = json_parse(strbytes(b, q.body_lo, q.body_lo + q.clen));
+        if (doc.parseError() != "") { this.fail(out, 400, "malformed JSON body", close); return; }
+        let bv = doc.get("body");
+        if (!bv.isStr()) { this.fail(out, 400, "body is required", close); return; }
+        let text = bv.asString().trim();
+        if (text.len == 0) { this.fail(out, 400, "body is required", close); return; }
+        if (charCount(text) > MAX_BODY_CHARS) { this.fail(out, 400, "body must be at most 500 characters", close); return; }
+        app.begin();
+        let ins = app.ins;
+        ins.reset();
+        let _ = ins.bind(1, dbInt(app.uid));
+        let _b = ins.bind(2, dbText(text));
+        if (ins.step() != STEP_ROW) { ins.reset(); this.fail(out, 500, "internal server error", close); return; }
+        let id = ins.columnInt(0);
+        let at = ins.columnText(1);
+        // Stepping past the one row ends the statement.
+        if (ins.step() != STEP_DONE) { ins.reset(); this.fail(out, 500, "internal server error", close); return; }
+        ins.reset();
+        let sb = this.body;
+        sb.clear();
+        sb.append("{\"post\":{\"id\":").appendInt(id).append(",\"body\":");
+        json_quote_into(sb, text);
+        sb.append(",\"created_at\":\"").append(at).append("\",\"author\":");
+        json_quote_into(sb, app.uname);
+        sb.append(",\"like_count\":0}}");
+        this.reply(out, 201, close);
+    }
+
+    // After every completion of the pass: COMMIT, then send.
+    fn finish_pass() {
+        let committed = this.app.commit();
+        let out = this.arenas[this.cur];
+        for (let i in 0..this.r_slot.len) {
+            let sh = this.shards[this.r_shard[i]];
+            let slot = this.r_slot[i];
+            if (sh.state[slot] != S_OPEN) { continue; }
+            if (!committed) {
+                // Nothing from a pass that failed to commit may be sent.
+                this.close(sh, slot);
+                continue;
+            }
+            this.send_range(sh, slot, out, this.r_lo[i], this.r_hi[i]);
+        }
+        this.r_shard.clear(); this.r_slot.clear(); this.r_lo.clear(); this.r_hi.clear();
+        for (let i in 0..this.later_slot.len) {
+            let sh = this.shards[this.later_shard[i]];
+            let slot = this.later_slot[i];
+            if (sh.state[slot] != S_OPEN) { continue; }
+            let f = sh.flags[slot];
+            if ((f & F_CLOSE_AFTER) != 0) {
+                if (sh.sending[slot] < 0) { this.close(sh, slot); }
+            } else if ((f & F_NEED_RECV) != 0) {
+                sh.flags[slot] = f & (0 - 1 - F_NEED_RECV);
+                if ((f & (F_RECV_ARMED | F_PAUSED)) == 0) { this.arm_recv(sh, slot); }
+            }
+        }
+        this.later_shard.clear(); this.later_slot.clear();
+        this.arm_accepts();
+    }
+
+    // Sends out[lo, hi) to a connection: straight from the pass's buffer when
+    // nothing is in flight to it, otherwise queued behind what is.
+    fn send_range(sh: Shard, slot: int, out: StringBuilder, lo: int, hi: int) {
+        if (sh.sending[slot] < 0) {
+            sh.sending[slot] = this.cur;
+            sh.soff[slot] = lo;
+            sh.send_end[slot] = hi;
+            this.refs[this.cur] += 1;
+            let _ = sh.ring.send(slot, out, lo, hi - lo, tag(K_SEND, sh.idx, slot, this.cur, sh.gen[slot]), nowait: true);
+            return;
+        }
+        let qb = sh.queue[slot];
+        if (qb == null) {
+            qb = new StringBuilder(hi - lo + 256);
+            sh.queue[slot] = qb;
+        }
+        qb.appendFrom(out, lo, hi);
+        if (qb.len() > MAX_QUEUED) { this.close(sh, slot); }   // it is not reading
+    }
+
+    fn on_send(sh: Shard, slot: int, ob: int, gen: int, res: int) {
+        // The buffer's count drops whatever happened to the connection.
+        if (ob != OWN_BUF) { this.refs[ob] -= 1; }
+        if (gen != sh.gen[slot] || sh.state[slot] != S_OPEN) {
+            if (ob == OWN_BUF) { this.bury(sh, tag(K_SEND, sh.idx, slot, OWN_BUF, gen)); }
+            return;
+        }
+        let sent = res;
+        // The shared buffer's send does not wait for a slow reader (nowait):
+        // what it could not send goes on from the connection's own buffer.
+        if (sent == EAGAIN && ob != OWN_BUF) { sent = 0; }
+        if (sent < 0) { sh.sending[slot] = -1; this.close(sh, slot); return; }
+        let off = sh.soff[slot] + sent;
+        let end = sh.send_end[slot];
+        if (off < end) {
+            // A short send. The rest moves to the connection's own buffer, so
+            // a slow reader never holds a shared one.
+            let mine = sh.own[slot];
+            if (ob != OWN_BUF) {
+                let src = this.arenas[ob];
+                mine = new StringBuilder(end - off + 256);
+                mine.appendFrom(src, off, end);
+                sh.own[slot] = mine;
+                off = 0;
+                end = mine.len();
+            }
+            if (mine == null) { this.close(sh, slot); return; }
+            sh.sending[slot] = OWN_BUF;
+            sh.soff[slot] = off;
+            sh.send_end[slot] = end;
+            let _ = sh.ring.send(slot, mine, off, end - off, tag(K_SEND, sh.idx, slot, OWN_BUF, sh.gen[slot]));
+            return;
+        }
+        // All sent. Anything queued behind it goes next.
+        sh.own[slot] = null;
+        let qb = sh.queue[slot];
+        if (qb != null && qb.len() > 0) {
+            sh.queue[slot] = null;
+            sh.own[slot] = qb;
+            sh.sending[slot] = OWN_BUF;
+            sh.soff[slot] = 0;
+            sh.send_end[slot] = qb.len();
+            let _ = sh.ring.send(slot, qb, 0, qb.len(), tag(K_SEND, sh.idx, slot, OWN_BUF, sh.gen[slot]));
+            return;
+        }
+        sh.sending[slot] = -1;
+        if ((sh.flags[slot] & F_PAUSED) != 0) { this.resume(sh, slot); return; }
+        if ((sh.flags[slot] & F_CLOSE_AFTER) != 0) { this.close(sh, slot); }
+    }
+
+    fn pause(sh: Shard, slot: int) {
+        if ((sh.flags[slot] & F_PAUSED) != 0) { return; }
+        sh.flags[slot] = sh.flags[slot] | F_PAUSED;
+        if ((sh.flags[slot] & F_RECV_ARMED) != 0) {
+            let g = sh.gen[slot];
+            let _ = sh.ring.cancel(tag(K_RECV, sh.idx, slot, 0, g), tag(K_CANCEL, sh.idx, slot, 0, g));
+        }
+    }
+
+    // Output has drained: answer what was held back, and read again.
+    fn resume(sh: Shard, slot: int) {
+        sh.flags[slot] = sh.flags[slot] & (0 - 1 - F_PAUSED);
+        if (sh.inlen[slot] > 0) { this.serve_input(sh, slot); }
+        let f = sh.flags[slot];
+        if ((f & (F_PAUSED | F_CLOSE_AFTER | F_RECV_ARMED)) == 0) {
+            sh.flags[slot] = f | F_NEED_RECV;
+            this.later(sh, slot);
+        } else if ((f & F_CLOSE_AFTER) != 0) {
+            this.later(sh, slot);
+        }
+    }
+
+    // Lets go of a closed connection's own buffer, now that the send reading
+    // it has completed.
+    fn bury(sh: Shard, t: int) {
+        for (let i in 0..sh.dead_tag.len) {
+            if (sh.dead_tag[i] == t) {
+                let last = sh.dead_tag.len - 1;
+                sh.dead_tag[i] = sh.dead_tag[last];
+                sh.dead_buf[i] = sh.dead_buf[last];
+                let _ = sh.dead_tag.pop();
+                let _b = sh.dead_buf.pop();
+                return;
+            }
+        }
+    }
+
+    // Cancels the connection's receive and frees its slot, in that order: a
+    // pending receive would otherwise keep the socket open. The generation
+    // moves on now, so whatever its old operations still complete with is
+    // dropped.
+    fn close(sh: Shard, slot: int) {
+        if (sh.state[slot] != S_OPEN) { return; }
+        let g = sh.gen[slot];
+        sh.state[slot] = S_CLOSING;
+        sh.gen[slot] = (g + 1) & 0x3FFFFFF;
+        sh.inb[slot] = this.empty;
+        sh.inlen[slot] = 0;
+        let mine = sh.own[slot];
+        if (sh.sending[slot] == OWN_BUF && mine != null) {
+            // The kernel may still be reading it.
+            sh.dead_tag.push(tag(K_SEND, sh.idx, slot, OWN_BUF, g));
+            sh.dead_buf.push(mine);
+        }
+        sh.own[slot] = null;
+        sh.queue[slot] = null;
+        sh.sending[slot] = -1;
+        let _ = sh.ring.cancel(tag(K_RECV, sh.idx, slot, 0, g), tag(K_CANCEL, sh.idx, slot, 0, g));
+        let _c = sh.ring.closeSlot(slot, tag(K_CLOSE, sh.idx, slot, 0, g));
+    }
+}
+
+fn status_line(code: int): string {
+    switch (code) {
+        case 200: { return "HTTP/1.1 200 OK\r\n"; }
+        case 201: { return "HTTP/1.1 201 Created\r\n"; }
+        case 400: { return "HTTP/1.1 400 Bad Request\r\n"; }
+        case 401: { return "HTTP/1.1 401 Unauthorized\r\n"; }
+        case 404: { return "HTTP/1.1 404 Not Found\r\n"; }
+        case 413: { return "HTTP/1.1 413 Content Too Large\r\n"; }
+        case 431: { return "HTTP/1.1 431 Request Header Fields Too Large\r\n"; }
+        case 501: { return "HTTP/1.1 501 Not Implemented\r\n"; }
+        case 503: { return "HTTP/1.1 503 Service Unavailable\r\n"; }
+        default: { return "HTTP/1.1 500 Internal Server Error\r\n"; }
+    }
+}
+
+// The checkpointer: the same binary, started by main() with --checkpoint. It
+// copies the WAL back into the database (PASSIVE: it never blocks a reader or
+// a writer) every 50 ms, so the fsyncs that takes happen in this process and
+// the event loop never waits on the disk. It exits when the server is gone.
+fn run_checkpointer(path: string, owner: int) {
+    let db = new Db(sqlite(path).busyTimeout(5000));
+    let _ = db.execRaw("PRAGMA synchronous=NORMAL");
+    while (pidAlive(owner)) {
+        let _c = db.execRaw("PRAGMA wal_checkpoint(PASSIVE)");
+        sleepMs(50);
+    }
+}
+
+fn env_or(name: string, dflt: string): string {
+    let v = getenv(name);
+    if (v == "") { return dflt; }
+    return v;
+}
+
+fn main() {
+    let a = args();
+    if (a.len == 3 && a[0] == "--checkpoint") { run_checkpointer(a[2], a[1].to_int()); return; }
+    let path = getenv("SQLITE_PATH");
+    let helper = spawnDetached("/proc/self/exe", ["--checkpoint", str(pid()), path]) > 0;
+    let app = new App(path, env_or("JWT_SECRET", "twelve-dollar-challenge"), helper);
+    let port = env_or("PORT", "3000").to_int();
+    let srv = new Server(app, env_or("HOST", "127.0.0.1"), port);
+    srv.run();
+}

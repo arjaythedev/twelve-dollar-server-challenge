@@ -1,0 +1,274 @@
+// The twelve-dollar-server-challenge feed API, written plainly in Vyto:
+// vyto/net/server (epoll, serving directly, no Nginx), vyto/db/sqlite with its
+// prepared statements kept, and every JWT's signature checked per request.
+//
+// Config comes from the environment, as SPEC.md says: SQLITE_PATH, JWT_SECRET,
+// HOST and PORT.
+//
+// Processes: a supervisor that restarts a worker if it dies, two workers
+// sharing the port over SO_REUSEPORT, and a checkpointer (run_checkpointer).
+// The box has one vCPU, and a second worker costs about 5% more CPU per
+// request, but serving directly every user holds a connection and
+// LimitNOFILE=65535 is per process: one worker would stop near 65,000 users.
+import { server, ServerRequest, ServerResponse, Limits } from "vyto/net/server";
+import { Db, Stmt, STEP_ROW, STEP_DONE, dbInt, dbText } from "vyto/db";
+import { sqlite } from "vyto/db/sqlite";
+import { StringBuilder, charCount } from "vyto/util/text";
+import { json_parse, json_quote, json_quote_into } from "vyto/util/json";
+import { hmac_sha256 } from "vyto/crypto";
+import { base64url_encode, base64_decode, mime_bytes } from "vyto/util/mime";
+import { unixSec, monoMs, sleepMs } from "vyto/util/time";
+import { getenv, pid, pidAlive, spawnDetached } from "vyto/os";
+
+const POST_SQL: string = "SELECT p.id, p.body, p.created_at, u.username, (SELECT count(*) FROM likes l WHERE l.post_id = p.id) FROM posts p JOIN users u ON u.id = p.user_id";
+const MAX_BODY_CHARS: int = 500;
+
+class App {
+    db: Db;
+    feed: Stmt; one: Stmt; ins: Stmt; like: Stmt; exists: Stmt; ping: Stmt;
+    key: byte[];
+    path: string;
+    opened: bool;
+    checkpointer: bool;   // the helper process started: workers leave checkpoints to it
+    started_ms: int;
+    fn init(path: string, secret: string) {
+        this.path = path;
+        this.key = mime_bytes(secret);
+        this.started_ms = monoMs() as int;
+    }
+
+    // Opens the database on the first request, which runs in the worker:
+    // run() forks the worker after main(), and a SQLite connection must not
+    // cross a fork. A worker the supervisor restarts opens its own.
+    fn open() {
+        if (this.opened) { return; }
+        this.opened = true;
+        this.db = new Db(sqlite(this.path).wal(true).busyTimeout(5000));
+        // WAL with synchronous=NORMAL: a 201 means the row is committed.
+        let _ = this.db.execRaw("PRAGMA synchronous=NORMAL");
+        // Checkpoints write and fsync the database file. With the helper
+        // running they happen there, and a worker only checkpoints itself if
+        // the helper falls far behind (65,536 pages, 256 MB of WAL).
+        if (this.checkpointer) { let _c = this.db.execRaw("PRAGMA wal_autocheckpoint=65536"); }
+        let cn = this.db.conn();
+        this.feed = cn.prepare(POST_SQL + " ORDER BY p.created_at DESC, p.id DESC LIMIT 20");
+        this.one = cn.prepare(POST_SQL + " WHERE p.id = ?");
+        this.ins = cn.prepare("INSERT INTO posts (user_id, body) VALUES (?, ?) RETURNING id, created_at");
+        this.like = cn.prepare("INSERT INTO likes (user_id, post_id) VALUES (?, ?) ON CONFLICT (user_id, post_id) DO NOTHING");
+        this.exists = cn.prepare("SELECT 1 FROM posts WHERE id = ?");
+        this.ping = cn.prepare("SELECT 1");
+    }
+
+    // Every statement is reset as soon as its rows are read. A statement left
+    // on a row keeps the connection's read transaction open, and a later
+    // write on that connection, finding another worker has committed since,
+    // fails with SQLITE_BUSY at once: the busy timeout does not apply to it.
+
+    fn post_json(sb: StringBuilder, st: Stmt) {
+        // The direct readers: no Value per cell. created_at never needs
+        // escaping, so its bytes go from SQLite's buffer straight into sb.
+        sb.append("{\"id\":").appendInt(st.columnInt(0)).append(",\"body\":");
+        json_quote_into(sb, st.columnText(1));
+        sb.append(",\"created_at\":\"");
+        st.appendText(2, sb);
+        sb.append("\",\"author\":");
+        json_quote_into(sb, st.columnText(3));
+        sb.append(",\"like_count\":").appendInt(st.columnInt(4)).append("}");
+    }
+
+    // Checks the request's JWT: "" when it is good (and sets uid and uname),
+    // otherwise the error message for the 401. HS256 only; the signature and
+    // exp are checked on every request.
+    uid: int; uname: string;
+    fn auth(req: ServerRequest): string {
+        let h = req.header("Authorization");
+        if (!h.starts_with("Bearer ")) { return "missing bearer token"; }
+        let t = h.slice(7, h.len);
+        let d1 = t.index_of(".");
+        if (d1 <= 0) { return "invalid or expired token"; }
+        let rest = t.slice(d1 + 1, t.len);
+        let d2 = rest.index_of(".");
+        if (d2 <= 0) { return "invalid or expired token"; }
+        let sig = rest.slice(d2 + 1, rest.len);
+        if (sig.len == 0 || sig.index_of(".") >= 0) { return "invalid or expired token"; }
+        let want = base64url_encode(hmac_sha256(this.key, mime_bytes(t.slice(0, d1 + 1 + d2))));
+        if (!same_text(want, sig)) { return "invalid or expired token"; }
+        let hb = base64_decode(t.slice(0, d1));
+        let head = json_parse(strbytes(hb, hb.len));
+        let alg = head.get("alg");
+        if (head.parseError() != "" || !alg.isStr() || alg.asString() != "HS256") {
+            return "invalid or expired token";
+        }
+        let pb = base64_decode(rest.slice(0, d2));
+        let p = json_parse(strbytes(pb, pb.len));
+        if (p.parseError() != "" || !p.isObj()) { return "invalid or expired token"; }
+        let exp = p.get("exp");
+        if (!exp.isNum() || exp.asInt() <= unixSec() as int) { return "invalid or expired token"; }
+        let sub = p.get("sub");
+        let name = p.get("username");
+        if (!sub.isStr() || !name.isStr()) { return "invalid token payload"; }
+        let id = positive_int(sub.asString());
+        if (id <= 0) { return "invalid token payload"; }
+        this.uid = id;
+        this.uname = name.asString();
+        return "";
+    }
+}
+
+// A positive decimal integer made only of digits ("0", "-1", "abc", "1.5" and
+// "" are not), or -1. Up to 18 digits, so it cannot overflow.
+fn positive_int(s: string): int {
+    if (s.len == 0 || s.len > 18) { return -1; }
+    let v = 0;
+    for (let i in 0..s.len) {
+        let c = s[i];
+        if (c < 48 || c > 57) { return -1; }
+        v = v * 10 + (c - 48);
+    }
+    if (v <= 0) { return -1; }
+    return v;
+}
+
+// Equal, compared in time that does not depend on where they first differ,
+// so the signature check does not tell an attacker how much of a guess was
+// right.
+fn same_text(a: string, b: string): bool {
+    if (a.len != b.len) { return false; }
+    let diff = 0;
+    for (let i in 0..a.len) { diff = diff | (a[i] ^ b[i]); }
+    return diff == 0;
+}
+
+// The checkpointer: the same binary, started by main() with --checkpoint. It
+// copies the WAL back into the database (PASSIVE: it never blocks a reader or
+// a writer) every 50 ms, so the fsyncs that takes happen in this process and
+// the event loop never waits on the disk. It exits when the server is gone.
+fn run_checkpointer(path: string, owner: int) {
+    let db = new Db(sqlite(path).busyTimeout(5000));
+    let _ = db.execRaw("PRAGMA synchronous=NORMAL");
+    while (pidAlive(owner)) {
+        let _c = db.execRaw("PRAGMA wal_checkpoint(PASSIVE)");
+        sleepMs(50);
+    }
+}
+
+fn err(res: ServerResponse, status: int, msg: string) {
+    res.json(status, "{\"error\":\"" + msg + "\"}");
+}
+
+fn env_or(name: string, dflt: string): string {
+    let v = getenv(name);
+    if (v == "") { return dflt; }
+    return v;
+}
+
+fn main() {
+    let a = args();
+    if (a.len == 3 && a[0] == "--checkpoint") { run_checkpointer(a[2], a[1].to_int()); return; }
+    let app = new App(getenv("SQLITE_PATH"), env_or("JWT_SECRET", "twelve-dollar-challenge"));
+    app.checkpointer = spawnDetached("/proc/self/exe", ["--checkpoint", str(pid()), app.path]) > 0;
+    let port = env_or("PORT", "3000").to_int();
+    let s = server(port).bindHost(env_or("HOST", "127.0.0.1"));
+    s.withNotFound((req, res) => { err(res, 404, "not found"); });
+    s.get("/health", (req, res) => {
+        app.open();
+        let st = app.ping;
+        st.reset();
+        if (st.step() != STEP_ROW) {
+            let why = app.db.error();
+            st.reset();
+            res.json(503, "{\"status\":\"degraded\",\"db\":\"unreachable\",\"error\":"
+                     + json_quote(why) + "}");
+            return;
+        }
+        st.reset();
+        let up = ((monoMs() as int) - app.started_ms) / 1000;
+        res.json(200, "{\"status\":\"ok\",\"db\":\"ok\",\"uptime_s\":" + str(up) + "}");
+    });
+    s.get("/feed", (req, res) => {
+        app.open();
+        let st = app.feed;
+        st.reset();
+        let sb = new StringBuilder(4096);
+        sb.append("{\"posts\":[");
+        let n = 0;
+        while (st.step() == STEP_ROW) {
+            if (n > 0) { sb.append(","); }
+            app.post_json(sb, st);
+            n += 1;
+        }
+        sb.append("]}");
+        res.json(200, sb.toString());
+    });
+    s.get("/posts/:id", (req, res) => {
+        app.open();
+        let id = positive_int(req.param("id"));
+        if (id <= 0) { err(res, 400, "invalid post id"); return; }
+        let st = app.one;
+        st.reset();
+        let _ = st.bind(1, dbInt(id));
+        if (st.step() != STEP_ROW) { err(res, 404, "post not found"); return; }
+        let sb = new StringBuilder(4096);
+        sb.append("{\"post\":");
+        app.post_json(sb, st);
+        st.reset();
+        sb.append("}");
+        res.json(200, sb.toString());
+    });
+    s.post("/posts/:id/like", (req, res) => {
+        app.open();
+        // Auth first, then the id (SPEC.md).
+        let a = app.auth(req);
+        if (a != "") { err(res, 401, a); return; }
+        let id = positive_int(req.param("id"));
+        if (id <= 0) { err(res, 400, "invalid post id"); return; }
+        let ex = app.exists;
+        ex.reset();
+        let _ = ex.bind(1, dbInt(id));
+        let found = ex.step() == STEP_ROW;
+        ex.reset();
+        if (!found) { err(res, 404, "post not found"); return; }
+        let lk = app.like;
+        lk.reset();
+        let _b = lk.bind(1, dbInt(app.uid));
+        let _c = lk.bind(2, dbInt(id));
+        if (lk.step() != STEP_DONE) { err(res, 500, "internal server error"); return; }
+        let fresh = app.db.changes() > 0;
+        let code = 200;
+        if (fresh) { code = 201; }
+        res.json(code, "{\"liked\":true,\"already_liked\":" + str(!fresh) + ",\"post_id\":" + str(id) + "}");
+    });
+    s.post("/posts", (req, res) => {
+        app.open();
+        let a = app.auth(req);
+        if (a != "") { err(res, 401, a); return; }
+        let doc = json_parse(req.bodyText());
+        if (doc.parseError() != "") { err(res, 400, "malformed JSON body"); return; }
+        let bv = doc.get("body");
+        if (!bv.isStr()) { err(res, 400, "body is required"); return; }
+        let b = bv.asString().trim();
+        if (b.len == 0) { err(res, 400, "body is required"); return; }
+        if (charCount(b) > MAX_BODY_CHARS) { err(res, 400, "body must be at most 500 characters"); return; }
+        let ins = app.ins;
+        ins.reset();
+        let _ = ins.bind(1, dbInt(app.uid));
+        let _b = ins.bind(2, dbText(b));
+        if (ins.step() != STEP_ROW) { err(res, 500, "internal server error"); return; }
+        let id = ins.columnInt(0);
+        let at = ins.columnText(1);
+        // Stepping past the one row ends the statement, which commits it.
+        if (ins.step() != STEP_DONE) { ins.reset(); err(res, 500, "internal server error"); return; }
+        let sb = new StringBuilder(256);
+        sb.append("{\"post\":{\"id\":").appendInt(id).append(",\"body\":");
+        json_quote_into(sb, b);
+        sb.append(",\"created_at\":\"").append(at).append("\",\"author\":");
+        json_quote_into(sb, app.uname);
+        sb.append(",\"like_count\":0}}");
+        res.json(201, sb.toString());
+    });
+    // Idle connections must stay open at least 65 s (the default closes them
+    // at 15). Each worker's table stops just short of LimitNOFILE=65535.
+    let lim = new Limits();
+    lim.recv_timeout_ms = 70 * 1000;
+    s.withWorkers(2).withMaxConns(65000).withLimits(lim).run();
+}

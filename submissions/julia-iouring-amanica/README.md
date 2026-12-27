@@ -105,6 +105,11 @@ The code is our own, in Julia, but most of the design follows what other entries
   WAL has 16,384, cap at 32,768), and **[rust-iouring-kensac](../rust-iouring-kensac/)** (#264): the `unix-excl`
   VFS and the checkpoint thread at nice 19. Both measured first, and ported here exactly, from
   [julia-iouring_btree-amanica](../julia-iouring_btree-amanica/).
+- **[julia-iouring_btree-amanica](../julia-iouring_btree-amanica/)**: integers written two digits a step from
+  a table of digit pairs, with unsigned division and no `ndigits` pass (about 2% fewer user instructions a
+  request here), and the request parser finding each line's CR 8 bytes at a time in one pass, instead of a
+  scan for the blank line followed by one per line (about 1.3% fewer), and each post row written with one
+  capacity check and pointer writers, JSON strings copied 8 bytes at a time while checked (about 3.2% fewer).
 - **[asm-epoll-umitaltintas](../asm-epoll-umitaltintas/)**: single-shot accepts kept in flight instead of
   one multishot accept, which stalled under bursts.
 - **[c-iouring-meros](../c-iouring-meros/)** and **[c-iouring-pavlyhalim](../c-iouring-pavlyhalim/)**:
@@ -462,4 +467,16 @@ wrk users (`GEN=users`, think time per connection) are cheap, so they reach the 
 | writer capped on 1 | – | 270,000 (198 MB) | – |
 | writer capped on 2 | – | 270,000 (197 MB) | – |
 | writer capped off 2 | – | 270,000 (295 MB) | – |
+| putint-old-112511 | – | 200,000 (189 MB) | – |
+| putint-new-113059 | – | 200,000 (197 MB) | – |
+| putint-new-113538 | – | 200,000 (186 MB) | – |
+| putint-old-114033 | – | 200,000 (196 MB) | – |
+| http-old-214500 | – | 200,000 (190 MB) | – |
+| http-new-215101 | – | 200,000 (188 MB) | – |
+| http-new-215611 | – | 200,000 (187 MB) | – |
+| http-old-220112 | – | 200,000 (189 MB) | – |
+| row-old-230108 | – | 200,000 (190 MB) | – |
+| row-new-230558 | – | 200,000 (187 MB) | – |
+| row-new-231058 | – | 200,000 (188 MB) | – |
+| row-old-231603 | – | 200,000 (196 MB) | – |
 <!-- results:end -->

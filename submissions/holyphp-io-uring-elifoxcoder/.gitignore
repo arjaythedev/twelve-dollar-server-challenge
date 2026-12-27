@@ -1,4 +1,13 @@
-/build/
+/.hphp/
 /bin/
-/toolchain/src/hphpc/runtime_embed.h
+/build/
+*.exe
 *.o
+*.a
+*.gcda
+*.gcno
+*.profraw
+*.profdata
+*.db
+*.db-wal
+*.db-shm

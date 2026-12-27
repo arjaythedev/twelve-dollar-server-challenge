@@ -1,0 +1,93 @@
+/// JWT HS256 verification: base64url, the signature check, then the header and payload
+/// checks. The results follow SPEC.md's error table. Every token is verified afresh.
+namespace feed
+
+@derive(Copy)
+pub enum Verdict {
+    Ok
+    /// "invalid or expired token"
+    Invalid
+    /// "invalid token payload"
+    BadPayload
+}
+
+const MAX_TOKEN: u64 = 4096
+
+/// Decodes unpadded base64url with no stray bits in its last character, the only form a
+/// compact JWT allows, into `dst`; returns the byte count.
+fn b64url_decode(src: [u8], mut dst: [u8]) -> Option<u64> {
+    try { .Some(std.enc.base64_decode_into(src, .UrlNoPad, mut dst)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Verifier state. After an `Ok` verdict, `user_id` and `name()` describe the token.
+pub struct Jwt {
+    /// The key's inner and outer pad states, hashed once and copied for each token.
+    keyed: std.crypto.HmacSha256
+    hdr: Vec<u8>
+    pay: Vec<u8>
+    username: Vec<u8>
+    user_id: i64
+    name_len: u64
+}
+
+pub fn Jwt.new(secret: [u8]) -> Jwt {
+    Jwt {
+        keyed: std.crypto.HmacSha256.new(secret)
+        hdr: Vec.zeroed_u8(MAX_TOKEN)
+        pay: Vec.zeroed_u8(MAX_TOKEN)
+        username: Vec.zeroed_u8(MAX_TOKEN)
+        user_id: 0
+        name_len: 0
+    }
+}
+
+pub fn Jwt.name(j: Jwt) -> [u8] { j.username.view_of()[..j.name_len] }
+
+/// Whether `sig`, still in base64url, is the HMAC of `signed`.
+fn Jwt.signature_ok(j: Jwt, signed: [u8], sig: [u8]) -> bool {
+    // 32 bytes are 43 characters, so nothing longer or shorter can match.
+    if sig.len != 43 { return false }
+    let given: [u8; 32] = [0; 32]
+    if b64url_decode(sig, mut given) is .None { return false }
+    let mac: [u8; 32] = [0; 32]
+    let h = j.keyed.fork()
+    h.update(signed)
+    h.finish_into_wipe(mut mac)
+    std.crypto.ct_eq_fixed(mac, given)
+}
+
+pub fn Jwt.verify(mut j: Jwt, tok: [u8], now: i64) -> Verdict {
+    let n = tok.len
+    if n > MAX_TOKEN { return .Invalid }
+    let .Some(d1) = index_of(tok, 0, n, '.') else { return .Invalid }
+    let .Some(d2) = index_of(tok, d1 + 1, n, '.') else { return .Invalid }
+    if d1 == 0 || d2 == d1 + 1 { return .Invalid }
+    // Signature first: the cheapest rejection of garbage, and no header check ever runs on
+    // an unsigned token. A third dot is not base64url, so it fails here too.
+    if !j.signature_ok(tok[..d2], tok[d2 + 1..]) { return .Invalid }
+
+    // Header: JSON with "alg":"HS256".
+    let .Some(hn) = b64url_decode(tok[..d1], mut j.hdr.view_of_mut()) else { return .Invalid }
+    // Long enough for "HS256" and for the 18 digits of a user id.
+    let short: [u8; 20] = [0; 20]
+    let hdr = j.hdr.view_of()[..hn]
+    let .Some(alg) = find_key(hdr, "alg") else { return .Invalid }
+    let .Some(alen) = string_value(hdr, alg, mut short) else { return .Invalid }
+    if !same(short[..alen], "HS256") { return .Invalid }
+
+    // Payload: exp (a number later than now), sub (a positive integer string), username (a string).
+    let .Some(pn) = b64url_decode(tok[d1 + 1..d2], mut j.pay.view_of_mut()) else { return .Invalid }
+    let pay = j.pay.view_of()[..pn]
+    let .Some(exp) = find_key(pay, "exp") else { return .Invalid }
+    if number_int(pay, exp) <= now { return .Invalid }
+    let .Some(sub) = find_key(pay, "sub") else { return .BadPayload }
+    let .Some(slen) = string_value(pay, sub, mut short) else { return .BadPayload }
+    let uid = parse_pos_int(short[..slen])
+    if uid <= 0 { return .BadPayload }
+    // The username is used as written, so take its unescaped form.
+    let .Some(user) = find_key(pay, "username") else { return .BadPayload }
+    let .Some(ulen) = string_value(pay, user, mut j.username.view_of_mut()) else { return .BadPayload }
+    j.user_id = uid
+    j.name_len = ulen
+    .Ok
+}

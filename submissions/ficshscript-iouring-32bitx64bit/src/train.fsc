@@ -1,7 +1,7 @@
 // train.fsc - Pure-FicshScript build-time PGO trainer for libsqlite3td.so
 // Generates a VACUUM-packed synthetic database (no seed data) matching schema.sql, then drives
-// 24 concurrent non-blocking keep-alive sockets across 1,000 synthetic JWT users (45% /feed,
-// 45% /posts/:id, 8.5% /like, 1.5% /posts + 404s) exercising WWIN=20 group commits & "fsc-ck" checkpoints.
+// 24 concurrent non-blocking keep-alive sockets across 1,000 synthetic JWT users (46% /feed,
+// 45.7% /posts/:id, 6.9% /like, 0.9% /posts, 0.5% misses) exercising WWIN=12 group commits & "fsc-ck" checkpoints.
 // Used ONLY during build.sh to generate on-box GCC PGO profiles for unmodified SQLite 3.54.1 (Rule 10).
 import sys
 import json
@@ -9,6 +9,7 @@ import sha256
 import sqlite
 import std.mem
 import std.io
+import std.env
 
 const SYS_POLL_TR       = 7
 const SYS_CONNECT_TR    = 42
@@ -151,7 +152,7 @@ fn make_synthetic_db(path: *const u8) -> i64 {
         let uid = 1 + ((rng % 5000u64) as i64)
         rng = rng ^ (rng << 13); rng = rng ^ (rng >> 7); rng = rng ^ (rng << 17)
         var pid: i64 = 1 + ((rng % 30000u64) as i64)
-        if (l & 3) == 0 { pid = 29981 + (l % 20) }
+        if (l & 3) == 0 { pid = 25501 + (l % 4500) }
         sqlite3_bind_int64(sl, 1i32, uid)
         sqlite3_bind_int64(sl, 2i32, pid)
         sqlite3_step(sl); sqlite3_reset(sl)
@@ -200,24 +201,23 @@ fn tr_build_next_req(c: *TrainConn, rng_p: *u64, seq: i64, toks: *u8, tok_lens: 
     rng_p[0] = rng
 
     var wo = JsonOut { buf: c.wbuf, pos: 0, cap: TR_WBUF_CAP }
-    if r < 450 {
+    if r < 460 {
         c.kind = 0i32
         jout_bytes(&wo, "GET /feed HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 39)
-    } else if r < 895 {
+    } else if r < 917 {
         c.kind = 1i32
-        var pid: i64 = 1 + ((rng % 30000u64) as i64)
-        if (seq % 5) != 0 {
-            pid = 29981 + ((rng % 20u64) as i64)
-        }
+        // A reader returns several seconds after seeing the feed.
+        // Exercise older leaves and cursor collisions as posts arrive.
+        let pid = 29100 - ((rng % 1200u64) as i64)
         jout_bytes(&wo, "GET /posts/", 11)
         jout_i64(&wo, pid)
         jout_bytes(&wo, " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 30)
-    } else if r < 900 {
+    } else if r < 922 {
         c.kind = 4i32
         jout_bytes(&wo, "GET /posts/9999999 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", 48)
-    } else if r < 985 {
+    } else if r < 991 {
         c.kind = 2i32
-        let pid = 1 + ((rng % 30000u64) as i64)
+        let pid = 28200 - ((rng % 2700u64) as i64)
         let tptr = (toks + (u_idx * TR_TOK_STRIDE)) as *const u8
         let tlen = tok_lens[u_idx] as i64
         jout_bytes(&wo, "POST /posts/", 12)
@@ -494,14 +494,18 @@ fn run_training_traffic(port: u16, secret: *const u8) -> i64 {
 }
 
 fn main() -> i64 {
-    let mode = getenv("TRAIN_MODE")
-    if mode != null && mode[0] == 's' as u8 {
-        let p = getenv("SQLITE_PATH")
-        if p == null { return 1 }
-        return make_synthetic_db(p as *const u8)
+    var mode: [16]u8
+    if env_get("TRAIN_MODE", mode[..]) > 0 && mode[0] == 's' as u8 {
+        var path: [4096]u8
+        let n = env_get("SQLITE_PATH", path[..])
+        if n <= 0 || n >= 4096 { return 1 }
+        return make_synthetic_db(&path[0])
     }
     let port = sys_parse_env_i64("PORT", 18999) as u16
-    var secret = getenv("JWT_SECRET") as *const u8
-    if secret == null || secret[0] == 0u8 { secret = "twelve-dollar-challenge" }
+    var key: [ENV_VALUE_CAP]u8
+    let key_len = env_get("JWT_SECRET", key[..])
+    if key_len >= ENV_VALUE_CAP { return 1 }
+    var secret: *const u8 = DEFAULT_SECRET
+    if key_len > 0 { secret = &key[0] }
     return run_training_traffic(port, secret)
 }

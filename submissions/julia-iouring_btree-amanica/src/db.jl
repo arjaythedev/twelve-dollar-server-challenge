@@ -77,10 +77,11 @@ const TAIL_PAGES = let env_value = get(ENV, "JR_TAIL_PAGES", ""); isempty(env_va
 const CKNICE = let env_value = get(ENV, "JR_CKNICE", ""); isempty(env_value) ? 19 : parse(Int, env_value) end
 
 function db_open(path::String)
-    ccall((:jr_set_vfs, LIBJR), Cvoid, (Cstring,), VFS)
+    # JR_WALBUF=on (dev A/B, csrc/shim.c): the VFS comes back wrapped in jr-walbuf (coalesced WAL writes).
+    vfs = unsafe_string(ccall((:jr_set_vfs, LIBJR), Cstring, (Cstring,), VFS))
     pp = Ref{Ptr{Cvoid}}(C_NULL)
-    rc = GC.@preserve VFS ccall((:sqlite3_open_v2, LIBJR), Cint, (Cstring, Ref{Ptr{Cvoid}}, Cint, Ptr{UInt8}),
-        path, pp, 0x00000002 | 0x00008000, isempty(VFS) ? Ptr{UInt8}(C_NULL) : pointer(VFS))   # READWRITE | NOMUTEX
+    rc = GC.@preserve vfs ccall((:sqlite3_open_v2, LIBJR), Cint, (Cstring, Ref{Ptr{Cvoid}}, Cint, Ptr{UInt8}),
+        path, pp, 0x00000002 | 0x00008000, isempty(vfs) ? Ptr{UInt8}(C_NULL) : pointer(vfs))   # READWRITE | NOMUTEX
     DB[] = pp[]
     rc == 0 || error("sqlite open $path: $(db_errmsg())")
     db_exec("PRAGMA journal_mode=WAL")
@@ -345,13 +346,26 @@ const ONE_ROW = Ref{JRow}()
 end
 @inline bt_leave(own::Bool) = (own && end_read!(); nothing)
 
+# One capacity check for the whole row, then the pointer-level writers (src/buf.jl).
 function put_jrow!(out::Buf, row::JRow)
-    putstr!(out, "{\"id\":"); putint!(out, Int(row.id))
-    putstr!(out, ",\"body\":"); putjsonstr!(out, row.body, Int(row.blen))
-    putstr!(out, ",\"created_at\":"); putjsonstr!(out, row.ca, Int(row.clen))
-    putstr!(out, ",\"author\":"); putjsonstr!(out, row.au, Int(row.alen))
-    putstr!(out, ",\"like_count\":"); putint!(out, Int(row.likes))
-    pushb!(out, UInt8('}'))
+    reserve!(out, 6 * (Int(row.blen) + Int(row.clen) + Int(row.alen)) + 120)
+    data = out.data
+    GC.@preserve data begin
+        start = pointer(data, out.len + 1)
+        dst = wlit(start, "{\"id\":")
+        dst = wint(dst, Int(row.id))
+        dst = wlit(dst, ",\"body\":")
+        dst = wjson(dst, row.body, Int(row.blen))
+        dst = wlit(dst, ",\"created_at\":")
+        dst = wjson(dst, row.ca, Int(row.clen))
+        dst = wlit(dst, ",\"author\":")
+        dst = wjson(dst, row.au, Int(row.alen))
+        dst = wlit(dst, ",\"like_count\":")
+        dst = wint(dst, Int(row.likes))
+        unsafe_store!(dst, UInt8('}'))
+        out.len += Int(dst + 1 - start)
+    end
+    nothing
 end
 
 function feed!(::BtreeBackend, out::Buf)

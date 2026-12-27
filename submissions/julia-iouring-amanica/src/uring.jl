@@ -850,6 +850,7 @@ function serve_uring(uring::Uring)
                     " ckpts=$(ccall((:jr_ckpt_count, LIBJR), Clong, ())) holds=$(ccall((:jr_ckpt_holds, LIBJR), Clong, ()))" *
                     " hold_timeouts=$(ccall((:jr_ckpt_hold_timeouts, LIBJR), Clong, ()))" *
                     " tail_holds=$(ccall((:jr_ckpt_tail_holds, LIBJR), Clong, ()))" *
+                    " wal_writes=$(ccall((:jr_walcoal_writes, LIBJR), Clong, ())) wal_flushes=$(ccall((:jr_walcoal_flushes, LIBJR), Clong, ()))" *
                     " hold_ms=$(ccall((:jr_ckpt_hold_ms, LIBJR), Clong, ()))" *
                     " wal_max_pages=$(ccall((:jr_ckpt_max_pages, LIBJR), Clong, ()))" *
                     " restarts=$(ccall((:jr_ckpt_restarts, LIBJR), Clong, ())) max_write_ms=$(MAX_WRITE_NS[] ÷ 1_000_000)" *

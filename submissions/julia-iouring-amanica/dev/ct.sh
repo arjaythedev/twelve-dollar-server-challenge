@@ -26,6 +26,7 @@
 #      TAIL_PAGES + TAIL_MIN (tail holds, nish #606: hold once the WAL has TAIL_MIN pages and a checkpoint left
 #      at most TAIL_PAGES to copy; defaults 1024 and 16384; TAIL_PAGES=0: off),
 #      VFS (default unix-excl; VFS=default: SQLite's), CKNICE (checkpoint thread nice, default 19; 0: unchanged),
+#      WALCOAL=on (the event loop's WAL frames written with one pwrite a commit, csrc/shim.c jr-wal; default off),
 #      RESTART (loop: the event loop's next write restarts the WAL, for A/B; default: the checkpoint thread),
 #      WWIN_MS (write window, ms; 0: off; default 20 in src/db.jl),
 #      PRE_RINGS (io_uring rings opened at startup; default 5), TASKRUN_SKIP (on: enter idle rings only with work; default off), FAIL_RING (test: rings N and up fail to open),
@@ -191,7 +192,7 @@ stress_run() { # stress_run <n> <duration>
   [ -n "${IO_WBPS:-}" ] && io+=(--device-write-bps "$dev:$IO_WBPS")
   [ -n "${IO_RIOPS:-}" ] && io+=(--device-read-iops "$dev:$IO_RIOPS")
   [ -n "${IO_WIOPS:-}" ] && io+=(--device-write-iops "$dev:$IO_WIOPS")
-  box -d --name "$name" "${dataopt[@]}" "${io[@]}" -e JR_DEBUG="$DEBUG" -e JR_TRANSPORT="${TRANSPORT:-}" -e JR_CKPT="${CKPT:-}" -e JR_HOLD_PAGES="${HOLD_PAGES:-}" -e JR_TAIL_PAGES="${TAIL_PAGES:-}" -e JR_TAIL_MIN="${TAIL_MIN:-}" -e JR_VFS="${VFS:-}" -e JR_CKNICE="${CKNICE:-}" -e JR_RESTART="${RESTART:-}" -e JR_WWIN_MS="${WWIN_MS:-}" -e JR_PRE_RINGS="${PRE_RINGS:-}" -e JR_TASKRUN_SKIP="${TASKRUN_SKIP:-}" -e JR_FAIL_RING="${FAIL_RING:-}" -e JR_RCVBUF="${RCVBUF:-}" -e JR_QUICKACK="${QUICKACK:-}" -e JR_DEFER_ACCEPT="${DEFER_ACCEPT:-}" -e JR_GROUP="${GROUP:-}" -e JR_READTXN="${READTXN:-}" -e JR_NBUF="${NBUF:-}" -e JR_WAITN="${WAITN:-}" -e JR_WAIT_NS="${WAIT_NS:-}" -e JR_WRITER="${WRITER:-}" -e JR_HMAC="${HMAC:-}" -e JR_AOT="${AOT:-}" -e JR_PROFILE="${PROFILE:-}" -e JR_FEED="${FEED:-}" -e JR_ENTRY="$ENTRY" -e JR_SQLITE_OPT="${SQLITE_OPT:-}" -e JR_PGO="${PGO:-}" -e JR_PRAGMAS="${PRAGMAS:-}" --sysctl net.ipv4.ip_local_port_range="1024 65535" \
+  box -d --name "$name" "${dataopt[@]}" "${io[@]}" -e JR_DEBUG="$DEBUG" -e JR_TRANSPORT="${TRANSPORT:-}" -e JR_CKPT="${CKPT:-}" -e JR_HOLD_PAGES="${HOLD_PAGES:-}" -e JR_TAIL_PAGES="${TAIL_PAGES:-}" -e JR_TAIL_MIN="${TAIL_MIN:-}" -e JR_VFS="${VFS:-}" -e JR_CKNICE="${CKNICE:-}" -e JR_WALCOAL="${WALCOAL:-}" -e JR_RESTART="${RESTART:-}" -e JR_WWIN_MS="${WWIN_MS:-}" -e JR_PRE_RINGS="${PRE_RINGS:-}" -e JR_TASKRUN_SKIP="${TASKRUN_SKIP:-}" -e JR_FAIL_RING="${FAIL_RING:-}" -e JR_RCVBUF="${RCVBUF:-}" -e JR_QUICKACK="${QUICKACK:-}" -e JR_DEFER_ACCEPT="${DEFER_ACCEPT:-}" -e JR_GROUP="${GROUP:-}" -e JR_READTXN="${READTXN:-}" -e JR_NBUF="${NBUF:-}" -e JR_WAITN="${WAITN:-}" -e JR_WAIT_NS="${WAIT_NS:-}" -e JR_WRITER="${WRITER:-}" -e JR_HMAC="${HMAC:-}" -e JR_AOT="${AOT:-}" -e JR_PROFILE="${PROFILE:-}" -e JR_FEED="${FEED:-}" -e JR_ENTRY="$ENTRY" -e JR_SQLITE_OPT="${SQLITE_OPT:-}" -e JR_PGO="${PGO:-}" -e JR_PRAGMAS="${PRAGMAS:-}" --sysctl net.ipv4.ip_local_port_range="1024 65535" \
     "$IMAGE" bash /src/submissions/julia-iouring-amanica/dev/in-container.sh serve >/dev/null
   for _ in $(seq 600); do
     podman exec "$name" curl -sf http://127.0.0.1:3000/health >/dev/null 2>&1 && break
@@ -216,7 +217,7 @@ stress_run() { # stress_run <n> <duration>
   commit="$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo none)"
   git -C "$HERE" status --porcelain -- . 2>/dev/null | grep -q . && commit="$commit+dirty"
   RUN_PASS=0
-  local notes="${NOTES:+$NOTES; }DATA=$DATA${CKPT:+; CKPT=$CKPT}${HOLD_PAGES:+; HOLD_PAGES=$HOLD_PAGES}${TAIL_PAGES:+; TAIL_PAGES=$TAIL_PAGES}${TAIL_MIN:+; TAIL_MIN=$TAIL_MIN}${VFS:+; VFS=$VFS}${CKNICE:+; CKNICE=$CKNICE}${RESTART:+; RESTART=$RESTART}${WWIN_MS:+; WWIN_MS=$WWIN_MS}${PRE_RINGS:+; PRE_RINGS=$PRE_RINGS}${TASKRUN_SKIP:+; TASKRUN_SKIP=$TASKRUN_SKIP}${FAIL_RING:+; FAIL_RING=$FAIL_RING}${RCVBUF:+; RCVBUF=$RCVBUF}${QUICKACK:+; QUICKACK=$QUICKACK}${DEFER_ACCEPT:+; DEFER_ACCEPT=$DEFER_ACCEPT}${GROUP:+; GROUP=$GROUP}${WRITER:+; WRITER=$WRITER}${HMAC:+; HMAC=$HMAC}${AOT:+; AOT=$AOT}${PROFILE:+; PROFILE=$PROFILE}${FEED:+; FEED=$FEED}${ENTRY:+; ENTRY=$ENTRY}${SQLITE_OPT:+; SQLITE_OPT=$SQLITE_OPT}${PGO:+; PGO=$PGO}${WAITN:+; WAITN=$WAITN}${WAIT_NS:+; WAIT_NS=$WAIT_NS}${PRAGMAS:+; PRAGMAS=$PRAGMAS}${IO_RBPS:+; IO_RBPS=$IO_RBPS}${IO_WBPS:+; IO_WBPS=$IO_WBPS}${IO_RIOPS:+; IO_RIOPS=$IO_RIOPS}${IO_WIOPS:+; IO_WIOPS=$IO_WIOPS}"
+  local notes="${NOTES:+$NOTES; }DATA=$DATA${CKPT:+; CKPT=$CKPT}${HOLD_PAGES:+; HOLD_PAGES=$HOLD_PAGES}${TAIL_PAGES:+; TAIL_PAGES=$TAIL_PAGES}${TAIL_MIN:+; TAIL_MIN=$TAIL_MIN}${VFS:+; VFS=$VFS}${CKNICE:+; CKNICE=$CKNICE}${WALCOAL:+; WALCOAL=$WALCOAL}${RESTART:+; RESTART=$RESTART}${WWIN_MS:+; WWIN_MS=$WWIN_MS}${PRE_RINGS:+; PRE_RINGS=$PRE_RINGS}${TASKRUN_SKIP:+; TASKRUN_SKIP=$TASKRUN_SKIP}${FAIL_RING:+; FAIL_RING=$FAIL_RING}${RCVBUF:+; RCVBUF=$RCVBUF}${QUICKACK:+; QUICKACK=$QUICKACK}${DEFER_ACCEPT:+; DEFER_ACCEPT=$DEFER_ACCEPT}${GROUP:+; GROUP=$GROUP}${WRITER:+; WRITER=$WRITER}${HMAC:+; HMAC=$HMAC}${AOT:+; AOT=$AOT}${PROFILE:+; PROFILE=$PROFILE}${FEED:+; FEED=$FEED}${ENTRY:+; ENTRY=$ENTRY}${SQLITE_OPT:+; SQLITE_OPT=$SQLITE_OPT}${PGO:+; PGO=$PGO}${WAITN:+; WAITN=$WAITN}${WAIT_NS:+; WAIT_NS=$WAIT_NS}${PRAGMAS:+; PRAGMAS=$PRAGMAS}${IO_RBPS:+; IO_RBPS=$IO_RBPS}${IO_WBPS:+; IO_WBPS=$IO_WBPS}${IO_RIOPS:+; IO_RIOPS=$IO_RIOPS}${IO_WIOPS:+; IO_WIOPS=$IO_WIOPS}"
   DEBUG="$DEBUG" GEN="$GEN" LABEL="${LABEL//,/;}" NOTES="${notes//,/;}" CPUS="$CPUS" MEM="$MEM" VUS="$load" RAMP="$RAMP_UP" \
     DUR="$dur" COMMIT="$commit" tools record "$out" "$rc" "$CSV" && RUN_PASS=1
   true
@@ -257,7 +258,7 @@ elif [ "$GEN" = users ]; then def_n=20000 def_start=10000 def_max=320000 def_dur
 else def_n=1000 def_start=2500 def_max=320000 def_dur=1m; fi
 case "$cmd" in
   image) image; echo "$IMAGE" ;;
-  build|test|feedbench|feedbench-pgo|jwtbench) image; box -e JR_SQLITE_OPT="${SQLITE_OPT:-}" -e JR_PGO="${PGO:-}" -e JR_READTXN="${READTXN:-}" -e JR_PRAGMAS="${PRAGMAS:-}" -e JR_WRITER="${WRITER:-}" -e JR_HMAC="${HMAC:-}" -e JR_AOT="${AOT:-}" "$IMAGE" bash /src/submissions/julia-iouring-amanica/dev/in-container.sh "$cmd" ;;
+  build|test|feedbench|feedbench-pgo|jwtbench) image; box -e JR_SQLITE_OPT="${SQLITE_OPT:-}" -e JR_PGO="${PGO:-}" -e JR_WALCOAL="${WALCOAL:-}" -e JR_READTXN="${READTXN:-}" -e JR_PRAGMAS="${PRAGMAS:-}" -e JR_WRITER="${WRITER:-}" -e JR_HMAC="${HMAC:-}" -e JR_AOT="${AOT:-}" "$IMAGE" bash /src/submissions/julia-iouring-amanica/dev/in-container.sh "$cmd" ;;
   shell) image; box -it "$IMAGE" bash ;;
   stress) only_run; image; stress_run "${1:-$def_n}" "${2:-$def_dur}"; report >/dev/null; [ "$RUN_PASS" = 1 ] ;;
   ladder) only_run; image; ladder "${1:-$def_start}" "${2:-$def_max}" "${3:-$def_dur}"; report ;;

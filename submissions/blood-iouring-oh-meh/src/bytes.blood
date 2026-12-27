@@ -1,0 +1,204 @@
+/// Byte helpers, checked access to memory Blood does not own, and the bounded output
+/// writer every response goes through.
+namespace feed
+
+/// Why the server cannot start or go on.
+pub struct Fatal { why: str }
+
+/// A range of C memory: an SQLite record, a stashed request body, a response. Blood makes
+/// no slice over memory it did not allocate, so this carries the length and checks every
+/// access against it, as a slice would.
+@derive(Copy)
+pub struct Mem {
+    addr: u64
+    len: u64
+}
+
+pub fn Mem.none() -> Mem { Mem { addr: 0, len: 0 } }
+
+/// Zeroed C memory that is never freed.
+pub fn Mem.alloc(n: u64) -> Mem needs { Shim } fails { Fatal } {
+    let addr = Shim.calloc(std.ffi.CSize.from_u64(n), std.ffi.CSize.from_u64(1))
+    if addr == 0 { fail Fatal { why: "out of memory allocating $n bytes" } }
+    Mem { addr, len: n }
+}
+
+@inline
+pub fn Mem.at(m: Mem, i: u64) -> u8 needs { std.Unsafe } requires i < m.len {
+    std.ffi.Ptr.from_raw<u8>(m.addr + i).read()
+}
+
+/// The bytes `from..to` of this range.
+@inline
+pub fn Mem.sub(m: Mem, from: u64, to: u64) -> Mem requires from <= to && to <= m.len {
+    Mem { addr: m.addr + from, len: to - from }
+}
+
+/// The `n` bytes at `i` as a big-endian two's complement integer; 0 if `n` is 0. One range
+/// check covers them all, and the shifts by 64 that `n` = 0 asks for wrap to shifts by 0.
+@inline(always)
+@overflow(wrap)
+pub fn Mem.int_be(m: Mem, i: u64, n: u64) -> i64 needs { std.Unsafe } requires i <= m.len && n <= 8 && m.len - i >= n {
+    let v: u64 = 0
+    for k in 0..n { v = (v << 8) | std.ffi.Ptr.from_raw<u8>(m.addr + i + k).read().to_u64() }
+    let unused = 64 - n * 8
+    (v << unused).to_i64() >> unused.to_i64()
+}
+
+/// Eight bytes with an alignment of one, so that they can be read at any address.
+@derive(Copy)
+@repr(C)
+priv struct Eight { b: [u8; 8] }
+
+/// The eight bytes at `i` as a little-endian word.
+@inline
+pub fn Mem.word(m: Mem, i: u64) -> u64 needs { std.Unsafe } requires i <= m.len && m.len - i >= 8 {
+    let e = std.ffi.Ptr.from_raw<Eight>(m.addr + i).read()
+    let w: u64 = 0
+    for k in 0..8u64 { w |= e.b[k].to_u64() << (k * 8) }
+    w
+}
+
+/// Copies `src` over the start of this range.
+@inline
+pub fn Mem.fill_from(m: Mem, src: [u8]) needs { Shim, std.Unsafe } requires src.len <= m.len {
+    if src.len > 0 {
+        let _ = Shim.copy_in(std.ffi.MutPtr.from_raw<u8>(m.addr), src, std.ffi.CSize.from_u64(src.len))
+    }
+}
+
+/// The same from C memory. The two ranges must not overlap.
+@inline
+pub fn Mem.copy_from(m: Mem, src: Mem) needs { Shim, std.Unsafe } requires src.len <= m.len {
+    if src.len > 0 {
+        let _ = Shim.copy(
+            std.ffi.MutPtr.from_raw<u8>(m.addr), std.ffi.Ptr.from_raw<u8>(src.addr), std.ffi.CSize.from_u64(src.len),
+        )
+    }
+}
+
+@inline
+pub fn same(a: [u8], b: [u8]) -> bool { a.eq(b) }
+
+@inline
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+pub fn is_ws(b: u8) -> bool { b == ' ' || (b >= 0x09 && b <= 0x0D) }
+
+/// Index of byte `c` in `p[from..to]`.
+@inline
+pub fn index_of(p: [u8], from: u64, to: u64, c: u8) -> Option<u64> {
+    if from >= to { return .None }
+    let at = p.find_byte(from, to, c)
+    if at == to { .None } else { .Some(at) }
+}
+
+/// A non-negative decimal integer of at most 18 digits (leading zeros allowed); -1 if not digits.
+pub fn parse_uint(p: [u8]) -> i64 {
+    if p.len == 0 || p.len > 18 { return -1 }
+    let v: i64 = 0
+    for c in p {
+        if !is_digit(c) { return -1 }
+        v = v * 10 + (c - '0').to_i64()
+    }
+    v
+}
+
+/// The same, but with no leading zero (a post or user id).
+pub fn parse_pos_int(p: [u8]) -> i64 {
+    if p.len > 0 && p[0] == '0' { return -1 }
+    parse_uint(p)
+}
+
+/// Sequential writer over a fixed range of C memory. A write that does not fit is dropped
+/// and `full` is set, so an oversized response becomes a 500 and never an overrun.
+pub struct Out {
+    room: Mem
+    n: u64
+    full: bool
+}
+
+pub fn Out.over(room: Mem) -> Out { Out { room, n: 0, full: false } }
+
+/// Drops what was written so far.
+pub fn Out.clear(mut o: Out) {
+    o.n = 0
+    o.full = false
+}
+
+/// Claims the next `len` bytes, or marks the writer full.
+@inline
+priv fn Out.claim(mut o: Out, len: u64) -> Option<Mem> {
+    if len > o.room.len - o.n {
+        o.full = true
+        return .None
+    }
+    let at = o.n
+    o.n = at + len
+    .Some(o.room.sub(at, at + len))
+}
+
+@inline
+pub fn Out.put(mut o: Out, b: u8) needs { std.Unsafe } {
+    if o.claim(1) is .Some(m) { std.ffi.MutPtr.from_raw<u8>(m.addr).write(b) }
+}
+
+@inline
+pub fn Out.put_bytes(mut o: Out, src: [u8]) needs { Shim, std.Unsafe } {
+    if o.claim(src.len) is .Some(m) { m.fill_from(src) }
+}
+
+@inline
+pub fn Out.put_mem(mut o: Out, src: Mem) needs { Shim, std.Unsafe } {
+    if o.claim(src.len) is .Some(m) { m.copy_from(src) }
+}
+
+pub fn Out.put_int(mut o: Out, v: i64) needs { Shim, std.Unsafe } {
+    let digits: [u8; 20] = [0; 20]
+    let n = std.text.write_i64(mut digits, 0, v)
+    o.put_bytes(digits[..n])
+}
+
+const ONES: u64 = 0x0101_0101_0101_0101
+const HIGHS: u64 = 0x8080_8080_8080_8080
+
+/// Whether any byte of `w` is below 0x20, a quote or a backslash.
+@inline
+fn needs_escape(w: u64) -> bool {
+    let low = w.wrapping_sub(ONES.wrapping_mul(0x20)) & ~w
+    let quote = w ^ ONES.wrapping_mul(0x22)
+    let slash = w ^ ONES.wrapping_mul(0x5C)
+    ((low | (quote.wrapping_sub(ONES) & ~quote) | (slash.wrapping_sub(ONES) & ~slash)) & HIGHS) != 0
+}
+
+/// JSON string contents (without quotes): escapes quotes, backslashes and control
+/// characters only. Runs of clean bytes are found 8 at a time and copied in one piece.
+pub fn Out.put_json(mut o: Out, src: Mem) needs { Shim, std.Unsafe } {
+    let n = src.len
+    let i: u64 = 0
+    while i < n {
+        let j = i
+        while n - j >= 8 && !needs_escape(src.word(j)) { j += 8 }
+        while j < n {
+            let c = src.at(j)
+            if c < 0x20 || c == '"' || c == '\\' { break }
+            j += 1
+        }
+        if j > i { o.put_mem(src.sub(i, j)) }
+        if j == n { return }
+        let c = src.at(j)
+        if c == '"' { o.put_bytes("\\\"") }
+        else if c == '\\' { o.put_bytes("\\\\") }
+        else if c == '\n' { o.put_bytes("\\n") }
+        else if c == '\r' { o.put_bytes("\\r") }
+        else if c == '\t' { o.put_bytes("\\t") }
+        else if c == 0x08 { o.put_bytes("\\b") }
+        else if c == 0x0C { o.put_bytes("\\f") }
+        else {
+            o.put_bytes("\\u00")
+            o.put(std.enc.hex_digit_lower((c >> 4).to_u64()))
+            o.put(std.enc.hex_digit_lower((c & 0xF).to_u64()))
+        }
+        i = j + 1
+    }
+}

@@ -1,0 +1,178 @@
+/// Tests of the modules that need no server: token verification, request parsing, JSON
+/// validation, the writer and the record decoder. build.sh runs them before it builds the
+/// server.
+namespace feed
+
+const TOKEN_EXP: i64 = 2_000_000_000
+// Tokens signed with the test suite's secret. GOOD is user 1's, valid until TOKEN_EXP.
+const GOOD: str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIiwidXNlcm5hbWUiOiJnb2xkZW5fZW1iZXJfMSIsImV4cCI6MjAwMDAwMDAwMH0.N_YmiosK_nNOwAAadxSzJxLkDLSx3m0xOHzq4aK80RY"
+// "exp":2000000000.0e-1 is a valid number that means 1976.
+const EXPONENT: str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIiwidXNlcm5hbWUiOiJ4IiwiZXhwIjoyMDAwMDAwMDAwLjBlLTF9.fukUDI6bHUQG1fGRuauWFlm8KzrRyKuA_1gXwVfvlMU"
+// The claim name "sub" and its value "1", each written with a JSON unicode escape.
+const ESCAPED: str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzXHUwMDc1YiI6Ilx1MDAzMSIsInVzZXJuYW1lIjoieCIsImV4cCI6MjAwMDAwMDAwMH0.e7fzLLX8h_vkuJP6HAo4JQaBy4JxV2EG2CTSwztJZCs"
+const NOW: i64 = TOKEN_EXP - 1000
+
+fn suite_jwt() -> Jwt { Jwt.new("twelve-dollar-challenge") }
+
+test "a good token names its user until it expires" {
+    let j = suite_jwt()
+    assert j.verify(GOOD, NOW) is .Ok
+    assert j.user_id == 1
+    assert same(j.name(), "golden_ember_1")
+    assert j.verify(GOOD, TOKEN_EXP - 1) is .Ok
+    assert j.verify(GOOD, TOKEN_EXP) is .Invalid
+}
+
+test "claims may be written with escapes" {
+    let j = suite_jwt()
+    assert j.verify(ESCAPED, NOW) is .Ok
+    assert j.user_id == 1
+}
+
+test "bad tokens are refused" {
+    let j = suite_jwt()
+    assert j.verify("abc", NOW) is .Invalid
+    assert j.verify("${GOOD}x", NOW) is .Invalid
+    // padding
+    assert j.verify("${GOOD}=", NOW) is .Invalid
+    assert j.verify(EXPONENT, NOW) is .Invalid
+    // The next character in the alphabet decodes to the same 32 bytes with a stray low bit.
+    let stray = std.slice.to_vec<u8>(GOOD)
+    let last = stray.len() - 1
+    stray[last] += 1
+    assert j.verify(stray, NOW) is .Invalid
+    let other = Jwt.new("another secret")
+    assert other.verify(GOOD, NOW) is .Invalid
+}
+
+test "a request's parts are found" {
+    let r = Req {}
+    let get: [u8] = "GET /posts/42?x=1 HTTP/1.1\r\nHost: a\r\nAuthorization:  Bearer abc.def.ghi \r\nConnection: close\r\n\r\n"
+    assert parse_request(get, mut r) is .Complete
+    assert r.method is .Get
+    assert same(get[r.path.from..r.path.to], "/posts/42")
+    assert r.bearer
+    assert same(get[r.token.from..r.token.to], "abc.def.ghi")
+    assert r.close
+    assert r.consumed == get.len
+    let post: [u8] = "POST /posts HTTP/1.1\r\nContent-Length: 12\r\n\r\n{\"body\":\"x\"}"
+    assert parse_request(post, mut r) is .Complete
+    assert r.method is .Post
+    assert same(post[r.body.from..r.body.to], "{\"body\":\"x\"}")
+    assert !r.close
+    assert !r.bearer
+    assert parse_request("GET / HTTP/1.0\r\n\r\n", mut r) is .Complete
+    assert r.close
+}
+
+test "unfinished, oversized and unsupported requests" {
+    let r = Req {}
+    assert parse_request("GET /feed HTTP/1.1\r\nHost: a\r\n", mut r) is .Incomplete
+    assert parse_request("POST /posts HTTP/1.1\r\nContent-Length: 3\r\n\r\n{}", mut r) is .Incomplete
+    assert parse_request("POST /posts HTTP/1.1\r\nContent-Length: 16384\r\n\r\n{", mut r) is .Incomplete
+    assert parse_request("POST /posts HTTP/1.1\r\nContent-Length: 16385\r\n\r\n{", mut r) is .TooLarge
+    assert parse_request("POST /posts HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", mut r) is .Bad
+    let long = "a".repeat(9000)
+    assert parse_request("GET /$long", mut r) is .TooLarge
+}
+
+test "a post's body is unescaped and trimmed" {
+    let dst: [u8; 8192] = [0; 8192]
+    let doc = "{\"body\":\"  hi \\\"there\\\" \\u00e9 \\ud83d\\ude00  \",\"x\":[1,2.5e3,true,null,{}]}"
+    assert validate_body(doc, mut dst) is .Ok(18)
+    assert same(dst[..18], [
+        'h', 'i', ' ', '"', 't', 'h', 'e', 'r', 'e', '"', ' ', 0xC3, 0xA9, ' ', 0xF0, 0x9F, 0x98, 0x80,
+    ])
+    assert validate_body("{\"bo\\u0064y\":\"hi\"}", mut dst) is .Ok(2)
+}
+
+test "a post's body is checked" {
+    let dst: [u8; 8192] = [0; 8192]
+    assert validate_body("{\"body\":\"   \"}", mut dst) is .Required
+    assert validate_body("{\"body\":123}", mut dst) is .Required
+    assert validate_body("{}", mut dst) is .Required
+    let a500 = "a".repeat(500)
+    assert validate_body("{\"body\":\"$a500\"}", mut dst) is .Ok(500)
+    assert validate_body("{\"body\":\"a$a500\"}", mut dst) is .TooLong
+    assert validate_body("{bad json", mut dst) is .Malformed
+    assert validate_body("{\"body\":\"ok\"} trailing", mut dst) is .Malformed
+    assert validate_body("{\"body\":\"a\\x\"}", mut dst) is .Malformed
+    assert validate_body("{\"body\":\"\\ud83d\"}", mut dst) is .Malformed
+    // stray UTF-8 continuation bytes, which are no characters at all
+    let stray = std.slice.to_vec<u8>("{\"body\":\"aa\"}")
+    stray[9] = 0x80
+    assert validate_body(stray, mut dst) is .Malformed
+    assert validate_body("[".repeat(100), mut dst) is .Malformed
+}
+
+test "ids are plain positive integers" {
+    assert parse_pos_int("42") == 42
+    assert parse_pos_int("042") == -1
+    assert parse_pos_int("1.5") == -1
+    assert parse_pos_int("") == -1
+}
+
+/// C memory holding `src`.
+fn mem_of(src: [u8]) -> Mem needs { Shim, std.Unsafe } fails { Fatal } {
+    let m = Mem.alloc(src.len)?
+    m.fill_from(src)
+    m
+}
+
+/// A copy of `m` that the assertions can compare.
+fn text(m: Mem) -> str needs { std.Unsafe } {
+    let b = std.bytes.Bytes.new()
+    for i in 0..m.len { b.push_byte(m.at(i)) }
+    b.to_str() ?? "not UTF-8"
+}
+
+test "the writer escapes, and stops at its end" {
+    provide { std.Unsafe, Shim } {
+        let room = Mem.alloc(128)?
+        let o = Out.over(room)
+        o.put_int(0)
+        o.put(' ')
+        o.put_int(1_234_567)
+        o.put(' ')
+        o.put_int(-45)
+        o.put(' ')
+        o.put_int(std.i64.MIN)
+        o.put(' ')
+        // Long enough that the first byte to escape comes after an eight-byte step.
+        o.put_json(mem_of("0123456789a\"b\\c\n\x01")?)
+        assert !o.full
+        assert text(room.sub(0, o.n)) == "0 1234567 -45 -9223372036854775808 0123456789a\\\"b\\\\c\\n\\u0001"
+        let tiny = Out.over(room.sub(0, 4))
+        tiny.put_bytes("12345")
+        assert tiny.full
+        assert tiny.n == 0
+    }
+}
+
+test "records decode, and a short one does not" {
+    provide { std.Unsafe, Shim } {
+        let at: u64 = 0
+        assert varint(mem_of([0x81, 0x02])?, mut at) is .Some(130)
+        assert at == 2
+        // header of 5 bytes: NULL, 1-byte int, text of 2, text of 1; then -7, "hi", "x"
+        let row = mem_of([5, 0, 1, 17, 15, 0xF9, 'h', 'i', 'x'])?
+        let rec = Rec {}
+        assert rec.decode(row)
+        assert rec.ncols == 4
+        assert rec.int_at(row, 1) == -7
+        assert text(rec.bytes_at(row, 2)) == "hi"
+        assert text(rec.bytes_at(row, 3)) == "x"
+        assert !rec.decode(row.sub(0, 7))
+        // a header that ends inside a varint, and a column of nearly 2^63 bytes
+        assert !rec.decode(mem_of([2, 0x81])?)
+        assert first_int(mem_of([2, 0x81])?) is .None
+        let huge = mem_of([10, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1])?
+        assert !rec.decode(huge)
+        assert first_int(huge) is .None
+        // an index entry: header of 3 bytes, 3-byte int, 1-byte int; then 500000 and 9
+        let entry = mem_of([3, 3, 1, 0x07, 0xA1, 0x20, 9])?
+        assert first_int(entry) is .Some(500_000)
+        assert first_int(entry.sub(0, 5)) is .None
+        assert first_int(Mem.none()) is .None
+    }
+}

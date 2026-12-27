@@ -1,0 +1,6 @@
+/.build/
+/.python/
+/.venv/
+/btreedb.*.so
+__pycache__/
+*.pyc

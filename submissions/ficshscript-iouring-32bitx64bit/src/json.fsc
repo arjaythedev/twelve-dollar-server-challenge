@@ -214,6 +214,22 @@ fn jout_escape_pos_slow(buf: *u8, pos_in: i64, src: *const u8, i_in: i64, len: i
     return pos
 }
 
+// A zero lane marks a control byte, a double quote or a backslash.
+// Unsigned minimum combines the three tests before a single mask extraction.
+@inline(always)
+fn json_escape_lanes(v: u8x16) -> u8x16 {
+    let control = v & u8x16.load((&VEC_E0[0]) as *u8)
+    let quote = v ^ u8x16.load((&VEC_QUOTE[0]) as *u8)
+    let slash = v ^ u8x16.load((&VEC_SLASH[0]) as *u8)
+    return u8x16.min(control, u8x16.min(quote, slash))
+}
+
+@inline(always)
+fn json_pair_clean(a: u8x16, b: u8x16) -> bool {
+    let combined = u8x16.min(json_escape_lanes(a), json_escape_lanes(b))
+    return u8x16.eq_mask(combined, u8x16.load((&VEC_ZERO[0]) as *u8)) == 0u32
+}
+
 // Register-driven zero-alias SIMD escaped-string writer (caller verified >= len*6 bytes available!).
 // Takes immutable non-null base `buf` + integer offset `pos` so ficshc elides 100% of NullTraps under --memory=fast!
 @no_bounds_check
@@ -222,36 +238,32 @@ fn jout_escaped_pos(buf: *u8, pos_in: i64, src: *const u8, len: i64) -> i64 {
     var pos = pos_in
     var i: i64 = 0
     if len >= 16 {
-        let mask_e0 = u8x16.load((&VEC_E0[0]) as *u8)
-        let v_zero  = u8x16.load((&VEC_ZERO[0]) as *u8)
-        let v_quote = u8x16.load((&VEC_QUOTE[0]) as *u8)
-        let v_slash = u8x16.load((&VEC_SLASH[0]) as *u8)
-
-        while i + 16 <= len {
-            let v = u8x16.load((src + i) as *u8)
-            let m = u8x16.eq_mask(v & mask_e0, v_zero) |
-                    u8x16.eq_mask(v, v_quote) |
-                    u8x16.eq_mask(v, v_slash)
-            if m != 0u32 {
+        // A final overlapping load covers a remainder shorter than 16 bytes.
+        // Any bytes copied twice were already checked and needed no escaping.
+        while i + 32 < len {
+            let a = u8x16.load((src + i) as *u8)
+            let b = u8x16.load((src + i + 16) as *u8)
+            if !json_pair_clean(a, b) {
                 return jout_escape_pos_slow(buf, pos, src, i, len)
             }
-            u8x16.store(buf + pos, v)
-            pos += 16
-            i += 16
+            u8x16.store(buf + pos, a)
+            u8x16.store(buf + pos + 16, b)
+            pos += 32
+            i += 32
         }
-        let rem = len - i
-        if rem > 0 {
-            let v = u8x16.load((src + len - 16) as *u8)
-            let m = u8x16.eq_mask(v & mask_e0, v_zero) |
-                    u8x16.eq_mask(v, v_quote) |
-                    u8x16.eq_mask(v, v_slash)
-            if m != 0u32 {
+        let last = len - 16
+        let tail = u8x16.load((src + last) as *u8)
+        if i < last {
+            let head = u8x16.load((src + i) as *u8)
+            if !json_pair_clean(head, tail) {
                 return jout_escape_pos_slow(buf, pos, src, i, len)
             }
-            u8x16.store(buf + (pos - (16 - rem)), v)
-            return pos + rem
+            u8x16.store(buf + pos, head)
+        } else if u8x16.eq_mask(json_escape_lanes(tail), u8x16.load((&VEC_ZERO[0]) as *u8)) != 0u32 {
+            return jout_escape_pos_slow(buf, pos, src, i, len)
         }
-        return pos
+        u8x16.store(buf + pos_in + last, tail)
+        return pos_in + len
     }
     if len >= 8 {
         let w = (src as *const u64)[0]
@@ -339,13 +351,7 @@ fn jout_post(o: *JsonOut, id: i64, body: *const u8, body_len: i64,
     if ca_len == 24 {
         let v0 = u8x16.load(ca as *u8)
         let v1 = u8x16.load((ca + 8) as *u8)
-        let mask_e0 = u8x16.load((&VEC_E0[0]) as *u8)
-        let v_zero  = u8x16.load((&VEC_ZERO[0]) as *u8)
-        let v_quote = u8x16.load((&VEC_QUOTE[0]) as *u8)
-        let v_slash = u8x16.load((&VEC_SLASH[0]) as *u8)
-        let m = u8x16.eq_mask(v0 & mask_e0, v_zero) | u8x16.eq_mask(v0, v_quote) | u8x16.eq_mask(v0, v_slash) |
-                u8x16.eq_mask(v1 & mask_e0, v_zero) | u8x16.eq_mask(v1, v_quote) | u8x16.eq_mask(v1, v_slash)
-        if m == 0u32 {
+        if json_pair_clean(v0, v1) {
             u8x16.store(b + pos, v0)
             u8x16.store(b + pos + 8, v1)
             pos += 24

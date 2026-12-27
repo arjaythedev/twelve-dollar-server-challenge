@@ -1,0 +1,233 @@
+/// A small JSON scanner, used two ways:
+///   - `find_key` finds a top-level key in an object, for the token's header and payload;
+///   - `validate_body` validates a whole document and extracts the top-level "body"
+///     member as unescaped UTF-8 (POST /posts).
+/// A position past the end or a syntax error is `None` throughout.
+namespace feed
+
+const MAX_DEPTH: u64 = 64
+const MAX_BODY_CHARS: u64 = 500
+
+/// Appends one byte of unescaped output. An empty `dst` means validate only.
+@inline
+fn emit(mut dst: [u8], mut o: u64, b: u8) -> bool {
+    if dst.len == 0 { return true }
+    if o >= dst.len { return false }
+    dst[o] = b
+    o += 1
+    true
+}
+
+fn emit_utf8(mut dst: [u8], mut o: u64, cp: u32) -> bool {
+    if cp < 0x80 { return emit(mut dst, mut o, cp.to_u8()) }
+    if cp < 0x800 {
+        return emit(mut dst, mut o, (0xC0 | (cp >> 6)).to_u8()) && emit(mut dst, mut o, (0x80 | (cp & 0x3F)).to_u8())
+    }
+    if cp < 0x10000 {
+        return emit(mut dst, mut o, (0xE0 | (cp >> 12)).to_u8())
+            && emit(mut dst, mut o, (0x80 | ((cp >> 6) & 0x3F)).to_u8())
+            && emit(mut dst, mut o, (0x80 | (cp & 0x3F)).to_u8())
+    }
+    emit(mut dst, mut o, (0xF0 | (cp >> 18)).to_u8())
+        && emit(mut dst, mut o, (0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        && emit(mut dst, mut o, (0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        && emit(mut dst, mut o, (0x80 | (cp & 0x3F)).to_u8())
+}
+
+/// Scans the JSON string that starts at the quote `p[start]`. Returns the index after the
+/// closing quote and the number of unescaped bytes written to `dst`.
+pub fn scan_string(p: [u8], start: u64, mut dst: [u8]) -> Option<(u64, u64)> {
+    let n = p.len
+    let i = start + 1
+    let o: u64 = 0
+    while i < n {
+        let c = p[i]
+        if c == '"' { return .Some((i + 1, o)) }
+        if c < 0x20 { return .None }
+        if c == '\\' {
+            // half a surrogate pair is no character
+            let e = std.json.decode_escape_at(p, i, .Reject)?
+            if !emit_utf8(mut dst, mut o, e.cp) { return .None }
+            i = e.next
+            continue
+        }
+        if !emit(mut dst, mut o, c) { return .None }
+        i += 1
+    }
+    .None
+}
+
+/// Validates the string at `p[start]`; returns the index after it.
+fn skip_string(p: [u8], start: u64) -> Option<u64> {
+    let none: [u8; 1] = [0]
+    let (end, _) = scan_string(p, start, mut none[0..0])?
+    .Some(end)
+}
+
+fn skip_digits(p: [u8], start: u64) -> u64 {
+    let i = start
+    while i < p.len && is_digit(p[i]) { i += 1 }
+    i
+}
+
+/// Skips one or more digits.
+fn some_digits(p: [u8], start: u64) -> Option<u64> {
+    let end = skip_digits(p, start)
+    if end == start { .None } else { .Some(end) }
+}
+
+fn scan_number(p: [u8], start: u64) -> Option<u64> {
+    let n = p.len
+    let i = start
+    if i < n && p[i] == '-' { i += 1 }
+    if i < n && p[i] == '0' { i += 1 } else { i = some_digits(p, i)? }
+    if i < n && p[i] == '.' { i = some_digits(p, i + 1)? }
+    if i < n && (p[i] == 'e' || p[i] == 'E') {
+        i += 1
+        if i < n && (p[i] == '+' || p[i] == '-') { i += 1 }
+        i = some_digits(p, i)?
+    }
+    .Some(i)
+}
+
+/// The byte at `i`, or 0, which no JSON token starts with, past the end.
+@inline
+fn peek(p: [u8], i: u64) -> u8 { if i < p.len { p[i] } else { 0 } }
+
+fn literal_at(p: [u8], i: u64, word: str) -> Option<u64> {
+    let end = i + word.len()
+    if end <= p.len && same(p[i..end], word) { .Some(end) } else { .None }
+}
+
+/// Validates any JSON value starting at `p[start]`; returns the index after it.
+fn scan_value(p: [u8], start: u64, depth: u64) -> Option<u64> {
+    if depth > MAX_DEPTH { return .None }
+    let i = std.json.skip_ws(p, start)
+    let c = peek(p, i)
+    if c == '"' { return skip_string(p, i) }
+    if c == '{' {
+        i = std.json.skip_ws(p, i + 1)
+        if peek(p, i) == '}' { return .Some(i + 1) }
+        while true {
+            let (_, _, next) = scan_member(p, i, depth + 1)?
+            i = next
+            if peek(p, i) == '}' { return .Some(i + 1) }
+            if peek(p, i) != ',' { return .None }
+            i += 1
+        }
+    }
+    if c == '[' {
+        i = std.json.skip_ws(p, i + 1)
+        if peek(p, i) == ']' { return .Some(i + 1) }
+        while true {
+            i = std.json.skip_ws(p, scan_value(p, i, depth + 1)?)
+            if peek(p, i) == ']' { return .Some(i + 1) }
+            if peek(p, i) != ',' { return .None }
+            i += 1
+        }
+    }
+    if c == 't' { return literal_at(p, i, "true") }
+    if c == 'f' { return literal_at(p, i, "false") }
+    if c == 'n' { return literal_at(p, i, "null") }
+    scan_number(p, i)
+}
+
+/// Validates one `"key": value` member; returns the key's range with its quotes, the
+/// value's range and the index of the next token.
+fn scan_member(p: [u8], start: u64, depth: u64) -> Option<(Range, Range, u64)> {
+    let k = std.json.skip_ws(p, start)
+    if peek(p, k) != '"' { return .None }
+    let kend = skip_string(p, k)?
+    let colon = std.json.skip_ws(p, kend)
+    if peek(p, colon) != ':' { return .None }
+    let v = std.json.skip_ws(p, colon + 1)
+    let vend = scan_value(p, v, depth)?
+    .Some((Range { from: k, to: kend }, Range { from: v, to: vend }, std.json.skip_ws(p, vend)))
+}
+
+/// Whether the JSON string at `r` (quotes included) spells `key` once unescaped.
+fn key_is(p: [u8], r: Range, key: str) -> bool {
+    let raw = p[r.from + 1..r.to - 1]
+    if index_of(raw, 0, raw.len, '\\') is .None { return same(raw, key) }
+    // No key this server looks for is longer than this, so a longer one cannot match.
+    let plain: [u8; 16] = [0; 16]
+    match scan_string(p, r.from, mut plain) {
+        .Some((_, len)) => same(plain[..len], key)
+        .None => false
+    }
+}
+
+/// If `p` is one JSON object (and nothing else) that has the top-level `key`, returns the
+/// range of its value; the last occurrence wins.
+pub fn find_key(p: [u8], key: str) -> Option<Range> {
+    let i = std.json.skip_ws(p, 0)
+    if peek(p, i) != '{' { return .None }
+    i = std.json.skip_ws(p, i + 1)
+    if peek(p, i) == '}' { return .None }
+    let found: Option<Range> = .None
+    while true {
+        let (k, v, next) = scan_member(p, i, 1)?
+        if key_is(p, k, key) { found = .Some(v) }
+        i = next
+        if peek(p, i) == '}' { break }
+        if peek(p, i) != ',' { return .None }
+        i += 1
+    }
+    // the object must be the whole document
+    if std.json.skip_ws(p, i + 1) != p.len { return .None }
+    found
+}
+
+/// Unescapes the string value at `v` into `dst` and returns its length. `None` if the
+/// value is not a string or does not fit.
+pub fn string_value(p: [u8], v: Range, mut dst: [u8]) -> Option<u64> {
+    if p[v.from] != '"' { return .None }
+    let (_, len) = scan_string(p, v.from, mut dst)?
+    .Some(len)
+}
+
+/// The integer part of a non-negative JSON number value; -1 for anything else, including a
+/// number with an exponent, whose integer part is not its digits.
+pub fn number_int(p: [u8], r: Range) -> i64 {
+    let end = skip_digits(p, r.from)
+    if end == r.from { return -1 }
+    for c in p[end..r.to] {
+        if c == 'e' || c == 'E' { return -1 }
+    }
+    let v: i64 = 0
+    // Past 18 digits the value is far beyond any clock, and the first 18 say so.
+    for c in p[r.from..std.num.min(end, r.from + 18)] { v = v * 10 + (c - '0').to_i64() }
+    v
+}
+
+@derive(Copy)
+pub enum BodyCheck {
+    Ok(u64)
+    Malformed
+    Required
+    TooLong
+}
+
+/// Validates the whole document, then extracts and trims "body". On `Ok(len)` the trimmed
+/// UTF-8 bytes are `dst[..len]`.
+pub fn validate_body(p: [u8], mut dst: [u8]) -> BodyCheck {
+    // JSON text is UTF-8. Counting characters below relies on it, and so does the size of a post.
+    try { std.bytes.validate_utf8(p)? } catch { std.Malformed { .. } => return .Malformed }
+    let .Some(end) = scan_value(p, 0, 0) else { return .Malformed }
+    if std.json.skip_ws(p, end) != p.len { return .Malformed }
+    let .Some(v) = find_key(p, "body") else { return .Required }
+    if p[v.from] != '"' { return .Required }
+    let .Some(raw) = string_value(p, v, mut dst) else { return .Malformed }
+    let a: u64 = 0
+    let b = raw
+    while a < b && is_ws(dst[a]) { a += 1 }
+    while b > a && is_ws(dst[b - 1]) { b -= 1 }
+    if a == b { return .Required }
+    let chars: u64 = 0
+    for i in a..b {
+        if (dst[i] & 0xC0) != 0x80 { chars += 1 }
+    }
+    if chars > MAX_BODY_CHARS { return .TooLong }
+    if a > 0 { std.slice.copy_within(mut dst, 0, a, b - a) }
+    .Ok(b - a)
+}

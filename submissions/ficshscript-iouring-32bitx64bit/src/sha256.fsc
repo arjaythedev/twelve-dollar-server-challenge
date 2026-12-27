@@ -1,10 +1,11 @@
 // sha256.fsc - SHA-256 & HMAC-SHA256 (HS256)
-// Default OSSL_SHA=0 uses our 8x-unrolled rolling-16 pure-FicshScript scalar implementation
-// (mlocked inside /server, avoiding dlopen("libcrypto.so.3")'s ~2.3 MiB+ RSS on non-SHA-NI CPUs).
+// Default OSSL_SHA=0 uses a paired rolling schedule and eight unrolled rounds
+// (mlocked inside /server, avoiding libcrypto.so.3's ~2.3 MiB+ RSS on non-SHA-NI CPUs).
 // Opt-in OSSL_SHA=1 dynamically resolves OpenSSL SHA256_Transform from libcrypto.so.3.
 // Precomputes ipad/opad block states once at startup from JWT_SECRET (key schedule only; zero token caching).
 import sys
 import std.mem
+import std.dynlib
 
 // SHA-256 round constants
 const SHA256_K: [64]u32 = [
@@ -37,20 +38,32 @@ var g_hmac_ipad: Sha256State
 var g_hmac_opad: Sha256State
 
 @inline(always)
-fn sha_rotr32(x: u32, n: u32) -> u32 {
-    return (x >> n) | (x << (32u32 - n))
+fn sha_rotr32[const N: u32](x: u32) -> u32 {
+    return (x >> N) | (x << (32u32 - N))
 }
 
 // 8x-unrolled rolling-16 SHA-256 block compression (64-byte L1-hot schedule, mlocked inside /server!)
 @inline(always)
 fn sha_round_step(a: u32, b: u32, c: u32, d: *u32, e: u32, f: u32, g: u32, hh: *u32, kw: u32) {
-    let s1 = sha_rotr32(e, 6u32) ^ sha_rotr32(e, 11u32) ^ sha_rotr32(e, 25u32)
+    let s1 = sha_rotr32[6](e) ^ sha_rotr32[11](e) ^ sha_rotr32[25](e)
     let ch = g ^ (e & (f ^ g))
     let t1 = hh[0] + s1 + ch + kw
-    let s0 = sha_rotr32(a, 2u32) ^ sha_rotr32(a, 13u32) ^ sha_rotr32(a, 22u32)
+    let s0 = sha_rotr32[2](a) ^ sha_rotr32[13](a) ^ sha_rotr32[22](a)
     let maj = (a & b) | (c & (a | b))
     d[0] = d[0] + t1
     hh[0] = t1 + s0 + maj
+}
+
+// Both schedule words in a pair depend only on earlier pairs. Compute
+// them before overwriting either slot of the circular schedule.
+@inline(always)
+@no_bounds_check
+fn sha_schedule_word(w: *const u32, i: i64) -> u32 {
+    let x = w[(i + 1) & 15]
+    let y = w[(i + 14) & 15]
+    let s0 = sha_rotr32[7](x) ^ sha_rotr32[18](x) ^ (x >> 3u32)
+    let s1 = sha_rotr32[17](y) ^ sha_rotr32[19](y) ^ (y >> 10u32)
+    return w[i] + s0 + w[(i + 9) & 15] + s1
 }
 
 @no_bounds_check
@@ -87,12 +100,11 @@ fn sha256_compress_scalar(h: *u32, blk: *const u8) {
         var j: i64 = 0
         while j < 8 {
             let idx = base | j
-            let w15 = w[(idx + 1) & 15]
-            let w2  = w[(idx + 14) & 15]
-            let ws0 = sha_rotr32(w15, 7u32) ^ sha_rotr32(w15, 18u32) ^ (w15 >> 3u32)
-            let ws1 = sha_rotr32(w2, 17u32) ^ sha_rotr32(w2, 19u32) ^ (w2 >> 10u32)
-            w[idx] = w[idx] + ws0 + w[(idx + 9) & 15] + ws1
-            j += 1
+            let first = sha_schedule_word(&w[0], idx)
+            let second = sha_schedule_word(&w[0], idx + 1)
+            w[idx] = first
+            w[idx + 1] = second
+            j += 2
         }
         sha_round_step(a, b, c, &d, e, f, g, &hh, SHA256_K[rk]     + w[base])
         sha_round_step(hh, a, b, &c, d, e, f, &g, SHA256_K[rk | 1] + w[base | 1])
@@ -167,12 +179,12 @@ fn sha_hmac_init(secret: *const u8, secret_len: i64) {
     // Default OSSL_SHA=0 avoids loading libcrypto.so.3 (+2.3 MiB+ RSS) on non-SHA-NI Xeon 8260;
     // OSSL_SHA=1 opts into OpenSSL SHA256_Transform if desired.
     if sys_parse_env_i64("OSSL_SHA", 0) != 0 {
-        var handle = dlopen("libcrypto.so.3", 1i32)
+        var handle = dynlib_open_pinned("libcrypto.so.3", DYNLIB_LAZY)
         if handle == null {
-            handle = dlopen("libcrypto.so", 1i32)
+            handle = dynlib_open_pinned("libcrypto.so", DYNLIB_LAZY)
         }
         if handle != null {
-            let sym = dlsym(handle, "SHA256_Transform")
+            let sym = dynlib_sym(handle, "SHA256_Transform")
             if sym != null {
                 g_sha_transform = sym as extern fn(*u32, *const u8)
             }

@@ -205,20 +205,40 @@ const LAST_WCOMMIT = Ref{UInt64}(0)
 @inline col_bytes(st::Ptr{Cvoid}, col::Int) = Int(ccall((:sqlite3_column_bytes, LIBJR), Cint, (Ptr{Cvoid}, Cint), st, col))
 @inline db_changes() = Int(ccall((:sqlite3_changes, LIBJR), Cint, (Ptr{Cvoid},), DB[]))
 
-@inline function put_text_col!(buf::Buf, st::Ptr{Cvoid}, col::Int)
-    text = col_text(st, col)        # text before bytes, as the SQLite docs recommend
-    putjsonstr!(buf, text, col_bytes(st, col))
+# Post object {"id":..,"body":..,"created_at":..,"author":..,"like_count":..}: one capacity check for the whole
+# row, then the pointer-level writers (src/buf.jl; julia-iouring_btree-amanica's put_jrow!).
+function put_row!(buf::Buf, id::Int, body::Ptr{UInt8}, body_len::Int, created::Ptr{UInt8}, created_len::Int,
+                  author::Ptr{UInt8}, author_len::Int, likes::Int)
+    reserve!(buf, 6 * (body_len + created_len + author_len) + 120)
+    data = buf.data
+    GC.@preserve data begin
+        start = pointer(data, buf.len + 1)
+        dst = wlit(start, "{\"id\":")
+        dst = wint(dst, id)
+        dst = wlit(dst, ",\"body\":")
+        dst = wjson(dst, body, body_len)
+        dst = wlit(dst, ",\"created_at\":")
+        dst = wjson(dst, created, created_len)
+        dst = wlit(dst, ",\"author\":")
+        dst = wjson(dst, author, author_len)
+        dst = wlit(dst, ",\"like_count\":")
+        dst = wint(dst, likes)
+        unsafe_store!(dst, UInt8('}'))
+        buf.len += Int(dst + 1 - start)
+    end
+    nothing
 end
 
-# Post object from a POST_SELECT row.
-function put_post_row!(buf::Buf, st::Ptr{Cvoid})
-    putstr!(buf, "{\"id\":"); putint!(buf, col_int(st, 0))
-    putstr!(buf, ",\"body\":"); put_text_col!(buf, st, 1)
-    putstr!(buf, ",\"created_at\":"); put_text_col!(buf, st, 2)
-    putstr!(buf, ",\"author\":"); put_text_col!(buf, st, 3)
-    putstr!(buf, ",\"like_count\":"); putint!(buf, col_int(st, 4))
-    pushb!(buf, UInt8('}'))
+# Post object from a row whose columns 0-3 are id, body, created_at, author; likes given.
+@inline function put_post_cols!(buf::Buf, st::Ptr{Cvoid}, likes::Int)
+    body = col_text(st, 1); body_len = col_bytes(st, 1)        # text before bytes, as the SQLite docs recommend
+    created = col_text(st, 2); created_len = col_bytes(st, 2)
+    author = col_text(st, 3); author_len = col_bytes(st, 3)
+    put_row!(buf, col_int(st, 0), body, body_len, created, created_len, author, author_len, likes)
 end
+
+# Post object from a POST_SELECT row (column 4: like_count).
+put_post_row!(buf::Buf, st::Ptr{Cvoid}) = put_post_cols!(buf, st, col_int(st, 4))
 
 # ---- reads, through SQLite's public API only (prepared statements). Each writes response JSON straight into buf. ----
 
@@ -266,12 +286,7 @@ function feed!(::SqlBackend, buf::Buf)
         rc == SQLITE_ROW || (reset(st); rc == SQLITE_DONE || return false; break)
         nrows > 0 && pushb!(buf, UInt8(','))
         id = col_int(st, 0)
-        putstr!(buf, "{\"id\":"); putint!(buf, id)
-        putstr!(buf, ",\"body\":"); put_text_col!(buf, st, 1)
-        putstr!(buf, ",\"created_at\":"); put_text_col!(buf, st, 2)
-        putstr!(buf, ",\"author\":"); put_text_col!(buf, st, 3)
-        putstr!(buf, ",\"like_count\":"); @inbounds putint!(buf, FEED_COUNTS[id - lo + 1])
-        pushb!(buf, UInt8('}'))
+        @inbounds put_post_cols!(buf, st, FEED_COUNTS[id - lo + 1])
         nrows += 1
     end
     nrows == 20 || (buf.len = start; return feed_plain!(buf))
@@ -327,11 +342,9 @@ const READ = SqlBackend()
 # {"post":{...}} for a new post: created_at, body and author as (pointer, length).
 function put_post_created!(buf::Buf, id::Int, created::Ptr{UInt8}, created_len::Int, text::Ptr{UInt8}, text_len::Int,
                            author::Ptr{UInt8}, author_len::Int)
-    putstr!(buf, "{\"post\":{\"id\":"); putint!(buf, id)
-    putstr!(buf, ",\"body\":"); putjsonstr!(buf, text, text_len)
-    putstr!(buf, ",\"created_at\":"); putjsonstr!(buf, created, created_len)
-    putstr!(buf, ",\"author\":"); putjsonstr!(buf, author, author_len)
-    putstr!(buf, ",\"like_count\":0}}")
+    putstr!(buf, "{\"post\":")
+    put_row!(buf, id, text, text_len, created, created_len, author, author_len, 0)
+    pushb!(buf, UInt8('}'))
 end
 
 # Inserts a post and writes {"post":{...}}. Returns false on a database error.

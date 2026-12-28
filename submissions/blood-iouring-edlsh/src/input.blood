@@ -1,0 +1,98 @@
+namespace stream
+
+@derive(Copy)
+enum Rejected { NoBearer, Invalid, Payload, Malformed, Required, Long, Id }
+
+struct Author { id: i64, name: str }
+
+/// A cursor can also parse a stream. HTTP and the JWT segments each need
+/// exactly one document, including validation of all skipped fields.
+fn document(p: [u8]) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(p)
+    if c.next_doc()? is .None || c.next_doc()? is .Some(_) { return .None }
+    .Some(std.json.Cursor.new(p))
+}
+
+fn authenticate(key: std.crypto.HmacSha256, tok: [u8], now: i64) -> Author fails { Rejected } {
+    if tok.len == 0 { fail .NoBearer }
+    try { verified(key, tok, now)? } catch {
+        std.Malformed { .. } | std.json.Bad { .. } => fail .Invalid
+        _ => ?
+    }
+}
+
+fn verified(key: std.crypto.HmacSha256, tok: [u8], now: i64) -> Author
+    fails { Rejected, std.json.Bad, std.Malformed } {
+    let a = std.bytes.find_byte(tok, 0, tok.len, '.')
+    if a == 0 || a == tok.len { fail .Invalid }
+    let b = std.bytes.find_byte(tok, a+1, tok.len, '.')
+    if b == a+1 || tok.len != b+44 { fail .Invalid }
+
+    let actual: [u8; 32] = [0; 32]
+    if std.enc.base64_decode_into(tok[b+1..], .UrlNoPad, mut actual)? != 32 { fail .Invalid }
+    let mac = key.fork()
+    mac.update(tok[..b])
+    if !std.crypto.ct_eq_fixed(mac.finish(), actual) { fail .Invalid }
+
+    let h = std.enc.base64_decode_vec(tok[..a], .UrlNoPad)?
+    let .Some(head) = document(h)? else { fail .Invalid }
+    let alg = false
+    while head.next_field()? is .Some(f) {
+        if f.key_eq("alg") {
+            if alg || f.value.as_str()? != "HS256" { fail .Invalid }
+            alg = true
+        } else if f.key_eq("crit") || f.key_eq("b64") { fail .Invalid }
+    }
+    if !alg { fail .Invalid }
+
+    let data = std.enc.base64_decode_vec(tok[a+1..b], .UrlNoPad)?
+    let .Some(claims) = document(data)? else { fail .Invalid }
+    let expires = false
+    let nbf = false
+    let subject = false
+    let named = false
+    let id: i64 = 0
+    let name: str = ""
+    while claims.next_field()? is .Some(f) {
+        if f.key_eq("exp") {
+            if expires || f.value.as_f64()? <= now.to_f64() { fail .Invalid }
+            expires = true
+        } else if f.key_eq("nbf") {
+            if nbf || f.value.as_f64()? > now.to_f64() { fail .Invalid }
+            nbf = true
+        } else if f.key_eq("sub") {
+            if subject { fail .Invalid }
+            subject = true
+            if f.value.kind()? is .Str { id = decimal(f.value.as_str()?) }
+        } else if f.key_eq("username") {
+            if named { fail .Invalid }
+            if !(f.value.kind()? is .Str) { fail .Payload }
+            named = true
+            name = f.value.as_str()?
+        }
+    }
+    if !expires { fail .Invalid }
+    if !named || id <= 0 { fail .Payload }
+    Author { id, name }
+}
+
+fn post_text(p: [u8]) -> str fails { Rejected } {
+    try {
+        let .Some(obj) = document(p)? else { fail .Malformed }
+        if !(obj.kind()? is .Object) { fail .Required }
+        let .Some(field) = obj.get_field("body")? else { fail .Required }
+        if !(field.kind()? is .Str) { fail .Required }
+        let body = field.as_str()?.trim()
+        if body.len() == 0 { fail .Required }
+        // The cursor has validated UTF-8. Count leading bytes, not code units.
+        if body.len() > 500 {
+            let n: u64 = 0
+            for b in std.bytes.of_str(body) { if b & 0xc0 != 0x80 { n += 1 } }
+            if n > 500 { fail .Long }
+        }
+        body
+    } catch {
+        std.json.Bad { .. } => fail .Malformed
+        _ => ?
+    }
+}

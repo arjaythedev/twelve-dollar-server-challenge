@@ -1,0 +1,7 @@
+/bin/
+/build/
+/third_party/
+/.blood/
+/.blood-*/
+/package.lock
+__pycache__/

@@ -1,0 +1,160 @@
+namespace stream
+
+extern service SQL {
+    fn scan(db: u64) -> u64 = "db_scan";
+    fn begin_scan(scan: u64) -> i32 = "db_begin_scan";
+    fn end_scan(scan: u64) = "db_end_scan";
+    fn newest(scan: u64, mut ids: [i64]) -> i32 = "db_newest";
+    fn lookup(scan: u64, author: i32, slot: u32, id: i64, mut record: [u8]) -> i32 = "db_lookup";
+    fn last_like(scan: u64) -> i64 = "db_last_like";
+    fn count(scan: u64, id: i64) -> i64 = "db_count";
+    fn open(@ptr path: [u8]) -> u64 = "db_open";
+    fn checkpointing() -> i32 = "db_checkpointing";
+    fn plan(db: u64, sql: std.ffi.CStr) -> u64 = "db_plan";
+    fn integer(st: u64, index: i32, value: i64) -> i32 = "sqlite3_bind_int64";
+    fn string(st: u64, index: i32, value: [u8]) -> i32 = "db_bind_text";
+    fn number(st: u64, col: i32) -> i64 = "sqlite3_column_int64";
+    fn text(st: u64, col: i32, mut dest: [u8]) -> i32 = "db_text";
+    fn step(st: u64) -> i32 = "sqlite3_step";
+    fn reset(st: u64) -> i32 = "sqlite3_reset";
+    fn changes(db: u64) -> i32 = "sqlite3_changes";
+    fn automatic(db: u64) -> i32 = "sqlite3_get_autocommit";
+}
+
+const ROW: i32 = 100
+const DONE: i32 = 101
+
+struct Database {
+    db: u64
+    scan: u64
+    snapshot: u64
+    reading: bool = false
+    check_db: u64
+    feed: u64
+    single: u64
+    create: u64
+    like: u64
+    exists: u64
+    start: u64
+    commit: u64
+    rollback: u64
+}
+
+fn Database.open(path: [u8]) -> Option<Database> needs { SQL } {
+    let db = SQL.open(path)
+    if db == 0 { return .None }
+    let d = Database {
+        db
+        scan: SQL.scan(db)
+        snapshot: SQL.plan(db, c"BEGIN")
+        check_db: SQL.plan(db, c"SELECT 1")
+        feed: SQL.plan(db, c"SELECT p.id, p.body, p.created_at, u.username, (SELECT count(*) FROM likes WHERE post_id=p.id) FROM posts p JOIN users u ON u.id=p.user_id ORDER BY p.created_at DESC, p.id DESC LIMIT 20")
+        single: SQL.plan(db, c"SELECT p.id, p.body, p.created_at, u.username, (SELECT count(*) FROM likes WHERE post_id=p.id) FROM posts p JOIN users u ON u.id=p.user_id WHERE p.id=?")
+        create: SQL.plan(db, c"INSERT INTO posts(user_id,body) VALUES (?,?) RETURNING id,created_at")
+        like: SQL.plan(db, c"INSERT INTO likes(user_id,post_id) VALUES (?,?) ON CONFLICT(user_id,post_id) DO NOTHING")
+        exists: SQL.plan(db, c"SELECT 1 FROM posts WHERE id=?")
+        start: SQL.plan(db, c"BEGIN IMMEDIATE")
+        commit: SQL.plan(db, c"COMMIT")
+        rollback: SQL.plan(db, c"ROLLBACK")
+    }
+    if d.snapshot == 0 || d.check_db == 0 || d.feed == 0 || d.single == 0 || d.create == 0 ||
+       d.like == 0 || d.exists == 0 || d.start == 0 || d.commit == 0 || d.rollback == 0 {
+        return .None
+    }
+    .Some(d)
+}
+
+fn run(st: u64) -> i32 needs { SQL } {
+    let rc = SQL.step(st)
+    let _ = SQL.reset(st)
+    rc
+}
+
+fn Database.health(d: Database, uptime: u64, mut out: std.bytes.Bytes) -> i32 needs { SQL } {
+    begin(mut out)
+    if run(d.check_db) != ROW {
+        out.push_str("{\"status\":\"degraded\",\"db\":\"unreachable\",\"error\":\"SELECT 1 failed\"}")
+        return 503
+    }
+    out.push_str("{\"status\":\"ok\",\"db\":\"ok\",\"uptime_s\":")
+    out.push_u64(uptime)
+    out.push_byte('}')
+    200
+}
+
+/// id == 0 selects the feed. The HTTP layer rejects zero on /posts/:id.
+fn Database.query(d: Database, id: i64, mut out: std.bytes.Bytes) -> i32 needs { SQL } {
+    let feed = id == 0
+    let st = if feed { d.feed } else { d.single }
+    defer { let _ = SQL.reset(st) }
+    if !feed && SQL.integer(st, 1, id) != 0 { return internal(mut out) }
+    begin(mut out)
+    out.push_str(if feed { "{\"posts\":[" } else { "{\"post\":" })
+    let body: [u8; 2048] = [0; 2048]
+    let created: [u8; 64] = [0; 64]
+    let author: [u8; 4096] = [0; 4096]
+    let found = false
+    while true {
+        let rc = SQL.step(st)
+        if rc == DONE { break }
+        if rc != ROW { return internal(mut out) }
+        if found { out.push_byte(',') }
+        let bn = SQL.text(st, 1, mut body)
+        let tn = SQL.text(st, 2, mut created)
+        let an = SQL.text(st, 3, mut author)
+        if bn < 0 || tn < 0 || an < 0 { return internal(mut out) }
+        post(mut out, SQL.number(st, 0), body[..bn.to_u64()], created[..tn.to_u64()],
+             author[..an.to_u64()], SQL.number(st, 4))
+        found = true
+    }
+    if !feed && !found { return absent(mut out) }
+    if feed { out.push_byte(']') }
+    out.push_byte('}')
+    200
+}
+
+struct Change {
+    slot: u64
+    author: Author
+    post_id: i64
+    body: str
+}
+
+fn change(slot: u64, r: Request, p: [u8], key: std.crypto.HmacSha256, now: i64) -> Change fails { Rejected } {
+    let author = authenticate(key, p[r.auth_from..r.auth_to], now)?
+    if r.route is .Like {
+        if r.id <= 0 { fail .Id }
+        return Change { slot, author, post_id: r.id, body: "" }
+    }
+    Change { slot, author, post_id: 0, body: post_text(p[r.head..r.size])? }
+}
+
+fn Database.write(d: Database, c: Change, mut out: std.bytes.Bytes) -> i32 needs { SQL } {
+    begin(mut out)
+    if c.post_id == 0 {
+        let st = d.create
+        defer { let _ = SQL.reset(st) }
+        if SQL.integer(st, 1, c.author.id) != 0 || SQL.string(st, 2, c.body) != 0 ||
+           SQL.step(st) != ROW { return internal(mut out) }
+        let ts: [u8; 64] = [0; 64]
+        let n = SQL.text(st, 1, mut ts)
+        if n < 0 { return internal(mut out) }
+        out.push_str("{\"post\":")
+        post(mut out, SQL.number(st, 0), c.body, ts[..n.to_u64()], c.author.name, 0)
+        out.push_byte('}')
+        if SQL.step(st) != DONE { return internal(mut out) }
+        return 201
+    }
+    if SQL.integer(d.exists, 1, c.post_id) != 0 { return internal(mut out) }
+    let rc = run(d.exists)
+    if rc == DONE { return absent(mut out) }
+    if rc != ROW || SQL.integer(d.like, 1, c.author.id) != 0 ||
+       SQL.integer(d.like, 2, c.post_id) != 0 || run(d.like) != DONE { return internal(mut out) }
+    let fresh = SQL.changes(d.db) == 1
+    out.push_str("{\"liked\":true,\"already_liked\":")
+    out.push_str(if fresh { "false" } else { "true" })
+    out.push_str(",\"post_id\":")
+    out.push_i64(c.post_id)
+    out.push_byte('}')
+    if fresh { 201 } else { 200 }
+}

@@ -1,0 +1,919 @@
+/// Low-level Linux x86-64 syscalls, io_uring ABI, stock SQLite 3.54.1 FFI,
+/// `@indirect` vtable dispatch, and raw memory / fence primitives.
+namespace srv.sys
+
+// ============================================================================
+// Linux x86-64 Syscall Numbers & io_uring Constants
+// ============================================================================
+
+pub const SYS_IO_URING_SETUP: i64 = 425
+pub const SYS_IO_URING_ENTER: i64 = 426
+pub const SYS_IO_URING_REGISTER: i64 = 427
+
+// io_uring_setup flags
+pub const IORING_SETUP_IOPOLL: u32 = 0x0001
+pub const IORING_SETUP_SQPOLL: u32 = 0x0002
+pub const IORING_SETUP_SQ_AFF: u32 = 0x0004
+pub const IORING_SETUP_CQSIZE: u32 = 0x0008
+pub const IORING_SETUP_CLAMP: u32 = 0x0010
+pub const IORING_SETUP_ATTACH_WQ: u32 = 0x0020
+pub const IORING_SETUP_R_DISABLED: u32 = 0x0040
+pub const IORING_SETUP_SUBMIT_ALL: u32 = 0x0080
+pub const IORING_SETUP_COOP_TASKRUN: u32 = 0x0100
+pub const IORING_SETUP_TASKRUN_FLAG: u32 = 0x0200
+pub const IORING_SETUP_SINGLE_ISSUER: u32 = 0x1000
+pub const IORING_SETUP_DEFER_TASKRUN: u32 = 0x2000
+pub const IORING_SETUP_NO_SQARRAY: u32 = 0x10000
+
+// io_uring_register opcodes
+pub const IORING_REGISTER_FILES: u32 = 2
+pub const IORING_UNREGISTER_FILES: u32 = 3
+pub const IORING_REGISTER_FILES_UPDATE: u32 = 6
+pub const IORING_REGISTER_FILES2: u32 = 13
+pub const IORING_REGISTER_FILES_UPDATE2: u32 = 14
+pub const IORING_REGISTER_IOWQ_MAX_WORKERS: u32 = 19
+pub const IORING_REGISTER_RING_FDS: u32 = 20
+pub const IORING_UNREGISTER_RING_FDS: u32 = 21
+pub const IORING_REGISTER_PBUF_RING: u32 = 22
+pub const IORING_UNREGISTER_PBUF_RING: u32 = 23
+
+pub const IORING_RSRC_REGISTER_SPARSE: u32 = 1
+pub const IORING_FILE_INDEX_ALLOC: u32 = 0xFFFFFFFF
+pub const IOU_PBUF_RING_MMAP: u16 = 1
+
+// io_uring mmap offsets
+pub const IORING_OFF_SQ_RING: i64 = 0
+pub const IORING_OFF_CQ_RING: i64 = 0x0800_0000
+pub const IORING_OFF_SQES: i64 = 0x1000_0000
+pub const IORING_OFF_PBUF_RING: i64 = 0x8000_0000
+
+// io_uring_enter flags
+pub const IORING_ENTER_GETEVENTS: u32 = 0x01
+pub const IORING_ENTER_SQ_WAKEUP: u32 = 0x02
+pub const IORING_ENTER_EXT_ARG: u32 = 0x08
+pub const IORING_ENTER_REGISTERED_RING: u32 = 0x10
+
+// SQ ring flags
+pub const IORING_SQ_NEED_WAKEUP: u32 = 0x01
+pub const IORING_SQ_CQ_OVERFLOW: u32 = 0x02
+pub const IORING_SQ_TASKRUN: u32 = 0x04
+
+// SQE flags
+pub const IOSQE_FIXED_FILE: u8 = 0x01
+pub const IOSQE_IO_DRAIN: u8 = 0x02
+pub const IOSQE_IO_LINK: u8 = 0x04
+pub const IOSQE_IO_HARDLINK: u8 = 0x08
+pub const IOSQE_ASYNC: u8 = 0x10
+pub const IOSQE_BUFFER_SELECT: u8 = 0x20
+pub const IOSQE_CQE_SKIP_SUCCESS: u8 = 0x40
+
+// CQE flags
+pub const IORING_CQE_F_BUFFER: u32 = 0x01
+pub const IORING_CQE_F_MORE: u32 = 0x02
+pub const IORING_CQE_BUFFER_SHIFT: u32 = 16
+
+// io_uring opcodes
+pub const IORING_OP_NOP: u8 = 0
+pub const IORING_OP_POLL_ADD: u8 = 6
+pub const IORING_OP_TIMEOUT: u8 = 11
+pub const IORING_OP_ACCEPT: u8 = 13
+pub const IORING_OP_ASYNC_CANCEL: u8 = 14
+pub const IORING_OP_CLOSE: u8 = 19
+pub const IORING_OP_READ: u8 = 22
+pub const IORING_OP_WRITE: u8 = 23
+pub const IORING_OP_SEND: u8 = 26
+pub const IORING_OP_RECV: u8 = 27
+pub const IORING_OP_PROVIDE_BUFFERS: u8 = 31
+pub const IORING_OP_SHUTDOWN: u8 = 34
+
+pub const IORING_ACCEPT_MULTISHOT: u16 = 0x0001
+pub const IORING_RECV_MULTISHOT: u16 = 0x0002
+
+// ============================================================================
+// Linux Memory / File / Socket / Process Constants
+// ============================================================================
+
+pub const PROT_READ: i32 = 1
+pub const PROT_WRITE: i32 = 2
+pub const PROT_EXEC: i32 = 4
+pub const PROT_RW: i32 = 3
+
+pub const MAP_SHARED: i32 = 0x01
+pub const MAP_PRIVATE: i32 = 0x02
+pub const MAP_FIXED: i32 = 0x10
+pub const MAP_ANONYMOUS: i32 = 0x20
+pub const MAP_POPULATE: i32 = 0x8000
+pub const MAP_FIXED_NOREPLACE: i32 = 0x10_0000
+pub const MAP_FAILED: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+// Process-wide fixed-address 4 KiB state page (zero C shims, 1-instruction access from all modules & @c_fn)
+pub const STATE_PAGE_ADDR: u64 = 0x0000_2000_0000_0000
+pub const STATE_PAGE_SIZE: u64 = 4096
+pub const SLOT_SIG: u64 = 0        // +0..63    (signal stop flag)
+pub const SLOT_JWT: u64 = 64       // +64..255  (JWT HMAC ipad/opad state)
+pub const SLOT_HTTP: u64 = 256     // +256..319 (HTTP const responses ptr)
+pub const SLOT_PAGES: u64 = 320    // +320..383 (Pages.fs exe dir / state ptr)
+pub const SLOT_VFS: u64 = 384      // +384..511 (VFS/PCACHE2 state ptrs)
+pub const SLOT_DB: u64 = 512       // +512..639 (DbState ptr)
+pub const SLOT_SERVER: u64 = 640   // +640..767 (ServerState ptr)
+
+pub const MREMAP_MAYMOVE: i32 = 1
+pub const MREMAP_FIXED: i32 = 2
+
+pub const MADV_DONTNEED: i32 = 4
+pub const MADV_HUGEPAGE: i32 = 14
+pub const MADV_POPULATE_WRITE: i32 = 23
+pub const MADV_COLLAPSE: i32 = 25
+
+pub const POSIX_FADV_DONTNEED: i32 = 4
+
+pub const SYNC_FILE_RANGE_WAIT_BEFORE: u32 = 1
+pub const SYNC_FILE_RANGE_WRITE: u32 = 2
+pub const SYNC_FILE_RANGE_WAIT_AFTER: u32 = 4
+
+pub const AF_INET: i32 = 2
+pub const SOCK_STREAM: i32 = 1
+pub const SOCK_NONBLOCK: i32 = 0x0800
+pub const SOCK_CLOEXEC: i32 = 0x80000
+
+pub const SOL_SOCKET: i32 = 1
+pub const SO_REUSEADDR: i32 = 2
+pub const SO_SNDBUF: i32 = 7
+pub const SO_RCVBUF: i32 = 8
+pub const SO_REUSEPORT: i32 = 15
+
+pub const IPPROTO_TCP: i32 = 6
+pub const TCP_NODELAY: i32 = 1
+pub const TCP_DEFER_ACCEPT: i32 = 9
+pub const TCP_QUICKACK: i32 = 12
+pub const TCP_FASTOPEN: i32 = 23
+
+pub const MSG_DONTWAIT: u32 = 0x0040
+pub const MSG_WAITALL: u32 = 0x0100
+pub const MSG_NOSIGNAL: u32 = 0x4000
+
+pub const SHUT_WR: i32 = 1
+pub const SHUT_RDWR: i32 = 2
+
+pub const RLIMIT_NOFILE: i32 = 7
+pub const PRIO_PROCESS: i32 = 0
+pub const CLOCK_REALTIME: i32 = 0
+pub const CLOCK_MONOTONIC: i32 = 1
+pub const EFD_NONBLOCK: i32 = 0x0800
+pub const EFD_CLOEXEC: i32 = 0x80000
+
+pub const SIGINT: i32 = 2
+pub const SIGPIPE: i32 = 13
+pub const SIGTERM: i32 = 15
+pub const SIG_DFL: u64 = 0
+pub const SIG_IGN: u64 = 1
+
+pub const O_RDONLY: i32 = 0
+pub const O_RDWR: i32 = 2
+pub const O_CREAT: i32 = 64
+pub const O_CLOEXEC: i32 = 0x80000
+
+pub const STAT_SIZE: u64 = 144
+pub const STAT_OFF_SIZE: u64 = 48
+
+// Common Linux errno values (also negated in io_uring CQE res)
+pub const EINTR: i32 = 4
+pub const EAGAIN: i32 = 11
+pub const ENOMEM: i32 = 12
+pub const EINVAL: i32 = 22
+pub const ENOBUFS: i32 = 105
+pub const ECANCELED: i32 = 125
+
+// ============================================================================
+// SQLite 3.54.1 Constants & Verified x86-64 Offsets (no SQLITE_DEBUG)
+// ============================================================================
+
+pub const SQLITE_OK: i32 = 0
+pub const SQLITE_ERROR: i32 = 1
+pub const SQLITE_BUSY: i32 = 5
+pub const SQLITE_LOCKED: i32 = 6
+pub const SQLITE_NOMEM: i32 = 7
+pub const SQLITE_IOERR: i32 = 10
+pub const SQLITE_CONSTRAINT: i32 = 19
+pub const SQLITE_ROW: i32 = 100
+pub const SQLITE_DONE: i32 = 101
+
+pub const SQLITE_OPEN_READONLY: i32 = 0x0000_0001
+pub const SQLITE_OPEN_READWRITE: i32 = 0x0000_0002
+pub const SQLITE_OPEN_CREATE: i32 = 0x0000_0004
+pub const SQLITE_OPEN_MAIN_DB: i32 = 0x0000_0100
+pub const SQLITE_OPEN_WAL: i32 = 0x0008_0000
+
+pub const SQLITE_PREPARE_PERSISTENT: u32 = 0x01
+pub const SQLITE_STATIC: u64 = 0
+pub const SQLITE_TRANSIENT: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+pub const SQLITE_CONFIG_PAGECACHE: i32 = 7
+pub const SQLITE_CONFIG_MEMSTATUS: i32 = 9
+pub const SQLITE_CONFIG_PCACHE2: i32 = 18
+pub const SQLITE_CONFIG_GETPCACHE2: i32 = 19
+
+pub const SQLITE_CHECKPOINT_PASSIVE: i32 = 0
+pub const SQLITE_CHECKPOINT_FULL: i32 = 1
+pub const SQLITE_CHECKPOINT_RESTART: i32 = 2
+pub const SQLITE_CHECKPOINT_TRUNCATE: i32 = 3
+
+pub const SQLITE_FCNTL_CHUNK_SIZE: i32 = 6
+pub const SQLITE_FCNTL_CKPT_DONE: i32 = 37
+pub const SQLITE_FCNTL_CKPT_START: i32 = 39
+
+pub const SQLITE_PCACHE_HDRSZ: u64 = 24
+pub const SQLITE_PENDING_BYTE_PGNO: u32 = 262145
+pub const SQLITE_MEM_INT: u16 = 0x0004
+pub const SQLITE_KEYINFO_ORDER_DESC: u8 = 1
+
+// Struct sizes & verified offsets (stock SQLite 3.54.1 x86-64)
+pub const SQLITE_DB_OFF_DFLT_COLL: u64 = 16
+pub const SQLITE_DB_OFF_ENC: u64 = 100
+pub const SQLITE_KEYINFO_OFF_SORT_FLAGS: u64 = 24
+pub const SQLITE_KEYINFO_OFF_COLL: u64 = 32
+pub const SQLITE_MEM_SIZE: u64 = 56
+pub const SQLITE_MEM_OFF_INT: u64 = 0
+pub const SQLITE_MEM_OFF_FLAGS: u64 = 20
+pub const SQLITE_UNPACKED_SIZE: u64 = 40
+pub const SQLITE_UNPACKED_OFF_KEYINFO: u64 = 0
+pub const SQLITE_UNPACKED_OFF_AMEM: u64 = 8
+pub const SQLITE_UNPACKED_OFF_NFIELD: u64 = 28
+pub const SQLITE_UNPACKED_OFF_DEFAULT_RC: u64 = 30
+
+pub const SQLITE_VFS_SIZE: u64 = 168
+pub const SQLITE_VFS_OFF_VERSION: u64 = 0
+pub const SQLITE_VFS_OFF_SZ_OS_FILE: u64 = 4
+pub const SQLITE_VFS_OFF_MX_PATHNAME: u64 = 8
+pub const SQLITE_VFS_OFF_NEXT: u64 = 16
+pub const SQLITE_VFS_OFF_NAME: u64 = 24
+pub const SQLITE_VFS_OFF_APP_DATA: u64 = 32
+pub const SQLITE_VFS_OFF_XOPEN: u64 = 40
+
+pub const SQLITE_IO_METHODS_SIZE: u64 = 152
+pub const SQLITE_IO_OFF_VERSION: u64 = 0
+pub const SQLITE_IO_OFF_XCLOSE: u64 = 8
+pub const SQLITE_IO_OFF_XREAD: u64 = 16
+pub const SQLITE_IO_OFF_XWRITE: u64 = 24
+pub const SQLITE_IO_OFF_XTRUNCATE: u64 = 32
+pub const SQLITE_IO_OFF_XSYNC: u64 = 40
+pub const SQLITE_IO_OFF_XFILESIZE: u64 = 48
+pub const SQLITE_IO_OFF_XLOCK: u64 = 56
+pub const SQLITE_IO_OFF_XUNLOCK: u64 = 64
+pub const SQLITE_IO_OFF_XCHECK_RESERVED: u64 = 72
+pub const SQLITE_IO_OFF_XFILE_CONTROL: u64 = 80
+pub const SQLITE_IO_OFF_XSECTOR_SIZE: u64 = 88
+pub const SQLITE_IO_OFF_XDEV_CHARS: u64 = 96
+pub const SQLITE_IO_OFF_XSHM_MAP: u64 = 104
+pub const SQLITE_IO_OFF_XSHM_LOCK: u64 = 112
+pub const SQLITE_IO_OFF_XSHM_BARRIER: u64 = 120
+pub const SQLITE_IO_OFF_XSHM_UNMAP: u64 = 128
+pub const SQLITE_IO_OFF_XFETCH: u64 = 136
+pub const SQLITE_IO_OFF_XUNFETCH: u64 = 144
+
+pub const SQLITE_PCACHE_METHODS2_SIZE: u64 = 104
+pub const SQLITE_PCACHE_OFF_VERSION: u64 = 0
+pub const SQLITE_PCACHE_OFF_ARG: u64 = 8
+pub const SQLITE_PCACHE_OFF_XINIT: u64 = 16
+pub const SQLITE_PCACHE_OFF_XSHUTDOWN: u64 = 24
+pub const SQLITE_PCACHE_OFF_XCREATE: u64 = 32
+pub const SQLITE_PCACHE_OFF_XCACHESIZE: u64 = 40
+pub const SQLITE_PCACHE_OFF_XPAGECOUNT: u64 = 48
+pub const SQLITE_PCACHE_OFF_XFETCH: u64 = 56
+pub const SQLITE_PCACHE_OFF_XUNPIN: u64 = 64
+pub const SQLITE_PCACHE_OFF_XREKEY: u64 = 72
+pub const SQLITE_PCACHE_OFF_XTRUNCATE: u64 = 80
+pub const SQLITE_PCACHE_OFF_XDESTROY: u64 = 88
+pub const SQLITE_PCACHE_OFF_XSHRINK: u64 = 96
+
+// ============================================================================
+// Exact `@repr(C)` Kernel & ABI Structs
+// ============================================================================
+
+@repr(C)
+@derive(Copy)
+pub struct IoSqringOffsets {
+    pub head: u32 = 0,
+    pub tail: u32 = 0,
+    pub ring_mask: u32 = 0,
+    pub ring_entries: u32 = 0,
+    pub flags: u32 = 0,
+    pub dropped: u32 = 0,
+    pub array: u32 = 0,
+    pub resv1: u32 = 0,
+    pub user_addr: u64 = 0,
+}
+
+@repr(C)
+@derive(Copy)
+pub struct IoCqringOffsets {
+    pub head: u32 = 0,
+    pub tail: u32 = 0,
+    pub ring_mask: u32 = 0,
+    pub ring_entries: u32 = 0,
+    pub overflow: u32 = 0,
+    pub cqes: u32 = 0,
+    pub flags: u32 = 0,
+    pub resv1: u32 = 0,
+    pub user_addr: u64 = 0,
+}
+
+/// `struct io_uring_params` (120 bytes)
+@repr(C)
+@derive(Copy)
+pub struct IoUringParams {
+    pub sq_entries: u32 = 0,
+    pub cq_entries: u32 = 0,
+    pub flags: u32 = 0,
+    pub sq_thread_cpu: u32 = 0,
+    pub sq_thread_idle: u32 = 0,
+    pub features: u32 = 0,
+    pub wq_fd: u32 = 0,
+    pub resv: [u32; 3] = [0; 3],
+    pub sq_off: IoSqringOffsets = IoSqringOffsets {},
+    pub cq_off: IoCqringOffsets = IoCqringOffsets {},
+}
+
+/// `struct io_uring_sqe` (64 bytes)
+@repr(C)
+@derive(Copy)
+pub struct IoUringSqe {
+    pub opcode: u8 = 0,
+    pub flags: u8 = 0,
+    pub ioprio: u16 = 0,
+    pub fd: i32 = 0,
+    pub off: u64 = 0,
+    pub addr: u64 = 0,
+    pub len: u32 = 0,
+    pub op_flags: u32 = 0,
+    pub user_data: u64 = 0,
+    pub buf_index: u16 = 0,
+    pub personality: u16 = 0,
+    pub splice_fd_in: i32 = 0,
+    pub addr3: u64 = 0,
+    pub resv: u64 = 0,
+}
+
+/// `struct io_uring_cqe` (16 bytes)
+@repr(C)
+@derive(Copy)
+pub struct IoUringCqe {
+    pub user_data: u64 = 0,
+    pub res: i32 = 0,
+    pub flags: u32 = 0,
+}
+
+/// `struct io_uring_buf_reg` (40 bytes)
+@repr(C)
+@derive(Copy)
+pub struct IoUringBufReg {
+    pub ring_addr: u64 = 0,
+    pub ring_entries: u32 = 0,
+    pub bgid: u16 = 0,
+    pub flags: u16 = 0,
+    pub resv0: u64 = 0,
+    pub resv1: u64 = 0,
+    pub resv2: u64 = 0,
+}
+
+/// `struct io_uring_buf` (16 bytes)
+@repr(C)
+@derive(Copy)
+pub struct IoUringBuf {
+    pub addr: u64 = 0,
+    pub len: u32 = 0,
+    pub bid: u16 = 0,
+    pub resv: u16 = 0,
+}
+
+/// `struct io_uring_rsrc_register` (32 bytes)
+@repr(C)
+@derive(Copy)
+pub struct IoUringRsrcRegister {
+    pub nr: u32 = 0,
+    pub flags: u32 = 0,
+    pub resv2: u64 = 0,
+    pub data: u64 = 0,
+    pub tags: u64 = 0,
+}
+
+/// `struct io_uring_rsrc_update` (16 bytes; also used by IORING_REGISTER_RING_FDS)
+@repr(C)
+@derive(Copy)
+pub struct IoUringRsrcUpdate {
+    pub offset: u32 = 0,
+    pub resv: u32 = 0,
+    pub data: u64 = 0,
+}
+
+/// `struct io_uring_rsrc_update2` (32 bytes)
+@repr(C)
+@derive(Copy)
+pub struct IoUringRsrcUpdate2 {
+    pub offset: u32 = 0,
+    pub resv: u32 = 0,
+    pub data: u64 = 0,
+    pub tags: u64 = 0,
+    pub nr: u32 = 0,
+    pub resv2: u32 = 0,
+}
+
+/// `struct io_uring_getevents_arg` (24 bytes)
+@repr(C)
+@derive(Copy)
+pub struct IoUringGetEventsArg {
+    pub sigmask: u64 = 0,
+    pub sigmask_sz: u32 = 0,
+    pub pad: u32 = 0,
+    pub ts: u64 = 0,
+}
+
+/// `struct __kernel_timespec` (16 bytes)
+@repr(C)
+@derive(Copy)
+pub struct KernelTimespec {
+    pub tv_sec: i64 = 0,
+    pub tv_nsec: i64 = 0,
+}
+
+/// `struct timespec` (16 bytes)
+@repr(C)
+@derive(Copy)
+pub struct Timespec {
+    pub tv_sec: i64 = 0,
+    pub tv_nsec: i64 = 0,
+}
+
+/// `struct sockaddr_in` (16 bytes)
+@repr(C)
+@derive(Copy)
+pub struct SockaddrIn {
+    pub sin_family: u16 = 2,
+    pub sin_port: u16 = 0,
+    pub sin_addr: u32 = 0,
+    pub sin_zero: [u8; 8] = [0; 8],
+}
+
+/// `struct rlimit` (16 bytes)
+@repr(C)
+@derive(Copy)
+pub struct Rlimit {
+    pub rlim_cur: u64 = 0,
+    pub rlim_max: u64 = 0,
+}
+
+// ============================================================================
+// Linux / Libc Extern Service
+// ============================================================================
+
+pub shareable extern service Linux {
+    // io_uring raw syscalls
+    fn io_uring_setup(nr: i64, ...entries: u32, mut params: IoUringParams) -> i64 fails { std.os.Errno } = "syscall"
+    fn io_uring_enter(nr: i64, ...fd: u32, to_submit: u32, min_complete: u32, flags: u32, sig: u64, sigsz: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn io_uring_register(nr: i64, ...fd: u32, opcode: u32, arg: u64, nr_args: u32) -> i64 fails { std.os.Errno } = "syscall"
+
+    // Virtual memory & page management
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn munmap(addr: u64, len: u64) -> i32 = "munmap"
+    fn mremap(old_addr: u64, old_sz: u64, new_sz: u64, flags: i32, ...new_addr: u64) -> u64 = "mremap"
+    fn madvise(addr: u64, len: u64, advice: i32) -> i32 = "madvise"
+    fn mprotect(addr: u64, len: u64, prot: i32) -> i32 = "mprotect"
+    fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32 = "posix_fadvise"
+    fn sync_file_range(fd: i32, offset: i64, nbytes: i64, flags: u32) -> i32 = "sync_file_range"
+
+    // Sockets
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn setsockopt_i32(fd: i32, level: i32, optname: i32, val: i32, optlen: u32) -> i32 = "setsockopt"
+    fn setsockopt_raw(fd: i32, level: i32, optname: i32, val_ptr: u64, optlen: u32) -> i32 = "setsockopt"
+    fn bind_in(fd: i32, addr: SockaddrIn, addrlen: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
+
+    // File descriptors & I/O
+    fn close_fd(fd: i32) -> i32 = "close"
+    fn open_cstr(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "open"
+    fn open_raw(path: u64, flags: i32, ...mode: u32) -> i32 = "open"
+    fn read_raw(fd: i32, buf: u64, count: u64) -> i64 = "read"
+    fn write_raw(fd: i32, buf: u64, count: u64) -> i64 = "write"
+    fn pread_raw(fd: i32, buf: u64, count: u64, offset: i64) -> i64 = "pread"
+    fn pwrite_raw(fd: i32, buf: u64, count: u64, offset: i64) -> i64 = "pwrite"
+    fn fstat_raw(fd: i32, st_buf: u64) -> i32 = "fstat"
+    fn ftruncate_raw(fd: i32, length: i64) -> i32 = "ftruncate"
+    fn fsync_fd(fd: i32) -> i32 = "fsync"
+    fn fdatasync_fd(fd: i32) -> i32 = "fdatasync"
+    fn unlink_cstr(path: std.ffi.CStr) -> i32 = "unlink"
+    fn unlink_raw(path: u64) -> i32 = "unlink"
+    fn readlink_cstr(path: std.ffi.CStr, buf: u64, bufsiz: u64) -> i64 = "readlink"
+
+    // Process, timers, events, signals, env
+    fn eventfd(initval: u32, flags: i32) -> i32 fails { std.os.Errno } = "eventfd"
+    fn clock_gettime(clk_id: i32, mut tp: Timespec) -> i32 = "clock_gettime"
+    fn setpriority(which: i32, who: u32, prio: i32) -> i32 = "setpriority"
+    fn getpriority(which: i32, who: u32) -> i32 = "getpriority"
+    fn nanosleep(req: Timespec, rem: u64) -> i32 = "nanosleep"
+    fn usleep(usec: u32) -> i32 = "usleep"
+    fn getenv_cstr(name: std.ffi.CStr) -> u64 = "getenv"
+    fn getrlimit(resource: i32, mut rlim: Rlimit) -> i32 = "getrlimit"
+    fn setrlimit(resource: i32, rlim_ptr: u64) -> i32 = "setrlimit"
+    fn statvfs_raw(path: u64, buf: u64) -> i32 = "statvfs"
+    fn signal_raw(signum: i32, handler: u64) -> u64 = "signal"
+
+    // Raw memory ops (LLVM lowers to inline AVX2/rep-movsb)
+    fn memcpy(dst: u64, src: u64, n: u64) -> u64 = "memcpy"
+    fn memmove(dst: u64, src: u64, n: u64) -> u64 = "memmove"
+    fn memset(dst: u64, c: i32, n: u64) -> u64 = "memset"
+    fn memcmp(a: u64, b: u64, n: u64) -> i32 = "memcmp"
+
+    // Dedicated OS thread (for nice-10 SQLite checkpointer @c_fn)
+    fn pthread_create(mut out_tid: u64, attr: u64, start_routine: u64, arg: u64) -> i32 = "pthread_create"
+    fn pthread_join(tid: u64, retval_ptr: u64) -> i32 = "pthread_join"
+}
+
+// ============================================================================
+// Stock Unmodified SQLite 3.54.1 Extern Service (46 symbols + libversion)
+// ============================================================================
+
+pub shareable extern service Sqlite {
+    // Public API (29 + libversion)
+    fn libversion() -> u64 = "sqlite3_libversion"
+    fn initialize() -> i32 = "sqlite3_initialize"
+    fn config_pagecache(op: i32, ...buf: u64, sz: i32, n: i32) -> i32 = "sqlite3_config"
+    fn config_pcache2(op: i32, ...methods_ptr: u64) -> i32 = "sqlite3_config"
+    fn config_i32(op: i32, ...val: i32) -> i32 = "sqlite3_config"
+    fn open_v2(filename: std.ffi.CStr, mut out_db: u64, flags: i32, vfs_ptr: u64) -> i32 = "sqlite3_open_v2"
+    fn open_v2_raw(filename_ptr: u64, mut out_db: u64, flags: i32, vfs_ptr: u64) -> i32 = "sqlite3_open_v2"
+    fn close_v2(db: u64) -> i32 = "sqlite3_close_v2"
+    fn exec(db: u64, sql: std.ffi.CStr, cb: u64, arg: u64, errmsg_ptr: u64) -> i32 = "sqlite3_exec"
+    fn exec_raw(db: u64, sql_ptr: u64, cb: u64, arg: u64, errmsg_ptr: u64) -> i32 = "sqlite3_exec"
+    fn prepare_v3(db: u64, sql: std.ffi.CStr, nbyte: i32, prep_flags: u32, mut out_stmt: u64, tail_ptr: u64) -> i32 = "sqlite3_prepare_v3"
+    fn prepare_v3_raw(db: u64, sql_ptr: u64, nbyte: i32, prep_flags: u32, mut out_stmt: u64, tail_ptr: u64) -> i32 = "sqlite3_prepare_v3"
+    fn step(stmt: u64) -> i32 = "sqlite3_step"
+    fn reset(stmt: u64) -> i32 = "sqlite3_reset"
+    fn finalize(stmt: u64) -> i32 = "sqlite3_finalize"
+    fn bind_int64(stmt: u64, idx: i32, val: i64) -> i32 = "sqlite3_bind_int64"
+    fn bind_text_raw(stmt: u64, idx: i32, ptr: u64, nbytes: i32, dtor: u64) -> i32 = "sqlite3_bind_text"
+    fn column_int64(stmt: u64, col: i32) -> i64 = "sqlite3_column_int64"
+    fn column_text_raw(stmt: u64, col: i32) -> u64 = "sqlite3_column_text"
+    fn column_bytes(stmt: u64, col: i32) -> i32 = "sqlite3_column_bytes"
+    fn changes(db: u64) -> i32 = "sqlite3_changes"
+    fn last_insert_rowid(db: u64) -> i64 = "sqlite3_last_insert_rowid"
+    fn get_autocommit(db: u64) -> i32 = "sqlite3_get_autocommit"
+    fn errmsg_raw(db: u64) -> u64 = "sqlite3_errmsg"
+    fn extended_errcode(db: u64) -> i32 = "sqlite3_extended_errcode"
+    fn wal_hook(db: u64, cb: u64, arg: u64) -> u64 = "sqlite3_wal_hook"
+    fn wal_autocheckpoint(db: u64, n: i32) -> i32 = "sqlite3_wal_autocheckpoint"
+    fn wal_checkpoint_v2(db: u64, z_db: u64, mode: i32, pn_log: u64, pn_ckpt: u64) -> i32 = "sqlite3_wal_checkpoint_v2"
+    fn file_control(db: u64, z_db: std.ffi.CStr, op: i32, arg_ptr: u64) -> i32 = "sqlite3_file_control"
+    fn file_control_raw(db: u64, z_db: u64, op: i32, arg_ptr: u64) -> i32 = "sqlite3_file_control"
+    fn vfs_find(name: std.ffi.CStr) -> u64 = "sqlite3_vfs_find"
+    fn vfs_find_raw(name_ptr: u64) -> u64 = "sqlite3_vfs_find"
+    fn vfs_register(vfs_ptr: u64, make_dflt: i32) -> i32 = "sqlite3_vfs_register"
+    fn busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout"
+    fn malloc(n: i32) -> u64 = "sqlite3_malloc"
+    fn free(ptr: u64) = "sqlite3_free"
+
+    // B-tree Cursor Read APIs (17 symbols, exported via -DSQLITE_PRIVATE=)
+    fn db_name_to_btree(db: u64, z_db: std.ffi.CStr) -> u64 = "sqlite3DbNameToBtree"
+    fn btree_begin_trans(bt: u64, wrflag: i32, schema_ver_ptr: u64) -> i32 = "sqlite3BtreeBeginTrans"
+    fn btree_commit(bt: u64) -> i32 = "sqlite3BtreeCommit"
+    fn btree_get_meta(bt: u64, idx: i32, mut out_val: u32) = "sqlite3BtreeGetMeta"
+    fn btree_cursor_size() -> i32 = "sqlite3BtreeCursorSize"
+    fn btree_cursor_zero(cur: u64) = "sqlite3BtreeCursorZero"
+    fn btree_cursor(bt: u64, root_pgno: u32, wr_flag: i32, key_info: u64, cur: u64) -> i32 = "sqlite3BtreeCursor"
+    fn btree_close_cursor(cur: u64) -> i32 = "sqlite3BtreeCloseCursor"
+    fn btree_first(cur: u64, mut out_res: i32) -> i32 = "sqlite3BtreeFirst"
+    fn btree_last(cur: u64, mut out_res: i32) -> i32 = "sqlite3BtreeLast"
+    fn btree_next(cur: u64, flags: i32) -> i32 = "sqlite3BtreeNext"
+    fn btree_previous(cur: u64, flags: i32) -> i32 = "sqlite3BtreePrevious"
+    fn btree_eof(cur: u64) -> i32 = "sqlite3BtreeEof"
+    fn btree_table_moveto(cur: u64, int_key: i64, bias: i32, mut out_res: i32) -> i32 = "sqlite3BtreeTableMoveto"
+    fn btree_index_moveto(cur: u64, unpacked_ptr: u64, mut out_res: i32) -> i32 = "sqlite3BtreeIndexMoveto"
+    fn btree_payload_size(cur: u64) -> u32 = "sqlite3BtreePayloadSize"
+    fn btree_payload_fetch(cur: u64, mut out_amt: u32) -> u64 = "sqlite3BtreePayloadFetch"
+    fn btree_payload(cur: u64, offset: u32, amt: u32, buf: u64) -> i32 = "sqlite3BtreePayload"
+    fn btree_integer_key(cur: u64) -> i64 = "sqlite3BtreeIntegerKey"
+    fn key_info_alloc(db: u64, n_key_field: i32, n_x_field: i32) -> u64 = "sqlite3KeyInfoAlloc"
+
+    // Link-time C function pointers to pure-Blood @c_fn storage callbacks
+    @c_symbol("blood_pcache_rekey") fn fp_pcache_rekey() -> std.ffi.CFn<u64>
+    @c_symbol("blood_wal_hook") fn fp_wal_hook() -> std.ffi.CFn<u64>
+    @c_symbol("blood_ck_thread") fn fp_ck_thread() -> std.ffi.CFn<u64>
+
+    @c_symbol("blood_wal_xopen") fn fp_wal_xopen() -> std.ffi.CFn<u64>
+    @c_symbol("blood_wal_xclose") fn fp_wal_xclose() -> std.ffi.CFn<u64>
+    @c_symbol("blood_wal_xread") fn fp_wal_xread() -> std.ffi.CFn<u64>
+    @c_symbol("blood_wal_xwrite") fn fp_wal_xwrite() -> std.ffi.CFn<u64>
+    @c_symbol("blood_wal_xtruncate") fn fp_wal_xtruncate() -> std.ffi.CFn<u64>
+    @c_symbol("blood_wal_xsync") fn fp_wal_xsync() -> std.ffi.CFn<u64>
+    @c_symbol("blood_wal_xfilesize") fn fp_wal_xfilesize() -> std.ffi.CFn<u64>
+    @c_symbol("blood_wal_xfilecontrol") fn fp_wal_xfilecontrol() -> std.ffi.CFn<u64>
+
+    @c_symbol("blood_ck_xopen") fn fp_ck_xopen() -> std.ffi.CFn<u64>
+    @c_symbol("blood_ck_xclose") fn fp_ck_xclose() -> std.ffi.CFn<u64>
+    @c_symbol("blood_ck_xread") fn fp_ck_xread() -> std.ffi.CFn<u64>
+    @c_symbol("blood_ck_xwrite") fn fp_ck_xwrite() -> std.ffi.CFn<u64>
+    @c_symbol("blood_ck_xtruncate") fn fp_ck_xtruncate() -> std.ffi.CFn<u64>
+    @c_symbol("blood_ck_xsync") fn fp_ck_xsync() -> std.ffi.CFn<u64>
+    @c_symbol("blood_ck_xfilesize") fn fp_ck_xfilesize() -> std.ffi.CFn<u64>
+    @c_symbol("blood_ck_xfilecontrol") fn fp_ck_xfilecontrol() -> std.ffi.CFn<u64>
+
+    @c_symbol("blood_wrap_xlock") fn fp_wrap_xlock() -> std.ffi.CFn<u64>
+    @c_symbol("blood_wrap_xunlock") fn fp_wrap_xunlock() -> std.ffi.CFn<u64>
+    @c_symbol("blood_wrap_xcheckreserved") fn fp_wrap_xcheckreserved() -> std.ffi.CFn<u64>
+    @c_symbol("blood_wrap_xsectorsize") fn fp_wrap_xsectorsize() -> std.ffi.CFn<u64>
+    @c_symbol("blood_wrap_xdevchars") fn fp_wrap_xdevchars() -> std.ffi.CFn<u64>
+    @c_symbol("blood_wrap_xshmmap") fn fp_wrap_xshmmap() -> std.ffi.CFn<u64>
+    @c_symbol("blood_wrap_xshmlock") fn fp_wrap_xshmlock() -> std.ffi.CFn<u64>
+    @c_symbol("blood_wrap_xshmbarrier") fn fp_wrap_xshmbarrier() -> std.ffi.CFn<u64>
+    @c_symbol("blood_wrap_xshmunmap") fn fp_wrap_xshmunmap() -> std.ffi.CFn<u64>
+    @c_symbol("blood_wrap_xfetch") fn fp_wrap_xfetch() -> std.ffi.CFn<u64>
+    @c_symbol("blood_wrap_xunfetch") fn fp_wrap_xunfetch() -> std.ffi.CFn<u64>
+}
+
+// ============================================================================
+// `@indirect` C Vtable Dispatch (VFS, io_methods, pcache_methods2)
+// Callers must nest `provide { std.Unsafe } { provide { Indirect } { ... } }`
+// ============================================================================
+
+pub shareable extern service Indirect {
+    // sqlite3_vfs.xOpen
+    @indirect fn vfs_open(fp: u64, vfs: u64, z_name: u64, file: u64, flags: i32, out_flags: u64) -> i32
+
+    // sqlite3_io_methods (v1..v3)
+    @indirect fn io_close(fp: u64, file: u64) -> i32
+    @indirect fn io_read(fp: u64, file: u64, buf: u64, amt: i32, off: i64) -> i32
+    @indirect fn io_write(fp: u64, file: u64, buf: u64, amt: i32, off: i64) -> i32
+    @indirect fn io_truncate(fp: u64, file: u64, size: i64) -> i32
+    @indirect fn io_sync(fp: u64, file: u64, flags: i32) -> i32
+    @indirect fn io_file_size(fp: u64, file: u64, out_size: u64) -> i32
+    @indirect fn io_lock(fp: u64, file: u64, level: i32) -> i32
+    @indirect fn io_unlock(fp: u64, file: u64, level: i32) -> i32
+    @indirect fn io_check_reserved_lock(fp: u64, file: u64, out_res: u64) -> i32
+    @indirect fn io_file_control(fp: u64, file: u64, op: i32, arg: u64) -> i32
+    @indirect fn io_sector_size(fp: u64, file: u64) -> i32
+    @indirect fn io_device_chars(fp: u64, file: u64) -> i32
+    @indirect fn io_shm_map(fp: u64, file: u64, pg: i32, pgsz: i32, is_write: i32, out_pp: u64) -> i32
+    @indirect fn io_shm_lock(fp: u64, file: u64, off: i32, n: i32, flags: i32) -> i32
+    @indirect fn io_shm_barrier(fp: u64, file: u64)
+    @indirect fn io_shm_unmap(fp: u64, file: u64, delete_flag: i32) -> i32
+    @indirect fn io_fetch(fp: u64, file: u64, off: i64, amt: i32, out_pp: u64) -> i32
+    @indirect fn io_unfetch(fp: u64, file: u64, off: i64, page: u64) -> i32
+
+    // sqlite3_pcache_methods2
+    @indirect fn pcache_rekey(fp: u64, cache: u64, page: u64, old_key: u32, new_key: u32)
+}
+
+// ============================================================================
+// Raw Memory, Endian, Acquire/Release Fence, Mmap & Clock Helpers
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+pub fn rd_u8(addr: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u8>(addr).read()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn rd_u16(addr: u64) -> u16 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u16>(addr).read()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn rd_u32(addr: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(addr).read()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn rd_u64(addr: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(addr).read()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn rd_i32(addr: u64) -> i32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<i32>(addr).read()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn rd_i64(addr: u64) -> i64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<i64>(addr).read()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn wr_u8(addr: u64, val: u8) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u8>(addr).write(val)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn wr_u16(addr: u64, val: u16) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u16>(addr).write(val)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn wr_u32(addr: u64, val: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(addr).write(val)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn wr_u64(addr: u64, val: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(addr).write(val)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn wr_i32(addr: u64, val: i32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<i32>(addr).write(val)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn wr_i64(addr: u64, val: i64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<i64>(addr).write(val)
+}
+
+// Acquire/Release loads & stores for io_uring SQ/CQ/PBUF rings (x86-64 TSO + LLVM fence)
+@inline(always)
+@overflow(wrap)
+pub fn rd_u16_acq(addr: u64) -> u16 needs { std.Unsafe } {
+    let v = std.ffi.Ptr.from_raw<u16>(addr).read()
+    std.sync.fence(.Acquire)
+    v
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn wr_u16_rel(addr: u64, val: u16) needs { std.Unsafe } {
+    std.sync.fence(.Release)
+    std.ffi.MutPtr.from_raw<u16>(addr).write(val)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn rd_u32_acq(addr: u64) -> u32 needs { std.Unsafe } {
+    let v = std.ffi.Ptr.from_raw<u32>(addr).read()
+    std.sync.fence(.Acquire)
+    v
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn wr_u32_rel(addr: u64, val: u32) needs { std.Unsafe } {
+    std.sync.fence(.Release)
+    std.ffi.MutPtr.from_raw<u32>(addr).write(val)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn rd_u64_acq(addr: u64) -> u64 needs { std.Unsafe } {
+    let v = std.ffi.Ptr.from_raw<u64>(addr).read()
+    std.sync.fence(.Acquire)
+    v
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn wr_u64_rel(addr: u64, val: u64) needs { std.Unsafe } {
+    std.sync.fence(.Release)
+    std.ffi.MutPtr.from_raw<u64>(addr).write(val)
+}
+
+// Big-endian integer loads (for SQLite B-tree records)
+@inline(always)
+@overflow(wrap)
+pub fn rd_u16_be(addr: u64) -> u16 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u16>(addr).read().swap_bytes()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn rd_u32_be(addr: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(addr).read().swap_bytes()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn rd_u64_be(addr: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(addr).read().swap_bytes()
+}
+
+// Raw byte buffer helpers
+@inline(always)
+pub fn copy_bytes(dst: u64, src: u64, n: u64) needs { Linux } {
+    if n > 0 { let _ = Linux.memcpy(dst, src, n) }
+}
+
+@inline(always)
+pub fn move_bytes(dst: u64, src: u64, n: u64) needs { Linux } {
+    if n > 0 { let _ = Linux.memmove(dst, src, n) }
+}
+
+@inline(always)
+pub fn fill_bytes(dst: u64, byte: u8, n: u64) needs { Linux } {
+    if n > 0 { let _ = Linux.memset(dst, byte.to_i32(), n) }
+}
+
+@inline(always)
+pub fn zero_bytes(dst: u64, n: u64) needs { Linux } {
+    if n > 0 { let _ = Linux.memset(dst, 0, n) }
+}
+
+@inline(always)
+pub fn eq_bytes(a: u64, b: u64, n: u64) -> bool needs { Linux } {
+    n == 0 || Linux.memcmp(a, b, n) == 0
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn cstr_len(ptr: u64) -> u64 needs { std.Unsafe } {
+    if ptr == 0 { return 0 }
+    let n: u64 = 0
+    while rd_u8(ptr + n) != 0 {
+        n += 1
+    }
+    n
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn simd_load32(addr: u64) -> simd<u8, 32> needs { std.Unsafe } {
+    std.simd.u8x32.from_array(std.ffi.Ptr.from_raw<[u8; 32]>(addr).read())
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn simd_load16(addr: u64) -> simd<u8, 16> needs { std.Unsafe } {
+    std.simd.u8x16.from_array(std.ffi.Ptr.from_raw<[u8; 16]>(addr).read())
+}
+
+/// Anonymous private RW mmap (returns 0 on failure).
+pub fn mmap_anon(size: u64) -> u64 needs { Linux } {
+    let p = Linux.mmap(0, size, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+    if p == MAP_FAILED { 0 } else { p }
+}
+
+/// 2 MiB-aligned anonymous RW mmap backed by Transparent Huge Pages (`MADV_HUGEPAGE` + `MADV_COLLAPSE`).
+/// Returns 0 on failure.
+@overflow(wrap)
+pub fn mmap_thp(size: u64) -> u64 needs { Linux } {
+    let align: u64 = 2_097_152
+    let aligned_sz = (size + align - 1) & ~(align - 1)
+    let raw = Linux.mmap(0, aligned_sz + align, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+    if raw == MAP_FAILED { return 0 }
+    let base = (raw + align - 1) & ~(align - 1)
+    let lead = base - raw
+    if lead > 0 { let _ = Linux.munmap(raw, lead) }
+    let tail = (raw + aligned_sz + align) - (base + aligned_sz)
+    if tail > 0 { let _ = Linux.munmap(base + aligned_sz, tail) }
+    let _ = Linux.madvise(base, aligned_sz, MADV_HUGEPAGE)
+    let _ = Linux.madvise(base, aligned_sz, MADV_COLLAPSE)
+    base
+}
+
+/// Idempotently maps the 4 KiB fixed-address process-wide state page at `STATE_PAGE_ADDR`.
+/// Safe to call from multiple module init functions; already-mapped returns `STATE_PAGE_ADDR`.
+pub fn ensure_state_page() -> u64 needs { Linux } {
+    let _ = Linux.mmap(
+        STATE_PAGE_ADDR,
+        STATE_PAGE_SIZE,
+        PROT_RW,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+        -1,
+        0,
+    )
+    STATE_PAGE_ADDR
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn htons(port: u16) -> u16 {
+    port.swap_bytes()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn now_mono_ns() -> u64 needs { Linux } {
+    let ts = Timespec {}
+    let _ = Linux.clock_gettime(CLOCK_MONOTONIC, mut ts)
+    ts.tv_sec.to_u64() * 1_000_000_000 + ts.tv_nsec.to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn now_mono_ms() -> u64 needs { Linux } {
+    now_mono_ns() / 1_000_000
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn now_real_ns() -> u64 needs { Linux } {
+    let ts = Timespec {}
+    let _ = Linux.clock_gettime(CLOCK_REALTIME, mut ts)
+    ts.tv_sec.to_u64() * 1_000_000_000 + ts.tv_nsec.to_u64()
+}

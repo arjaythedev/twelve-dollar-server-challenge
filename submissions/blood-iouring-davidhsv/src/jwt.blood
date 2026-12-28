@@ -1,0 +1,1740 @@
+/// Pure-Blood HS256 JWT verification with 8x-unrolled rolling-16 scalar SHA-256,
+/// pre-hashed HMAC-SHA256 ipad/opad state in `STATE_PAGE_ADDR + SLOT_JWT`,
+/// constant-time 32-byte signature compare, strict canonical unpadded base64url,
+/// and strict RFC 8259 JSON parsing with zero heap allocations and zero traps.
+namespace srv.jwt
+
+// ============================================================================
+// Return Codes & State Page Layout
+// ============================================================================
+
+pub const JWT_OK: i32 = 0
+pub const JWT_MISSING_BEARER: i32 = 1
+pub const JWT_INVALID_OR_EXPIRED: i32 = 2
+pub const JWT_INVALID_PAYLOAD: i32 = 3
+
+// Offsets inside `srv.sys.STATE_PAGE_ADDR + srv.sys.SLOT_JWT` (192 bytes)
+priv const OFF_IPAD_H: u64 = 0     // 8 x u32 (32B)
+priv const OFF_OPAD_H: u64 = 32    // 8 x u32 (32B)
+priv const OFF_READY: u64 = 64     // u32 (1 = initialized)
+
+// Scratch buffer layout inside caller's `scratch_buf` (>= 4096B reserved for JWT):
+//   [0..2048)    : unescaped UTF-8 username output
+//   [2048..4096) : base64url-decoded header/payload JSON buffer
+priv const SCRATCH_UNAME_CAP: u64 = 2048
+priv const SCRATCH_DEC_OFF: u64 = 2048
+priv const SCRATCH_DEC_CAP: u64 = 2048
+priv const MAX_JSON_DEPTH: u32 = 64
+priv const MAX_SAFE_INT: u64 = 9007199254740991
+
+// Base64url decode table: 0..63 valid, 0xFF invalid (rejects '+', '/', '=', whitespace)
+priv const B64U_DEC: [u8; 256] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,  62, 255, 255,
+     52,  53,  54,  55,  56,  57,  58,  59,  60,  61, 255, 255, 255, 255, 255, 255,
+    255,   0,   1,   2,   3,   4,   5,   6,   7,   8,   9,  10,  11,  12,  13,  14,
+     15,  16,  17,  18,  19,  20,  21,  22,  23,  24,  25, 255, 255, 255, 255,  63,
+    255,  26,  27,  28,  29,  30,  31,  32,  33,  34,  35,  36,  37,  38,  39,  40,
+     41,  42,  43,  44,  45,  46,  47,  48,  49,  50,  51, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+]
+
+/// Exact 36-byte fast-path header check: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+/// Uses 4x u64 + 1x u32 unaligned loads (zero byte loop).
+@inline(always)
+@overflow(wrap)
+priv fn is_fast_hdr36(p: u64) -> bool needs { std.Unsafe } {
+    srv.sys.rd_u64(p) == 0x6963_4762_684A_7965
+        && srv.sys.rd_u64(p + 8) == 0x3149_7A55_494A_694F
+        && srv.sys.rd_u64(p + 16) == 0x3552_6E49_7349_694E
+        && srv.sys.rd_u64(p + 24) == 0x5870_6B49_3649_4363
+        && srv.sys.rd_u32(p + 32) == 0x394A_4356
+}
+
+// ============================================================================
+// 8x-Unrolled Rolling-16 Scalar SHA-256
+// ============================================================================
+
+@derive(Copy)
+priv struct ShaState {
+    h0: u32 = 0x6a09e667,
+    h1: u32 = 0xbb67ae85,
+    h2: u32 = 0x3c6ef372,
+    h3: u32 = 0xa54ff53a,
+    h4: u32 = 0x510e527f,
+    h5: u32 = 0x9b05688c,
+    h6: u32 = 0x1f83d9ab,
+    h7: u32 = 0x5be0cd19,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rotr32(x: u32, n: u32) -> u32 {
+    std.u32.rotate_right(x, n)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn s0_sched(x: u32) -> u32 {
+    rotr32(x, 7) ^ rotr32(x, 18) ^ (x >> 3)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn s1_sched(x: u32) -> u32 {
+    rotr32(x, 17) ^ rotr32(x, 19) ^ (x >> 10)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sha_rnd(a: u32, b: u32, c: u32, mut d: u32, e: u32, f: u32, g: u32, mut h: u32, k: u32, w: u32) {
+    let s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+    let ch = g ^ (e & (f ^ g))
+    let t1 = h + s1 + ch + k + w
+    let s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+    let maj = (a & b) | (c & (a | b))
+    let t2 = s0 + maj
+    d += t1
+    h = t1 + t2
+}
+
+@overflow(wrap)
+priv fn sha256_compress_u32(mut st: ShaState, w_in: [u32; 16]) {
+    let a = st.h0
+    let b = st.h1
+    let c = st.h2
+    let d = st.h3
+    let e = st.h4
+    let f = st.h5
+    let g = st.h6
+    let h = st.h7
+
+    let w0 = w_in[0]
+    let w1 = w_in[1]
+    let w2 = w_in[2]
+    let w3 = w_in[3]
+    let w4 = w_in[4]
+    let w5 = w_in[5]
+    let w6 = w_in[6]
+    let w7 = w_in[7]
+    let w8 = w_in[8]
+    let w9 = w_in[9]
+    let w10 = w_in[10]
+    let w11 = w_in[11]
+    let w12 = w_in[12]
+    let w13 = w_in[13]
+    let w14 = w_in[14]
+    let w15 = w_in[15]
+
+    // Rounds 0..7
+    sha_rnd(a, b, c, mut d, e, f, g, mut h, 0x428a2f98, w0)
+    sha_rnd(h, a, b, mut c, d, e, f, mut g, 0x71374491, w1)
+    sha_rnd(g, h, a, mut b, c, d, e, mut f, 0xb5c0fbcf, w2)
+    sha_rnd(f, g, h, mut a, b, c, d, mut e, 0xe9b5dba5, w3)
+    sha_rnd(e, f, g, mut h, a, b, c, mut d, 0x3956c25b, w4)
+    sha_rnd(d, e, f, mut g, h, a, b, mut c, 0x59f111f1, w5)
+    sha_rnd(c, d, e, mut f, g, h, a, mut b, 0x923f82a4, w6)
+    sha_rnd(b, c, d, mut e, f, g, h, mut a, 0xab1c5ed5, w7)
+
+    // Rounds 8..15
+    sha_rnd(a, b, c, mut d, e, f, g, mut h, 0xd807aa98, w8)
+    sha_rnd(h, a, b, mut c, d, e, f, mut g, 0x12835b01, w9)
+    sha_rnd(g, h, a, mut b, c, d, e, mut f, 0x243185be, w10)
+    sha_rnd(f, g, h, mut a, b, c, d, mut e, 0x550c7dc3, w11)
+    sha_rnd(e, f, g, mut h, a, b, c, mut d, 0x72be5d74, w12)
+    sha_rnd(d, e, f, mut g, h, a, b, mut c, 0x80deb1fe, w13)
+    sha_rnd(c, d, e, mut f, g, h, a, mut b, 0x9bdc06a7, w14)
+    sha_rnd(b, c, d, mut e, f, g, h, mut a, 0xc19bf174, w15)
+
+    // Rounds 16..23
+    w0 = w0 + s0_sched(w1) + w9 + s1_sched(w14)
+    sha_rnd(a, b, c, mut d, e, f, g, mut h, 0xe49b69c1, w0)
+    w1 = w1 + s0_sched(w2) + w10 + s1_sched(w15)
+    sha_rnd(h, a, b, mut c, d, e, f, mut g, 0xefbe4786, w1)
+    w2 = w2 + s0_sched(w3) + w11 + s1_sched(w0)
+    sha_rnd(g, h, a, mut b, c, d, e, mut f, 0x0fc19dc6, w2)
+    w3 = w3 + s0_sched(w4) + w12 + s1_sched(w1)
+    sha_rnd(f, g, h, mut a, b, c, d, mut e, 0x240ca1cc, w3)
+    w4 = w4 + s0_sched(w5) + w13 + s1_sched(w2)
+    sha_rnd(e, f, g, mut h, a, b, c, mut d, 0x2de92c6f, w4)
+    w5 = w5 + s0_sched(w6) + w14 + s1_sched(w3)
+    sha_rnd(d, e, f, mut g, h, a, b, mut c, 0x4a7484aa, w5)
+    w6 = w6 + s0_sched(w7) + w15 + s1_sched(w4)
+    sha_rnd(c, d, e, mut f, g, h, a, mut b, 0x5cb0a9dc, w6)
+    w7 = w7 + s0_sched(w8) + w0 + s1_sched(w5)
+    sha_rnd(b, c, d, mut e, f, g, h, mut a, 0x76f988da, w7)
+
+    // Rounds 24..31
+    w8 = w8 + s0_sched(w9) + w1 + s1_sched(w6)
+    sha_rnd(a, b, c, mut d, e, f, g, mut h, 0x983e5152, w8)
+    w9 = w9 + s0_sched(w10) + w2 + s1_sched(w7)
+    sha_rnd(h, a, b, mut c, d, e, f, mut g, 0xa831c66d, w9)
+    w10 = w10 + s0_sched(w11) + w3 + s1_sched(w8)
+    sha_rnd(g, h, a, mut b, c, d, e, mut f, 0xb00327c8, w10)
+    w11 = w11 + s0_sched(w12) + w4 + s1_sched(w9)
+    sha_rnd(f, g, h, mut a, b, c, d, mut e, 0xbf597fc7, w11)
+    w12 = w12 + s0_sched(w13) + w5 + s1_sched(w10)
+    sha_rnd(e, f, g, mut h, a, b, c, mut d, 0xc6e00bf3, w12)
+    w13 = w13 + s0_sched(w14) + w6 + s1_sched(w11)
+    sha_rnd(d, e, f, mut g, h, a, b, mut c, 0xd5a79147, w13)
+    w14 = w14 + s0_sched(w15) + w7 + s1_sched(w12)
+    sha_rnd(c, d, e, mut f, g, h, a, mut b, 0x06ca6351, w14)
+    w15 = w15 + s0_sched(w0) + w8 + s1_sched(w13)
+    sha_rnd(b, c, d, mut e, f, g, h, mut a, 0x14292967, w15)
+
+    // Rounds 32..39
+    w0 = w0 + s0_sched(w1) + w9 + s1_sched(w14)
+    sha_rnd(a, b, c, mut d, e, f, g, mut h, 0x27b70a85, w0)
+    w1 = w1 + s0_sched(w2) + w10 + s1_sched(w15)
+    sha_rnd(h, a, b, mut c, d, e, f, mut g, 0x2e1b2138, w1)
+    w2 = w2 + s0_sched(w3) + w11 + s1_sched(w0)
+    sha_rnd(g, h, a, mut b, c, d, e, mut f, 0x4d2c6dfc, w2)
+    w3 = w3 + s0_sched(w4) + w12 + s1_sched(w1)
+    sha_rnd(f, g, h, mut a, b, c, d, mut e, 0x53380d13, w3)
+    w4 = w4 + s0_sched(w5) + w13 + s1_sched(w2)
+    sha_rnd(e, f, g, mut h, a, b, c, mut d, 0x650a7354, w4)
+    w5 = w5 + s0_sched(w6) + w14 + s1_sched(w3)
+    sha_rnd(d, e, f, mut g, h, a, b, mut c, 0x766a0abb, w5)
+    w6 = w6 + s0_sched(w7) + w15 + s1_sched(w4)
+    sha_rnd(c, d, e, mut f, g, h, a, mut b, 0x81c2c92e, w6)
+    w7 = w7 + s0_sched(w8) + w0 + s1_sched(w5)
+    sha_rnd(b, c, d, mut e, f, g, h, mut a, 0x92722c85, w7)
+
+    // Rounds 40..47
+    w8 = w8 + s0_sched(w9) + w1 + s1_sched(w6)
+    sha_rnd(a, b, c, mut d, e, f, g, mut h, 0xa2bfe8a1, w8)
+    w9 = w9 + s0_sched(w10) + w2 + s1_sched(w7)
+    sha_rnd(h, a, b, mut c, d, e, f, mut g, 0xa81a664b, w9)
+    w10 = w10 + s0_sched(w11) + w3 + s1_sched(w8)
+    sha_rnd(g, h, a, mut b, c, d, e, mut f, 0xc24b8b70, w10)
+    w11 = w11 + s0_sched(w12) + w4 + s1_sched(w9)
+    sha_rnd(f, g, h, mut a, b, c, d, mut e, 0xc76c51a3, w11)
+    w12 = w12 + s0_sched(w13) + w5 + s1_sched(w10)
+    sha_rnd(e, f, g, mut h, a, b, c, mut d, 0xd192e819, w12)
+    w13 = w13 + s0_sched(w14) + w6 + s1_sched(w11)
+    sha_rnd(d, e, f, mut g, h, a, b, mut c, 0xd6990624, w13)
+    w14 = w14 + s0_sched(w15) + w7 + s1_sched(w12)
+    sha_rnd(c, d, e, mut f, g, h, a, mut b, 0xf40e3585, w14)
+    w15 = w15 + s0_sched(w0) + w8 + s1_sched(w13)
+    sha_rnd(b, c, d, mut e, f, g, h, mut a, 0x106aa070, w15)
+
+    // Rounds 48..55
+    w0 = w0 + s0_sched(w1) + w9 + s1_sched(w14)
+    sha_rnd(a, b, c, mut d, e, f, g, mut h, 0x19a4c116, w0)
+    w1 = w1 + s0_sched(w2) + w10 + s1_sched(w15)
+    sha_rnd(h, a, b, mut c, d, e, f, mut g, 0x1e376c08, w1)
+    w2 = w2 + s0_sched(w3) + w11 + s1_sched(w0)
+    sha_rnd(g, h, a, mut b, c, d, e, mut f, 0x2748774c, w2)
+    w3 = w3 + s0_sched(w4) + w12 + s1_sched(w1)
+    sha_rnd(f, g, h, mut a, b, c, d, mut e, 0x34b0bcb5, w3)
+    w4 = w4 + s0_sched(w5) + w13 + s1_sched(w2)
+    sha_rnd(e, f, g, mut h, a, b, c, mut d, 0x391c0cb3, w4)
+    w5 = w5 + s0_sched(w6) + w14 + s1_sched(w3)
+    sha_rnd(d, e, f, mut g, h, a, b, mut c, 0x4ed8aa4a, w5)
+    w6 = w6 + s0_sched(w7) + w15 + s1_sched(w4)
+    sha_rnd(c, d, e, mut f, g, h, a, mut b, 0x5b9cca4f, w6)
+    w7 = w7 + s0_sched(w8) + w0 + s1_sched(w5)
+    sha_rnd(b, c, d, mut e, f, g, h, mut a, 0x682e6ff3, w7)
+
+    // Rounds 56..63
+    w8 = w8 + s0_sched(w9) + w1 + s1_sched(w6)
+    sha_rnd(a, b, c, mut d, e, f, g, mut h, 0x748f82ee, w8)
+    w9 = w9 + s0_sched(w10) + w2 + s1_sched(w7)
+    sha_rnd(h, a, b, mut c, d, e, f, mut g, 0x78a5636f, w9)
+    w10 = w10 + s0_sched(w11) + w3 + s1_sched(w8)
+    sha_rnd(g, h, a, mut b, c, d, e, mut f, 0x84c87814, w10)
+    w11 = w11 + s0_sched(w12) + w4 + s1_sched(w9)
+    sha_rnd(f, g, h, mut a, b, c, d, mut e, 0x8cc70208, w11)
+    w12 = w12 + s0_sched(w13) + w5 + s1_sched(w10)
+    sha_rnd(e, f, g, mut h, a, b, c, mut d, 0x90befffa, w12)
+    w13 = w13 + s0_sched(w14) + w6 + s1_sched(w11)
+    sha_rnd(d, e, f, mut g, h, a, b, mut c, 0xa4506ceb, w13)
+    w14 = w14 + s0_sched(w15) + w7 + s1_sched(w12)
+    sha_rnd(c, d, e, mut f, g, h, a, mut b, 0xbef9a3f7, w14)
+    w15 = w15 + s0_sched(w0) + w8 + s1_sched(w13)
+    sha_rnd(b, c, d, mut e, f, g, h, mut a, 0xc67178f2, w15)
+
+    st.h0 += a
+    st.h1 += b
+    st.h2 += c
+    st.h3 += d
+    st.h4 += e
+    st.h5 += f
+    st.h6 += g
+    st.h7 += h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sha256_compress_ptr(mut st: ShaState, p: u64) needs { std.Unsafe } {
+    let u0 = srv.sys.rd_u64(p).swap_bytes()
+    let u1 = srv.sys.rd_u64(p + 8).swap_bytes()
+    let u2 = srv.sys.rd_u64(p + 16).swap_bytes()
+    let u3 = srv.sys.rd_u64(p + 24).swap_bytes()
+    let u4 = srv.sys.rd_u64(p + 32).swap_bytes()
+    let u5 = srv.sys.rd_u64(p + 40).swap_bytes()
+    let u6 = srv.sys.rd_u64(p + 48).swap_bytes()
+    let u7 = srv.sys.rd_u64(p + 56).swap_bytes()
+    let w: [u32; 16] = [
+        (u0 >> 32).to_u32(), u0.to_u32(),
+        (u1 >> 32).to_u32(), u1.to_u32(),
+        (u2 >> 32).to_u32(), u2.to_u32(),
+        (u3 >> 32).to_u32(), u3.to_u32(),
+        (u4 >> 32).to_u32(), u4.to_u32(),
+        (u5 >> 32).to_u32(), u5.to_u32(),
+        (u6 >> 32).to_u32(), u6.to_u32(),
+        (u7 >> 32).to_u32(), u7.to_u32(),
+    ]
+    sha256_compress_u32(mut st, w)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn load_be32_arr(blk: [u8; 64], off: u64) -> u32 {
+    (blk[off].to_u32() << 24)
+        | (blk[off + 1].to_u32() << 16)
+        | (blk[off + 2].to_u32() << 8)
+        | blk[off + 3].to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sha256_compress_arr(mut st: ShaState, blk: [u8; 64]) {
+    let w: [u32; 16] = [
+        load_be32_arr(blk, 0),
+        load_be32_arr(blk, 4),
+        load_be32_arr(blk, 8),
+        load_be32_arr(blk, 12),
+        load_be32_arr(blk, 16),
+        load_be32_arr(blk, 20),
+        load_be32_arr(blk, 24),
+        load_be32_arr(blk, 28),
+        load_be32_arr(blk, 32),
+        load_be32_arr(blk, 36),
+        load_be32_arr(blk, 40),
+        load_be32_arr(blk, 44),
+        load_be32_arr(blk, 48),
+        load_be32_arr(blk, 52),
+        load_be32_arr(blk, 56),
+        load_be32_arr(blk, 60),
+    ]
+    sha256_compress_u32(mut st, w)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sha256_finish_stream(init_st: ShaState, msg_ptr: u64, msg_len: u64, prefix_bytes: u64) -> ShaState needs { std.Unsafe } {
+    let st = init_st
+    let off: u64 = 0
+    while off + 64 <= msg_len {
+        sha256_compress_ptr(mut st, msg_ptr + off)
+        off += 64
+    }
+    let rem = msg_len - off
+    let blk: [u8; 64] = [0; 64]
+    let i: u64 = 0
+    while i < rem {
+        blk[i] = srv.sys.rd_u8(msg_ptr + off + i)
+        i += 1
+    }
+    blk[rem] = 0x80
+    if rem >= 56 {
+        sha256_compress_arr(mut st, blk)
+        blk = [0; 64]
+    }
+    let total_bits: u64 = (prefix_bytes + msg_len) << 3
+    blk[56] = ((total_bits >> 56) & 0xFF).to_u8()
+    blk[57] = ((total_bits >> 48) & 0xFF).to_u8()
+    blk[58] = ((total_bits >> 40) & 0xFF).to_u8()
+    blk[59] = ((total_bits >> 32) & 0xFF).to_u8()
+    blk[60] = ((total_bits >> 24) & 0xFF).to_u8()
+    blk[61] = ((total_bits >> 16) & 0xFF).to_u8()
+    blk[62] = ((total_bits >> 8) & 0xFF).to_u8()
+    blk[63] = (total_bits & 0xFF).to_u8()
+    sha256_compress_arr(mut st, blk)
+    st
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store_state(base: u64, st: ShaState) needs { std.Unsafe } {
+    srv.sys.wr_u32(base, st.h0)
+    srv.sys.wr_u32(base + 4, st.h1)
+    srv.sys.wr_u32(base + 8, st.h2)
+    srv.sys.wr_u32(base + 12, st.h3)
+    srv.sys.wr_u32(base + 16, st.h4)
+    srv.sys.wr_u32(base + 20, st.h5)
+    srv.sys.wr_u32(base + 24, st.h6)
+    srv.sys.wr_u32(base + 28, st.h7)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn load_state(base: u64) -> ShaState needs { std.Unsafe } {
+    let s0 = srv.sys.rd_u64(base)
+    let s1 = srv.sys.rd_u64(base + 8)
+    let s2 = srv.sys.rd_u64(base + 16)
+    let s3 = srv.sys.rd_u64(base + 24)
+    ShaState {
+        h0: s0.to_u32(),
+        h1: (s0 >> 32).to_u32(),
+        h2: s1.to_u32(),
+        h3: (s1 >> 32).to_u32(),
+        h4: s2.to_u32(),
+        h5: (s2 >> 32).to_u32(),
+        h6: s3.to_u32(),
+        h7: (s3 >> 32).to_u32(),
+    }
+}
+
+/// Pre-hashes HMAC-SHA256 ipad/opad states once into `STATE_PAGE_ADDR + SLOT_JWT`.
+/// Caller (`main` or `init_*`) must have called `srv.sys.ensure_state_page()`.
+@overflow(wrap)
+pub fn init_secret(secret_ptr: u64, secret_len: u64) needs { std.Unsafe } {
+    let kblk: [u8; 64] = [0; 64]
+    if secret_len <= 64 {
+        let i: u64 = 0
+        while i < secret_len {
+            kblk[i] = srv.sys.rd_u8(secret_ptr + i)
+            i += 1
+        }
+    } else {
+        let kh = sha256_finish_stream(ShaState {}, secret_ptr, secret_len, 0)
+        let ws: [u32; 8] = [kh.h0, kh.h1, kh.h2, kh.h3, kh.h4, kh.h5, kh.h6, kh.h7]
+        let i: u64 = 0
+        while i < 8 {
+            let w = ws[i]
+            kblk[i * 4] = ((w >> 24) & 0xFF).to_u8()
+            kblk[i * 4 + 1] = ((w >> 16) & 0xFF).to_u8()
+            kblk[i * 4 + 2] = ((w >> 8) & 0xFF).to_u8()
+            kblk[i * 4 + 3] = (w & 0xFF).to_u8()
+            i += 1
+        }
+    }
+
+    let ipad: [u8; 64] = [0; 64]
+    let opad: [u8; 64] = [0; 64]
+    let i: u64 = 0
+    while i < 64 {
+        ipad[i] = kblk[i] ^ 0x36
+        opad[i] = kblk[i] ^ 0x5c
+        i += 1
+    }
+
+    let ipad_st = ShaState {}
+    sha256_compress_arr(mut ipad_st, ipad)
+    let opad_st = ShaState {}
+    sha256_compress_arr(mut opad_st, opad)
+
+    let base = srv.sys.STATE_PAGE_ADDR + srv.sys.SLOT_JWT
+    store_state(base + OFF_IPAD_H, ipad_st)
+    store_state(base + OFF_OPAD_H, opad_st)
+    srv.sys.wr_u32(base + OFF_READY, 1)
+}
+
+@overflow(wrap)
+priv fn hmac_sha256_cached(msg_ptr: u64, msg_len: u64) -> ShaState needs { std.Unsafe } {
+    let base = srv.sys.STATE_PAGE_ADDR + srv.sys.SLOT_JWT
+    let ipad_st = load_state(base + OFF_IPAD_H)
+    let opad_st = load_state(base + OFF_OPAD_H)
+    let inner = sha256_finish_stream(ipad_st, msg_ptr, msg_len, 64)
+    // Outer hash: opad(64B) || inner(32B) || 0x80 || zeros || bitlen(768 = 0x300)
+    let outer_w: [u32; 16] = [
+        inner.h0, inner.h1, inner.h2, inner.h3,
+        inner.h4, inner.h5, inner.h6, inner.h7,
+        0x8000_0000, 0, 0, 0, 0, 0, 0, 768,
+    ]
+    sha256_compress_u32(mut opad_st, outer_w)
+    opad_st
+}
+
+// ============================================================================
+// Strict Canonical Unpadded Base64url Decoding
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn b64u_val(c: u8) -> u32 {
+    B64U_DEC[c.to_u64()].to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn b64u_quad_u32(w: u32, mut bad: u32) -> u32 {
+    let v0 = B64U_DEC[(w & 0xFF).to_u64()].to_u32()
+    let v1 = B64U_DEC[((w >> 8) & 0xFF).to_u64()].to_u32()
+    let v2 = B64U_DEC[((w >> 16) & 0xFF).to_u64()].to_u32()
+    let v3 = B64U_DEC[(w >> 24).to_u64()].to_u32()
+    bad = bad | v0 | v1 | v2 | v3
+    (v0 << 18) | (v1 << 12) | (v2 << 6) | v3
+}
+
+/// Decodes exact 43-char canonical unpadded base64url signature directly into 8 BE u32 words
+/// in registers using 64-bit loads (zero stack array, zero loop). Rejects invalid chars and
+/// non-zero trailing bits.
+@inline(always)
+@overflow(wrap)
+priv fn decode_sig43(sig_ptr: u64, mut out_st: ShaState) -> bool needs { std.Unsafe } {
+    let bad: u32 = 0
+    let w0 = srv.sys.rd_u64(sig_ptr)
+    let w1 = srv.sys.rd_u64(sig_ptr + 8)
+    let w2 = srv.sys.rd_u64(sig_ptr + 16)
+    let w3 = srv.sys.rd_u64(sig_ptr + 24)
+    let w4 = srv.sys.rd_u64(sig_ptr + 32)
+    let wt = srv.sys.rd_u16(sig_ptr + 40).to_u32()
+    let t2 = b64u_val(srv.sys.rd_u8(sig_ptr + 42))
+
+    let g0 = b64u_quad_u32(w0.to_u32(), mut bad)
+    let g1 = b64u_quad_u32((w0 >> 32).to_u32(), mut bad)
+    let g2 = b64u_quad_u32(w1.to_u32(), mut bad)
+    let g3 = b64u_quad_u32((w1 >> 32).to_u32(), mut bad)
+    let g4 = b64u_quad_u32(w2.to_u32(), mut bad)
+    let g5 = b64u_quad_u32((w2 >> 32).to_u32(), mut bad)
+    let g6 = b64u_quad_u32(w3.to_u32(), mut bad)
+    let g7 = b64u_quad_u32((w3 >> 32).to_u32(), mut bad)
+    let g8 = b64u_quad_u32(w4.to_u32(), mut bad)
+    let g9 = b64u_quad_u32((w4 >> 32).to_u32(), mut bad)
+    let t0 = B64U_DEC[(wt & 0xFF).to_u64()].to_u32()
+    let t1 = B64U_DEC[(wt >> 8).to_u64()].to_u32()
+    bad = bad | t0 | t1 | t2
+    if (bad & 0x80) != 0 || (t2 & 0x03) != 0 {
+        return false
+    }
+    let tail16 = (t0 << 10) | (t1 << 4) | (t2 >> 2)
+    out_st = ShaState {
+        h0: (g0 << 8) | (g1 >> 16),
+        h1: (g1 << 16) | (g2 >> 8),
+        h2: (g2 << 24) | g3,
+        h3: (g4 << 8) | (g5 >> 16),
+        h4: (g5 << 16) | (g6 >> 8),
+        h5: (g6 << 24) | g7,
+        h6: (g8 << 8) | (g9 >> 16),
+        h7: (g9 << 16) | tail16,
+    }
+    true
+}
+
+/// Decodes arbitrary canonical unpadded base64url into `dst_ptr[0..dst_cap]`.
+/// Returns decoded length >= 0, or -1 on invalid input / non-zero trailing bits / overflow.
+@inline(always)
+@overflow(wrap)
+priv fn b64u_decode_strict(src_ptr: u64, src_len: u64, dst_ptr: u64, dst_cap: u64) -> i64 needs { std.Unsafe } {
+    let rem = src_len & 3
+    if rem == 1 { return -1 }
+    let full = src_len >> 2
+    let tail_bytes: u64 = if rem == 2 { 1 } else if rem == 3 { 2 } else { 0 }
+    let out_len = full * 3 + tail_bytes
+    if out_len > dst_cap { return -1 }
+
+    let si: u64 = 0
+    let di: u64 = 0
+    let full_end = full << 2
+    let bad: u32 = 0
+    while si + 16 <= full_end {
+        let w01 = srv.sys.rd_u64(src_ptr + si)
+        let w23 = srv.sys.rd_u64(src_ptr + si + 8)
+        let q0 = b64u_quad_u32(w01.to_u32(), mut bad)
+        let q1 = b64u_quad_u32((w01 >> 32).to_u32(), mut bad)
+        let q2 = b64u_quad_u32(w23.to_u32(), mut bad)
+        let q3 = b64u_quad_u32((w23 >> 32).to_u32(), mut bad)
+        let be64 = (q0.to_u64() << 40) | (q1.to_u64() << 16) | (q2.to_u64() >> 8)
+        let be32 = ((q2 & 0xFF) << 24) | q3
+        srv.sys.wr_u64(dst_ptr + di, be64.swap_bytes())
+        srv.sys.wr_u32(dst_ptr + di + 8, be32.swap_bytes())
+        si += 16
+        di += 12
+    }
+    while si < full_end {
+        let q = b64u_quad_u32(srv.sys.rd_u32(src_ptr + si), mut bad)
+        srv.sys.wr_u8(dst_ptr + di, ((q >> 16) & 0xFF).to_u8())
+        srv.sys.wr_u8(dst_ptr + di + 1, ((q >> 8) & 0xFF).to_u8())
+        srv.sys.wr_u8(dst_ptr + di + 2, (q & 0xFF).to_u8())
+        si += 4
+        di += 3
+    }
+    if (bad & 0x80) != 0 { return -1 }
+
+    if rem == 2 {
+        let wt = srv.sys.rd_u16(src_ptr + si).to_u32()
+        let v0 = B64U_DEC[(wt & 0xFF).to_u64()].to_u32()
+        let v1 = B64U_DEC[(wt >> 8).to_u64()].to_u32()
+        if ((v0 | v1) & 0x80) != 0 || (v1 & 0x0F) != 0 { return -1 }
+        srv.sys.wr_u8(dst_ptr + di, ((v0 << 2) | (v1 >> 4)).to_u8())
+    } else if rem == 3 {
+        let wt = srv.sys.rd_u16(src_ptr + si).to_u32()
+        let v0 = B64U_DEC[(wt & 0xFF).to_u64()].to_u32()
+        let v1 = B64U_DEC[(wt >> 8).to_u64()].to_u32()
+        let v2 = b64u_val(srv.sys.rd_u8(src_ptr + si + 2))
+        if ((v0 | v1 | v2) & 0x80) != 0 || (v2 & 0x03) != 0 { return -1 }
+        srv.sys.wr_u8(dst_ptr + di, ((v0 << 2) | (v1 >> 4)).to_u8())
+        srv.sys.wr_u8(dst_ptr + di + 1, (((v1 & 0x0F) << 4) | (v2 >> 2)).to_u8())
+    }
+    out_len.to_i64()
+}
+
+// ============================================================================
+// Strict RFC 8259 JSON Helpers (Zero Traps, Full Escape + Surrogate Support)
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn skip_ws(p: u64, len: u64, pos_in: u64) -> u64 needs { std.Unsafe } {
+    let pos = pos_in
+    while pos < len {
+        let b = srv.sys.rd_u8(p + pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    pos
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hex_digit(b: u8) -> i32 {
+    if b >= 48 && b <= 57 { return (b - 48).to_i32() }
+    if b >= 65 && b <= 70 { return (b - 55).to_i32() }
+    if b >= 97 && b <= 102 { return (b - 87).to_i32() }
+    -1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn parse_hex4(p: u64, len: u64, pos: u64) -> i32 needs { std.Unsafe } {
+    if pos + 4 > len { return -1 }
+    let d0 = hex_digit(srv.sys.rd_u8(p + pos))
+    let d1 = hex_digit(srv.sys.rd_u8(p + pos + 1))
+    let d2 = hex_digit(srv.sys.rd_u8(p + pos + 2))
+    let d3 = hex_digit(srv.sys.rd_u8(p + pos + 3))
+    if (d0 | d1 | d2 | d3) < 0 { return -1 }
+    (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+}
+
+/// Validates one UTF-8 scalar starting at `p + pos` (where first byte >= 0x80).
+/// Returns byte length (2..4) or -1 if invalid UTF-8.
+@inline(always)
+@overflow(wrap)
+priv fn valid_utf8_seq(p: u64, len: u64, pos: u64) -> i64 needs { std.Unsafe } {
+    let b0 = srv.sys.rd_u8(p + pos)
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        if pos + 2 > len { return -1 }
+        let b1 = srv.sys.rd_u8(p + pos + 1)
+        if (b1 & 0xC0) != 0x80 { return -1 }
+        return 2
+    }
+    if b0 >= 0xE0 && b0 <= 0xEF {
+        if pos + 3 > len { return -1 }
+        let b1 = srv.sys.rd_u8(p + pos + 1)
+        let b2 = srv.sys.rd_u8(p + pos + 2)
+        if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return -1 }
+        if b0 == 0xE0 && b1 < 0xA0 { return -1 }
+        if b0 == 0xED && b1 >= 0xA0 { return -1 }
+        return 3
+    }
+    if b0 >= 0xF0 && b0 <= 0xF4 {
+        if pos + 4 > len { return -1 }
+        let b1 = srv.sys.rd_u8(p + pos + 1)
+        let b2 = srv.sys.rd_u8(p + pos + 2)
+        let b3 = srv.sys.rd_u8(p + pos + 3)
+        if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { return -1 }
+        if b0 == 0xF0 && b1 < 0x90 { return -1 }
+        if b0 == 0xF4 && b1 >= 0x90 { return -1 }
+        return 4
+    }
+    -1
+}
+
+/// Encodes Unicode scalar `cp` into `dst + off` if `dst != 0` and room permits.
+/// Returns bytes written (1..4), or -1 if `dst != 0` and capacity exceeded.
+@inline(always)
+@overflow(wrap)
+priv fn write_utf8_cp(dst: u64, off: u64, cap: u64, cp: u32) -> i64 needs { std.Unsafe } {
+    if cp < 0x80 {
+        if dst != 0 {
+            if off + 1 > cap { return -1 }
+            srv.sys.wr_u8(dst + off, cp.to_u8())
+        }
+        return 1
+    }
+    if cp < 0x800 {
+        if dst != 0 {
+            if off + 2 > cap { return -1 }
+            srv.sys.wr_u8(dst + off, (0xC0 | (cp >> 6)).to_u8())
+            srv.sys.wr_u8(dst + off + 1, (0x80 | (cp & 0x3F)).to_u8())
+        }
+        return 2
+    }
+    if cp < 0x10000 {
+        if dst != 0 {
+            if off + 3 > cap { return -1 }
+            srv.sys.wr_u8(dst + off, (0xE0 | (cp >> 12)).to_u8())
+            srv.sys.wr_u8(dst + off + 1, (0x80 | ((cp >> 6) & 0x3F)).to_u8())
+            srv.sys.wr_u8(dst + off + 2, (0x80 | (cp & 0x3F)).to_u8())
+        }
+        return 3
+    }
+    if dst != 0 {
+        if off + 4 > cap { return -1 }
+        srv.sys.wr_u8(dst + off, (0xF0 | (cp >> 18)).to_u8())
+        srv.sys.wr_u8(dst + off + 1, (0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        srv.sys.wr_u8(dst + off + 2, (0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        srv.sys.wr_u8(dst + off + 3, (0x80 | (cp & 0x3F)).to_u8())
+    }
+    4
+}
+
+/// Parses & validates a JSON string starting at `pos` (`p[pos] == '"'`).
+/// If `dst != 0`, unescapes into `dst[0..cap]` and writes decoded byte length to `out_len`.
+/// Returns position immediately after closing `'"'`, or -1 on syntax/UTF-8/cap error.
+@overflow(wrap)
+priv fn parse_json_string(p: u64, len: u64, pos_in: u64, dst: u64, cap: u64, mut out_len: u64) -> i64 needs { std.Unsafe } {
+    if pos_in >= len || srv.sys.rd_u8(p + pos_in) != 34 { return -1 }
+    let pos = pos_in + 1
+    let di: u64 = 0
+    while pos < len {
+        let b = srv.sys.rd_u8(p + pos)
+        if b == 34 {
+            out_len = di
+            return (pos + 1).to_i64()
+        }
+        if b == 92 {
+            // Backslash escape
+            pos += 1
+            if pos >= len { return -1 }
+            let esc = srv.sys.rd_u8(p + pos)
+            if esc == 34 || esc == 92 || esc == 47 {
+                if dst != 0 {
+                    if di + 1 > cap { return -1 }
+                    srv.sys.wr_u8(dst + di, esc)
+                }
+                di += 1
+                pos += 1
+            } else if esc == 98 {
+                if dst != 0 {
+                    if di + 1 > cap { return -1 }
+                    srv.sys.wr_u8(dst + di, 8)
+                }
+                di += 1
+                pos += 1
+            } else if esc == 102 {
+                if dst != 0 {
+                    if di + 1 > cap { return -1 }
+                    srv.sys.wr_u8(dst + di, 12)
+                }
+                di += 1
+                pos += 1
+            } else if esc == 110 {
+                if dst != 0 {
+                    if di + 1 > cap { return -1 }
+                    srv.sys.wr_u8(dst + di, 10)
+                }
+                di += 1
+                pos += 1
+            } else if esc == 114 {
+                if dst != 0 {
+                    if di + 1 > cap { return -1 }
+                    srv.sys.wr_u8(dst + di, 13)
+                }
+                di += 1
+                pos += 1
+            } else if esc == 116 {
+                if dst != 0 {
+                    if di + 1 > cap { return -1 }
+                    srv.sys.wr_u8(dst + di, 9)
+                }
+                di += 1
+                pos += 1
+            } else if esc == 117 {
+                let h1 = parse_hex4(p, len, pos + 1)
+                if h1 < 0 { return -1 }
+                pos += 5
+                let cp = h1.to_u32()
+                if cp >= 0xDC00 && cp <= 0xDFFF {
+                    return -1
+                }
+                if cp >= 0xD800 && cp <= 0xDBFF {
+                    if pos + 6 > len || srv.sys.rd_u8(p + pos) != 92 || srv.sys.rd_u8(p + pos + 1) != 117 {
+                        return -1
+                    }
+                    let h2 = parse_hex4(p, len, pos + 2)
+                    if h2 < 0 { return -1 }
+                    let lo = h2.to_u32()
+                    if lo < 0xDC00 || lo > 0xDFFF { return -1 }
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                    pos += 6
+                }
+                let wn = write_utf8_cp(dst, di, cap, cp)
+                if wn < 0 { return -1 }
+                di += wn.to_u64()
+            } else {
+                return -1
+            }
+        } else if b < 0x20 {
+            return -1
+        } else if b < 0x80 {
+            if dst != 0 {
+                if di + 1 > cap { return -1 }
+                srv.sys.wr_u8(dst + di, b)
+            }
+            di += 1
+            pos += 1
+        } else {
+            let slen = valid_utf8_seq(p, len, pos)
+            if slen < 0 { return -1 }
+            let n = slen.to_u64()
+            if dst != 0 {
+                if di + n > cap { return -1 }
+                let k: u64 = 0
+                while k < n {
+                    srv.sys.wr_u8(dst + di + k, srv.sys.rd_u8(p + pos + k))
+                    k += 1
+                }
+            }
+            di += n
+            pos += n
+        }
+    }
+    -1
+}
+
+/// Validates a strict RFC 8259 JSON number starting at `pos`. Returns end pos or -1.
+@overflow(wrap)
+priv fn skip_json_number(p: u64, len: u64, pos_in: u64) -> i64 needs { std.Unsafe } {
+    let pos = pos_in
+    if pos >= len { return -1 }
+    if srv.sys.rd_u8(p + pos) == 45 {
+        pos += 1
+        if pos >= len { return -1 }
+    }
+    let first = srv.sys.rd_u8(p + pos)
+    if first == 48 {
+        pos += 1
+    } else if first >= 49 && first <= 57 {
+        pos += 1
+        while pos < len {
+            let b = srv.sys.rd_u8(p + pos)
+            if b >= 48 && b <= 57 { pos += 1 } else { break }
+        }
+    } else {
+        return -1
+    }
+    if pos < len && srv.sys.rd_u8(p + pos) == 46 {
+        pos += 1
+        if pos >= len { return -1 }
+        let fd = srv.sys.rd_u8(p + pos)
+        if fd < 48 || fd > 57 { return -1 }
+        pos += 1
+        while pos < len {
+            let b = srv.sys.rd_u8(p + pos)
+            if b >= 48 && b <= 57 { pos += 1 } else { break }
+        }
+    }
+    if pos < len {
+        let e = srv.sys.rd_u8(p + pos)
+        if e == 101 || e == 69 {
+            pos += 1
+            if pos < len {
+                let s = srv.sys.rd_u8(p + pos)
+                if s == 43 || s == 45 { pos += 1 }
+            }
+            if pos >= len { return -1 }
+            let ed = srv.sys.rd_u8(p + pos)
+            if ed < 48 || ed > 57 { return -1 }
+            pos += 1
+            while pos < len {
+                let b = srv.sys.rd_u8(p + pos)
+                if b >= 48 && b <= 57 { pos += 1 } else { break }
+            }
+        }
+    }
+    pos.to_i64()
+}
+
+/// Validates and skips any RFC 8259 JSON value starting at `pos` (with depth limit).
+@overflow(wrap)
+priv fn skip_json_value(p: u64, len: u64, pos_in: u64, depth: u32) -> i64 needs { std.Unsafe } {
+    if depth > MAX_JSON_DEPTH { return -1 }
+    let pos = skip_ws(p, len, pos_in)
+    if pos >= len { return -1 }
+    let b = srv.sys.rd_u8(p + pos)
+    if b == 34 {
+        let dummy: u64 = 0
+        return parse_json_string(p, len, pos, 0, 0, mut dummy)
+    }
+    if b == 45 || (b >= 48 && b <= 57) {
+        return skip_json_number(p, len, pos)
+    }
+    if b == 116 {
+        // true
+        if pos + 4 <= len && srv.sys.rd_u32(p + pos) == 0x6575_7274 {
+            return (pos + 4).to_i64()
+        }
+        return -1
+    }
+    if b == 102 {
+        // false
+        if pos + 5 <= len
+            && srv.sys.rd_u32(p + pos) == 0x736C_6166
+            && srv.sys.rd_u8(p + pos + 4) == 101
+        {
+            return (pos + 5).to_i64()
+        }
+        return -1
+    }
+    if b == 110 {
+        // null
+        if pos + 4 <= len && srv.sys.rd_u32(p + pos) == 0x6C6C_756E {
+            return (pos + 4).to_i64()
+        }
+        return -1
+    }
+    if b == 91 {
+        // array
+        let cur = skip_ws(p, len, pos + 1)
+        if cur >= len { return -1 }
+        if srv.sys.rd_u8(p + cur) == 93 { return (cur + 1).to_i64() }
+        while true {
+            let next = skip_json_value(p, len, cur, depth + 1)
+            if next < 0 { return -1 }
+            cur = skip_ws(p, len, next.to_u64())
+            if cur >= len { return -1 }
+            let sep = srv.sys.rd_u8(p + cur)
+            if sep == 93 { return (cur + 1).to_i64() }
+            if sep != 44 { return -1 }
+            cur += 1
+        }
+        return -1
+    }
+    if b == 123 {
+        // object
+        let cur = skip_ws(p, len, pos + 1)
+        if cur >= len { return -1 }
+        if srv.sys.rd_u8(p + cur) == 125 { return (cur + 1).to_i64() }
+        while true {
+            cur = skip_ws(p, len, cur)
+            let dummy: u64 = 0
+            let k_end = parse_json_string(p, len, cur, 0, 0, mut dummy)
+            if k_end < 0 { return -1 }
+            cur = skip_ws(p, len, k_end.to_u64())
+            if cur >= len || srv.sys.rd_u8(p + cur) != 58 { return -1 }
+            let v_end = skip_json_value(p, len, cur + 1, depth + 1)
+            if v_end < 0 { return -1 }
+            cur = skip_ws(p, len, v_end.to_u64())
+            if cur >= len { return -1 }
+            let sep = srv.sys.rd_u8(p + cur)
+            if sep == 125 { return (cur + 1).to_i64() }
+            if sep != 44 { return -1 }
+            cur += 1
+        }
+        return -1
+    }
+    -1
+}
+
+/// Parses a JSON string key at `pos` into `kbuf[0..16]` if it fits (sets `klen = 999` if longer).
+/// Always validates full JSON string grammar. Returns pos after closing quote or -1.
+@overflow(wrap)
+priv fn parse_short_key(p: u64, len: u64, pos_in: u64, mut kbuf: [u8; 16], mut klen: u64) -> i64 needs { std.Unsafe } {
+    if pos_in >= len || srv.sys.rd_u8(p + pos_in) != 34 { return -1 }
+    // Fast path: check if plain ASCII key <= 16 bytes with no escapes
+    let pos = pos_in + 1
+    let di: u64 = 0
+    let overflow: u8 = 0
+    while pos < len {
+        let b = srv.sys.rd_u8(p + pos)
+        if b == 34 {
+            klen = if overflow != 0 { 999 } else { di }
+            return (pos + 1).to_i64()
+        }
+        if b == 92 {
+            // Fall back to full escape-aware unescape into temporary stack array via raw loop
+            let tmp_len: u64 = 0
+            let end_pos = parse_json_string(p, len, pos_in, 0, 0, mut tmp_len)
+            if end_pos < 0 { return -1 }
+            if tmp_len > 16 {
+                klen = 999
+                return end_pos
+            }
+            // Re-decode short escaped key (<= 16 bytes) cleanly into kbuf
+            let rpos = pos_in + 1
+            let rdi: u64 = 0
+            while rpos < len {
+                let rb = srv.sys.rd_u8(p + rpos)
+                if rb == 34 {
+                    klen = rdi
+                    return end_pos
+                }
+                if rb == 92 {
+                    rpos += 1
+                    let esc = srv.sys.rd_u8(p + rpos)
+                    if esc == 34 || esc == 92 || esc == 47 {
+                        kbuf[rdi] = esc
+                        rdi += 1
+                        rpos += 1
+                    } else if esc == 98 {
+                        kbuf[rdi] = 8
+                        rdi += 1
+                        rpos += 1
+                    } else if esc == 102 {
+                        kbuf[rdi] = 12
+                        rdi += 1
+                        rpos += 1
+                    } else if esc == 110 {
+                        kbuf[rdi] = 10
+                        rdi += 1
+                        rpos += 1
+                    } else if esc == 114 {
+                        kbuf[rdi] = 13
+                        rdi += 1
+                        rpos += 1
+                    } else if esc == 116 {
+                        kbuf[rdi] = 9
+                        rdi += 1
+                        rpos += 1
+                    } else if esc == 117 {
+                        let cp = parse_hex4(p, len, rpos + 1).to_u32()
+                        rpos += 5
+                        if cp >= 0xD800 && cp <= 0xDBFF {
+                            let lo = parse_hex4(p, len, rpos + 2).to_u32()
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                            rpos += 6
+                        }
+                        if cp < 0x80 {
+                            kbuf[rdi] = cp.to_u8()
+                            rdi += 1
+                        } else if cp < 0x800 {
+                            kbuf[rdi] = (0xC0 | (cp >> 6)).to_u8()
+                            kbuf[rdi + 1] = (0x80 | (cp & 0x3F)).to_u8()
+                            rdi += 2
+                        } else if cp < 0x10000 {
+                            kbuf[rdi] = (0xE0 | (cp >> 12)).to_u8()
+                            kbuf[rdi + 1] = (0x80 | ((cp >> 6) & 0x3F)).to_u8()
+                            kbuf[rdi + 2] = (0x80 | (cp & 0x3F)).to_u8()
+                            rdi += 3
+                        } else {
+                            kbuf[rdi] = (0xF0 | (cp >> 18)).to_u8()
+                            kbuf[rdi + 1] = (0x80 | ((cp >> 12) & 0x3F)).to_u8()
+                            kbuf[rdi + 2] = (0x80 | ((cp >> 6) & 0x3F)).to_u8()
+                            kbuf[rdi + 3] = (0x80 | (cp & 0x3F)).to_u8()
+                            rdi += 4
+                        }
+                    }
+                } else {
+                    kbuf[rdi] = rb
+                    rdi += 1
+                    rpos += 1
+                }
+            }
+            klen = rdi
+            return end_pos
+        }
+        if b < 0x20 { return -1 }
+        if b < 0x80 {
+            if di < 16 {
+                kbuf[di] = b
+                di += 1
+            } else {
+                overflow = 1
+            }
+            pos += 1
+        } else {
+            let slen = valid_utf8_seq(p, len, pos)
+            if slen < 0 { return -1 }
+            overflow = 1
+            pos += slen.to_u64()
+        }
+    }
+    -1
+}
+
+/// Evaluates whether a validated RFC 8259 JSON number at `p[start..end]` is strictly `> now_sec`.
+@overflow(wrap)
+priv fn json_num_gt_i64(p: u64, start: u64, end: u64, now_sec: i64) -> bool needs { std.Unsafe } {
+    if start >= end { return false }
+    let neg = srv.sys.rd_u8(p + start) == 45
+    // Fast path: non-negative plain integer (99.9999% of JWT exp values)
+    let has_frac_or_exp: u8 = 0
+    let pos = if neg { start + 1 } else { start }
+    let acc: u64 = 0
+    let overflowed: u8 = 0
+    while pos < end {
+        let b = srv.sys.rd_u8(p + pos)
+        if b >= 48 && b <= 57 {
+            let d = (b - 48).to_u64()
+            if acc > 1844674407370955161 || (acc == 1844674407370955161 && d > 5) {
+                overflowed = 1
+            } else {
+                acc = acc * 10 + d
+            }
+            pos += 1
+        } else {
+            has_frac_or_exp = 1
+            break
+        }
+    }
+    if has_frac_or_exp == 0 {
+        if neg {
+            if now_sec >= 0 { return false }
+            if overflowed != 0 { return false }
+            let abs_now = (0u64 - now_sec.to_u64())
+            return acc < abs_now
+        }
+        if now_sec < 0 { return true }
+        if overflowed != 0 { return true }
+        return acc > now_sec.to_u64()
+    }
+
+    // General fractional / scientific notation path via f64 (now_sec ~ 1.7e9 is exact in f64)
+    let cur = if neg { start + 1 } else { start }
+    let mant: f64 = 0.0
+    let scale_exp: i64 = 0
+    let sig_digits: u32 = 0
+    while cur < end {
+        let b = srv.sys.rd_u8(p + cur)
+        if b >= 48 && b <= 57 {
+            if sig_digits < 18 {
+                mant = mant * 10.0 + (b - 48).to_f64()
+                if mant > 0.0 { sig_digits += 1 }
+            } else {
+                scale_exp += 1
+            }
+            cur += 1
+        } else {
+            break
+        }
+    }
+    if cur < end && srv.sys.rd_u8(p + cur) == 46 {
+        cur += 1
+        while cur < end {
+            let b = srv.sys.rd_u8(p + cur)
+            if b >= 48 && b <= 57 {
+                if sig_digits < 18 {
+                    mant = mant * 10.0 + (b - 48).to_f64()
+                    scale_exp -= 1
+                    if mant > 0.0 { sig_digits += 1 }
+                }
+                cur += 1
+            } else {
+                break
+            }
+        }
+    }
+    if cur < end {
+        let ec = srv.sys.rd_u8(p + cur)
+        if ec == 101 || ec == 69 {
+            cur += 1
+            let exp_neg: u8 = 0
+            if cur < end {
+                let sc = srv.sys.rd_u8(p + cur)
+                if sc == 45 {
+                    exp_neg = 1
+                    cur += 1
+                } else if sc == 43 {
+                    cur += 1
+                }
+            }
+            let ev: i64 = 0
+            while cur < end {
+                let b = srv.sys.rd_u8(p + cur)
+                if b >= 48 && b <= 57 {
+                    if ev < 10000 { ev = ev * 10 + (b - 48).to_i64() }
+                    cur += 1
+                } else {
+                    break
+                }
+            }
+            if exp_neg != 0 { scale_exp -= ev } else { scale_exp += ev }
+        }
+    }
+    if mant == 0.0 {
+        return 0 > now_sec
+    }
+    if scale_exp > 300 {
+        return !neg
+    }
+    if scale_exp < -300 {
+        return 0 > now_sec
+    }
+    let val = mant
+    if scale_exp > 0 {
+        let k: i64 = 0
+        while k < scale_exp {
+            val = val * 10.0
+            k += 1
+        }
+    } else if scale_exp < 0 {
+        let k: i64 = 0
+        let neg_e = 0 - scale_exp
+        while k < neg_e {
+            val = val / 10.0
+            k += 1
+        }
+    }
+    if neg { val = 0.0 - val }
+    val > now_sec.to_f64()
+}
+
+/// Validates JWT header JSON object and verifies `alg == "HS256"`.
+@cold
+@overflow(wrap)
+priv fn verify_header_json(p: u64, len: u64, tmp_buf: u64) -> bool needs { std.Unsafe } {
+    let cur = skip_ws(p, len, 0)
+    if cur >= len || srv.sys.rd_u8(p + cur) != 123 { return false }
+    cur = skip_ws(p, len, cur + 1)
+    if cur >= len { return false }
+    if srv.sys.rd_u8(p + cur) == 125 {
+        // Empty object -> missing alg
+        return false
+    }
+    let alg_ok: u8 = 0
+    while true {
+        cur = skip_ws(p, len, cur)
+        let kbuf: [u8; 16] = [0; 16]
+        let klen: u64 = 0
+        let k_end = parse_short_key(p, len, cur, mut kbuf, mut klen)
+        if k_end < 0 { return false }
+        cur = skip_ws(p, len, k_end.to_u64())
+        if cur >= len || srv.sys.rd_u8(p + cur) != 58 { return false }
+        cur = skip_ws(p, len, cur + 1)
+        if cur >= len { return false }
+
+        let is_alg = klen == 3 && kbuf[0] == 97 && kbuf[1] == 108 && kbuf[2] == 103
+        if is_alg {
+            if srv.sys.rd_u8(p + cur) == 34 {
+                let vlen: u64 = 0
+                let v_end = parse_json_string(p, len, cur, tmp_buf, 64, mut vlen)
+                if v_end < 0 {
+                    // Could be longer valid string (not HS256); validate full string without buffer
+                    let dummy: u64 = 0
+                    let v_end2 = parse_json_string(p, len, cur, 0, 0, mut dummy)
+                    if v_end2 < 0 { return false }
+                    alg_ok = 0
+                    cur = v_end2.to_u64()
+                } else {
+                    alg_ok = if vlen == 5
+                        && srv.sys.rd_u8(tmp_buf) == 72
+                        && srv.sys.rd_u8(tmp_buf + 1) == 83
+                        && srv.sys.rd_u8(tmp_buf + 2) == 50
+                        && srv.sys.rd_u8(tmp_buf + 3) == 53
+                        && srv.sys.rd_u8(tmp_buf + 4) == 54
+                    { 1 } else { 0 }
+                    cur = v_end.to_u64()
+                }
+            } else {
+                let v_end = skip_json_value(p, len, cur, 1)
+                if v_end < 0 { return false }
+                alg_ok = 0
+                cur = v_end.to_u64()
+            }
+        } else {
+            let v_end = skip_json_value(p, len, cur, 1)
+            if v_end < 0 { return false }
+            cur = v_end.to_u64()
+        }
+
+        cur = skip_ws(p, len, cur)
+        if cur >= len { return false }
+        let sep = srv.sys.rd_u8(p + cur)
+        if sep == 125 {
+            cur = skip_ws(p, len, cur + 1)
+            if cur != len { return false }
+            return alg_ok != 0
+        }
+        if sep != 44 { return false }
+        cur += 1
+    }
+    false
+}
+
+@cold
+@overflow(wrap)
+priv fn verify_header_b64_slow(tok_ptr: u64, hdr_len: u64, scratch_buf: u64) -> bool needs { std.Unsafe } {
+    let dec_buf = scratch_buf + SCRATCH_DEC_OFF
+    let h_dec_len = b64u_decode_strict(tok_ptr, hdr_len, dec_buf, SCRATCH_DEC_CAP)
+    if h_dec_len <= 0 { return false }
+    verify_header_json(dec_buf, h_dec_len.to_u64(), scratch_buf)
+}
+
+/// Parses strict `[1-9][0-9]*` <= `MAX_SAFE_INT` from `buf[0..len]`. Returns > 0 or -1.
+@inline(always)
+@overflow(wrap)
+priv fn parse_pos_int_str(buf: u64, len: u64) -> i64 needs { std.Unsafe } {
+    if len == 0 || len > 16 { return -1 }
+    let first = srv.sys.rd_u8(buf)
+    if first < 49 || first > 57 { return -1 }
+    let acc = (first - 48).to_u64()
+    let i: u64 = 1
+    while i < len {
+        let b = srv.sys.rd_u8(buf + i)
+        if b < 48 || b > 57 { return -1 }
+        acc = acc * 10 + (b - 48).to_u64()
+        if acc > MAX_SAFE_INT { return -1 }
+        i += 1
+    }
+    acc.to_i64()
+}
+
+/// Strict zero-copy fast path for standard JWT payload format:
+/// `{"sub":"<digits>","username":"<clean-ascii>","iat":<digits>,"exp":<digits>}`
+/// Returns:
+///   `JWT_OK` (0) if matched, valid, and not expired (outputs written)
+///   `JWT_INVALID_OR_EXPIRED` (2) if matched valid JSON but `exp <= now_sec`
+///   `-1` on ANY format deviation (caller falls back seamlessly to full RFC 8259 parser)
+@inline(always)
+@overflow(wrap)
+priv fn try_parse_payload_fast(
+    pay_buf: u64,
+    plen: u64,
+    now_sec: i64,
+    out_uid_ptr: u64,
+    out_uname_ptr_ptr: u64,
+    out_uname_len_ptr: u64,
+) -> i32 needs { std.Unsafe } {
+    // Minimum valid: `{"sub":"1","username":"","iat":0,"exp":1}` (41 bytes)
+    if plen < 41 { return -1 }
+    // Prefix 1: `{"sub":"` (8B) and exact closing `}` at end
+    if srv.sys.rd_u64(pay_buf) != 0x223A_2262_7573_227B { return -1 }
+    if srv.sys.rd_u8(pay_buf + plen - 1) != 125 { return -1 }
+
+    // 1. Parse `sub`: strict `[1-9][0-9]*` <= MAX_SAFE_INT (1..16 digits)
+    let d0 = srv.sys.rd_u8(pay_buf + 8)
+    if d0 < 49 || d0 > 57 { return -1 }
+    let uid_acc: u64 = (d0 - 48).to_u64()
+    let pos: u64 = 9
+    let sub_lim = if plen < 24 { plen } else { 24 }
+    while pos < sub_lim {
+        let b = srv.sys.rd_u8(pay_buf + pos)
+        if b >= 48 && b <= 57 {
+            uid_acc = uid_acc * 10 + (b - 48).to_u64()
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if uid_acc > MAX_SAFE_INT { return -1 }
+
+    // 2. Prefix 2: `","username":"` (14B = 2 overlapping u64 loads)
+    if pos + 14 > plen { return -1 }
+    if srv.sys.rd_u64(pay_buf + pos) != 0x6E72_6573_7522_2C22 { return -1 }
+    if srv.sys.rd_u64(pay_buf + pos + 6) != 0x223A_2265_6D61_6E72 { return -1 }
+    pos += 14
+
+    // 3. Scan `username`: clean printable ASCII (`0x20 <= b < 0x80`, no `"` or `\`)
+    let uname_start = pos
+    let hi: u64 = 0x8080_8080_8080_8080
+    while pos + 8 <= plen {
+        let w = srv.sys.rd_u64(pay_buf + pos)
+        let lt20 = (w - 0x2020_2020_2020_2020) & ~w & hi
+        let xq = w ^ 0x2222_2222_2222_2222
+        let eq_q = (xq - 0x0101_0101_0101_0101) & ~xq & hi
+        let xb = w ^ 0x5C5C_5C5C_5C5C_5C5C
+        let eq_b = (xb - 0x0101_0101_0101_0101) & ~xb & hi
+        if ((w & hi) | lt20 | eq_q | eq_b) == 0 {
+            pos += 8
+        } else {
+            break
+        }
+    }
+    while pos < plen {
+        let b = srv.sys.rd_u8(pay_buf + pos)
+        if b == 34 { break }
+        if b < 0x20 || b >= 0x80 || b == 92 { return -1 }
+        pos += 1
+    }
+    if pos >= plen { return -1 }
+    let uname_len = pos - uname_start
+    if uname_len > 1984 { return -1 }
+
+    // 4. Prefix 3: `","iat":` (8B)
+    if pos + 8 > plen { return -1 }
+    if srv.sys.rd_u64(pay_buf + pos) != 0x3A22_7461_6922_2C22 { return -1 }
+    pos += 8
+
+    // 5. Validate `iat`: strict RFC 8259 non-negative integer (`0` or `[1-9][0-9]*`)
+    if pos >= plen { return -1 }
+    let ib0 = srv.sys.rd_u8(pay_buf + pos)
+    if ib0 == 48 {
+        pos += 1
+    } else if ib0 >= 49 && ib0 <= 57 {
+        pos += 1
+        while pos < plen {
+            let b = srv.sys.rd_u8(pay_buf + pos)
+            if b >= 48 && b <= 57 { pos += 1 } else { break }
+        }
+    } else {
+        return -1
+    }
+
+    // 6. Prefix 4: `,"exp":` (7B = 2 overlapping u32 loads)
+    if pos + 7 > plen { return -1 }
+    if srv.sys.rd_u32(pay_buf + pos) != 0x7865_222C { return -1 }
+    if srv.sys.rd_u32(pay_buf + pos + 3) != 0x3A22_7078 { return -1 }
+    pos += 7
+
+    // 7. Parse `exp`: strict RFC 8259 non-negative integer up to exact `}` at `plen - 1`
+    let exp_end = plen - 1
+    if pos >= exp_end || (exp_end - pos) > 19 { return -1 }
+    let eb0 = srv.sys.rd_u8(pay_buf + pos)
+    let exp_val: u64 = 0
+    if eb0 == 48 {
+        if pos + 1 != exp_end { return -1 }
+        exp_val = 0
+    } else if eb0 >= 49 && eb0 <= 57 {
+        exp_val = (eb0 - 48).to_u64()
+        let ep = pos + 1
+        while ep < exp_end {
+            let b = srv.sys.rd_u8(pay_buf + ep)
+            if b < 48 || b > 57 { return -1 }
+            exp_val = exp_val * 10 + (b - 48).to_u64()
+            ep += 1
+        }
+    } else {
+        return -1
+    }
+
+    // 8. Check expiration (strict `exp > now_sec`)
+    if now_sec >= 0 && exp_val <= now_sec.to_u64() {
+        return JWT_INVALID_OR_EXPIRED
+    }
+
+    srv.sys.wr_i64(out_uid_ptr, uid_acc.to_i64())
+    srv.sys.wr_u64(out_uname_ptr_ptr, pay_buf + uname_start)
+    srv.sys.wr_u64(out_uname_len_ptr, uname_len)
+    JWT_OK
+}
+
+/// Full strict RFC 8259 JWT payload parser fallback (arbitrary key order, whitespace, escapes,
+/// UTF-8 usernames, float/scientific `exp`, duplicate keys last-wins).
+@cold
+@overflow(wrap)
+priv fn parse_payload_slow(
+    pay_buf: u64,
+    plen: u64,
+    now_sec: i64,
+    out_uid_ptr: u64,
+    out_uname_ptr_ptr: u64,
+    out_uname_len_ptr: u64,
+    scratch_buf: u64,
+) -> i32 needs { std.Unsafe } {
+    let cur = skip_ws(pay_buf, plen, 0)
+    if cur >= plen || srv.sys.rd_u8(pay_buf + cur) != 123 {
+        return JWT_INVALID_OR_EXPIRED
+    }
+    cur = skip_ws(pay_buf, plen, cur + 1)
+    if cur >= plen {
+        return JWT_INVALID_OR_EXPIRED
+    }
+    if srv.sys.rd_u8(pay_buf + cur) == 125 {
+        return JWT_INVALID_OR_EXPIRED
+    }
+
+    let has_exp: u8 = 0
+    let exp_ok: u8 = 0
+    let sub_ok: u8 = 0
+    let uid: i64 = 0
+    let uname_ok: u8 = 0
+    let uname_len: u64 = 0
+
+    let sub_tmp = scratch_buf + 1984
+    let uname_cap: u64 = 1984
+
+    while true {
+        cur = skip_ws(pay_buf, plen, cur)
+        if cur >= plen || srv.sys.rd_u8(pay_buf + cur) != 34 {
+            return JWT_INVALID_OR_EXPIRED
+        }
+
+        // Key kind: 0=other, 1=exp, 2=sub, 3=username
+        let key_kind: u8 = 0
+        if cur + 5 <= plen && srv.sys.rd_u32(pay_buf + cur + 1) == 0x2262_7573 {
+            // "sub"
+            key_kind = 2
+            cur += 5
+        } else if cur + 5 <= plen && srv.sys.rd_u32(pay_buf + cur + 1) == 0x2270_7865 {
+            // "exp"
+            key_kind = 1
+            cur += 5
+        } else if cur + 10 <= plen
+            && srv.sys.rd_u64(pay_buf + cur + 1) == 0x656D_616E_7265_7375
+            && srv.sys.rd_u8(pay_buf + cur + 9) == 34
+        {
+            // "username"
+            key_kind = 3
+            cur += 10
+        } else if cur + 5 <= plen && srv.sys.rd_u32(pay_buf + cur + 1) == 0x2274_6169 {
+            // "iat"
+            key_kind = 0
+            cur += 5
+        } else {
+            let kbuf: [u8; 16] = [0; 16]
+            let klen: u64 = 0
+            let k_end = parse_short_key(pay_buf, plen, cur, mut kbuf, mut klen)
+            if k_end < 0 {
+                return JWT_INVALID_OR_EXPIRED
+            }
+            if klen == 3 && kbuf[0] == 101 && kbuf[1] == 120 && kbuf[2] == 112 {
+                key_kind = 1
+            } else if klen == 3 && kbuf[0] == 115 && kbuf[1] == 117 && kbuf[2] == 98 {
+                key_kind = 2
+            } else if klen == 8
+                && kbuf[0] == 117 && kbuf[1] == 115 && kbuf[2] == 101 && kbuf[3] == 114
+                && kbuf[4] == 110 && kbuf[5] == 97 && kbuf[6] == 109 && kbuf[7] == 101
+            {
+                key_kind = 3
+            }
+            cur = k_end.to_u64()
+        }
+
+        cur = skip_ws(pay_buf, plen, cur)
+        if cur >= plen || srv.sys.rd_u8(pay_buf + cur) != 58 {
+            return JWT_INVALID_OR_EXPIRED
+        }
+        cur = skip_ws(pay_buf, plen, cur + 1)
+        if cur >= plen {
+            return JWT_INVALID_OR_EXPIRED
+        }
+
+        let vb = srv.sys.rd_u8(pay_buf + cur)
+        if key_kind == 1 {
+            // "exp"
+            has_exp = 1
+            if vb == 45 || (vb >= 48 && vb <= 57) {
+                let n_end = skip_json_number(pay_buf, plen, cur)
+                if n_end < 0 { return JWT_INVALID_OR_EXPIRED }
+                exp_ok = if json_num_gt_i64(pay_buf, cur, n_end.to_u64(), now_sec) { 1 } else { 0 }
+                cur = n_end.to_u64()
+            } else {
+                let v_end = skip_json_value(pay_buf, plen, cur, 1)
+                if v_end < 0 { return JWT_INVALID_OR_EXPIRED }
+                exp_ok = 0
+                cur = v_end.to_u64()
+            }
+        } else if key_kind == 2 {
+            // "sub"
+            if vb == 34 {
+                let slen: u64 = 0
+                let v_end = parse_json_string(pay_buf, plen, cur, sub_tmp, 64, mut slen)
+                if v_end < 0 {
+                    let dummy: u64 = 0
+                    let v_end2 = parse_json_string(pay_buf, plen, cur, 0, 0, mut dummy)
+                    if v_end2 < 0 { return JWT_INVALID_OR_EXPIRED }
+                    sub_ok = 0
+                    cur = v_end2.to_u64()
+                } else {
+                    let parsed = parse_pos_int_str(sub_tmp, slen)
+                    if parsed > 0 {
+                        uid = parsed
+                        sub_ok = 1
+                    } else {
+                        sub_ok = 0
+                    }
+                    cur = v_end.to_u64()
+                }
+            } else {
+                let v_end = skip_json_value(pay_buf, plen, cur, 1)
+                if v_end < 0 { return JWT_INVALID_OR_EXPIRED }
+                sub_ok = 0
+                cur = v_end.to_u64()
+            }
+        } else if key_kind == 3 {
+            // "username"
+            if vb == 34 {
+                let ulen: u64 = 0
+                let v_end = parse_json_string(pay_buf, plen, cur, scratch_buf, uname_cap, mut ulen)
+                if v_end < 0 { return JWT_INVALID_OR_EXPIRED }
+                uname_len = ulen
+                uname_ok = 1
+                cur = v_end.to_u64()
+            } else {
+                let v_end = skip_json_value(pay_buf, plen, cur, 1)
+                if v_end < 0 { return JWT_INVALID_OR_EXPIRED }
+                uname_ok = 0
+                cur = v_end.to_u64()
+            }
+        } else {
+            let v_end = skip_json_value(pay_buf, plen, cur, 1)
+            if v_end < 0 { return JWT_INVALID_OR_EXPIRED }
+            cur = v_end.to_u64()
+        }
+
+        cur = skip_ws(pay_buf, plen, cur)
+        if cur >= plen { return JWT_INVALID_OR_EXPIRED }
+        let sep = srv.sys.rd_u8(pay_buf + cur)
+        if sep == 125 {
+            cur = skip_ws(pay_buf, plen, cur + 1)
+            if cur != plen { return JWT_INVALID_OR_EXPIRED }
+            break
+        }
+        if sep != 44 { return JWT_INVALID_OR_EXPIRED }
+        cur += 1
+    }
+
+    if has_exp == 0 || exp_ok == 0 {
+        return JWT_INVALID_OR_EXPIRED
+    }
+    if sub_ok == 0 || uname_ok == 0 {
+        return JWT_INVALID_PAYLOAD
+    }
+
+    srv.sys.wr_i64(out_uid_ptr, uid)
+    srv.sys.wr_u64(out_uname_ptr_ptr, scratch_buf)
+    srv.sys.wr_u64(out_uname_len_ptr, uname_len)
+    JWT_OK
+}
+
+// ============================================================================
+// Public Bearer JWT Verification Entrypoint
+// ============================================================================
+
+/// Verifies `Authorization` header value (`Bearer <jwt>`).
+/// Returns:
+///   `0` = OK (writes `i64` uid to `out_uid_ptr`, `u64` username ptr/len inside `scratch_buf`)
+///   `1` = missing bearer token
+///   `2` = invalid or expired token
+///   `3` = invalid token payload
+@overflow(wrap)
+pub fn verify_bearer(
+    auth_val_ptr: u64,
+    auth_val_len: u64,
+    now_sec: i64,
+    out_uid_ptr: u64,
+    out_uname_ptr_ptr: u64,
+    out_uname_len_ptr: u64,
+    scratch_buf: u64,
+) -> i32 needs { std.Unsafe } {
+    // 1. Exact 7-byte "Bearer " prefix check
+    if auth_val_ptr == 0 || auth_val_len < 7 {
+        return JWT_MISSING_BEARER
+    }
+    if auth_val_len >= 8 {
+        // LE check: "Bearer " = 0x0020_7265_7261_6542
+        if (srv.sys.rd_u64(auth_val_ptr) & 0x00FF_FFFF_FFFF_FFFF) != 0x0020_7265_7261_6542 {
+            return JWT_MISSING_BEARER
+        }
+    } else {
+        if srv.sys.rd_u32(auth_val_ptr) != 0x7261_6542
+            || srv.sys.rd_u8(auth_val_ptr + 4) != 101
+            || srv.sys.rd_u8(auth_val_ptr + 5) != 114
+            || srv.sys.rd_u8(auth_val_ptr + 6) != 32
+        {
+            return JWT_MISSING_BEARER
+        }
+        return JWT_INVALID_OR_EXPIRED
+    }
+
+    let tok_ptr = auth_val_ptr + 7
+    let tok_len = auth_val_len - 7
+    if tok_len < 47 || tok_len > 4096 {
+        return JWT_INVALID_OR_EXPIRED
+    }
+
+    // 2. Fast-path standard 36B header + 43B sig dot split (zero byte scan on standard JWTs)
+    let dot1: u64 = 0
+    let dot2: u64 = 0
+    let fast_hdr_ok: u8 = 0
+    if tok_len > 81
+        && srv.sys.rd_u8(tok_ptr + 36) == 46
+        && srv.sys.rd_u8(tok_ptr + tok_len - 44) == 46
+        && is_fast_hdr36(tok_ptr)
+    {
+        dot1 = 36
+        dot2 = tok_len - 44
+        fast_hdr_ok = 1
+    } else {
+        let dots: u32 = 0
+        let i: u64 = 0
+        while i < tok_len {
+            if srv.sys.rd_u8(tok_ptr + i) == 46 {
+                if dots == 0 {
+                    dot1 = i
+                } else if dots == 1 {
+                    dot2 = i
+                } else {
+                    return JWT_INVALID_OR_EXPIRED
+                }
+                dots += 1
+            }
+            i += 1
+        }
+        if dots != 2 {
+            return JWT_INVALID_OR_EXPIRED
+        }
+    }
+
+    let hdr_len = dot1
+    let pay_ptr = tok_ptr + dot1 + 1
+    let pay_len = dot2 - dot1 - 1
+    let sig_ptr = tok_ptr + dot2 + 1
+    let sig_len = tok_len - dot2 - 1
+    if hdr_len == 0 || pay_len == 0 || sig_len != 43 {
+        return JWT_INVALID_OR_EXPIRED
+    }
+
+    // 3. Canonical unpadded base64url decode of 43-char signature (rejects non-zero trailing bits)
+    let sig_st = ShaState {}
+    if !decode_sig43(sig_ptr, mut sig_st) {
+        return JWT_INVALID_OR_EXPIRED
+    }
+
+    // 4. HMAC-SHA256 over "<hdr>.<pay>" + constant-time 32-byte compare
+    let mac = hmac_sha256_cached(tok_ptr, dot2)
+    let diff = (mac.h0 ^ sig_st.h0)
+        | (mac.h1 ^ sig_st.h1)
+        | (mac.h2 ^ sig_st.h2)
+        | (mac.h3 ^ sig_st.h3)
+        | (mac.h4 ^ sig_st.h4)
+        | (mac.h5 ^ sig_st.h5)
+        | (mac.h6 ^ sig_st.h6)
+        | (mac.h7 ^ sig_st.h7)
+    if diff != 0 {
+        return JWT_INVALID_OR_EXPIRED
+    }
+
+    // 5. Verify header (already verified if fast_hdr_ok == 1; else full strict RFC 8259 JSON fallback)
+    if fast_hdr_ok == 0 {
+        if !verify_header_b64_slow(tok_ptr, hdr_len, scratch_buf) {
+            return JWT_INVALID_OR_EXPIRED
+        }
+    }
+
+    // 6. Decode payload JSON into scratch_buf + SCRATCH_DEC_OFF
+    //    (Also rejects any stray '.' in payload on the fast path since '.' is invalid base64url.)
+    let pay_buf = scratch_buf + SCRATCH_DEC_OFF
+    let p_dec_len = b64u_decode_strict(pay_ptr, pay_len, pay_buf, SCRATCH_DEC_CAP)
+    if p_dec_len <= 0 {
+        return JWT_INVALID_OR_EXPIRED
+    }
+    let plen = p_dec_len.to_u64()
+
+    // 7. Strict fast-path payload parse for standard token format, with seamless RFC 8259 fallback
+    let fast_rc = try_parse_payload_fast(
+        pay_buf,
+        plen,
+        now_sec,
+        out_uid_ptr,
+        out_uname_ptr_ptr,
+        out_uname_len_ptr,
+    )
+    if fast_rc >= 0 {
+        return fast_rc
+    }
+    parse_payload_slow(
+        pay_buf,
+        plen,
+        now_sec,
+        out_uid_ptr,
+        out_uname_ptr_ptr,
+        out_uname_len_ptr,
+        scratch_buf,
+    )
+}

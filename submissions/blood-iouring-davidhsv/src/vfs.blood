@@ -1,0 +1,1003 @@
+/// Pure-Blood SQLite 3.54.1 storage acceleration layer (zero C shims):
+/// 1. 50.00 MiB 2 MiB-aligned THP pagecache slab (`11,872 x 4,416 B`, coprime stride)
+/// 2. `PCACHE2` `xRekey` wrapper remapping `PENDING_BYTE` pgno `262145 <-> 0`
+/// 3. `blood-wal` VFS (over `unix-excl`): coalesces sequential WAL writes up to 128 KiB - 1
+/// 4. `blood-ck` VFS (over `unix-excl`): coalesces checkpoint DB writes up to 31x4 KiB +
+///    3-stage 1 MiB writeback/eviction pipeline + mid-checkpoint WAL writeback + WAL prefix eviction.
+namespace srv.vfs
+
+// State slots on STATE_PAGE_ADDR + SLOT_VFS (+384..511)
+priv const VFS_OFF_ORIG_REKEY: u64 = 0
+priv const VFS_OFF_ORIG_VFS: u64 = 8
+priv const VFS_OFF_WAL_VFS: u64 = 16
+priv const VFS_OFF_CK_VFS: u64 = 24
+priv const VFS_OFF_WAL_IO: u64 = 32
+priv const VFS_OFF_CK_IO: u64 = 40
+priv const VFS_OFF_WAL_PATH: u64 = 48
+priv const VFS_OFF_WAL_FD_CK: u64 = 56
+priv const VFS_OFF_WAL_EVICT_OFF: u64 = 64
+priv const VFS_OFF_WAL_KICK_OFF: u64 = 72
+priv const VFS_OFF_INIT: u64 = 80
+priv const VFS_OFF_SLAB: u64 = 88
+priv const VFS_OFF_LIVE_WAL_FRAMES: u64 = 96
+
+// Pagecache THP slab: 11,872 * 4,416 = 52,428,800 = 25 * 2 MiB = exact 50.00 MiB
+pub const PCACHE_SLOT_SZ: i32 = 4416
+pub const PCACHE_SLOTS: i32 = 11872
+
+// Wrapper sqlite3_file header embedded before underlying unix-excl sqlite3_file
+priv const WRAP_HDR_SZ: u64 = 128
+priv const WF_OFF_METHODS: u64 = 0
+priv const WF_OFF_ORIG_METHODS: u64 = 8
+priv const WF_OFF_BUF: u64 = 16
+priv const WF_OFF_BUF_OFF: u64 = 24
+priv const WF_OFF_BUF_LEN: u64 = 32
+priv const WF_OFF_AUX0: u64 = 40 // wal: pending_commit | ck: advise_fd
+priv const WF_OFF_S0_OFF: u64 = 48
+priv const WF_OFF_S0_END: u64 = 56
+priv const WF_OFF_S1_OFF: u64 = 64
+priv const WF_OFF_S1_END: u64 = 72
+priv const WF_OFF_S2_OFF: u64 = 80
+priv const WF_OFF_S2_END: u64 = 88
+priv const WF_OFF_IN_CKPT: u64 = 96
+priv const WF_OFF_S0_CNT: u64 = 104
+priv const WF_OFF_S1_CNT: u64 = 112
+priv const WF_OFF_S2_CNT: u64 = 120
+
+priv const WAL_BUF_CAP: u64 = 131072
+priv const WAL_MAX_COALESCE: i64 = 131071 // 0x1FFFF
+priv const CK_BUF_CAP: u64 = 131072
+priv const CK_MAX_COALESCE: i64 = 126976  // 31 * 4096
+priv const CK_SLICE_BYTES: i64 = 1_048_576
+priv const CK_SLICE_GAP: i64 = 2_097_152
+priv const WALKICK_BYTES: i64 = 2_097_152
+
+@inline(always)
+@overflow(wrap)
+priv fn vfs_base() -> u64 {
+    srv.sys.STATE_PAGE_ADDR + srv.sys.SLOT_VFS
+}
+
+// ============================================================================
+// 1. PCACHE2 xRekey Wrapper (PENDING_BYTE pgno 262145 <-> 0)
+// ============================================================================
+
+@c_fn("blood_pcache_rekey")
+@overflow(wrap)
+pub fn blood_pcache_rekey(cache: u64, page: u64, old_key: u32, new_key: u32) {
+    provide { std.Unsafe } {
+        provide { srv.sys.Indirect } {
+            let orig_fp = srv.sys.rd_u64(vfs_base() + VFS_OFF_ORIG_REKEY)
+            let ok = if old_key == srv.sys.SQLITE_PENDING_BYTE_PGNO { 0u32 } else { old_key }
+            let nk = if new_key == srv.sys.SQLITE_PENDING_BYTE_PGNO { 0u32 } else { new_key }
+            srv.sys.Indirect.pcache_rekey(orig_fp, cache, page, ok, nk)
+        }
+    }
+}
+
+// ============================================================================
+// 2. Shared Pass-Through sqlite3_io_methods (for both blood-wal & blood-ck)
+// ============================================================================
+
+@c_fn("blood_wrap_xlock")
+@overflow(wrap)
+pub fn blood_wrap_xlock(pfile: u64, level: i32) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Indirect } {
+            let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+            let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XLOCK)
+            srv.sys.Indirect.io_lock(fp, pfile + WRAP_HDR_SZ, level)
+        }
+    }
+}
+
+@c_fn("blood_wrap_xunlock")
+@overflow(wrap)
+pub fn blood_wrap_xunlock(pfile: u64, level: i32) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Indirect } {
+            let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+            let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XUNLOCK)
+            srv.sys.Indirect.io_unlock(fp, pfile + WRAP_HDR_SZ, level)
+        }
+    }
+}
+
+@c_fn("blood_wrap_xcheckreserved")
+@overflow(wrap)
+pub fn blood_wrap_xcheckreserved(pfile: u64, out_res: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Indirect } {
+            let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+            let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XCHECK_RESERVED)
+            srv.sys.Indirect.io_check_reserved_lock(fp, pfile + WRAP_HDR_SZ, out_res)
+        }
+    }
+}
+
+@c_fn("blood_wrap_xsectorsize")
+@overflow(wrap)
+pub fn blood_wrap_xsectorsize(pfile: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Indirect } {
+            let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+            let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XSECTOR_SIZE)
+            if fp == 0 { 4096 } else { srv.sys.Indirect.io_sector_size(fp, pfile + WRAP_HDR_SZ) }
+        }
+    }
+}
+
+@c_fn("blood_wrap_xdevchars")
+@overflow(wrap)
+pub fn blood_wrap_xdevchars(pfile: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Indirect } {
+            let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+            let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XDEV_CHARS)
+            if fp == 0 { 0 } else { srv.sys.Indirect.io_device_chars(fp, pfile + WRAP_HDR_SZ) }
+        }
+    }
+}
+
+@c_fn("blood_wrap_xshmmap")
+@overflow(wrap)
+pub fn blood_wrap_xshmmap(pfile: u64, pg: i32, pgsz: i32, is_write: i32, out_pp: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Indirect } {
+            let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+            let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XSHM_MAP)
+            if fp == 0 { srv.sys.SQLITE_IOERR } else { srv.sys.Indirect.io_shm_map(fp, pfile + WRAP_HDR_SZ, pg, pgsz, is_write, out_pp) }
+        }
+    }
+}
+
+@c_fn("blood_wrap_xshmlock")
+@overflow(wrap)
+pub fn blood_wrap_xshmlock(pfile: u64, off: i32, n: i32, flags: i32) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Indirect } {
+            let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+            let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XSHM_LOCK)
+            if fp == 0 { srv.sys.SQLITE_IOERR } else { srv.sys.Indirect.io_shm_lock(fp, pfile + WRAP_HDR_SZ, off, n, flags) }
+        }
+    }
+}
+
+@c_fn("blood_wrap_xshmbarrier")
+@overflow(wrap)
+pub fn blood_wrap_xshmbarrier(pfile: u64) {
+    provide { std.Unsafe } {
+        provide { srv.sys.Indirect } {
+            let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+            let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XSHM_BARRIER)
+            if fp != 0 { srv.sys.Indirect.io_shm_barrier(fp, pfile + WRAP_HDR_SZ) }
+        }
+    }
+}
+
+@c_fn("blood_wrap_xshmunmap")
+@overflow(wrap)
+pub fn blood_wrap_xshmunmap(pfile: u64, delete_flag: i32) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Indirect } {
+            let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+            let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XSHM_UNMAP)
+            if fp == 0 { srv.sys.SQLITE_OK } else { srv.sys.Indirect.io_shm_unmap(fp, pfile + WRAP_HDR_SZ, delete_flag) }
+        }
+    }
+}
+
+@c_fn("blood_wrap_xfetch")
+@overflow(wrap)
+pub fn blood_wrap_xfetch(pfile: u64, off: i64, amt: i32, out_pp: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Indirect } {
+            let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+            let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XFETCH)
+            if fp == 0 {
+                srv.sys.wr_u64(out_pp, 0)
+                srv.sys.SQLITE_OK
+            } else {
+                srv.sys.Indirect.io_fetch(fp, pfile + WRAP_HDR_SZ, off, amt, out_pp)
+            }
+        }
+    }
+}
+
+@c_fn("blood_wrap_xunfetch")
+@overflow(wrap)
+pub fn blood_wrap_xunfetch(pfile: u64, off: i64, page: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Indirect } {
+            let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+            let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XUNFETCH)
+            if fp == 0 { srv.sys.SQLITE_OK } else { srv.sys.Indirect.io_unfetch(fp, pfile + WRAP_HDR_SZ, off, page) }
+        }
+    }
+}
+
+// ============================================================================
+// 3. `blood-wal` VFS (Coalesces WAL frame writes up to 0x1FFFF)
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn wal_flush(pfile: u64) -> i32 needs { std.Unsafe, srv.sys.Indirect } {
+    let blen = srv.sys.rd_i64(pfile + WF_OFF_BUF_LEN)
+    if blen <= 0 { return srv.sys.SQLITE_OK }
+    let buf = srv.sys.rd_u64(pfile + WF_OFF_BUF)
+    let boff = srv.sys.rd_i64(pfile + WF_OFF_BUF_OFF)
+    let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+    let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XWRITE)
+    srv.sys.wr_i64(pfile + WF_OFF_BUF_LEN, 0)
+    srv.sys.wr_i64(pfile + WF_OFF_BUF_OFF, -1)
+    srv.sys.wr_i64(pfile + WF_OFF_AUX0, 0)
+    srv.sys.Indirect.io_write(fp, pfile + WRAP_HDR_SZ, buf, blen.to_i32(), boff)
+}
+
+@c_fn("blood_wal_xopen")
+@overflow(wrap)
+pub fn blood_wal_xopen(_vfs: u64, z_name: u64, pfile: u64, flags: i32, out_flags: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Linux } {
+            provide { srv.sys.Indirect } {
+                let orig_vfs = srv.sys.rd_u64(vfs_base() + VFS_OFF_ORIG_VFS)
+                let open_fp = srv.sys.rd_u64(orig_vfs + srv.sys.SQLITE_VFS_OFF_XOPEN)
+                if (flags & srv.sys.SQLITE_OPEN_WAL) == 0 {
+                    return srv.sys.Indirect.vfs_open(open_fp, orig_vfs, z_name, pfile, flags, out_flags)
+                }
+                srv.sys.zero_bytes(pfile, WRAP_HDR_SZ)
+                let orig_file = pfile + WRAP_HDR_SZ
+                let rc = srv.sys.Indirect.vfs_open(open_fp, orig_vfs, z_name, orig_file, flags, out_flags)
+                if rc != srv.sys.SQLITE_OK {
+                    srv.sys.wr_u64(pfile + WF_OFF_METHODS, 0)
+                    return rc
+                }
+                let om = srv.sys.rd_u64(orig_file)
+                let buf = srv.sys.mmap_anon(WAL_BUF_CAP)
+                if buf == 0 {
+                    let close_fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XCLOSE)
+                    let _ = srv.sys.Indirect.io_close(close_fp, orig_file)
+                    srv.sys.wr_u64(pfile + WF_OFF_METHODS, 0)
+                    return srv.sys.SQLITE_NOMEM
+                }
+                srv.sys.wr_u64(pfile + WF_OFF_METHODS, srv.sys.rd_u64(vfs_base() + VFS_OFF_WAL_IO))
+                srv.sys.wr_u64(pfile + WF_OFF_ORIG_METHODS, om)
+                srv.sys.wr_u64(pfile + WF_OFF_BUF, buf)
+                srv.sys.wr_i64(pfile + WF_OFF_BUF_OFF, -1)
+                srv.sys.wr_i64(pfile + WF_OFF_BUF_LEN, 0)
+                srv.sys.wr_i64(pfile + WF_OFF_AUX0, 0)
+                srv.sys.SQLITE_OK
+            }
+        }
+    }
+}
+
+@c_fn("blood_wal_xwrite")
+@overflow(wrap)
+pub fn blood_wal_xwrite(pfile: u64, src: u64, amt: i32, off: i64) -> i32 {
+    if amt <= 0 { return srv.sys.SQLITE_OK }
+    provide { std.Unsafe } {
+        provide { srv.sys.Linux } {
+            provide { srv.sys.Indirect } {
+                let n = amt.to_i64()
+                let blen = srv.sys.rd_i64(pfile + WF_OFF_BUF_LEN)
+                let boff = srv.sys.rd_i64(pfile + WF_OFF_BUF_OFF)
+
+                // Never split a 24B WAL frame header from its 4096B page
+                let need_flush = (amt == 24 && blen > 0 && blen + 24 + 4096 > WAL_MAX_COALESCE)
+                    || (blen > 0 && (off != boff + blen || blen + n > WAL_MAX_COALESCE))
+                if need_flush {
+                    let rc = wal_flush(pfile)
+                    if rc != srv.sys.SQLITE_OK { return rc }
+                }
+
+                if n > WAL_MAX_COALESCE {
+                    let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+                    let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XWRITE)
+                    return srv.sys.Indirect.io_write(fp, pfile + WRAP_HDR_SZ, src, amt, off)
+                }
+
+                let cur_len = srv.sys.rd_i64(pfile + WF_OFF_BUF_LEN)
+                let buf = srv.sys.rd_u64(pfile + WF_OFF_BUF)
+                if cur_len == 0 {
+                    srv.sys.wr_i64(pfile + WF_OFF_BUF_OFF, off)
+                }
+                srv.sys.copy_bytes(buf + cur_len.to_u64(), src, n.to_u64())
+                srv.sys.wr_i64(pfile + WF_OFF_BUF_LEN, cur_len + n)
+
+                // Commit frame detection: 24B header with big-endian db_size (bytes 4..7) != 0
+                if amt == 24 {
+                    let db_sz = srv.sys.rd_u32_be(src + 4)
+                    if db_sz != 0 {
+                        srv.sys.wr_i64(pfile + WF_OFF_AUX0, 1)
+                    }
+                    return srv.sys.SQLITE_OK
+                }
+                // Flush immediately once commit frame's page lands, or on WAL header write at offset 0
+                let pending = srv.sys.rd_i64(pfile + WF_OFF_AUX0)
+                if pending != 0 || (amt == 32 && off == 0) {
+                    return wal_flush(pfile)
+                }
+                srv.sys.SQLITE_OK
+            }
+        }
+    }
+}
+
+@c_fn("blood_wal_xread")
+@overflow(wrap)
+pub fn blood_wal_xread(pfile: u64, dst: u64, amt: i32, off: i64) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Indirect } {
+            let rc = wal_flush(pfile)
+            if rc != srv.sys.SQLITE_OK { return rc }
+            let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+            let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XREAD)
+            srv.sys.Indirect.io_read(fp, pfile + WRAP_HDR_SZ, dst, amt, off)
+        }
+    }
+}
+
+@c_fn("blood_wal_xtruncate")
+@overflow(wrap)
+pub fn blood_wal_xtruncate(pfile: u64, size: i64) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Indirect } {
+            let rc = wal_flush(pfile)
+            if rc != srv.sys.SQLITE_OK { return rc }
+            let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+            let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XTRUNCATE)
+            srv.sys.Indirect.io_truncate(fp, pfile + WRAP_HDR_SZ, size)
+        }
+    }
+}
+
+@c_fn("blood_wal_xsync")
+@overflow(wrap)
+pub fn blood_wal_xsync(pfile: u64, flags: i32) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Indirect } {
+            let rc = wal_flush(pfile)
+            if rc != srv.sys.SQLITE_OK { return rc }
+            let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+            let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XSYNC)
+            srv.sys.Indirect.io_sync(fp, pfile + WRAP_HDR_SZ, flags)
+        }
+    }
+}
+
+@c_fn("blood_wal_xfilesize")
+@overflow(wrap)
+pub fn blood_wal_xfilesize(pfile: u64, out_size: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Indirect } {
+            let rc = wal_flush(pfile)
+            if rc != srv.sys.SQLITE_OK { return rc }
+            let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+            let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XFILESIZE)
+            srv.sys.Indirect.io_file_size(fp, pfile + WRAP_HDR_SZ, out_size)
+        }
+    }
+}
+
+@c_fn("blood_wal_xfilecontrol")
+@overflow(wrap)
+pub fn blood_wal_xfilecontrol(pfile: u64, op: i32, arg: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Indirect } {
+            let rc = wal_flush(pfile)
+            if rc != srv.sys.SQLITE_OK { return rc }
+            let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+            let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XFILE_CONTROL)
+            srv.sys.Indirect.io_file_control(fp, pfile + WRAP_HDR_SZ, op, arg)
+        }
+    }
+}
+
+@c_fn("blood_wal_xclose")
+@overflow(wrap)
+pub fn blood_wal_xclose(pfile: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Linux } {
+            provide { srv.sys.Indirect } {
+                let _ = wal_flush(pfile)
+                let buf = srv.sys.rd_u64(pfile + WF_OFF_BUF)
+                if buf != 0 {
+                    let _ = srv.sys.Linux.munmap(buf, WAL_BUF_CAP)
+                    srv.sys.wr_u64(pfile + WF_OFF_BUF, 0)
+                }
+                let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+                let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XCLOSE)
+                srv.sys.Indirect.io_close(fp, pfile + WRAP_HDR_SZ)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 4. `blood-ck` VFS (Coalesces DB writes + 3-stage 1 MiB eviction + WAL kick)
+// ============================================================================
+
+@overflow(wrap)
+priv fn ck_kick_wal_async() needs { std.Unsafe, srv.sys.Linux } {
+    let base = vfs_base()
+    let wfd = srv.sys.rd_i64(base + VFS_OFF_WAL_FD_CK)
+    if wfd < 0 { return }
+    let live_frames = srv.sys.rd_u32_acq(base + VFS_OFF_LIVE_WAL_FRAMES).to_i32()
+    if live_frames <= 0 { return }
+    let wal_end = 32i64 + live_frames.to_i64() * 4120i64
+    let kicked = srv.sys.rd_i64(base + VFS_OFF_WAL_KICK_OFF)
+    if wal_end < kicked {
+        kicked = 0
+        srv.sys.wr_i64(base + VFS_OFF_WAL_KICK_OFF, 0)
+        srv.sys.wr_i64(base + VFS_OFF_WAL_EVICT_OFF, 0)
+    }
+    if wal_end - kicked >= WALKICK_BYTES {
+        let _ = srv.sys.Linux.sync_file_range(wfd.to_i32(), kicked, wal_end - kicked, srv.sys.SYNC_FILE_RANGE_WRITE)
+        srv.sys.wr_i64(base + VFS_OFF_WAL_KICK_OFF, wal_end)
+    }
+}
+
+@overflow(wrap)
+priv fn ck_clear_slices(pfile: u64) needs { std.Unsafe } {
+    srv.sys.wr_i64(pfile + WF_OFF_S0_OFF, 0)
+    srv.sys.wr_i64(pfile + WF_OFF_S0_END, 0)
+    srv.sys.wr_i64(pfile + WF_OFF_S0_CNT, 0)
+    srv.sys.wr_i64(pfile + WF_OFF_S1_OFF, 0)
+    srv.sys.wr_i64(pfile + WF_OFF_S1_END, 0)
+    srv.sys.wr_i64(pfile + WF_OFF_S1_CNT, 0)
+    srv.sys.wr_i64(pfile + WF_OFF_S2_OFF, 0)
+    srv.sys.wr_i64(pfile + WF_OFF_S2_END, 0)
+    srv.sys.wr_i64(pfile + WF_OFF_S2_CNT, 0)
+}
+
+@overflow(wrap)
+priv fn ck_evict_range(fd: i32, lo: i64, hi: i64) needs { std.Unsafe, srv.sys.Linux } {
+    if fd < 0 || hi <= lo { return }
+    let p_lo = lo & ~4095i64
+    let p_hi = (hi + 4095i64) & ~4095i64
+    let span = p_hi - p_lo
+    if span <= 0 { return }
+    let _ = srv.sys.Linux.sync_file_range(fd, p_lo, span, srv.sys.SYNC_FILE_RANGE_WAIT_BEFORE)
+    let _ = srv.sys.Linux.posix_fadvise(fd, p_lo, span, srv.sys.POSIX_FADV_DONTNEED)
+}
+
+@overflow(wrap)
+priv fn ck_roll_slice(pfile: u64) needs { std.Unsafe, srv.sys.Linux } {
+    let s0_cnt = srv.sys.rd_i64(pfile + WF_OFF_S0_CNT)
+    if s0_cnt <= 0 { return }
+    let afd = srv.sys.rd_i64(pfile + WF_OFF_AUX0)
+    let fd = afd.to_i32()
+
+    // 1. Drain oldest in-flight slice s2: wait for async writeback completion, then evict cleanly
+    let s2_cnt = srv.sys.rd_i64(pfile + WF_OFF_S2_CNT)
+    if s2_cnt > 0 && afd >= 0 {
+        ck_evict_range(fd, srv.sys.rd_i64(pfile + WF_OFF_S2_OFF), srv.sys.rd_i64(pfile + WF_OFF_S2_END))
+    }
+
+    // 2. Kick non-blocking async writeback on freshly filled s0
+    let s0_off = srv.sys.rd_i64(pfile + WF_OFF_S0_OFF)
+    let s0_end = srv.sys.rd_i64(pfile + WF_OFF_S0_END)
+    if afd >= 0 && s0_end > s0_off {
+        let p_lo = s0_off & ~4095i64
+        let p_hi = (s0_end + 4095i64) & ~4095i64
+        if p_hi > p_lo {
+            let _ = srv.sys.Linux.sync_file_range(fd, p_lo, p_hi - p_lo, srv.sys.SYNC_FILE_RANGE_WRITE)
+        }
+    }
+
+    // 3. Rotate pipeline stages s2 <- s1 <- s0 <- empty
+    let s1_off = srv.sys.rd_i64(pfile + WF_OFF_S1_OFF)
+    let s1_end = srv.sys.rd_i64(pfile + WF_OFF_S1_END)
+    let s1_cnt = srv.sys.rd_i64(pfile + WF_OFF_S1_CNT)
+    srv.sys.wr_i64(pfile + WF_OFF_S2_OFF, s1_off)
+    srv.sys.wr_i64(pfile + WF_OFF_S2_END, s1_end)
+    srv.sys.wr_i64(pfile + WF_OFF_S2_CNT, s1_cnt)
+    srv.sys.wr_i64(pfile + WF_OFF_S1_OFF, s0_off)
+    srv.sys.wr_i64(pfile + WF_OFF_S1_END, s0_end)
+    srv.sys.wr_i64(pfile + WF_OFF_S1_CNT, s0_cnt)
+    srv.sys.wr_i64(pfile + WF_OFF_S0_OFF, 0)
+    srv.sys.wr_i64(pfile + WF_OFF_S0_END, 0)
+    srv.sys.wr_i64(pfile + WF_OFF_S0_CNT, 0)
+
+    // 4. Mid-checkpoint async WAL writeback kick
+    ck_kick_wal_async()
+}
+
+@overflow(wrap)
+priv fn ck_record_written(pfile: u64, w_off: i64, w_end: i64) needs { std.Unsafe, srv.sys.Linux } {
+    if srv.sys.rd_i64(pfile + WF_OFF_IN_CKPT) == 0 { return }
+    let len = w_end - w_off
+    if len <= 0 { return }
+
+    let s0_cnt = srv.sys.rd_i64(pfile + WF_OFF_S0_CNT)
+    if s0_cnt > 0 {
+        let s0_off = srv.sys.rd_i64(pfile + WF_OFF_S0_OFF)
+        let s0_end = srv.sys.rd_i64(pfile + WF_OFF_S0_END)
+        if w_off < s0_off || (w_off - s0_end) > CK_SLICE_GAP {
+            ck_roll_slice(pfile)
+            s0_cnt = 0
+        }
+    }
+    if s0_cnt == 0 {
+        srv.sys.wr_i64(pfile + WF_OFF_S0_OFF, w_off)
+        srv.sys.wr_i64(pfile + WF_OFF_S0_END, w_end)
+        srv.sys.wr_i64(pfile + WF_OFF_S0_CNT, len)
+        s0_cnt = len
+    } else {
+        if w_end > srv.sys.rd_i64(pfile + WF_OFF_S0_END) {
+            srv.sys.wr_i64(pfile + WF_OFF_S0_END, w_end)
+        }
+        s0_cnt += len
+        srv.sys.wr_i64(pfile + WF_OFF_S0_CNT, s0_cnt)
+    }
+    if s0_cnt >= CK_SLICE_BYTES {
+        ck_roll_slice(pfile)
+    }
+}
+
+@overflow(wrap)
+priv fn ck_drain_slices(pfile: u64) needs { std.Unsafe, srv.sys.Linux } {
+    let afd = srv.sys.rd_i64(pfile + WF_OFF_AUX0)
+    if afd >= 0 {
+        let fd = afd.to_i32()
+        // Kick writeback on trailing s0 if non-empty
+        let s0_cnt = srv.sys.rd_i64(pfile + WF_OFF_S0_CNT)
+        let s0_off = srv.sys.rd_i64(pfile + WF_OFF_S0_OFF)
+        let s0_end = srv.sys.rd_i64(pfile + WF_OFF_S0_END)
+        if s0_cnt > 0 && s0_end > s0_off {
+            let p_lo = s0_off & ~4095i64
+            let p_hi = (s0_end + 4095i64) & ~4095i64
+            if p_hi > p_lo {
+                let _ = srv.sys.Linux.sync_file_range(fd, p_lo, p_hi - p_lo, srv.sys.SYNC_FILE_RANGE_WRITE)
+            }
+        }
+        // Wait + evict s2, s1, s0 cleanly
+        if srv.sys.rd_i64(pfile + WF_OFF_S2_CNT) > 0 {
+            ck_evict_range(fd, srv.sys.rd_i64(pfile + WF_OFF_S2_OFF), srv.sys.rd_i64(pfile + WF_OFF_S2_END))
+        }
+        if srv.sys.rd_i64(pfile + WF_OFF_S1_CNT) > 0 {
+            ck_evict_range(fd, srv.sys.rd_i64(pfile + WF_OFF_S1_OFF), srv.sys.rd_i64(pfile + WF_OFF_S1_END))
+        }
+        if s0_cnt > 0 {
+            ck_evict_range(fd, s0_off, s0_end)
+        }
+    }
+    ck_clear_slices(pfile)
+    ck_kick_wal_async()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ck_flush(pfile: u64) -> i32 needs { std.Unsafe, srv.sys.Linux, srv.sys.Indirect } {
+    let blen = srv.sys.rd_i64(pfile + WF_OFF_BUF_LEN)
+    if blen <= 0 { return srv.sys.SQLITE_OK }
+    let buf = srv.sys.rd_u64(pfile + WF_OFF_BUF)
+    let boff = srv.sys.rd_i64(pfile + WF_OFF_BUF_OFF)
+    let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+    let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XWRITE)
+    srv.sys.wr_i64(pfile + WF_OFF_BUF_LEN, 0)
+    srv.sys.wr_i64(pfile + WF_OFF_BUF_OFF, -1)
+    let rc = srv.sys.Indirect.io_write(fp, pfile + WRAP_HDR_SZ, buf, blen.to_i32(), boff)
+    if rc == srv.sys.SQLITE_OK {
+        ck_record_written(pfile, boff, boff + blen)
+    }
+    rc
+}
+
+@c_fn("blood_ck_xopen")
+@overflow(wrap)
+pub fn blood_ck_xopen(_vfs: u64, z_name: u64, pfile: u64, flags: i32, out_flags: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Linux } {
+            provide { srv.sys.Indirect } {
+                let orig_vfs = srv.sys.rd_u64(vfs_base() + VFS_OFF_ORIG_VFS)
+                let open_fp = srv.sys.rd_u64(orig_vfs + srv.sys.SQLITE_VFS_OFF_XOPEN)
+                if (flags & srv.sys.SQLITE_OPEN_MAIN_DB) == 0 {
+                    return srv.sys.Indirect.vfs_open(open_fp, orig_vfs, z_name, pfile, flags, out_flags)
+                }
+                srv.sys.zero_bytes(pfile, WRAP_HDR_SZ)
+                let orig_file = pfile + WRAP_HDR_SZ
+                let rc = srv.sys.Indirect.vfs_open(open_fp, orig_vfs, z_name, orig_file, flags, out_flags)
+                if rc != srv.sys.SQLITE_OK {
+                    srv.sys.wr_u64(pfile + WF_OFF_METHODS, 0)
+                    return rc
+                }
+                let om = srv.sys.rd_u64(orig_file)
+                let buf = srv.sys.mmap_anon(CK_BUF_CAP)
+                if buf == 0 {
+                    let close_fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XCLOSE)
+                    let _ = srv.sys.Indirect.io_close(close_fp, orig_file)
+                    srv.sys.wr_u64(pfile + WF_OFF_METHODS, 0)
+                    return srv.sys.SQLITE_NOMEM
+                }
+                let afd = if z_name != 0 {
+                    srv.sys.Linux.open_raw(z_name, srv.sys.O_RDONLY | srv.sys.O_CLOEXEC, 0).to_i64()
+                } else {
+                    -1
+                }
+                srv.sys.wr_u64(pfile + WF_OFF_METHODS, srv.sys.rd_u64(vfs_base() + VFS_OFF_CK_IO))
+                srv.sys.wr_u64(pfile + WF_OFF_ORIG_METHODS, om)
+                srv.sys.wr_u64(pfile + WF_OFF_BUF, buf)
+                srv.sys.wr_i64(pfile + WF_OFF_BUF_OFF, -1)
+                srv.sys.wr_i64(pfile + WF_OFF_BUF_LEN, 0)
+                srv.sys.wr_i64(pfile + WF_OFF_AUX0, afd)
+                srv.sys.SQLITE_OK
+            }
+        }
+    }
+}
+
+@c_fn("blood_ck_xwrite")
+@overflow(wrap)
+pub fn blood_ck_xwrite(pfile: u64, src: u64, amt: i32, off: i64) -> i32 {
+    if amt <= 0 { return srv.sys.SQLITE_OK }
+    provide { std.Unsafe } {
+        provide { srv.sys.Linux } {
+            provide { srv.sys.Indirect } {
+                let n = amt.to_i64()
+                let in_ckpt = srv.sys.rd_i64(pfile + WF_OFF_IN_CKPT)
+                if in_ckpt != 0 && n <= CK_MAX_COALESCE {
+                    let blen = srv.sys.rd_i64(pfile + WF_OFF_BUF_LEN)
+                    let boff = srv.sys.rd_i64(pfile + WF_OFF_BUF_OFF)
+                    if blen > 0 && (off != boff + blen || blen + n > CK_MAX_COALESCE) {
+                        let rc = ck_flush(pfile)
+                        if rc != srv.sys.SQLITE_OK { return rc }
+                    }
+                    let cur_len = srv.sys.rd_i64(pfile + WF_OFF_BUF_LEN)
+                    let buf = srv.sys.rd_u64(pfile + WF_OFF_BUF)
+                    if cur_len == 0 {
+                        srv.sys.wr_i64(pfile + WF_OFF_BUF_OFF, off)
+                    }
+                    srv.sys.copy_bytes(buf + cur_len.to_u64(), src, n.to_u64())
+                    let new_len = cur_len + n
+                    srv.sys.wr_i64(pfile + WF_OFF_BUF_LEN, new_len)
+                    if new_len >= CK_MAX_COALESCE {
+                        return ck_flush(pfile)
+                    }
+                    return srv.sys.SQLITE_OK
+                }
+                if srv.sys.rd_i64(pfile + WF_OFF_BUF_LEN) > 0 {
+                    let rc = ck_flush(pfile)
+                    if rc != srv.sys.SQLITE_OK { return rc }
+                }
+                let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+                let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XWRITE)
+                let rc = srv.sys.Indirect.io_write(fp, pfile + WRAP_HDR_SZ, src, amt, off)
+                if rc == srv.sys.SQLITE_OK && in_ckpt != 0 {
+                    ck_record_written(pfile, off, off + n)
+                }
+                rc
+            }
+        }
+    }
+}
+
+@c_fn("blood_ck_xread")
+@overflow(wrap)
+pub fn blood_ck_xread(pfile: u64, dst: u64, amt: i32, off: i64) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Linux } {
+            provide { srv.sys.Indirect } {
+                let rc = ck_flush(pfile)
+                if rc != srv.sys.SQLITE_OK { return rc }
+                let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+                let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XREAD)
+                srv.sys.Indirect.io_read(fp, pfile + WRAP_HDR_SZ, dst, amt, off)
+            }
+        }
+    }
+}
+
+@c_fn("blood_ck_xtruncate")
+@overflow(wrap)
+pub fn blood_ck_xtruncate(pfile: u64, size: i64) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Linux } {
+            provide { srv.sys.Indirect } {
+                let rc = ck_flush(pfile)
+                if rc != srv.sys.SQLITE_OK { return rc }
+                let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+                let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XTRUNCATE)
+                srv.sys.Indirect.io_truncate(fp, pfile + WRAP_HDR_SZ, size)
+            }
+        }
+    }
+}
+
+@c_fn("blood_ck_xsync")
+@overflow(wrap)
+pub fn blood_ck_xsync(pfile: u64, flags: i32) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Linux } {
+            provide { srv.sys.Indirect } {
+                let rc = ck_flush(pfile)
+                if rc != srv.sys.SQLITE_OK { return rc }
+                let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+                let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XSYNC)
+                srv.sys.Indirect.io_sync(fp, pfile + WRAP_HDR_SZ, flags)
+            }
+        }
+    }
+}
+
+@c_fn("blood_ck_xfilesize")
+@overflow(wrap)
+pub fn blood_ck_xfilesize(pfile: u64, out_size: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Linux } {
+            provide { srv.sys.Indirect } {
+                let rc = ck_flush(pfile)
+                if rc != srv.sys.SQLITE_OK { return rc }
+                let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+                let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XFILESIZE)
+                srv.sys.Indirect.io_file_size(fp, pfile + WRAP_HDR_SZ, out_size)
+            }
+        }
+    }
+}
+
+@c_fn("blood_ck_xfilecontrol")
+@overflow(wrap)
+pub fn blood_ck_xfilecontrol(pfile: u64, op: i32, arg: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Linux } {
+            provide { srv.sys.Indirect } {
+                if op == srv.sys.SQLITE_FCNTL_CKPT_START {
+                    ck_clear_slices(pfile)
+                    srv.sys.wr_i64(pfile + WF_OFF_IN_CKPT, 1)
+                }
+                let rc = ck_flush(pfile)
+                if rc != srv.sys.SQLITE_OK { return rc }
+                if op == srv.sys.SQLITE_FCNTL_CKPT_DONE {
+                    srv.sys.wr_i64(pfile + WF_OFF_IN_CKPT, 0)
+                    ck_drain_slices(pfile)
+                }
+                let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+                let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XFILE_CONTROL)
+                srv.sys.Indirect.io_file_control(fp, pfile + WRAP_HDR_SZ, op, arg)
+            }
+        }
+    }
+}
+
+@c_fn("blood_ck_xclose")
+@overflow(wrap)
+pub fn blood_ck_xclose(pfile: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Linux } {
+            provide { srv.sys.Indirect } {
+                let _ = ck_flush(pfile)
+                ck_drain_slices(pfile)
+                let afd = srv.sys.rd_i64(pfile + WF_OFF_AUX0)
+                if afd >= 0 {
+                    let _ = srv.sys.Linux.close_fd(afd.to_i32())
+                    srv.sys.wr_i64(pfile + WF_OFF_AUX0, -1)
+                }
+                let buf = srv.sys.rd_u64(pfile + WF_OFF_BUF)
+                if buf != 0 {
+                    let _ = srv.sys.Linux.munmap(buf, CK_BUF_CAP)
+                    srv.sys.wr_u64(pfile + WF_OFF_BUF, 0)
+                }
+                let om = srv.sys.rd_u64(pfile + WF_OFF_ORIG_METHODS)
+                let fp = srv.sys.rd_u64(om + srv.sys.SQLITE_IO_OFF_XCLOSE)
+                srv.sys.Indirect.io_close(fp, pfile + WRAP_HDR_SZ)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 5. Public VFS Init & WAL Prefix Eviction API
+// ============================================================================
+
+@overflow(wrap)
+priv fn fill_shared_io_methods(io_ptr: u64) needs { std.Unsafe, srv.sys.Sqlite } {
+    srv.sys.wr_i32(io_ptr + srv.sys.SQLITE_IO_OFF_VERSION, 3)
+    srv.sys.wr_u64(io_ptr + srv.sys.SQLITE_IO_OFF_XLOCK, srv.sys.Sqlite.fp_wrap_xlock().raw())
+    srv.sys.wr_u64(io_ptr + srv.sys.SQLITE_IO_OFF_XUNLOCK, srv.sys.Sqlite.fp_wrap_xunlock().raw())
+    srv.sys.wr_u64(io_ptr + srv.sys.SQLITE_IO_OFF_XCHECK_RESERVED, srv.sys.Sqlite.fp_wrap_xcheckreserved().raw())
+    srv.sys.wr_u64(io_ptr + srv.sys.SQLITE_IO_OFF_XSECTOR_SIZE, srv.sys.Sqlite.fp_wrap_xsectorsize().raw())
+    srv.sys.wr_u64(io_ptr + srv.sys.SQLITE_IO_OFF_XDEV_CHARS, srv.sys.Sqlite.fp_wrap_xdevchars().raw())
+    srv.sys.wr_u64(io_ptr + srv.sys.SQLITE_IO_OFF_XSHM_MAP, srv.sys.Sqlite.fp_wrap_xshmmap().raw())
+    srv.sys.wr_u64(io_ptr + srv.sys.SQLITE_IO_OFF_XSHM_LOCK, srv.sys.Sqlite.fp_wrap_xshmlock().raw())
+    srv.sys.wr_u64(io_ptr + srv.sys.SQLITE_IO_OFF_XSHM_BARRIER, srv.sys.Sqlite.fp_wrap_xshmbarrier().raw())
+    srv.sys.wr_u64(io_ptr + srv.sys.SQLITE_IO_OFF_XSHM_UNMAP, srv.sys.Sqlite.fp_wrap_xshmunmap().raw())
+    srv.sys.wr_u64(io_ptr + srv.sys.SQLITE_IO_OFF_XFETCH, srv.sys.Sqlite.fp_wrap_xfetch().raw())
+    srv.sys.wr_u64(io_ptr + srv.sys.SQLITE_IO_OFF_XUNFETCH, srv.sys.Sqlite.fp_wrap_xunfetch().raw())
+}
+
+@overflow(wrap)
+priv fn write_cstr_bytes(dst: u64, s: [u8]) needs { std.Unsafe } {
+    for i in 0..s.len() {
+        srv.sys.wr_u8(dst + i, s[i])
+    }
+    srv.sys.wr_u8(dst + s.len(), 0)
+}
+
+/// Configures SQLite 3.54.1 global pagecache THP slab, PCACHE2 xRekey wrapper,
+/// initializes SQLite, and registers `blood-wal` and `blood-ck` VFS shims over `unix-excl`.
+@overflow(wrap)
+pub fn init_sqlite_storage() -> i32 needs { std.Unsafe, srv.sys.Linux, srv.sys.Sqlite } {
+    let _ = srv.sys.ensure_state_page()
+    let base = vfs_base()
+    if srv.sys.rd_u64(base + VFS_OFF_INIT) != 0 {
+        return srv.sys.SQLITE_OK
+    }
+    srv.sys.wr_i64(base + VFS_OFF_WAL_FD_CK, -1)
+    srv.sys.wr_i64(base + VFS_OFF_WAL_EVICT_OFF, 0)
+    srv.sys.wr_i64(base + VFS_OFF_WAL_KICK_OFF, 0)
+
+    // 1. Allocate 2 MiB-aligned THP pagecache slab (11,872 * 4,416 = exact 50.00 MiB)
+    let slab_bytes = PCACHE_SLOTS.to_u64() * PCACHE_SLOT_SZ.to_u64()
+    let slab = srv.sys.mmap_thp(slab_bytes)
+    if slab == 0 { return srv.sys.SQLITE_NOMEM }
+    srv.sys.wr_u64(base + VFS_OFF_SLAB, slab)
+
+    let rc_pc = srv.sys.Sqlite.config_pagecache(srv.sys.SQLITE_CONFIG_PAGECACHE, slab, PCACHE_SLOT_SZ, PCACHE_SLOTS)
+    if rc_pc != srv.sys.SQLITE_OK { return rc_pc }
+
+    // 2. Allocate 4 KiB control page for PCACHE2 methods, VFS structs, io_methods, and VFS names
+    let ctl = srv.sys.mmap_anon(4096)
+    if ctl == 0 { return srv.sys.SQLITE_NOMEM }
+
+    // Wrap default PCACHE2 xRekey (PENDING_BYTE pgno 262145 <-> 0)
+    let pm_ptr = ctl
+    let rc_gp = srv.sys.Sqlite.config_pcache2(srv.sys.SQLITE_CONFIG_GETPCACHE2, pm_ptr)
+    if rc_gp == srv.sys.SQLITE_OK {
+        let orig_rekey = srv.sys.rd_u64(pm_ptr + srv.sys.SQLITE_PCACHE_OFF_XREKEY)
+        if orig_rekey != 0 {
+            srv.sys.wr_u64(base + VFS_OFF_ORIG_REKEY, orig_rekey)
+            srv.sys.wr_u64(pm_ptr + srv.sys.SQLITE_PCACHE_OFF_XREKEY, srv.sys.Sqlite.fp_pcache_rekey().raw())
+            let _ = srv.sys.Sqlite.config_pcache2(srv.sys.SQLITE_CONFIG_PCACHE2, pm_ptr)
+        }
+    }
+
+    // 3. Initialize SQLite
+    let rc_init = srv.sys.Sqlite.initialize()
+    if rc_init != srv.sys.SQLITE_OK { return rc_init }
+
+    // 4. Register `blood-wal` and `blood-ck` over `unix-excl` (fallback `unix`)
+    let orig_vfs = srv.sys.Sqlite.vfs_find(c"unix-excl")
+    if orig_vfs == 0 {
+        orig_vfs = srv.sys.Sqlite.vfs_find(c"unix")
+    }
+    if orig_vfs == 0 { return srv.sys.SQLITE_ERROR }
+    srv.sys.wr_u64(base + VFS_OFF_ORIG_VFS, orig_vfs)
+
+    let wal_vfs = ctl + 256
+    let ck_vfs = ctl + 512
+    let wal_io = ctl + 768
+    let ck_io = ctl + 1024
+    let wal_name = ctl + 1280
+    let ck_name = ctl + 1312
+    write_cstr_bytes(wal_name, b"blood-wal")
+    write_cstr_bytes(ck_name, b"blood-ck")
+
+    srv.sys.copy_bytes(wal_vfs, orig_vfs, srv.sys.SQLITE_VFS_SIZE)
+    srv.sys.copy_bytes(ck_vfs, orig_vfs, srv.sys.SQLITE_VFS_SIZE)
+
+    let orig_sz_os = srv.sys.rd_i32(orig_vfs + srv.sys.SQLITE_VFS_OFF_SZ_OS_FILE)
+    let wrapped_sz_os = orig_sz_os + WRAP_HDR_SZ.to_i32()
+
+    // Fill blood-wal io_methods
+    fill_shared_io_methods(wal_io)
+    srv.sys.wr_u64(wal_io + srv.sys.SQLITE_IO_OFF_XCLOSE, srv.sys.Sqlite.fp_wal_xclose().raw())
+    srv.sys.wr_u64(wal_io + srv.sys.SQLITE_IO_OFF_XREAD, srv.sys.Sqlite.fp_wal_xread().raw())
+    srv.sys.wr_u64(wal_io + srv.sys.SQLITE_IO_OFF_XWRITE, srv.sys.Sqlite.fp_wal_xwrite().raw())
+    srv.sys.wr_u64(wal_io + srv.sys.SQLITE_IO_OFF_XTRUNCATE, srv.sys.Sqlite.fp_wal_xtruncate().raw())
+    srv.sys.wr_u64(wal_io + srv.sys.SQLITE_IO_OFF_XSYNC, srv.sys.Sqlite.fp_wal_xsync().raw())
+    srv.sys.wr_u64(wal_io + srv.sys.SQLITE_IO_OFF_XFILESIZE, srv.sys.Sqlite.fp_wal_xfilesize().raw())
+    srv.sys.wr_u64(wal_io + srv.sys.SQLITE_IO_OFF_XFILE_CONTROL, srv.sys.Sqlite.fp_wal_xfilecontrol().raw())
+
+    // Fill blood-ck io_methods
+    fill_shared_io_methods(ck_io)
+    srv.sys.wr_u64(ck_io + srv.sys.SQLITE_IO_OFF_XCLOSE, srv.sys.Sqlite.fp_ck_xclose().raw())
+    srv.sys.wr_u64(ck_io + srv.sys.SQLITE_IO_OFF_XREAD, srv.sys.Sqlite.fp_ck_xread().raw())
+    srv.sys.wr_u64(ck_io + srv.sys.SQLITE_IO_OFF_XWRITE, srv.sys.Sqlite.fp_ck_xwrite().raw())
+    srv.sys.wr_u64(ck_io + srv.sys.SQLITE_IO_OFF_XTRUNCATE, srv.sys.Sqlite.fp_ck_xtruncate().raw())
+    srv.sys.wr_u64(ck_io + srv.sys.SQLITE_IO_OFF_XSYNC, srv.sys.Sqlite.fp_ck_xsync().raw())
+    srv.sys.wr_u64(ck_io + srv.sys.SQLITE_IO_OFF_XFILESIZE, srv.sys.Sqlite.fp_ck_xfilesize().raw())
+    srv.sys.wr_u64(ck_io + srv.sys.SQLITE_IO_OFF_XFILE_CONTROL, srv.sys.Sqlite.fp_ck_xfilecontrol().raw())
+
+    // Patch blood-wal VFS struct
+    srv.sys.wr_i32(wal_vfs + srv.sys.SQLITE_VFS_OFF_SZ_OS_FILE, wrapped_sz_os)
+    srv.sys.wr_u64(wal_vfs + srv.sys.SQLITE_VFS_OFF_NEXT, 0)
+    srv.sys.wr_u64(wal_vfs + srv.sys.SQLITE_VFS_OFF_NAME, wal_name)
+    srv.sys.wr_u64(wal_vfs + srv.sys.SQLITE_VFS_OFF_XOPEN, srv.sys.Sqlite.fp_wal_xopen().raw())
+
+    // Patch blood-ck VFS struct
+    srv.sys.wr_i32(ck_vfs + srv.sys.SQLITE_VFS_OFF_SZ_OS_FILE, wrapped_sz_os)
+    srv.sys.wr_u64(ck_vfs + srv.sys.SQLITE_VFS_OFF_NEXT, 0)
+    srv.sys.wr_u64(ck_vfs + srv.sys.SQLITE_VFS_OFF_NAME, ck_name)
+    srv.sys.wr_u64(ck_vfs + srv.sys.SQLITE_VFS_OFF_XOPEN, srv.sys.Sqlite.fp_ck_xopen().raw())
+
+    srv.sys.wr_u64(base + VFS_OFF_WAL_VFS, wal_vfs)
+    srv.sys.wr_u64(base + VFS_OFF_CK_VFS, ck_vfs)
+    srv.sys.wr_u64(base + VFS_OFF_WAL_IO, wal_io)
+    srv.sys.wr_u64(base + VFS_OFF_CK_IO, ck_io)
+
+    let rc_r1 = srv.sys.Sqlite.vfs_register(wal_vfs, 0)
+    if rc_r1 != srv.sys.SQLITE_OK { return rc_r1 }
+    let rc_r2 = srv.sys.Sqlite.vfs_register(ck_vfs, 0)
+    if rc_r2 != srv.sys.SQLITE_OK { return rc_r2 }
+
+    srv.sys.wr_u64(base + VFS_OFF_INIT, 1)
+    srv.sys.SQLITE_OK
+}
+
+/// Records the `<db>-wal` NUL-terminated path so `blood-ck` can issue mid-checkpoint
+/// `sync_file_range` and post-checkpoint O(delta) `posix_fadvise(DONTNEED)` on the WAL prefix.
+@overflow(wrap)
+pub fn set_wal_path(wal_path_ptr: u64) needs { std.Unsafe, srv.sys.Linux } {
+    let base = vfs_base()
+    let old_fd = srv.sys.rd_i64(base + VFS_OFF_WAL_FD_CK)
+    if old_fd >= 0 {
+        let _ = srv.sys.Linux.close_fd(old_fd.to_i32())
+        srv.sys.wr_i64(base + VFS_OFF_WAL_FD_CK, -1)
+    }
+    srv.sys.wr_u64(base + VFS_OFF_WAL_PATH, wal_path_ptr)
+    srv.sys.wr_i64(base + VFS_OFF_WAL_EVICT_OFF, 0)
+    srv.sys.wr_i64(base + VFS_OFF_WAL_KICK_OFF, 0)
+    if wal_path_ptr != 0 {
+        let fd = srv.sys.Linux.open_raw(wal_path_ptr, srv.sys.O_RDONLY | srv.sys.O_CLOEXEC, 0)
+        if fd >= 0 {
+            srv.sys.wr_i64(base + VFS_OFF_WAL_FD_CK, fd.to_i64())
+        }
+    }
+}
+
+/// Publishes latest live WAL frame count from `blood_wal_hook` so `blood-ck` bounds mid-pass WAL writeback.
+@inline(always)
+@overflow(wrap)
+pub fn set_live_wal_frames(frames: i32) needs { std.Unsafe } {
+    srv.sys.wr_u32_rel(vfs_base() + VFS_OFF_LIVE_WAL_FRAMES, frames.to_u32())
+}
+
+/// Evicts newly checkpointed WAL prefix `[evicted_off .. floor4k(32 + nckpt * 4120))` from OS page cache.
+@overflow(wrap)
+pub fn ck_evict_wal_prefix(nckpt: i32) needs { std.Unsafe, srv.sys.Linux } {
+    if nckpt <= 0 { return }
+    let base = vfs_base()
+    let wfd = srv.sys.rd_i64(base + VFS_OFF_WAL_FD_CK)
+    if wfd < 0 {
+        let wp = srv.sys.rd_u64(base + VFS_OFF_WAL_PATH)
+        if wp == 0 { return }
+        let nfd = srv.sys.Linux.open_raw(wp, srv.sys.O_RDONLY | srv.sys.O_CLOEXEC, 0)
+        if nfd < 0 { return }
+        wfd = nfd.to_i64()
+        srv.sys.wr_i64(base + VFS_OFF_WAL_FD_CK, wfd)
+    }
+    let raw_end = 32i64 + nckpt.to_i64() * 4120i64
+    let end_off = raw_end & ~4095i64
+    let prev = srv.sys.rd_i64(base + VFS_OFF_WAL_EVICT_OFF)
+    if end_off < prev {
+        // WAL reset/restarted from frame 1
+        prev = 0
+        srv.sys.wr_i64(base + VFS_OFF_WAL_EVICT_OFF, 0)
+        srv.sys.wr_i64(base + VFS_OFF_WAL_KICK_OFF, 0)
+    }
+    if end_off > prev {
+        let kicked = srv.sys.rd_i64(base + VFS_OFF_WAL_KICK_OFF)
+        if end_off > kicked {
+            let _ = srv.sys.Linux.sync_file_range(wfd.to_i32(), kicked, end_off - kicked, srv.sys.SYNC_FILE_RANGE_WRITE)
+            srv.sys.wr_i64(base + VFS_OFF_WAL_KICK_OFF, end_off)
+        }
+        let delta = end_off - prev
+        let _ = srv.sys.Linux.sync_file_range(wfd.to_i32(), prev, delta, srv.sys.SYNC_FILE_RANGE_WAIT_BEFORE)
+        let _ = srv.sys.Linux.posix_fadvise(wfd.to_i32(), prev, delta, srv.sys.POSIX_FADV_DONTNEED)
+        srv.sys.wr_i64(base + VFS_OFF_WAL_EVICT_OFF, end_off)
+    }
+}
+
+/// Closes auxiliary WAL eviction fd on shutdown.
+@overflow(wrap)
+pub fn close_wal_fd() needs { std.Unsafe, srv.sys.Linux } {
+    let base = vfs_base()
+    let fd = srv.sys.rd_i64(base + VFS_OFF_WAL_FD_CK)
+    if fd >= 0 {
+        let _ = srv.sys.Linux.close_fd(fd.to_i32())
+        srv.sys.wr_i64(base + VFS_OFF_WAL_FD_CK, -1)
+    }
+}

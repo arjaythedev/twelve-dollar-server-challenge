@@ -1,0 +1,1068 @@
+/// Pure-Blood multi-ring Linux `io_uring` engine.
+///
+/// Features:
+/// - Up to `MAX_RINGS=12` rings (6 pre-allocated at startup), `sq_entries=2048`, `cq_entries=65536`
+///   (halving fallback on `ENOMEM`), sparse direct files (`IORING_REGISTER_FILES2` + SPARSE).
+/// - Modern flags (`CQSIZE | SUBMIT_ALL | COOP_TASKRUN | TASKRUN_FLAG | SINGLE_ISSUER | DEFER_TASKRUN | NO_SQARRAY`)
+///   with graceful `EINVAL` fallback chain.
+/// - Registered ring fds (`IORING_REGISTER_RING_FDS` -> `IORING_ENTER_REGISTERED_RING`).
+/// - Provided buffer ring (`2048 x 512B`) via `IOU_PBUF_RING_MMAP` (0B `RLIMIT_MEMLOCK`) including the
+///   Ubuntu 6.8 Launchpad #2162843 `resv0=1` retry, user-mmap fallback, and `PROVIDE_BUFFERS` fallback.
+/// - Zero-syscall RX harvest (`sq_flags & (TASKRUN | CQ_OVERFLOW)`) and split-phase TX burst
+///   (`ring_submit_only` for secondary rings `r1..rN`, `ring_enter_wait` for ring 0).
+namespace srv.uring
+
+pub const MAX_RINGS: u64 = 12
+pub const INITIAL_RINGS: u64 = 6
+pub const SQ_ENTRIES: u32 = 2048
+pub const CQ_ENTRIES: u32 = 32768
+pub const CQ_ENTRIES_PRIMARY: u32 = 32768
+pub const CQ_ENTRIES_SECONDARY: u32 = 16384
+
+pub const PBUF_BGID: u16 = 0
+pub const PBUF_COUNT: u32 = 2048
+pub const PBUF_SIZE: u32 = 512
+pub const PBUF_MASK: u16 = 2047
+pub const PBUF_MEM_SZ: u64 = 1_048_576
+pub const PBUF_RING_SZ: u64 = 32_768
+
+pub const PBUF_MODE_MMAP: u8 = 1
+pub const PBUF_MODE_USER: u8 = 2
+pub const PBUF_MODE_PROVIDE: u8 = 3
+
+pub const IORING_FEAT_SINGLE_MMAP: u32 = 0x0000_0001
+
+// Per-ring metadata struct layout (exact 256 bytes = 4 cache lines)
+pub const RING_SIZE: u64 = 256
+
+// Cache line 0: SQ hot fields
+pub const R_SQ_TAIL_PTR: u64 = 0
+pub const R_SQ_HEAD_PTR: u64 = 8
+pub const R_SQ_FLAGS_PTR: u64 = 16
+pub const R_SQES_PTR: u64 = 24
+pub const R_SQ_TAIL_LOCAL: u64 = 32
+pub const R_SQ_SUBMITTED: u64 = 36
+pub const R_SQ_HEAD_CACHED: u64 = 40
+pub const R_SQ_MASK: u64 = 44
+pub const R_SQ_ENTRIES: u64 = 48
+pub const R_ENTER_FD: u64 = 52
+pub const R_ENTER_FLAGS: u64 = 56
+pub const R_NO_SQARRAY: u64 = 60
+pub const R_PBUF_MODE: u64 = 61
+pub const R_ACTIVE: u64 = 62
+pub const R_DEFER_TASKRUN: u64 = 63
+
+// Cache line 1: CQ + PBUF hot fields
+pub const R_CQ_HEAD_PTR: u64 = 64
+pub const R_CQ_TAIL_PTR: u64 = 72
+pub const R_CQES_PTR: u64 = 80
+pub const R_PBUF_RING_PTR: u64 = 88
+pub const R_PBUF_MEM_PTR: u64 = 96
+pub const R_CQ_HEAD_LOCAL: u64 = 104
+pub const R_CQ_MASK: u64 = 108
+pub const R_CQ_ENTRIES: u64 = 112
+pub const R_PBUF_TAIL: u64 = 116
+pub const R_PBUF_DIRTY: u64 = 118
+pub const R_CONNS_PTR: u64 = 120
+
+// Cache line 2: lifecycle & mappings
+pub const R_FD: u64 = 128
+pub const R_NSLOTS: u64 = 132
+pub const R_OPEN_CONNS: u64 = 136
+pub const R_INFLIGHT_ACCEPTS: u64 = 140
+pub const R_SQ_RING_PTR: u64 = 144
+pub const R_SQ_RING_SZ: u64 = 152
+pub const R_CQ_RING_PTR: u64 = 160
+pub const R_CQ_RING_SZ: u64 = 168
+pub const R_SQES_SZ: u64 = 176
+pub const R_PBUF_RING_SZ: u64 = 184
+
+// Cache line 3: inline KernelTimespec + IoUringGetEventsArg + misc
+pub const R_TS_SEC: u64 = 192
+pub const R_TS_NSEC: u64 = 200
+pub const R_ARG_SIGMASK: u64 = 208
+pub const R_ARG_SIGSZ: u64 = 216
+pub const R_ARG_PAD: u64 = 220
+pub const R_ARG_TS_PTR: u64 = 224
+pub const R_PBUF_MEM_SZ: u64 = 232
+pub const R_SQ_ARRAY_PTR: u64 = 240
+pub const R_SINGLE_MMAP: u64 = 248  // u32
+pub const R_SYNC_SUB: u64 = 252     // u32: queued sync-completing SQEs (SEND/CLOSE)
+
+// Conn struct size (32B per slot, owned by srv.server, allocated here per ring)
+pub const CONN_STRIDE: u64 = 32
+
+// ============================================================================
+// Raw Syscall Wrappers (zero-throw fast path)
+// ============================================================================
+
+@inline(always)
+priv fn raw_setup(entries: u32, mut params: srv.sys.IoUringParams) -> i64 needs { srv.sys.Linux } {
+    try {
+        srv.sys.Linux.io_uring_setup(srv.sys.SYS_IO_URING_SETUP, entries, mut params)?
+    } catch {
+        std.os.Errno { code } => -code.to_i64(),
+    }
+}
+
+@inline(always)
+priv fn raw_enter(fd: u32, to_submit: u32, min_complete: u32, flags: u32, sig: u64, sigsz: u64) -> i64 needs { srv.sys.Linux } {
+    try {
+        srv.sys.Linux.io_uring_enter(srv.sys.SYS_IO_URING_ENTER, fd, to_submit, min_complete, flags, sig, sigsz)?
+    } catch {
+        std.os.Errno { code } => -code.to_i64(),
+    }
+}
+
+@inline(always)
+priv fn raw_register(fd: u32, opcode: u32, arg: u64, nr_args: u32) -> i64 needs { srv.sys.Linux } {
+    try {
+        srv.sys.Linux.io_uring_register(srv.sys.SYS_IO_URING_REGISTER, fd, opcode, arg, nr_args)?
+    } catch {
+        std.os.Errno { code } => -code.to_i64(),
+    }
+}
+
+/// Raises soft `RLIMIT_NOFILE` up to hard limit, then computes `nslots = min(65535, rlim_cur - 64)`.
+@overflow(wrap)
+pub fn compute_nslots() -> u32 needs { std.Unsafe, srv.sys.Linux } {
+    let rl = srv.sys.Rlimit {}
+    let rc = srv.sys.Linux.getrlimit(srv.sys.RLIMIT_NOFILE, mut rl)
+    if rc != 0 {
+        return 65535
+    }
+    if rl.rlim_cur < rl.rlim_max {
+        let target: u64 = if rl.rlim_max == 0xFFFF_FFFF_FFFF_FFFF {
+            1_048_576
+        } else {
+            rl.rlim_max
+        }
+        if target > rl.rlim_cur {
+            let tmp = srv.sys.mmap_anon(4096)
+            if tmp != 0 {
+                srv.sys.wr_u64(tmp + 0, target)
+                srv.sys.wr_u64(tmp + 8, rl.rlim_max)
+                if srv.sys.Linux.setrlimit(srv.sys.RLIMIT_NOFILE, tmp) == 0 {
+                    let _ = srv.sys.Linux.getrlimit(srv.sys.RLIMIT_NOFILE, mut rl)
+                }
+                let _ = srv.sys.Linux.munmap(tmp, 4096)
+            }
+        }
+    }
+    let lim = rl.rlim_cur
+    if lim <= 128 {
+        return 64
+    }
+    let avail = lim - 64
+    if avail >= 65535 {
+        65535
+    } else {
+        avail.to_u32()
+    }
+}
+
+// ============================================================================
+// Ring Initialization & Teardown
+// ============================================================================
+
+/// Initializes one `io_uring` ring into the 256-byte descriptor at `ring_ptr` with default primary CQ size.
+pub fn ring_init(ring_ptr: u64, nslots: u32) -> i32 needs { std.Unsafe, srv.sys.Linux } {
+    ring_init_sized(ring_ptr, nslots, CQ_ENTRIES_PRIMARY)
+}
+
+/// Initializes one `io_uring` ring into the 256-byte descriptor at `ring_ptr` with target `cq_entries`.
+/// Returns 0 on success, negative errno / -1 on failure.
+@overflow(wrap)
+pub fn ring_init_sized(ring_ptr: u64, nslots: u32, cq_entries: u32) -> i32 needs { std.Unsafe, srv.sys.Linux } {
+    srv.sys.zero_bytes(ring_ptr, RING_SIZE)
+    srv.sys.wr_i32(ring_ptr + R_FD, -1)
+
+    let f_full: u32 = srv.sys.IORING_SETUP_CQSIZE
+        | srv.sys.IORING_SETUP_SUBMIT_ALL
+        | srv.sys.IORING_SETUP_COOP_TASKRUN
+        | srv.sys.IORING_SETUP_TASKRUN_FLAG
+        | srv.sys.IORING_SETUP_SINGLE_ISSUER
+        | srv.sys.IORING_SETUP_DEFER_TASKRUN
+        | srv.sys.IORING_SETUP_NO_SQARRAY
+    let f_no_nosq: u32 = f_full & ~srv.sys.IORING_SETUP_NO_SQARRAY
+    let f_no_defer: u32 = srv.sys.IORING_SETUP_CQSIZE
+        | srv.sys.IORING_SETUP_SUBMIT_ALL
+        | srv.sys.IORING_SETUP_COOP_TASKRUN
+        | srv.sys.IORING_SETUP_TASKRUN_FLAG
+    let f_min: u32 = srv.sys.IORING_SETUP_CQSIZE
+
+    let fd: i64 = -1
+    let params = srv.sys.IoUringParams {}
+    let used_flags: u32 = 0
+    let cq_start: u32 = if cq_entries >= 4096 { cq_entries } else { 4096 }
+
+    // Try flag tiers from most modern to minimal, halving cq_entries on ENOMEM.
+    let tier: u32 = 0
+    while tier < 4 && fd < 0 {
+        let flags = if tier == 0 {
+            f_full
+        } else if tier == 1 {
+            f_no_nosq
+        } else if tier == 2 {
+            f_no_defer
+        } else {
+            f_min
+        }
+        let cq_try: u32 = cq_start
+        while cq_try >= 4096 && fd < 0 {
+            params = srv.sys.IoUringParams {
+                sq_entries: 0,
+                cq_entries: cq_try,
+                flags: flags,
+            }
+            let r = raw_setup(SQ_ENTRIES, mut params)
+            if r >= 0 {
+                fd = r
+                used_flags = flags
+                break
+            }
+            if r == -srv.sys.ENOMEM.to_i64() {
+                cq_try = cq_try >> 1
+            } else {
+                break
+            }
+        }
+        tier += 1
+    }
+
+    if fd < 0 {
+        return -1
+    }
+
+    let ring_fd: i32 = fd.to_i32()
+    let no_sqarray: u8 = if (used_flags & srv.sys.IORING_SETUP_NO_SQARRAY) != 0 { 1 } else { 0 }
+    let single_mmap: u64 = if (params.features & IORING_FEAT_SINGLE_MMAP) != 0 { 1 } else { 0 }
+
+    let sq_sz_raw: u64 = if no_sqarray != 0 {
+        let a = params.sq_off.flags.to_u64() + 4
+        let b = params.sq_off.dropped.to_u64() + 4
+        if a > b { a } else { b }
+    } else {
+        params.sq_off.array.to_u64() + params.sq_entries.to_u64() * 4
+    }
+    let cq_sz_raw: u64 = params.cq_off.cqes.to_u64() + params.cq_entries.to_u64() * 16
+
+    let sq_ring_sz: u64 = if single_mmap != 0 {
+        if sq_sz_raw > cq_sz_raw { sq_sz_raw } else { cq_sz_raw }
+    } else {
+        sq_sz_raw
+    }
+
+    let sq_ring_ptr = srv.sys.Linux.mmap(
+        0,
+        sq_ring_sz,
+        srv.sys.PROT_RW,
+        srv.sys.MAP_SHARED | srv.sys.MAP_POPULATE,
+        ring_fd,
+        srv.sys.IORING_OFF_SQ_RING,
+    )
+    if sq_ring_ptr == srv.sys.MAP_FAILED {
+        let _ = srv.sys.Linux.close_fd(ring_fd)
+        return -2
+    }
+
+    let cq_ring_ptr: u64 = if single_mmap != 0 {
+        sq_ring_ptr
+    } else {
+        let p = srv.sys.Linux.mmap(
+            0,
+            cq_sz_raw,
+            srv.sys.PROT_RW,
+            srv.sys.MAP_SHARED | srv.sys.MAP_POPULATE,
+            ring_fd,
+            srv.sys.IORING_OFF_CQ_RING,
+        )
+        if p == srv.sys.MAP_FAILED {
+            let _ = srv.sys.Linux.munmap(sq_ring_ptr, sq_ring_sz)
+            let _ = srv.sys.Linux.close_fd(ring_fd)
+            return -3
+        }
+        p
+    }
+
+    let sqes_sz: u64 = params.sq_entries.to_u64() * 64
+    let sqes_ptr = srv.sys.Linux.mmap(
+        0,
+        sqes_sz,
+        srv.sys.PROT_RW,
+        srv.sys.MAP_SHARED | srv.sys.MAP_POPULATE,
+        ring_fd,
+        srv.sys.IORING_OFF_SQES,
+    )
+    if sqes_ptr == srv.sys.MAP_FAILED {
+        if single_mmap == 0 {
+            let _ = srv.sys.Linux.munmap(cq_ring_ptr, cq_sz_raw)
+        }
+        let _ = srv.sys.Linux.munmap(sq_ring_ptr, sq_ring_sz)
+        let _ = srv.sys.Linux.close_fd(ring_fd)
+        return -4
+    }
+
+    let sq_head_ptr = sq_ring_ptr + params.sq_off.head.to_u64()
+    let sq_tail_ptr = sq_ring_ptr + params.sq_off.tail.to_u64()
+    let sq_flags_ptr = sq_ring_ptr + params.sq_off.flags.to_u64()
+    let sq_mask = srv.sys.rd_u32(sq_ring_ptr + params.sq_off.ring_mask.to_u64())
+    let sq_array_ptr = sq_ring_ptr + params.sq_off.array.to_u64()
+
+    // Identity-map sq_array if NO_SQARRAY was not enabled
+    if no_sqarray == 0 {
+        let i: u32 = 0
+        while i < params.sq_entries {
+            srv.sys.wr_u32(sq_array_ptr + i.to_u64() * 4, i)
+            i += 1
+        }
+    }
+
+    let cq_head_ptr = cq_ring_ptr + params.cq_off.head.to_u64()
+    let cq_tail_ptr = cq_ring_ptr + params.cq_off.tail.to_u64()
+    let cq_mask = srv.sys.rd_u32(cq_ring_ptr + params.cq_off.ring_mask.to_u64())
+    let cqes_ptr = cq_ring_ptr + params.cq_off.cqes.to_u64()
+
+    // Populate core ring fields
+    srv.sys.wr_u64(ring_ptr + R_SQ_TAIL_PTR, sq_tail_ptr)
+    srv.sys.wr_u64(ring_ptr + R_SQ_HEAD_PTR, sq_head_ptr)
+    srv.sys.wr_u64(ring_ptr + R_SQ_FLAGS_PTR, sq_flags_ptr)
+    srv.sys.wr_u64(ring_ptr + R_SQES_PTR, sqes_ptr)
+    srv.sys.wr_u32(ring_ptr + R_SQ_TAIL_LOCAL, 0)
+    srv.sys.wr_u32(ring_ptr + R_SQ_SUBMITTED, 0)
+    srv.sys.wr_u32(ring_ptr + R_SQ_HEAD_CACHED, 0)
+    srv.sys.wr_u32(ring_ptr + R_SQ_MASK, sq_mask)
+    srv.sys.wr_u32(ring_ptr + R_SQ_ENTRIES, params.sq_entries)
+    srv.sys.wr_u32(ring_ptr + R_ENTER_FD, ring_fd.to_u32())
+    srv.sys.wr_u32(ring_ptr + R_ENTER_FLAGS, 0)
+    srv.sys.wr_u8(ring_ptr + R_NO_SQARRAY, no_sqarray)
+    srv.sys.wr_u8(ring_ptr + R_DEFER_TASKRUN, if (used_flags & srv.sys.IORING_SETUP_DEFER_TASKRUN) != 0 { 1u8 } else { 0u8 })
+
+    srv.sys.wr_u64(ring_ptr + R_CQ_HEAD_PTR, cq_head_ptr)
+    srv.sys.wr_u64(ring_ptr + R_CQ_TAIL_PTR, cq_tail_ptr)
+    srv.sys.wr_u64(ring_ptr + R_CQES_PTR, cqes_ptr)
+    srv.sys.wr_u32(ring_ptr + R_CQ_HEAD_LOCAL, 0)
+    srv.sys.wr_u32(ring_ptr + R_CQ_MASK, cq_mask)
+    srv.sys.wr_u32(ring_ptr + R_CQ_ENTRIES, params.cq_entries)
+
+    srv.sys.wr_i32(ring_ptr + R_FD, ring_fd)
+    srv.sys.wr_u32(ring_ptr + R_NSLOTS, nslots)
+    srv.sys.wr_u64(ring_ptr + R_SQ_RING_PTR, sq_ring_ptr)
+    srv.sys.wr_u64(ring_ptr + R_SQ_RING_SZ, sq_ring_sz)
+    srv.sys.wr_u64(ring_ptr + R_CQ_RING_PTR, cq_ring_ptr)
+    srv.sys.wr_u64(ring_ptr + R_CQ_RING_SZ, cq_sz_raw)
+    srv.sys.wr_u64(ring_ptr + R_SQES_SZ, sqes_sz)
+    srv.sys.wr_u64(ring_ptr + R_SQ_ARRAY_PTR, sq_array_ptr)
+    srv.sys.wr_u32(ring_ptr + R_SINGLE_MMAP, single_mmap.to_u32())
+    srv.sys.wr_u32(ring_ptr + R_SYNC_SUB, 0)
+    srv.sys.wr_u64(ring_ptr + R_ARG_TS_PTR, ring_ptr + R_TS_SEC)
+
+    // Temporary scratch page for io_uring_register structs
+    let scratch = srv.sys.mmap_anon(4096)
+    if scratch == 0 {
+        ring_close(ring_ptr)
+        return -5
+    }
+
+    // 1) Register sparse direct file table (`IORING_REGISTER_FILES2` + SPARSE)
+    srv.sys.zero_bytes(scratch, 64)
+    srv.sys.wr_u32(scratch + 0, nslots)
+    srv.sys.wr_u32(scratch + 4, srv.sys.IORING_RSRC_REGISTER_SPARSE)
+    srv.sys.wr_u64(scratch + 8, 0)
+    srv.sys.wr_u64(scratch + 16, 0)
+    srv.sys.wr_u64(scratch + 24, 0)
+    let rc_files = raw_register(ring_fd.to_u32(), srv.sys.IORING_REGISTER_FILES2, scratch, 32)
+    if rc_files < 0 {
+        // Fallback: IORING_REGISTER_FILES with -1 array
+        let fsz = nslots.to_u64() * 4
+        let farr = srv.sys.mmap_anon(fsz)
+        if farr == 0 {
+            let _ = srv.sys.Linux.munmap(scratch, 4096)
+            ring_close(ring_ptr)
+            return -6
+        }
+        srv.sys.fill_bytes(farr, 0xFF, fsz)
+        let rc_fb = raw_register(ring_fd.to_u32(), srv.sys.IORING_REGISTER_FILES, farr, nslots)
+        let _ = srv.sys.Linux.munmap(farr, fsz)
+        if rc_fb < 0 {
+            let _ = srv.sys.Linux.munmap(scratch, 4096)
+            ring_close(ring_ptr)
+            return -7
+        }
+    }
+
+    // 2) Register ring fd (`IORING_REGISTER_RING_FDS` -> `IORING_ENTER_REGISTERED_RING`)
+    srv.sys.zero_bytes(scratch, 32)
+    srv.sys.wr_u32(scratch + 0, srv.sys.IORING_FILE_INDEX_ALLOC)
+    srv.sys.wr_u32(scratch + 4, 0)
+    srv.sys.wr_u64(scratch + 8, ring_fd.to_u64())
+    let rc_rfd = raw_register(ring_fd.to_u32(), srv.sys.IORING_REGISTER_RING_FDS, scratch, 1)
+    if rc_rfd == 1 {
+        let reg_idx = srv.sys.rd_u32(scratch + 0)
+        srv.sys.wr_u32(ring_ptr + R_ENTER_FD, reg_idx)
+        srv.sys.wr_u32(ring_ptr + R_ENTER_FLAGS, srv.sys.IORING_ENTER_REGISTERED_RING)
+    }
+
+    // 3) Allocate provided buffer memory (`2048 x 512B = 1 MiB`)
+    let pbuf_mem = srv.sys.mmap_anon(PBUF_MEM_SZ)
+    if pbuf_mem == 0 {
+        let _ = srv.sys.Linux.munmap(scratch, 4096)
+        ring_close(ring_ptr)
+        return -8
+    }
+    srv.sys.wr_u64(ring_ptr + R_PBUF_MEM_PTR, pbuf_mem)
+    srv.sys.wr_u64(ring_ptr + R_PBUF_MEM_SZ, PBUF_MEM_SZ)
+
+    // 4) Register provided buffer ring:
+    //    Tier A: IOU_PBUF_RING_MMAP (flags=1, resv0=0) -> 0B RLIMIT_MEMLOCK
+    //    Tier B: Ubuntu 6.8 Launchpad #2162843 workaround (retry with resv0=1 on EINVAL)
+    //    Tier C: User-mmap pbuf ring (flags=0)
+    //    Tier D: Legacy IORING_OP_PROVIDE_BUFFERS
+    let pbuf_ok: u8 = 0
+
+    // Tier A: standard IOU_PBUF_RING_MMAP
+    srv.sys.zero_bytes(scratch, 64)
+    srv.sys.wr_u64(scratch + 0, 0)
+    srv.sys.wr_u32(scratch + 8, PBUF_COUNT)
+    srv.sys.wr_u16(scratch + 12, PBUF_BGID)
+    srv.sys.wr_u16(scratch + 14, srv.sys.IOU_PBUF_RING_MMAP)
+    let rc_pb = raw_register(ring_fd.to_u32(), srv.sys.IORING_REGISTER_PBUF_RING, scratch, 1)
+
+    // Tier B: Ubuntu 6.8 Launchpad #2162843 retry with resv0=1 on EINVAL
+    let rc_pb2: i64 = if rc_pb == -srv.sys.EINVAL.to_i64() {
+        srv.sys.wr_u64(scratch + 16, 1)
+        raw_register(ring_fd.to_u32(), srv.sys.IORING_REGISTER_PBUF_RING, scratch, 1)
+    } else {
+        rc_pb
+    }
+
+    if rc_pb2 == 0 {
+        let pbr = srv.sys.Linux.mmap(
+            0,
+            PBUF_RING_SZ,
+            srv.sys.PROT_RW,
+            srv.sys.MAP_SHARED | srv.sys.MAP_POPULATE,
+            ring_fd,
+            srv.sys.IORING_OFF_PBUF_RING,
+        )
+        if pbr != srv.sys.MAP_FAILED {
+            srv.sys.wr_u64(ring_ptr + R_PBUF_RING_PTR, pbr)
+            srv.sys.wr_u64(ring_ptr + R_PBUF_RING_SZ, PBUF_RING_SZ)
+            srv.sys.wr_u8(ring_ptr + R_PBUF_MODE, PBUF_MODE_MMAP)
+            pbuf_populate_all(ring_ptr)
+            pbuf_ok = 1
+        }
+    }
+
+    // Tier C: User-mmap pbuf ring (with Ubuntu 6.8 Launchpad #2162843 resv0=1 retry on EINVAL)
+    if pbuf_ok == 0 {
+        let pbr = srv.sys.mmap_anon(PBUF_RING_SZ)
+        if pbr != 0 {
+            srv.sys.zero_bytes(scratch, 64)
+            srv.sys.wr_u64(scratch + 0, pbr)
+            srv.sys.wr_u32(scratch + 8, PBUF_COUNT)
+            srv.sys.wr_u16(scratch + 12, PBUF_BGID)
+            srv.sys.wr_u16(scratch + 14, 0)
+            let rc_u0 = raw_register(ring_fd.to_u32(), srv.sys.IORING_REGISTER_PBUF_RING, scratch, 1)
+            let rc_u: i64 = if rc_u0 == -srv.sys.EINVAL.to_i64() {
+                srv.sys.wr_u64(scratch + 16, 1)
+                raw_register(ring_fd.to_u32(), srv.sys.IORING_REGISTER_PBUF_RING, scratch, 1)
+            } else {
+                rc_u0
+            }
+            if rc_u == 0 {
+                srv.sys.wr_u64(ring_ptr + R_PBUF_RING_PTR, pbr)
+                srv.sys.wr_u64(ring_ptr + R_PBUF_RING_SZ, PBUF_RING_SZ)
+                srv.sys.wr_u8(ring_ptr + R_PBUF_MODE, PBUF_MODE_USER)
+                pbuf_populate_all(ring_ptr)
+                pbuf_ok = 1
+            } else {
+                let _ = srv.sys.Linux.munmap(pbr, PBUF_RING_SZ)
+            }
+        }
+    }
+
+    // 4b) Cap io-wq background worker threads per ring to (1 bounded, 1 unbounded)
+    srv.sys.wr_u32(scratch + 0, 1)
+    srv.sys.wr_u32(scratch + 4, 1)
+    let _ = raw_register(ring_fd.to_u32(), srv.sys.IORING_REGISTER_IOWQ_MAX_WORKERS, scratch, 2)
+
+    let _ = srv.sys.Linux.munmap(scratch, 4096)
+
+    // Tier D: Legacy IORING_OP_PROVIDE_BUFFERS
+    if pbuf_ok == 0 {
+        srv.sys.wr_u8(ring_ptr + R_PBUF_MODE, PBUF_MODE_PROVIDE)
+        let sqe = ring_get_sqe(ring_ptr)
+        if sqe == 0 {
+            ring_close(ring_ptr)
+            return -9
+        }
+        sqe_zero(sqe)
+        srv.sys.wr_u8(sqe + 0, srv.sys.IORING_OP_PROVIDE_BUFFERS)
+        srv.sys.wr_i32(sqe + 4, PBUF_COUNT.to_i32())
+        srv.sys.wr_u64(sqe + 8, 0)
+        srv.sys.wr_u64(sqe + 16, pbuf_mem)
+        srv.sys.wr_u32(sqe + 24, PBUF_SIZE)
+        srv.sys.wr_u64(sqe + 32, 0)
+        srv.sys.wr_u16(sqe + 40, PBUF_BGID)
+        let to_sub = ring_flush_sq(ring_ptr)
+        let enter_fd = srv.sys.rd_u32(ring_ptr + R_ENTER_FD)
+        let enter_fl = srv.sys.rd_u32(ring_ptr + R_ENTER_FLAGS)
+        let _ = raw_enter(enter_fd, to_sub, 1, enter_fl | srv.sys.IORING_ENTER_GETEVENTS, 0, 0)
+        ring_sync_sq_head(ring_ptr)
+        // Consume the single completion
+        let cq_tail = srv.sys.rd_u32_acq(cq_tail_ptr)
+        srv.sys.wr_u32(ring_ptr + R_CQ_HEAD_LOCAL, cq_tail)
+        srv.sys.wr_u32_rel(cq_head_ptr, cq_tail)
+    }
+
+    // 5) Allocate per-ring Conn array (`nslots * 32` bytes, demand-paged)
+    let conns_sz = nslots.to_u64() * CONN_STRIDE
+    let conns_ptr = srv.sys.mmap_anon(conns_sz)
+    if conns_ptr == 0 {
+        ring_close(ring_ptr)
+        return -10
+    }
+    srv.sys.wr_u64(ring_ptr + R_CONNS_PTR, conns_ptr)
+    srv.sys.wr_u8(ring_ptr + R_ACTIVE, 1)
+    0
+}
+
+@overflow(wrap)
+priv fn pbuf_populate_all(ring_ptr: u64) needs { std.Unsafe } {
+    let pbr = srv.sys.rd_u64(ring_ptr + R_PBUF_RING_PTR)
+    let pbm = srv.sys.rd_u64(ring_ptr + R_PBUF_MEM_PTR)
+    let i: u32 = 0
+    while i < PBUF_COUNT {
+        let entry = pbr + i.to_u64() * 16
+        srv.sys.wr_u64(entry + 0, pbm + i.to_u64() * PBUF_SIZE.to_u64())
+        srv.sys.wr_u32(entry + 8, PBUF_SIZE)
+        srv.sys.wr_u16(entry + 12, (i & 0xFFFF).to_u16())
+        i += 1
+    }
+    let tail_val: u16 = (PBUF_COUNT & 0xFFFF).to_u16()
+    srv.sys.wr_u16(ring_ptr + R_PBUF_TAIL, tail_val)
+    srv.sys.wr_u16(ring_ptr + R_PBUF_DIRTY, 0)
+    srv.sys.wr_u16_rel(pbr + 14, tail_val)
+}
+
+/// Closes and unmaps all resources owned by `ring_ptr`.
+pub fn ring_close(ring_ptr: u64) needs { std.Unsafe, srv.sys.Linux } {
+    let conns_ptr = srv.sys.rd_u64(ring_ptr + R_CONNS_PTR)
+    let nslots = srv.sys.rd_u32(ring_ptr + R_NSLOTS)
+    if conns_ptr != 0 && nslots > 0 {
+        let _ = srv.sys.Linux.munmap(conns_ptr, nslots.to_u64() * CONN_STRIDE)
+    }
+    let pbr = srv.sys.rd_u64(ring_ptr + R_PBUF_RING_PTR)
+    let pbr_sz = srv.sys.rd_u64(ring_ptr + R_PBUF_RING_SZ)
+    if pbr != 0 && pbr_sz > 0 {
+        let _ = srv.sys.Linux.munmap(pbr, pbr_sz)
+    }
+    let pbm = srv.sys.rd_u64(ring_ptr + R_PBUF_MEM_PTR)
+    let pbm_sz = srv.sys.rd_u64(ring_ptr + R_PBUF_MEM_SZ)
+    if pbm != 0 && pbm_sz > 0 {
+        let _ = srv.sys.Linux.munmap(pbm, pbm_sz)
+    }
+    let sqes = srv.sys.rd_u64(ring_ptr + R_SQES_PTR)
+    let sqes_sz = srv.sys.rd_u64(ring_ptr + R_SQES_SZ)
+    if sqes != 0 && sqes_sz > 0 {
+        let _ = srv.sys.Linux.munmap(sqes, sqes_sz)
+    }
+    let sqr = srv.sys.rd_u64(ring_ptr + R_SQ_RING_PTR)
+    let sqr_sz = srv.sys.rd_u64(ring_ptr + R_SQ_RING_SZ)
+    let cqr = srv.sys.rd_u64(ring_ptr + R_CQ_RING_PTR)
+    let cqr_sz = srv.sys.rd_u64(ring_ptr + R_CQ_RING_SZ)
+    let single = srv.sys.rd_u32(ring_ptr + R_SINGLE_MMAP)
+    if single == 0 && cqr != 0 && cqr_sz > 0 {
+        let _ = srv.sys.Linux.munmap(cqr, cqr_sz)
+    }
+    if sqr != 0 && sqr_sz > 0 {
+        let _ = srv.sys.Linux.munmap(sqr, sqr_sz)
+    }
+    let fd = srv.sys.rd_i32(ring_ptr + R_FD)
+    if fd >= 0 {
+        let _ = srv.sys.Linux.close_fd(fd)
+    }
+    srv.sys.wr_i32(ring_ptr + R_FD, -1)
+    srv.sys.wr_u8(ring_ptr + R_ACTIVE, 0)
+}
+
+// ============================================================================
+// Provided Buffer Ring Recycle & Commit
+// ============================================================================
+
+/// Recycles provided buffer `bid` back to `ring_ptr`'s buffer ring (or PROVIDE_BUFFERS).
+@inline(always)
+@overflow(wrap)
+pub fn pbuf_recycle(ring_ptr: u64, bid: u16) needs { std.Unsafe, srv.sys.Linux } {
+    let mode = srv.sys.rd_u8(ring_ptr + R_PBUF_MODE)
+    let pbm = srv.sys.rd_u64(ring_ptr + R_PBUF_MEM_PTR)
+    let buf_addr = pbm + bid.to_u64() * PBUF_SIZE.to_u64()
+    if mode != PBUF_MODE_PROVIDE {
+        let pbr = srv.sys.rd_u64(ring_ptr + R_PBUF_RING_PTR)
+        let tail = srv.sys.rd_u16(ring_ptr + R_PBUF_TAIL)
+        let idx = (tail & PBUF_MASK).to_u64()
+        let entry = pbr + idx * 16
+        srv.sys.wr_u64(entry + 0, buf_addr)
+        srv.sys.wr_u32(entry + 8, PBUF_SIZE)
+        srv.sys.wr_u16(entry + 12, bid)
+        srv.sys.wr_u16(ring_ptr + R_PBUF_TAIL, tail + 1)
+        srv.sys.wr_u16(ring_ptr + R_PBUF_DIRTY, 1)
+    } else {
+        let sqe = ring_get_sqe(ring_ptr)
+        if sqe != 0 {
+            sqe_zero(sqe)
+            srv.sys.wr_u8(sqe + 0, srv.sys.IORING_OP_PROVIDE_BUFFERS)
+            srv.sys.wr_u8(sqe + 1, srv.sys.IOSQE_CQE_SKIP_SUCCESS)
+            srv.sys.wr_i32(sqe + 4, 1)
+            srv.sys.wr_u64(sqe + 8, bid.to_u64())
+            srv.sys.wr_u64(sqe + 16, buf_addr)
+            srv.sys.wr_u32(sqe + 24, PBUF_SIZE)
+            srv.sys.wr_u16(sqe + 40, PBUF_BGID)
+        }
+    }
+}
+
+/// Publishes accumulated provided-buffer recycles with a single release store.
+@inline(always)
+@overflow(wrap)
+pub fn pbuf_commit(ring_ptr: u64) needs { std.Unsafe } {
+    if srv.sys.rd_u16(ring_ptr + R_PBUF_DIRTY) != 0 {
+        let pbr = srv.sys.rd_u64(ring_ptr + R_PBUF_RING_PTR)
+        let tail = srv.sys.rd_u16(ring_ptr + R_PBUF_TAIL)
+        srv.sys.wr_u16_rel(pbr + 14, tail)
+        srv.sys.wr_u16(ring_ptr + R_PBUF_DIRTY, 0)
+    }
+}
+
+// ============================================================================
+// SQE Allocation & Submission Helpers
+// ============================================================================
+
+@inline(always)
+priv fn sqe_zero(sqe: u64) needs { std.Unsafe } {
+    srv.sys.wr_u64(sqe + 0, 0)
+    srv.sys.wr_u64(sqe + 8, 0)
+    srv.sys.wr_u64(sqe + 16, 0)
+    srv.sys.wr_u64(sqe + 24, 0)
+    srv.sys.wr_u64(sqe + 32, 0)
+    srv.sys.wr_u64(sqe + 40, 0)
+    srv.sys.wr_u64(sqe + 48, 0)
+    srv.sys.wr_u64(sqe + 56, 0)
+}
+
+/// Ensures at least `need` SQEs are free in `ring_ptr`, flushing SQ if needed.
+@inline(always)
+@overflow(wrap)
+priv fn ring_ensure_sqe(ring_ptr: u64, need: u32) -> u8 needs { std.Unsafe, srv.sys.Linux } {
+    let entries = srv.sys.rd_u32(ring_ptr + R_SQ_ENTRIES)
+    let tail = srv.sys.rd_u32(ring_ptr + R_SQ_TAIL_LOCAL)
+    let head_c = srv.sys.rd_u32(ring_ptr + R_SQ_HEAD_CACHED)
+    if (tail - head_c) + need <= entries {
+        return 1
+    }
+    let sq_head_ptr = srv.sys.rd_u64(ring_ptr + R_SQ_HEAD_PTR)
+    let head = srv.sys.rd_u32_acq(sq_head_ptr)
+    srv.sys.wr_u32(ring_ptr + R_SQ_HEAD_CACHED, head)
+    if (tail - head) + need <= entries {
+        return 1
+    }
+    // Flush pending SQEs to kernel so SQ head advances
+    ring_submit_only(ring_ptr)
+    let head2 = srv.sys.rd_u32_acq(sq_head_ptr)
+    srv.sys.wr_u32(ring_ptr + R_SQ_HEAD_CACHED, head2)
+    if (tail - head2) + need <= entries { 1 } else { 0 }
+}
+
+/// Returns pointer to next 64-byte SQE slot (flushing SQ if full), or 0 if still full.
+@inline(always)
+@overflow(wrap)
+pub fn ring_get_sqe(ring_ptr: u64) -> u64 needs { std.Unsafe, srv.sys.Linux } {
+    if ring_ensure_sqe(ring_ptr, 1) == 0 {
+        return 0
+    }
+    let tail = srv.sys.rd_u32(ring_ptr + R_SQ_TAIL_LOCAL)
+    let mask = srv.sys.rd_u32(ring_ptr + R_SQ_MASK)
+    let sqes = srv.sys.rd_u64(ring_ptr + R_SQES_PTR)
+    let idx = (tail & mask).to_u64()
+    srv.sys.wr_u32(ring_ptr + R_SQ_TAIL_LOCAL, tail + 1)
+    sqes + idx * 64
+}
+
+/// Pushes a single-shot direct `IORING_OP_ACCEPT` using `IORING_FILE_INDEX_ALLOC`.
+@inline(always)
+@overflow(wrap)
+pub fn push_accept_direct(ring_ptr: u64, listen_fd: i32, ud: u64) -> u8 needs { std.Unsafe, srv.sys.Linux } {
+    let sqe = ring_get_sqe(ring_ptr)
+    if sqe == 0 { return 0 }
+    srv.sys.wr_u8(sqe + 0, srv.sys.IORING_OP_ACCEPT)
+    srv.sys.wr_u8(sqe + 1, 0)
+    srv.sys.wr_u16(sqe + 2, 0)
+    srv.sys.wr_i32(sqe + 4, listen_fd)
+    srv.sys.wr_u64(sqe + 8, 0)
+    srv.sys.wr_u64(sqe + 16, 0)
+    srv.sys.wr_u32(sqe + 24, 0)
+    srv.sys.wr_u32(sqe + 28, srv.sys.SOCK_NONBLOCK.to_u32())
+    srv.sys.wr_u64(sqe + 32, ud)
+    srv.sys.wr_u16(sqe + 40, 0)
+    srv.sys.wr_u16(sqe + 42, 0)
+    srv.sys.wr_i32(sqe + 44, -1)
+    srv.sys.wr_u64(sqe + 48, 0)
+    srv.sys.wr_u64(sqe + 56, 0)
+    1
+}
+
+/// Pushes a multishot buffer-selected `IORING_OP_RECV` on direct file `slot`.
+/// Falls back to single-shot buffer-selected recv if running in `PBUF_MODE_PROVIDE`.
+@inline(always)
+@overflow(wrap)
+pub fn push_recv_mshot(ring_ptr: u64, slot: u32, ud: u64) -> u8 needs { std.Unsafe, srv.sys.Linux } {
+    let sqe = ring_get_sqe(ring_ptr)
+    if sqe == 0 { return 0 }
+    let mode = srv.sys.rd_u8(ring_ptr + R_PBUF_MODE)
+    let ioprio: u16 = if mode != PBUF_MODE_PROVIDE { srv.sys.IORING_RECV_MULTISHOT } else { 0 }
+    let rlen: u32 = if mode != PBUF_MODE_PROVIDE { 0 } else { PBUF_SIZE }
+    srv.sys.wr_u8(sqe + 0, srv.sys.IORING_OP_RECV)
+    srv.sys.wr_u8(sqe + 1, srv.sys.IOSQE_FIXED_FILE | srv.sys.IOSQE_BUFFER_SELECT)
+    srv.sys.wr_u16(sqe + 2, ioprio)
+    srv.sys.wr_i32(sqe + 4, slot.to_i32())
+    srv.sys.wr_u64(sqe + 8, 0)
+    srv.sys.wr_u64(sqe + 16, 0)
+    srv.sys.wr_u32(sqe + 24, rlen)
+    srv.sys.wr_u32(sqe + 28, 0)
+    srv.sys.wr_u64(sqe + 32, ud)
+    srv.sys.wr_u16(sqe + 40, PBUF_BGID)
+    srv.sys.wr_u16(sqe + 42, 0)
+    srv.sys.wr_i32(sqe + 44, 0)
+    srv.sys.wr_u64(sqe + 48, 0)
+    srv.sys.wr_u64(sqe + 56, 0)
+    1
+}
+
+/// Pushes a single-shot `MSG_DONTWAIT` `IORING_OP_RECV` into explicit `buf` (`ENOBUFS` recovery).
+@inline(always)
+@overflow(wrap)
+pub fn push_recv_oneshot_dontwait(ring_ptr: u64, slot: u32, buf: u64, len: u32, ud: u64) -> u8 needs { std.Unsafe, srv.sys.Linux } {
+    let sqe = ring_get_sqe(ring_ptr)
+    if sqe == 0 { return 0 }
+    srv.sys.wr_u8(sqe + 0, srv.sys.IORING_OP_RECV)
+    srv.sys.wr_u8(sqe + 1, srv.sys.IOSQE_FIXED_FILE)
+    srv.sys.wr_u16(sqe + 2, 0)
+    srv.sys.wr_i32(sqe + 4, slot.to_i32())
+    srv.sys.wr_u64(sqe + 8, 0)
+    srv.sys.wr_u64(sqe + 16, buf)
+    srv.sys.wr_u32(sqe + 24, len)
+    srv.sys.wr_u32(sqe + 28, srv.sys.MSG_DONTWAIT)
+    srv.sys.wr_u64(sqe + 32, ud)
+    srv.sys.wr_u16(sqe + 40, 0)
+    srv.sys.wr_u16(sqe + 42, 0)
+    srv.sys.wr_i32(sqe + 44, 0)
+    srv.sys.wr_u64(sqe + 48, 0)
+    srv.sys.wr_u64(sqe + 56, 0)
+    1
+}
+
+/// Pushes a direct `IORING_OP_SEND` with `MSG_WAITALL | MSG_NOSIGNAL`.
+@inline(always)
+@overflow(wrap)
+pub fn push_send_direct(ring_ptr: u64, slot: u32, buf: u64, len: u32, ud: u64) -> u8 needs { std.Unsafe, srv.sys.Linux } {
+    let sqe = ring_get_sqe(ring_ptr)
+    if sqe == 0 { return 0 }
+    srv.sys.wr_u8(sqe + 0, srv.sys.IORING_OP_SEND)
+    srv.sys.wr_u8(sqe + 1, srv.sys.IOSQE_FIXED_FILE)
+    srv.sys.wr_u16(sqe + 2, 0)
+    srv.sys.wr_i32(sqe + 4, slot.to_i32())
+    srv.sys.wr_u64(sqe + 8, 0)
+    srv.sys.wr_u64(sqe + 16, buf)
+    srv.sys.wr_u32(sqe + 24, len)
+    srv.sys.wr_u32(sqe + 28, srv.sys.MSG_WAITALL | srv.sys.MSG_NOSIGNAL)
+    srv.sys.wr_u64(sqe + 32, ud)
+    srv.sys.wr_u16(sqe + 40, 0)
+    srv.sys.wr_u16(sqe + 42, 0)
+    srv.sys.wr_i32(sqe + 44, 0)
+    srv.sys.wr_u64(sqe + 48, 0)
+    srv.sys.wr_u64(sqe + 56, 0)
+    srv.sys.wr_u32(ring_ptr + R_SYNC_SUB, srv.sys.rd_u32(ring_ptr + R_SYNC_SUB) + 1)
+    1
+}
+
+/// Pushes `IORING_OP_SHUTDOWN` hardlinked (`IOSQE_IO_HARDLINK`) to direct `IORING_OP_CLOSE`.
+/// Shutdown uses `IOSQE_CQE_SKIP_SUCCESS` with `user_data=0`; close emits `ud_close`.
+@inline(always)
+@overflow(wrap)
+pub fn push_shutdown_close_linked(ring_ptr: u64, slot: u32, ud_close: u64) -> u8 needs { std.Unsafe, srv.sys.Linux } {
+    if ring_ensure_sqe(ring_ptr, 2) == 0 {
+        return 0
+    }
+    let sqes = srv.sys.rd_u64(ring_ptr + R_SQES_PTR)
+    let mask = srv.sys.rd_u32(ring_ptr + R_SQ_MASK)
+    let tail = srv.sys.rd_u32(ring_ptr + R_SQ_TAIL_LOCAL)
+
+    let sqe1 = sqes + (tail & mask).to_u64() * 64
+    srv.sys.wr_u8(sqe1 + 0, srv.sys.IORING_OP_SHUTDOWN)
+    srv.sys.wr_u8(sqe1 + 1, srv.sys.IOSQE_FIXED_FILE | srv.sys.IOSQE_IO_HARDLINK | srv.sys.IOSQE_CQE_SKIP_SUCCESS)
+    srv.sys.wr_u16(sqe1 + 2, 0)
+    srv.sys.wr_i32(sqe1 + 4, slot.to_i32())
+    srv.sys.wr_u64(sqe1 + 8, 0)
+    srv.sys.wr_u64(sqe1 + 16, 0)
+    srv.sys.wr_u32(sqe1 + 24, srv.sys.SHUT_WR.to_u32())
+    srv.sys.wr_u32(sqe1 + 28, 0)
+    srv.sys.wr_u64(sqe1 + 32, 0)
+    srv.sys.wr_u16(sqe1 + 40, 0)
+    srv.sys.wr_u16(sqe1 + 42, 0)
+    srv.sys.wr_i32(sqe1 + 44, 0)
+    srv.sys.wr_u64(sqe1 + 48, 0)
+    srv.sys.wr_u64(sqe1 + 56, 0)
+
+    // Direct close MUST have flags=0, fd=0, splice_fd_in (file_index) = slot + 1
+    let sqe2 = sqes + ((tail + 1) & mask).to_u64() * 64
+    srv.sys.wr_u8(sqe2 + 0, srv.sys.IORING_OP_CLOSE)
+    srv.sys.wr_u8(sqe2 + 1, 0)
+    srv.sys.wr_u16(sqe2 + 2, 0)
+    srv.sys.wr_i32(sqe2 + 4, 0)
+    srv.sys.wr_u64(sqe2 + 8, 0)
+    srv.sys.wr_u64(sqe2 + 16, 0)
+    srv.sys.wr_u32(sqe2 + 24, 0)
+    srv.sys.wr_u32(sqe2 + 28, 0)
+    srv.sys.wr_u64(sqe2 + 32, ud_close)
+    srv.sys.wr_u16(sqe2 + 40, 0)
+    srv.sys.wr_u16(sqe2 + 42, 0)
+    srv.sys.wr_i32(sqe2 + 44, (slot + 1).to_i32())
+    srv.sys.wr_u64(sqe2 + 48, 0)
+    srv.sys.wr_u64(sqe2 + 56, 0)
+
+    srv.sys.wr_u32(ring_ptr + R_SQ_TAIL_LOCAL, tail + 2)
+    srv.sys.wr_u32(ring_ptr + R_SYNC_SUB, srv.sys.rd_u32(ring_ptr + R_SYNC_SUB) + 1)
+    1
+}
+
+/// Pushes a direct `IORING_OP_CLOSE` for fixed file `slot` (`file_index = slot + 1`, `flags = 0`).
+@inline(always)
+@overflow(wrap)
+pub fn push_close_direct(ring_ptr: u64, slot: u32, ud: u64) -> u8 needs { std.Unsafe, srv.sys.Linux } {
+    let sqe = ring_get_sqe(ring_ptr)
+    if sqe == 0 { return 0 }
+    srv.sys.wr_u8(sqe + 0, srv.sys.IORING_OP_CLOSE)
+    srv.sys.wr_u8(sqe + 1, 0)
+    srv.sys.wr_u16(sqe + 2, 0)
+    srv.sys.wr_i32(sqe + 4, 0)
+    srv.sys.wr_u64(sqe + 8, 0)
+    srv.sys.wr_u64(sqe + 16, 0)
+    srv.sys.wr_u32(sqe + 24, 0)
+    srv.sys.wr_u32(sqe + 28, 0)
+    srv.sys.wr_u64(sqe + 32, ud)
+    srv.sys.wr_u16(sqe + 40, 0)
+    srv.sys.wr_u16(sqe + 42, 0)
+    srv.sys.wr_i32(sqe + 44, (slot + 1).to_i32())
+    srv.sys.wr_u64(sqe + 48, 0)
+    srv.sys.wr_u64(sqe + 56, 0)
+    srv.sys.wr_u32(ring_ptr + R_SYNC_SUB, srv.sys.rd_u32(ring_ptr + R_SYNC_SUB) + 1)
+    1
+}
+
+/// Pushes an `IORING_OP_READ` on regular (non-direct) `eventfd` into 8-byte `buf`.
+@inline(always)
+@overflow(wrap)
+pub fn push_read_eventfd(ring_ptr: u64, efd: i32, buf: u64, ud: u64) -> u8 needs { std.Unsafe, srv.sys.Linux } {
+    let sqe = ring_get_sqe(ring_ptr)
+    if sqe == 0 { return 0 }
+    srv.sys.wr_u8(sqe + 0, srv.sys.IORING_OP_READ)
+    srv.sys.wr_u8(sqe + 1, 0)
+    srv.sys.wr_u16(sqe + 2, 0)
+    srv.sys.wr_i32(sqe + 4, efd)
+    srv.sys.wr_u64(sqe + 8, 0)
+    srv.sys.wr_u64(sqe + 16, buf)
+    srv.sys.wr_u32(sqe + 24, 8)
+    srv.sys.wr_u32(sqe + 28, 0)
+    srv.sys.wr_u64(sqe + 32, ud)
+    srv.sys.wr_u16(sqe + 40, 0)
+    srv.sys.wr_u16(sqe + 42, 0)
+    srv.sys.wr_i32(sqe + 44, 0)
+    srv.sys.wr_u64(sqe + 48, 0)
+    srv.sys.wr_u64(sqe + 56, 0)
+    1
+}
+
+// ============================================================================
+// RX Harvest, CQ Ready, & Split-Phase TX Submit / Wait
+// ============================================================================
+
+/// Returns number of unsubmitted SQEs currently queued in `ring_ptr`.
+@inline(always)
+@overflow(wrap)
+pub fn ring_pending_sqes(ring_ptr: u64) -> u32 needs { std.Unsafe } {
+    srv.sys.rd_u32(ring_ptr + R_SQ_TAIL_LOCAL) - srv.sys.rd_u32(ring_ptr + R_SQ_SUBMITTED)
+}
+
+/// Returns number of queued synchronous-completing SQEs (SEND/CLOSE) since last submit.
+@inline(always)
+@overflow(wrap)
+pub fn ring_sync_sub(ring_ptr: u64) -> u32 needs { std.Unsafe } {
+    srv.sys.rd_u32(ring_ptr + R_SYNC_SUB)
+}
+
+/// Commits pbufs and publishes SQ tail; returns number of newly queued SQEs to submit.
+@inline(always)
+@overflow(wrap)
+pub fn ring_flush_sq(ring_ptr: u64) -> u32 needs { std.Unsafe } {
+    pbuf_commit(ring_ptr)
+    let tail = srv.sys.rd_u32(ring_ptr + R_SQ_TAIL_LOCAL)
+    let sub = srv.sys.rd_u32(ring_ptr + R_SQ_SUBMITTED)
+    let to_sub = tail - sub
+    if to_sub > 0 {
+        let sq_tail_ptr = srv.sys.rd_u64(ring_ptr + R_SQ_TAIL_PTR)
+        srv.sys.wr_u32_rel(sq_tail_ptr, tail)
+    }
+    to_sub
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ring_sync_sq_head(ring_ptr: u64) needs { std.Unsafe } {
+    let head_now = srv.sys.rd_u32_acq(srv.sys.rd_u64(ring_ptr + R_SQ_HEAD_PTR))
+    srv.sys.wr_u32(ring_ptr + R_SQ_HEAD_CACHED, head_now)
+    srv.sys.wr_u32(ring_ptr + R_SQ_SUBMITTED, head_now)
+    srv.sys.wr_u32(ring_ptr + R_SYNC_SUB, 0)
+}
+
+/// Number of unread CQEs currently visible in the CQ ring.
+@inline(always)
+@overflow(wrap)
+pub fn ring_cq_ready(ring_ptr: u64) -> u32 needs { std.Unsafe } {
+    let cq_tail_ptr = srv.sys.rd_u64(ring_ptr + R_CQ_TAIL_PTR)
+    let cq_tail = srv.sys.rd_u32_acq(cq_tail_ptr)
+    let cq_head = srv.sys.rd_u32(ring_ptr + R_CQ_HEAD_LOCAL)
+    cq_tail - cq_head
+}
+
+/// Returns 1 if SQ flags indicate pending kernel task_work or CQ overflow.
+@inline(always)
+@overflow(wrap)
+pub fn ring_needs_harvest(ring_ptr: u64) -> u8 needs { std.Unsafe } {
+    let sq_flags_ptr = srv.sys.rd_u64(ring_ptr + R_SQ_FLAGS_PTR)
+    let f = srv.sys.rd_u32_acq(sq_flags_ptr)
+    if (f & (srv.sys.IORING_SQ_TASKRUN | srv.sys.IORING_SQ_CQ_OVERFLOW)) != 0 { 1 } else { 0 }
+}
+
+/// Zero-syscall RX harvest check: if `TASKRUN` or `CQ_OVERFLOW` is set, runs 1
+/// zero-timeout `io_uring_enter(0, cq_ready + 256, GETEVENTS | EXT_ARG, ts=0)` call
+/// (or 2 only when `CQ_OVERFLOW` is set) to drain local task_work without blocking.
+@inline(always)
+@overflow(wrap)
+pub fn ring_harvest_rx(ring_ptr: u64) needs { std.Unsafe, srv.sys.Linux } {
+    let sq_flags_ptr = srv.sys.rd_u64(ring_ptr + R_SQ_FLAGS_PTR)
+    let f0 = srv.sys.rd_u32_acq(sq_flags_ptr)
+    if (f0 & (srv.sys.IORING_SQ_TASKRUN | srv.sys.IORING_SQ_CQ_OVERFLOW)) == 0 {
+        return
+    }
+    let enter_fd = srv.sys.rd_u32(ring_ptr + R_ENTER_FD)
+    let ef = srv.sys.rd_u32(ring_ptr + R_ENTER_FLAGS)
+    let base_flags = ef | srv.sys.IORING_ENTER_GETEVENTS | srv.sys.IORING_ENTER_EXT_ARG
+    let arg_ptr = ring_ptr + R_ARG_SIGMASK
+    let mc_cap = srv.sys.rd_u32(ring_ptr + R_CQ_ENTRIES) >> 1
+
+    let f = f0
+    let iter: u32 = 0
+    let max_iter: u32 = if (f0 & srv.sys.IORING_SQ_CQ_OVERFLOW) != 0 { 2 } else { 1 }
+    while (f & (srv.sys.IORING_SQ_TASKRUN | srv.sys.IORING_SQ_CQ_OVERFLOW)) != 0 && iter < max_iter {
+        pbuf_commit(ring_ptr)
+        let cq_now = ring_cq_ready(ring_ptr)
+        let raw_mc = cq_now + 256
+        let mc = if raw_mc > mc_cap { mc_cap } else { raw_mc }
+        srv.sys.wr_i64(ring_ptr + R_TS_SEC, 0)
+        srv.sys.wr_i64(ring_ptr + R_TS_NSEC, 0)
+        let rc = raw_enter(enter_fd, 0, mc, base_flags, arg_ptr, 24)
+        if rc == -srv.sys.EINVAL.to_i64() {
+            let _ = raw_enter(enter_fd, 0, 0, ef | srv.sys.IORING_ENTER_GETEVENTS, 0, 0)
+        }
+        iter += 1
+        if iter < 2 {
+            f = srv.sys.rd_u32_acq(sq_flags_ptr)
+            if (f & srv.sys.IORING_SQ_CQ_OVERFLOW) != 0 {
+                max_iter = 2
+            }
+        }
+    }
+}
+
+/// Split-phase TX burst submit for secondary rings `r1..rN`: submits queued SQEs
+/// WITHOUT `IORING_ENTER_GETEVENTS` (unless CQ_OVERFLOW). Zero syscall if `to_submit == 0`.
+@inline(always)
+@overflow(wrap)
+pub fn ring_submit_only(ring_ptr: u64) needs { std.Unsafe, srv.sys.Linux } {
+    let to_sub = ring_flush_sq(ring_ptr)
+    if to_sub == 0 {
+        srv.sys.wr_u32(ring_ptr + R_SYNC_SUB, 0)
+        return
+    }
+    let enter_fd = srv.sys.rd_u32(ring_ptr + R_ENTER_FD)
+    let ef = srv.sys.rd_u32(ring_ptr + R_ENTER_FLAGS)
+    let sq_f = srv.sys.rd_u32_acq(srv.sys.rd_u64(ring_ptr + R_SQ_FLAGS_PTR))
+    let fl = if (sq_f & srv.sys.IORING_SQ_CQ_OVERFLOW) != 0 { ef | srv.sys.IORING_ENTER_GETEVENTS } else { ef }
+    let _ = raw_enter(enter_fd, to_sub, 0, fl, 0, 0)
+    ring_sync_sq_head(ring_ptr)
+}
+
+/// Combined TX-submit + RX-harvest for ring 0 when `more_work` is pending:
+/// submits all queued SQEs and drains pending task_work in a single syscall!
+@inline(always)
+@overflow(wrap)
+pub fn ring_submit_and_flush(ring_ptr: u64) needs { std.Unsafe, srv.sys.Linux } {
+    let to_sub = ring_flush_sq(ring_ptr)
+    let has_tr = ring_needs_harvest(ring_ptr)
+    if to_sub == 0 {
+        srv.sys.wr_u32(ring_ptr + R_SYNC_SUB, 0)
+        if has_tr != 0 {
+            ring_harvest_rx(ring_ptr)
+        }
+        return
+    }
+    let enter_fd = srv.sys.rd_u32(ring_ptr + R_ENTER_FD)
+    let ef = srv.sys.rd_u32(ring_ptr + R_ENTER_FLAGS)
+    if has_tr != 0 {
+        let cq_now = ring_cq_ready(ring_ptr)
+        let mc_cap = srv.sys.rd_u32(ring_ptr + R_CQ_ENTRIES) >> 1
+        let raw_mc = cq_now + 256
+        let mc = if raw_mc > mc_cap { mc_cap } else { raw_mc }
+        srv.sys.wr_i64(ring_ptr + R_TS_SEC, 0)
+        srv.sys.wr_i64(ring_ptr + R_TS_NSEC, 0)
+        let arg_ptr = ring_ptr + R_ARG_SIGMASK
+        let rc = raw_enter(
+            enter_fd,
+            to_sub,
+            mc,
+            ef | srv.sys.IORING_ENTER_GETEVENTS | srv.sys.IORING_ENTER_EXT_ARG,
+            arg_ptr,
+            24,
+        )
+        if rc == -srv.sys.EINVAL.to_i64() {
+            let _ = raw_enter(enter_fd, to_sub, 0, ef | srv.sys.IORING_ENTER_GETEVENTS, 0, 0)
+        }
+    } else {
+        let _ = raw_enter(enter_fd, to_sub, 0, ef, 0, 0)
+    }
+    ring_sync_sq_head(ring_ptr)
+}
+
+/// Submits queued SQEs on ring 0 and sleeps until `min_complete` total CQEs are ready
+/// or `wait_us` microseconds elapse.
+@inline(always)
+@overflow(wrap)
+pub fn ring_enter_wait(ring_ptr: u64, min_complete: u32, wait_us: u64) needs { std.Unsafe, srv.sys.Linux } {
+    let to_sub = ring_flush_sq(ring_ptr)
+    let enter_fd = srv.sys.rd_u32(ring_ptr + R_ENTER_FD)
+    let ef = srv.sys.rd_u32(ring_ptr + R_ENTER_FLAGS)
+    if wait_us > 0 {
+        let sec: i64 = (wait_us / 1_000_000).to_i64()
+        let nsec: i64 = ((wait_us % 1_000_000) * 1000).to_i64()
+        srv.sys.wr_i64(ring_ptr + R_TS_SEC, sec)
+        srv.sys.wr_i64(ring_ptr + R_TS_NSEC, nsec)
+        let arg_ptr = ring_ptr + R_ARG_SIGMASK
+        let fl = ef | srv.sys.IORING_ENTER_GETEVENTS | srv.sys.IORING_ENTER_EXT_ARG
+        let _ = raw_enter(enter_fd, to_sub, min_complete, fl, arg_ptr, 24)
+    } else {
+        let fl = ef | srv.sys.IORING_ENTER_GETEVENTS
+        let _ = raw_enter(enter_fd, to_sub, min_complete, fl, 0, 0)
+    }
+    ring_sync_sq_head(ring_ptr)
+}

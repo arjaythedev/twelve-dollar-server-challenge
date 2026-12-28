@@ -1,0 +1,486 @@
+/// Entry point & on-box synthetic PGO trainer for `blood-iouring-davidhsv`.
+namespace srv
+
+// ============================================================================
+// Async-Signal-Safe Shutdown Handler (`SIGINT` / `SIGTERM`)
+// ============================================================================
+
+@c_fn("blood_sig_handler", signal_safe: true)
+pub fn blood_sig_handler(_signo: i32) needs { srv.sys.Linux } {
+    let _ = srv.sys.Linux.memset(srv.sys.STATE_PAGE_ADDR + srv.sys.SLOT_SIG, 1, 1)
+}
+
+@c_fn("blood_train_srv_thread")
+pub fn blood_train_srv_thread(_arg: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Linux } {
+            provide { srv.sys.Sqlite } {
+                let _ = srv.server.run(0x0100_007F, TRAIN_PORT)
+            }
+        }
+    }
+    0
+}
+
+priv shareable extern service MainSyms {
+    @c_symbol("blood_sig_handler") fn fp_sig_handler() -> std.ffi.CFn<u64>
+    @c_symbol("blood_train_srv_thread") fn fp_train_srv_thread() -> std.ffi.CFn<u64>
+}
+
+// ============================================================================
+// Startup Env Helpers
+// ============================================================================
+
+@overflow(wrap)
+priv fn parse_port_raw(p: u64, n: u64, def_port: u16) -> u16 needs { std.Unsafe } {
+    if p == 0 || n == 0 || n > 5 { return def_port }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = srv.sys.rd_u8(p + i)
+        if c < '0' || c > '9' { return def_port }
+        v = v * 10 + (c - '0').to_u64()
+        i += 1
+    }
+    if v == 0 || v > 65535 { def_port } else { v.to_u16() }
+}
+
+/// Copies a Blood `str` into a NUL-terminated buffer at `dst` (up to `cap - 1` bytes).
+/// Returns copied byte length.
+@overflow(wrap)
+priv fn write_str_cstr(dst: u64, cap: u64, s: str) -> u64 needs { std.Unsafe } {
+    let n = s.len()
+    let lim = if n + 1 > cap { cap - 1 } else { n }
+    let i: u64 = 0
+    while i < lim {
+        srv.sys.wr_u8(dst + i, s.byte(i))
+        i += 1
+    }
+    srv.sys.wr_u8(dst + lim, 0)
+    lim
+}
+
+// ============================================================================
+// Synthetic PGO Trainer (`--train <pgo_dir>`)
+// ============================================================================
+
+priv const TRAIN_PORT: u16 = 19847
+priv const TRAIN_WORKERS: u64 = 24
+priv const TRAIN_REQS_PER_WORKER: u64 = 2500
+
+// Pre-signed HS256 JWT for {"sub":"42","username":"user_42","iat":1700000000,"exp":2500000000}
+// with secret "twelve-dollar-challenge" (sub=42 avoids SQLite serial type 9 PGO inversion!)
+priv const TRAIN_JWT: str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0MiIsInVzZXJuYW1lIjoidXNlcl80MiIsImlhdCI6MTcwMDAwMDAwMCwiZXhwIjoyNTAwMDAwMDAwfQ.bxj8vWz0YHzYMTKvzFxtS6Z-eLaAzdqPjYhIzTXSKi0"
+
+priv fn train_unlink_db() needs { srv.sys.Linux } {
+    let _ = srv.sys.Linux.unlink_cstr(c"/tmp/blood_pgo_train.db")
+    let _ = srv.sys.Linux.unlink_cstr(c"/tmp/blood_pgo_train.db-wal")
+    let _ = srv.sys.Linux.unlink_cstr(c"/tmp/blood_pgo_train.db-shm")
+}
+
+/// Creates a VACUUM-packed synthetic SQLite DB at `/tmp/blood_pgo_train.db`
+/// matching `schema.sql` verbatim (500 users, 5000 posts, 15000 likes).
+@overflow(wrap)
+priv fn train_seed_db() -> i32 needs { std.Unsafe, srv.sys.Linux, srv.sys.Sqlite } {
+    train_unlink_db()
+    let db: u64 = 0
+    let rc_open = srv.sys.Sqlite.open_v2(
+        c"/tmp/blood_pgo_train.db",
+        mut db,
+        srv.sys.SQLITE_OPEN_READWRITE | srv.sys.SQLITE_OPEN_CREATE,
+        0,
+    )
+    if rc_open != srv.sys.SQLITE_OK || db == 0 {
+        return -1
+    }
+
+    let _ = srv.sys.Sqlite.exec(db, c"PRAGMA synchronous=OFF; PRAGMA journal_mode=MEMORY;", 0, 0, 0)
+
+    let rc_s = srv.sys.Sqlite.exec(
+        db,
+        c"CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))); CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 500), created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))); CREATE TABLE likes (user_id INTEGER NOT NULL REFERENCES users(id), post_id INTEGER NOT NULL REFERENCES posts(id), created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), PRIMARY KEY (user_id, post_id)); CREATE INDEX posts_created_at_id_idx ON posts (created_at DESC, id DESC); CREATE INDEX posts_user_id_idx ON posts (user_id); CREATE INDEX likes_post_id_idx ON likes (post_id);",
+        0,
+        0,
+        0,
+    )
+    if rc_s != srv.sys.SQLITE_OK {
+        let _ = srv.sys.Sqlite.close_v2(db)
+        return -2
+    }
+
+    let _ = srv.sys.Sqlite.exec(db, c"BEGIN;", 0, 0, 0)
+
+    let buf = srv.sys.mmap_anon(4096)
+    if buf == 0 {
+        let _ = srv.sys.Sqlite.close_v2(db)
+        return -3
+    }
+
+    // 1) Seed 500 users
+    let st_u: u64 = 0
+    let _ = srv.sys.Sqlite.prepare_v3(
+        db,
+        c"INSERT INTO users (id, username, created_at) VALUES (?1, ?2, '2026-01-01T00:00:00.000Z');",
+        -1,
+        srv.sys.SQLITE_PREPARE_PERSISTENT,
+        mut st_u,
+        0,
+    )
+    let u: i64 = 1
+    while u <= 500 {
+        let ulen = write_str_cstr(buf, 64, "user_$u")
+        let _ = srv.sys.Sqlite.bind_int64(st_u, 1, u)
+        let _ = srv.sys.Sqlite.bind_text_raw(st_u, 2, buf, ulen.to_i32(), srv.sys.SQLITE_STATIC)
+        let _ = srv.sys.Sqlite.step(st_u)
+        let _ = srv.sys.Sqlite.reset(st_u)
+        u += 1
+    }
+    let _ = srv.sys.Sqlite.finalize(st_u)
+
+    // 2) Seed 5,000 posts with monotonic 24B UTC timestamps
+    let st_p: u64 = 0
+    let _ = srv.sys.Sqlite.prepare_v3(
+        db,
+        c"INSERT INTO posts (id, user_id, body, created_at) VALUES (?1, ?2, ?3, ?4);",
+        -1,
+        srv.sys.SQLITE_PREPARE_PERSISTENT,
+        mut st_p,
+        0,
+    )
+    let ts_buf = buf + 1024
+    let base_ns: i64 = 1_767_225_600_000_000_000 // 2026-01-01T00:00:00.000Z
+    let p: i64 = 1
+    while p <= 5000 {
+        let uid = ((p - 1) % 500) + 1
+        let blen = write_str_cstr(
+            buf,
+            512,
+            "Synthetic PGO training post #$p with realistic feed payload length and \"quoted\" text for JSON escaping.",
+        )
+        srv.http.format_utc_iso24(ts_buf, base_ns + p * 1_000_000_000)
+        let _ = srv.sys.Sqlite.bind_int64(st_p, 1, p)
+        let _ = srv.sys.Sqlite.bind_int64(st_p, 2, uid)
+        let _ = srv.sys.Sqlite.bind_text_raw(st_p, 3, buf, blen.to_i32(), srv.sys.SQLITE_STATIC)
+        let _ = srv.sys.Sqlite.bind_text_raw(st_p, 4, ts_buf, 24, srv.sys.SQLITE_STATIC)
+        let _ = srv.sys.Sqlite.step(st_p)
+        let _ = srv.sys.Sqlite.reset(st_p)
+        p += 1
+    }
+    let _ = srv.sys.Sqlite.finalize(st_p)
+
+    // 3) Seed 15,000 likes spread across posts 1..5000 (concentrated on hot posts & recent tail)
+    let st_l: u64 = 0
+    let _ = srv.sys.Sqlite.prepare_v3(
+        db,
+        c"INSERT OR IGNORE INTO likes (user_id, post_id, created_at) VALUES (?1, ?2, '2026-01-01T02:00:00.000Z');",
+        -1,
+        srv.sys.SQLITE_PREPARE_PERSISTENT,
+        mut st_l,
+        0,
+    )
+    let l: i64 = 0
+    while l < 15000 {
+        let uid = (l % 500) + 1
+        let pid = if (l % 3) == 0 {
+            5000 - (l % 40)
+        } else {
+            ((l * 131 + 7) % 5000) + 1
+        }
+        let _ = srv.sys.Sqlite.bind_int64(st_l, 1, uid)
+        let _ = srv.sys.Sqlite.bind_int64(st_l, 2, pid)
+        let _ = srv.sys.Sqlite.step(st_l)
+        let _ = srv.sys.Sqlite.reset(st_l)
+        l += 1
+    }
+    let _ = srv.sys.Sqlite.finalize(st_l)
+
+    let _ = srv.sys.Linux.munmap(buf, 4096)
+    let _ = srv.sys.Sqlite.exec(db, c"COMMIT; VACUUM;", 0, 0, 0)
+    let _ = srv.sys.Sqlite.close_v2(db)
+    0
+}
+
+/// Scans `buf` for `\r\n\r\n` and `Content-Length:` to determine total HTTP response length.
+/// Returns 0 if headers are still incomplete.
+@overflow(wrap)
+priv fn train_http_resp_total_len(buf: std.bytes.Bytes) -> u64 {
+    let n = buf.len()
+    if n < 16 { return 0 }
+    let v = buf.view_of()
+    let hdr_end: u64 = 0
+    let i: u64 = 0
+    while i + 3 < n {
+        if v[i] == '\r' && v[i + 1] == '\n' && v[i + 2] == '\r' && v[i + 3] == '\n' {
+            hdr_end = i + 4
+            break
+        }
+        i += 1
+    }
+    if hdr_end == 0 { return 0 }
+
+    // Scan headers for "Content-Length: " (case-insensitive on C/L)
+    let cl: u64 = 0
+    let j: u64 = 0
+    while j + 16 < hdr_end {
+        if (v[j] == 'C' || v[j] == 'c')
+            && (v[j + 1] == 'o' || v[j + 1] == 'O')
+            && (v[j + 8] == 'L' || v[j + 8] == 'l')
+            && v[j + 14] == ':'
+        {
+            let k = j + 15
+            while k < hdr_end && v[k] == ' ' { k += 1 }
+            while k < hdr_end && v[k] >= '0' && v[k] <= '9' {
+                cl = cl * 10 + (v[k] - '0').to_u64()
+                k += 1
+            }
+            break
+        }
+        j += 1
+    }
+    hdr_end + cl
+}
+
+/// Runs one keep-alive HTTP client worker driving `TRAIN_REQS_PER_WORKER` requests
+/// matching the exact 46% feed / 45.7% post / 6.9% like / 0.9% create / 0.5% 404 mix.
+@overflow(wrap)
+priv fn train_client_worker(worker_id: u64) -> u64 needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.localhost(TRAIN_PORT)
+    let fd_res = try {
+        std.sys.Net.connect(addr, .None)?
+    } catch {
+        std.sys.IoError { .. } => return 0,
+    }
+    let fd = fd_res
+    let rx = std.bytes.Bytes.with_capacity(16_384)
+    let req_feed = std.bytes.of_str("GET /feed HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+    let req_404 = std.bytes.of_str("GET /posts/999999999 HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+    let req_health = std.bytes.of_str("GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+    let create_body = "{\"body\":\"PGO training post body with realistic feed payload length for hot path\"}"
+    let create_req_str = "POST /posts HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer $TRAIN_JWT\r\nContent-Type: application/json\r\nContent-Length: ${create_body.len()}\r\nConnection: keep-alive\r\n\r\n$create_body"
+    let req_create = std.bytes.of_str(create_req_str)
+
+    let tx = std.bytes.Bytes.with_capacity(512)
+    let rng: u64 = 0x9E37_79B9_7F4A_7C15 ^ (worker_id * 0xBF58_476D_1CE4_E5B9 + 1)
+    let done: u64 = 0
+
+    let i: u64 = 0
+    while i < TRAIN_REQS_PER_WORKER {
+        // xorshift64*
+        rng = rng ^ (rng >> 12)
+        rng = rng ^ (rng << 25)
+        rng = rng ^ (rng >> 27)
+        let r = (rng * 0x2545_F491_4F6C_DD1D) >> 16
+        let bucket = r % 1000
+
+        let send_ok: u8 = if bucket < 460 {
+            try { std.sys.Net.send(fd, req_feed.view_of())?; 1u8 } catch { std.sys.IoError { .. } => 0u8 }
+        } else if bucket < 917 {
+            let pid = if (r % 5) == 0 { 5000 - (r % 200) } else { (r % 5000) + 1 }
+            tx.clear()
+            tx.push_str("GET /posts/")
+            tx.push_u64(pid)
+            tx.push_str(" HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+            try { std.sys.Net.send(fd, tx.view_of())?; 1u8 } catch { std.sys.IoError { .. } => 0u8 }
+        } else if bucket < 986 {
+            let pid = (r % 5000) + 1
+            tx.clear()
+            tx.push_str("POST /posts/")
+            tx.push_u64(pid)
+            tx.push_str("/like HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ")
+            tx.push_str(TRAIN_JWT)
+            tx.push_str("\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+            try { std.sys.Net.send(fd, tx.view_of())?; 1u8 } catch { std.sys.IoError { .. } => 0u8 }
+        } else if bucket < 995 {
+            try { std.sys.Net.send(fd, req_create.view_of())?; 1u8 } catch { std.sys.IoError { .. } => 0u8 }
+        } else if bucket < 999 {
+            try { std.sys.Net.send(fd, req_404.view_of())?; 1u8 } catch { std.sys.IoError { .. } => 0u8 }
+        } else {
+            try { std.sys.Net.send(fd, req_health.view_of())?; 1u8 } catch { std.sys.IoError { .. } => 0u8 }
+        }
+
+        if send_ok == 0 { break }
+
+        // Read complete HTTP/1.1 response
+        rx.clear()
+        let need_total: u64 = 0
+        let recv_ok: u8 = 1
+        while need_total == 0 || rx.len() < need_total {
+            let got = try {
+                std.sys.Net.recv_upto(fd, mut rx, 16_384)?
+            } catch {
+                std.sys.IoError { .. } => 0u64,
+            }
+            if got == 0 {
+                recv_ok = 0
+                break
+            }
+            if need_total == 0 {
+                need_total = train_http_resp_total_len(rx)
+            }
+        }
+        if recv_ok == 0 { break }
+        done += 1
+        i += 1
+    }
+
+    let _ = try { std.sys.Net.close(move fd)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
+    done
+}
+
+@overflow(wrap)
+priv fn run_pgo_train() -> u8 needs { std.Unsafe, srv.sys.Linux, srv.sys.Sqlite, MainSyms, std.sys.Net, std.sys.Threads, std.sys.Stdio } {
+    // 1) Initialize SQLite storage (THP pagecache + PCACHE2 + VFS) BEFORE opening seed DB
+    let rc_vfs = srv.vfs.init_sqlite_storage()
+    if rc_vfs != srv.sys.SQLITE_OK {
+        std.sys.Stdio.eprintln("pgo train: init_sqlite_storage failed: $rc_vfs")
+        return 1
+    }
+
+    // 2) Seed synthetic DB matching schema.sql
+    let rc_seed = train_seed_db()
+    if rc_seed != 0 {
+        std.sys.Stdio.eprintln("pgo train: seed db failed: $rc_seed")
+        return 1
+    }
+
+    // 3) Init HTTP, JWT, and DB engine
+    let buf = srv.sys.mmap_anon(4096)
+    if buf == 0 { return 1 }
+    let db_len = write_str_cstr(buf, 256, "/tmp/blood_pgo_train.db")
+    let sec_len = write_str_cstr(buf + 256, 256, "twelve-dollar-challenge")
+
+    srv.http.init_const_resps()
+    srv.jwt.init_secret(buf + 256, sec_len)
+    let rc_db = srv.db.init(buf, db_len)
+    let _ = srv.sys.Linux.munmap(buf, 4096)
+    if rc_db != 0 {
+        std.sys.Stdio.eprintln("pgo train: srv.db.init failed: $rc_db")
+        train_unlink_db()
+        return 1
+    }
+
+    // 4) Spawn server on loopback in dedicated pthread (avoids capturing non-Shareable std.Unsafe)
+    srv.sys.wr_u64(srv.sys.STATE_PAGE_ADDR + srv.sys.SLOT_SIG, 0)
+    srv.sys.wr_u32_rel(srv.sys.STATE_PAGE_ADDR + srv.sys.SLOT_SERVER + srv.server.READY_FLAG_OFF, 0)
+    let srv_tid: u64 = 0
+    let rc_pt = srv.sys.Linux.pthread_create(mut srv_tid, 0, MainSyms.fp_train_srv_thread().raw(), 0)
+    if rc_pt != 0 {
+        srv.db.close_all()
+        train_unlink_db()
+        return 1
+    }
+
+    // Wait until server listeners are bound and ready (up to 5s)
+    let waited: u32 = 0
+    while srv.sys.rd_u32_acq(srv.sys.STATE_PAGE_ADDR + srv.sys.SLOT_SERVER + srv.server.READY_FLAG_OFF) == 0 && waited < 5000 {
+        let _ = srv.sys.Linux.usleep(1000)
+        waited += 1
+    }
+
+    // 5) Drive 40,000 requests across 16 concurrent keep-alive sockets
+    let workers = Vec.new_linear<std.sys.Thread<u64>>()
+    let w: u64 = 0
+    while w < TRAIN_WORKERS {
+        match std.sys.Thread.spawn(w, { move id => train_client_worker(id) }) {
+            .Ok(t) => workers.push_linear(move t),
+            .Err(_) => {}
+        }
+        w += 1
+    }
+    Vec.drain_with<std.sys.Thread<u64>>(move workers) { move t =>
+        let _ = std.sys.Thread.join(move t)
+    }
+
+    // 6) Signal clean shutdown, join server thread, close DB, remove temp DB
+    srv.sys.wr_u8(srv.sys.STATE_PAGE_ADDR + srv.sys.SLOT_SIG, 1)
+    let _ = srv.sys.Linux.pthread_join(srv_tid, 0)
+    srv.db.close_all()
+    train_unlink_db()
+    0
+}
+
+// ============================================================================
+// Main Entry Point
+// ============================================================================
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Threads } {
+    provide { std.Unsafe, srv.sys.Linux, srv.sys.Sqlite, MainSyms } {
+        let _ = srv.sys.ensure_state_page()
+        srv.sys.wr_u64(srv.sys.STATE_PAGE_ADDR + srv.sys.SLOT_SIG, 0)
+
+        // Ignore SIGPIPE; install async-signal-safe SIGINT/SIGTERM stop handler
+        let _ = srv.sys.Linux.signal_raw(srv.sys.SIGPIPE, srv.sys.SIG_IGN)
+        let sig_fp = MainSyms.fp_sig_handler().raw()
+        let _ = srv.sys.Linux.signal_raw(srv.sys.SIGINT, sig_fp)
+        let _ = srv.sys.Linux.signal_raw(srv.sys.SIGTERM, sig_fp)
+
+        // Check CLI mode (`--train <pgo_dir>`)
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "--train" {
+            return run_pgo_train()
+        }
+
+        // Anonymous code migration (Pages.fs): 2 startup passes
+        srv.pages.init_exe_dir()
+        let _ = srv.pages.migrate_pass()
+        let _ = srv.pages.migrate_pass()
+
+        // Read HOST, PORT, SQLITE_PATH, JWT_SECRET from environment
+        let cfg_buf = srv.sys.mmap_anon(4096)
+        if cfg_buf == 0 {
+            std.sys.Stdio.eprintln("fatal: mmap cfg_buf failed")
+            return 1
+        }
+
+        let host_p = srv.sys.Linux.getenv_cstr(c"HOST")
+        let ip_be: u32 = if host_p != 0 {
+            srv.server.parse_ipv4(host_p, srv.sys.cstr_len(host_p))
+        } else {
+            0
+        }
+
+        let port_p = srv.sys.Linux.getenv_cstr(c"PORT")
+        let port: u16 = if port_p != 0 {
+            parse_port_raw(port_p, srv.sys.cstr_len(port_p), 80)
+        } else {
+            80
+        }
+
+        let db_env = srv.sys.Linux.getenv_cstr(c"SQLITE_PATH")
+        let db_ptr: u64 = if db_env != 0 && srv.sys.cstr_len(db_env) > 0 {
+            db_env
+        } else {
+            let _ = write_str_cstr(cfg_buf, 256, "./feed.db")
+            cfg_buf
+        }
+        let db_len = srv.sys.cstr_len(db_ptr)
+
+        let sec_env = srv.sys.Linux.getenv_cstr(c"JWT_SECRET")
+        let sec_ptr: u64 = if sec_env != 0 && srv.sys.cstr_len(sec_env) > 0 {
+            sec_env
+        } else {
+            let _ = write_str_cstr(cfg_buf + 256, 256, "twelve-dollar-challenge")
+            cfg_buf + 256
+        }
+        let sec_len = srv.sys.cstr_len(sec_ptr)
+
+        // Initialize HTTP constant responses, JWT HMAC state, and SQLite B-tree engine
+        srv.http.init_const_resps()
+        srv.jwt.init_secret(sec_ptr, sec_len)
+        let rc_db = srv.db.init(db_ptr, db_len)
+        let _ = srv.sys.Linux.munmap(cfg_buf, 4096)
+        if rc_db != 0 {
+            std.sys.Stdio.eprintln("fatal: srv.db.init failed: $rc_db")
+            return 1
+        }
+
+        // Run multi-ring io_uring event loop
+        let rc_srv = srv.server.run(ip_be, port)
+        srv.db.close_all()
+        if rc_srv != 0 {
+            std.sys.Stdio.eprintln("fatal: srv.server.run failed: $rc_srv")
+            return 1
+        }
+        0
+    }
+}

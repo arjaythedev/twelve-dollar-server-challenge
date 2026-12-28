@@ -1,0 +1,2286 @@
+/// Pure-Blood multi-ring `io_uring` HTTP/1.1 server event loop, DelACK Shield
+/// scheduler, `holyphp` intra-pass micro-phase read batching, and 2 MiB THP
+/// refcounted response arenas.
+namespace srv.server
+
+// ============================================================================
+// Constants & Fixed Struct Layouts
+// ============================================================================
+
+pub const NUM_LISTENERS: u64 = 8
+pub const TARGET_ACCEPTS: u32 = 512
+pub const ROLLOVER_MARGIN: u32 = 1024
+pub const LISTEN_BACKLOG: i32 = 4096
+
+// Conn struct (exact 32 bytes per slot -> 2 conns per 64B cache line)
+pub const CONN_SIZE: u64 = 32
+const C_PART_PTR: u64 = 0        // u64
+const C_SEND_PTR: u64 = 8        // u64
+const C_GEN: u64 = 16            // u32
+const C_PART_LEN: u64 = 20       // i32
+const C_SEND_LEN_ARENA: u64 = 24 // u32: low 24b len, high 8b arena_id (0xFF = const)
+const C_PART_CAP_U16: u64 = 28   // u16: capacity in 128-byte units
+const C_FLAGS: u64 = 30          // u16
+
+const CF_ALIVE: u16 = 0x0001
+const CF_CLOSING: u16 = 0x0002
+const CF_SENDING: u16 = 0x0004
+const CF_CLOSE_AFTER_SEND: u16 = 0x0008
+const CF_RECV_ARMED: u16 = 0x0010
+const CF_NEED_RECV: u16 = 0x0020
+const CF_HAS_PENDING: u16 = 0x0040
+const CF_REQ_INFLIGHT: u16 = 0x0080
+
+// ReadyReq struct (exact 24 bytes, 524,288-slot ring buffer = 12 MiB demand-paged)
+const READY_CAP: u64 = 524_288
+const READY_MASK: u64 = 524_287
+const READY_SIZE: u64 = 24
+const RQ_POST_ID: u64 = 0     // i64
+const RQ_SLOT: u64 = 8        // u32
+const RQ_GEN: u64 = 12        // u32
+const RQ_QUEUED_MS: u64 = 16  // u32
+const RQ_RING_IDX: u64 = 20   // u8
+const RQ_KIND: u64 = 21       // u8
+const RQ_FLAGS: u64 = 22      // u8 (bit 0 = keep_alive)
+const RQ_PAD: u64 = 23        // u8
+
+// HeldWrite struct (exact 40 bytes, 8,192-slot array + 16 MiB virtual bump arena)
+const HELD_CAP: u64 = 8192
+const HELD_SIZE: u64 = 40
+const HW_SLOT: u64 = 0        // u32
+const HW_GEN: u64 = 4         // u32
+const HW_UID: u64 = 8         // i64
+const HW_POST_ID: u64 = 16    // i64
+const HW_BODY_OFF: u64 = 24   // u32
+const HW_UNAME_OFF: u64 = 28  // u32
+const HW_QUEUED_MS: u64 = 32  // u32
+const HW_PACKED: u64 = 36     // u32: [0..11]=body_len, [12..23]=uname_len, [24..27]=ring_idx, [28]=is_like, [29]=ka, [30]=post_verified
+const WRITE_ARENA_CAP: u64 = 16_777_216
+
+// Staged write result per held write (32 bytes: 8B res + 24B ts)
+const STAGED_SIZE: u64 = 32
+
+// 2 MiB MADV_COLLAPSE THP refcounted output arena pool (lazy allocation up to 64 arenas; retain <= 4)
+const ARENA_COUNT: u64 = 64
+const MAX_RETAINED_ARENAS: u64 = 4
+const ARENA_SIZE: u32 = 2_097_152
+const ARENA_CONST: u32 = 0xFF
+const ARENA_DESC_SIZE: u64 = 16  // base: u64 (+0), used: u32 (+8), refs: u32 (+12)
+
+const FEED_RESERVE: u32 = 65_536
+const POST_RESERVE: u32 = 8192
+const SMALL_RESERVE: u32 = 512
+
+// 4 KiB partial-read chunk freelist (avoids mmap/munmap on split packets; capped at 2 MiB)
+const PART_CHUNK_SZ: u64 = 4096
+const PART_CHUNK_CAP_U16: u16 = 32 // 32 * 128 = 4096
+const PART_POOL_CAP: u64 = 512
+const MAX_REQ_BUF: u64 = 1_065_984 // 16 KiB head + 1 MiB body + margin
+
+// Pass read-batch buffer (max ANSWERS = 1024)
+const MAX_ANSWERS: u64 = 1024
+
+// ENOBUFS recovery queue (8B per entry: slot: u32, gen_ring: u32)
+const ENOBUFS_CAP: u64 = 8192
+const ENOBUFS_MAX_ROUNDS: u32 = 8
+const ENOBUFS_PER_RING: u32 = 1024
+
+// CQE user_data tag (bits 60..63)
+const UD_IGNORE: u64 = 0
+const UD_ACCEPT: u64 = 1
+const UD_RECV_MSHOT: u64 = 2
+const UD_RECV_ONESHOT: u64 = 3
+const UD_SEND: u64 = 4
+const UD_CLOSE: u64 = 5
+const UD_EVENTFD: u64 = 6
+
+// ServerState layout (allocated in one 64 KiB mmap page, pointer saved at SLOT_SERVER)
+const ST_RINGS_PTR: u64 = 0          // u64: 12 * 256B = 3072B
+const ST_NUM_RINGS: u64 = 8          // u64
+const ST_ACCEPT_RING: u64 = 16       // u64
+const ST_NSLOTS: u64 = 24            // u32
+const ST_RR_RING: u64 = 32           // u64
+const ST_START_MS: u64 = 40          // u64
+const ST_LAST_COMMIT_MS: u64 = 48    // u64
+const ST_READY_PTR: u64 = 72         // u64
+const ST_READY_HEAD: u64 = 80        // u64
+const ST_READY_TAIL: u64 = 88        // u64
+const ST_HELD_PTR: u64 = 96          // u64
+const ST_HELD_LEN: u64 = 104         // u64
+const ST_HELD_CREATES: u64 = 112     // u64
+const ST_WRITE_ARENA: u64 = 120      // u64
+const ST_WRITE_USED: u64 = 128       // u64
+const ST_STAGED_PTR: u64 = 136       // u64
+const ST_ARENAS_PTR: u64 = 144       // u64
+const ST_CUR_ARENA: u64 = 152        // u64
+const ST_SCRATCH_PTR: u64 = 160      // u64 (16 KiB: parse scratch + ParsedReq + temp)
+const ST_BATCH_FEED: u64 = 168       // u64 (MAX_ANSWERS * 24B)
+const ST_BATCH_POST: u64 = 176       // u64 (MAX_ANSWERS * 24B)
+const ST_ENOBUFS_PTR: u64 = 184      // u64 (ENOBUFS_CAP * 8B)
+const ST_ENOBUFS_LEN: u64 = 192      // u64
+const ST_PART_POOL_PTR: u64 = 200    // u64 (PART_POOL_CAP * 8B)
+const ST_PART_POOL_LEN: u64 = 208    // u64
+const ST_EFD_BUF: u64 = 216          // u64 (8B eventfd read buffer)
+const ST_CK_EFD: u64 = 224           // i32
+const ST_EFD_ARMED: u64 = 228        // u32
+const ST_CFG_ANSWERS: u64 = 232      // u64
+const ST_CFG_WWIN: u64 = 240         // u64
+const ST_CFG_WWIN_BATCH: u64 = 248   // u64
+const ST_CFG_WAIT_US: u64 = 256      // u64
+const ST_CFG_WAIT_MIN: u64 = 264     // u64
+const ST_LISTEN_FDS: u64 = 272       // 8 * i32 = 32B (offsets 272..303)
+const ST_NOW_MS: u64 = 304           // u64
+const ST_NOW_SEC: u64 = 312          // i64
+const ST_LIKE_TS_BUF: u64 = 320      // 32B UTC timestamp scratch
+const ST_OPT_SCRATCH: u64 = 352      // 16B setsockopt scratch
+const ST_OUT_PTR_TMP: u64 = 368      // 16B out_ptr/out_len scratch
+const ST_ACCEPT_INFLIGHT: u64 = 400  // 12 * 8 * u16 = 192B per-ring per-listener accept counts
+const ST_TOTAL_SIZE: u64 = 4096
+
+// Scratch layout inside ST_SCRATCH_PTR (16 KiB):
+// +0..+12287: parse_request scratch (>= 8192B required by srv.http.parse_request)
+// +12288..+12351: ParsedReq output struct (64B)
+const SCRATCH_PARSE_OFF: u64 = 0
+const SCRATCH_REQ_OFF: u64 = 12288
+
+// Readiness flag on STATE_PAGE_ADDR + SLOT_SERVER + 8 (for --train sync)
+pub const READY_FLAG_OFF: u64 = 8
+
+// ============================================================================
+// IPv4 & Env Helpers
+// ============================================================================
+
+/// Parses an IPv4 string (`"0.0.0.0"`, `"127.0.0.1"`, `"localhost"`, or dotted quad)
+/// into network-byte-order `u32` (suitable for `SockaddrIn.sin_addr`).
+@overflow(wrap)
+pub fn parse_ipv4(ptr: u64, len: u64) -> u32 needs { std.Unsafe } {
+    if ptr == 0 || len == 0 {
+        return 0
+    }
+    // Check "localhost" (9 bytes) -> 127.0.0.1
+    if len == 9
+        && srv.sys.rd_u8(ptr) == 'l'
+        && srv.sys.rd_u8(ptr + 1) == 'o'
+        && srv.sys.rd_u8(ptr + 2) == 'c'
+        && srv.sys.rd_u8(ptr + 3) == 'a'
+        && srv.sys.rd_u8(ptr + 4) == 'l'
+        && srv.sys.rd_u8(ptr + 5) == 'h'
+        && srv.sys.rd_u8(ptr + 6) == 'o'
+        && srv.sys.rd_u8(ptr + 7) == 's'
+        && srv.sys.rd_u8(ptr + 8) == 't'
+    {
+        return 0x0100_007F
+    }
+    let out: u32 = 0
+    let shift: u32 = 0
+    let acc: u32 = 0
+    let digits: u32 = 0
+    let parts: u32 = 0
+    let i: u64 = 0
+    while i < len {
+        let ch = srv.sys.rd_u8(ptr + i)
+        if ch >= '0' && ch <= '9' {
+            acc = acc * 10 + (ch - '0').to_u32()
+            if acc > 255 { return 0 }
+            digits += 1
+        } else if ch == '.' {
+            if digits == 0 || parts >= 3 { return 0 }
+            out = out | (acc << shift)
+            shift += 8
+            acc = 0
+            digits = 0
+            parts += 1
+        } else {
+            return 0
+        }
+        i += 1
+    }
+    if digits == 0 || parts != 3 {
+        return 0
+    }
+    out | (acc << 24)
+}
+
+@overflow(wrap)
+priv fn env_u64(name: std.ffi.CStr, def_val: u64, lo: u64, hi: u64) -> u64 needs { std.Unsafe, srv.sys.Linux } {
+    let p = srv.sys.Linux.getenv_cstr(name)
+    if p == 0 { return def_val }
+    let n = srv.sys.cstr_len(p)
+    if n == 0 || n > 12 { return def_val }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = srv.sys.rd_u8(p + i)
+        if c < '0' || c > '9' { return def_val }
+        v = v * 10 + (c - '0').to_u64()
+        i += 1
+    }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+// ============================================================================
+// Inline Bit-Packing & Ring/Conn Accessors
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn make_ud(kind: u64, gen: u32, slot: u32) -> u64 {
+    (kind << 60) | ((gen.to_u64() & 0x0FFF_FFFF) << 32) | slot.to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ud_kind(ud: u64) -> u64 {
+    ud >> 60
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ud_gen(ud: u64) -> u32 {
+    ((ud >> 32) & 0x0FFF_FFFF).to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ud_slot(ud: u64) -> u32 {
+    (ud & 0xFFFF_FFFF).to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ring_at(st: u64, idx: u64) -> u64 needs { std.Unsafe } {
+    srv.sys.rd_u64(st + ST_RINGS_PTR) + idx * srv.uring.RING_SIZE
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn conn_at(ring_ptr: u64, slot: u32) -> u64 needs { std.Unsafe } {
+    srv.sys.rd_u64(ring_ptr + srv.uring.R_CONNS_PTR) + slot.to_u64() * CONN_SIZE
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn accept_infl_ptr(st: u64, ring_idx: u64, lidx: u64) -> u64 {
+    st + ST_ACCEPT_INFLIGHT + (ring_idx * NUM_LISTENERS + lidx) * 2
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn per_listener_depth(nslots: u32) -> u16 {
+    let max_d = nslots >> 3
+    let d0 = if TARGET_ACCEPTS > max_d { max_d } else { TARGET_ACCEPTS }
+    let d = if d0 < 16 { 16u32 } else { d0 }
+    let per_l = d / NUM_LISTENERS.to_u32()
+    if per_l < 2 { 2u16 } else { per_l.to_u16() }
+}
+
+// ============================================================================
+// 2 MiB MADV_COLLAPSE THP Refcounted Output Arenas
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn arena_desc(st: u64, id: u64) -> u64 needs { std.Unsafe } {
+    srv.sys.rd_u64(st + ST_ARENAS_PTR) + id * ARENA_DESC_SIZE
+}
+
+/// Allocates `size` bytes from a 2 MiB THP output arena and bumps its refcount.
+/// Writes `(arena_id: u64)` to `out_aid_ptr`. Returns 0 on total exhaustion.
+@inline(always)
+@overflow(wrap)
+priv fn arena_alloc(st: u64, size: u32, out_aid_ptr: u64) -> u64 needs { std.Unsafe, srv.sys.Linux } {
+    let need = (size + 15) & ~15u32
+    let cur = srv.sys.rd_u64(st + ST_CUR_ARENA)
+    let d0 = arena_desc(st, cur)
+    let base0 = srv.sys.rd_u64(d0 + 0)
+    let used0 = srv.sys.rd_u32(d0 + 8)
+    let refs0 = srv.sys.rd_u32(d0 + 12)
+    if base0 != 0 {
+        let u0 = if refs0 == 0 { 0u32 } else { used0 }
+        if u0 + need <= ARENA_SIZE {
+            srv.sys.wr_u32(d0 + 8, u0 + need)
+            srv.sys.wr_u32(d0 + 12, refs0 + 1)
+            srv.sys.wr_u64(out_aid_ptr, cur)
+            return base0 + u0.to_u64()
+        }
+    }
+    arena_alloc_slow(st, need, out_aid_ptr)
+}
+
+@overflow(wrap)
+priv fn arena_alloc_slow(st: u64, need: u32, out_aid_ptr: u64) -> u64 needs { std.Unsafe, srv.sys.Linux } {
+    // Pass 1: find an already-mapped arena with refs == 0 (instant reset) or free tail space
+    let i: u64 = 0
+    while i < ARENA_COUNT {
+        let d = arena_desc(st, i)
+        let base = srv.sys.rd_u64(d + 0)
+        if base != 0 {
+            let refs = srv.sys.rd_u32(d + 12)
+            let used = if refs == 0 { 0u32 } else { srv.sys.rd_u32(d + 8) }
+            if used + need <= ARENA_SIZE {
+                srv.sys.wr_u32(d + 8, used + need)
+                srv.sys.wr_u32(d + 12, refs + 1)
+                srv.sys.wr_u64(st + ST_CUR_ARENA, i)
+                srv.sys.wr_u64(out_aid_ptr, i)
+                return base + used.to_u64()
+            }
+        }
+        i += 1
+    }
+    // Pass 2: lazily map a fresh 2 MiB MADV_COLLAPSE THP arena
+    let j: u64 = 0
+    while j < ARENA_COUNT {
+        let d = arena_desc(st, j)
+        if srv.sys.rd_u64(d + 0) == 0 {
+            let mem = srv.sys.mmap_thp(ARENA_SIZE.to_u64())
+            if mem == 0 {
+                return 0
+            }
+            srv.sys.wr_u64(d + 0, mem)
+            srv.sys.wr_u32(d + 8, need)
+            srv.sys.wr_u32(d + 12, 1)
+            srv.sys.wr_u64(st + ST_CUR_ARENA, j)
+            srv.sys.wr_u64(out_aid_ptr, j)
+            return mem
+        }
+        j += 1
+    }
+    0
+}
+
+/// Shrinks the most recent reservation on arena `aid` down to exact `end_ptr` (16B aligned).
+@inline(always)
+@overflow(wrap)
+priv fn arena_shrink(st: u64, aid: u64, end_ptr: u64) needs { std.Unsafe } {
+    if aid >= ARENA_COUNT { return }
+    let d = arena_desc(st, aid)
+    let base = srv.sys.rd_u64(d + 0)
+    if end_ptr >= base {
+        let off = ((end_ptr - base) + 15) & ~15u64
+        if off <= ARENA_SIZE.to_u64() {
+            srv.sys.wr_u32(d + 8, off.to_u32())
+        }
+    }
+}
+
+/// Cancels an unused reservation on arena `aid` (restoring `used` back to `slot_base`).
+/// Unmaps excess arenas (`aid >= MAX_RETAINED_ARENAS`) once `refs == 0`.
+@inline(always)
+@overflow(wrap)
+priv fn arena_cancel(st: u64, aid: u64, slot_base: u64) needs { std.Unsafe, srv.sys.Linux } {
+    if aid >= ARENA_COUNT { return }
+    let d = arena_desc(st, aid)
+    let base = srv.sys.rd_u64(d + 0)
+    let refs = srv.sys.rd_u32(d + 12)
+    let nrefs = if refs > 0 { refs - 1 } else { 0u32 }
+    srv.sys.wr_u32(d + 12, nrefs)
+    if nrefs == 0 {
+        srv.sys.wr_u32(d + 8, 0)
+        if aid >= MAX_RETAINED_ARENAS && base != 0 {
+            let _ = srv.sys.Linux.munmap(base, ARENA_SIZE.to_u64())
+            srv.sys.wr_u64(d + 0, 0)
+            if srv.sys.rd_u64(st + ST_CUR_ARENA) == aid {
+                srv.sys.wr_u64(st + ST_CUR_ARENA, 0)
+            }
+        }
+    } else if slot_base >= base && (slot_base - base) <= ARENA_SIZE.to_u64() {
+        srv.sys.wr_u32(d + 8, (slot_base - base).to_u32())
+    }
+}
+
+/// Decrements refcount on arena `aid`; resets `used = 0` immediately when `refs == 0`,
+/// and unmaps excess burst arenas (`aid >= MAX_RETAINED_ARENAS`) so steady-state RSS stays <= 8 MiB.
+@inline(always)
+@overflow(wrap)
+priv fn arena_unref(st: u64, aid: u32) needs { std.Unsafe, srv.sys.Linux } {
+    let aid64 = aid.to_u64()
+    if aid64 >= ARENA_COUNT { return }
+    let d = arena_desc(st, aid64)
+    let refs = srv.sys.rd_u32(d + 12)
+    if refs <= 1 {
+        srv.sys.wr_u32(d + 12, 0)
+        srv.sys.wr_u32(d + 8, 0)
+        if aid64 >= MAX_RETAINED_ARENAS {
+            let base = srv.sys.rd_u64(d + 0)
+            if base != 0 {
+                let _ = srv.sys.Linux.munmap(base, ARENA_SIZE.to_u64())
+                srv.sys.wr_u64(d + 0, 0)
+                if srv.sys.rd_u64(st + ST_CUR_ARENA) == aid64 {
+                    srv.sys.wr_u64(st + ST_CUR_ARENA, 0)
+                }
+            }
+        }
+    } else {
+        srv.sys.wr_u32(d + 12, refs - 1)
+    }
+}
+
+// ============================================================================
+// Partial-Read Buffer Pool (4 KiB fast pool + mmap fallback for large POSTs)
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn part_alloc_4k(st: u64) -> u64 needs { std.Unsafe, srv.sys.Linux } {
+    let plen = srv.sys.rd_u64(st + ST_PART_POOL_LEN)
+    if plen > 0 {
+        let pool = srv.sys.rd_u64(st + ST_PART_POOL_PTR)
+        let nl = plen - 1
+        srv.sys.wr_u64(st + ST_PART_POOL_LEN, nl)
+        return srv.sys.rd_u64(pool + nl * 8)
+    }
+    srv.sys.mmap_anon(PART_CHUNK_SZ)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn conn_free_part(st: u64, conn: u64) needs { std.Unsafe, srv.sys.Linux } {
+    let p = srv.sys.rd_u64(conn + C_PART_PTR)
+    if p == 0 { return }
+    let cap_u16 = srv.sys.rd_u16(conn + C_PART_CAP_U16)
+    srv.sys.wr_u64(conn + C_PART_PTR, 0)
+    srv.sys.wr_i32(conn + C_PART_LEN, 0)
+    srv.sys.wr_u16(conn + C_PART_CAP_U16, 0)
+    if cap_u16 == PART_CHUNK_CAP_U16 {
+        let plen = srv.sys.rd_u64(st + ST_PART_POOL_LEN)
+        if plen < PART_POOL_CAP {
+            let pool = srv.sys.rd_u64(st + ST_PART_POOL_PTR)
+            srv.sys.wr_u64(pool + plen * 8, p)
+            srv.sys.wr_u64(st + ST_PART_POOL_LEN, plen + 1)
+            return
+        }
+    }
+    let cap_bytes = cap_u16.to_u64() * 128
+    if cap_bytes > 0 {
+        let _ = srv.sys.Linux.munmap(p, cap_bytes)
+    }
+}
+
+/// Ensures `conn.part_ptr` has capacity >= `need_cap` (clamped to MAX_REQ_BUF).
+/// Returns 1 on success, 0 if request exceeds max allowed size or OOM.
+@overflow(wrap)
+priv fn conn_ensure_part(st: u64, conn: u64, need_cap: u64) -> u8 needs { std.Unsafe, srv.sys.Linux } {
+    if need_cap > MAX_REQ_BUF {
+        return 0
+    }
+    let old_p = srv.sys.rd_u64(conn + C_PART_PTR)
+    let old_cap_u16 = srv.sys.rd_u16(conn + C_PART_CAP_U16)
+    let old_cap = old_cap_u16.to_u64() * 128
+    if old_p != 0 && old_cap >= need_cap {
+        return 1
+    }
+    let new_cap: u64 = if need_cap <= PART_CHUNK_SZ {
+        PART_CHUNK_SZ
+    } else {
+        // Round up to 4 KiB page boundary
+        let doubled = if old_cap * 2 > need_cap { old_cap * 2 } else { need_cap }
+        let capped = if doubled > MAX_REQ_BUF { MAX_REQ_BUF } else { doubled }
+        (capped + 4095) & ~4095u64
+    }
+    let new_p = if new_cap == PART_CHUNK_SZ {
+        part_alloc_4k(st)
+    } else {
+        srv.sys.mmap_anon(new_cap)
+    }
+    if new_p == 0 {
+        return 0
+    }
+    let old_len_i = srv.sys.rd_i32(conn + C_PART_LEN)
+    if old_p != 0 && old_len_i > 0 {
+        srv.sys.copy_bytes(new_p, old_p, old_len_i.to_u64())
+    }
+    if old_p != 0 {
+        if old_cap_u16 == PART_CHUNK_CAP_U16 {
+            let plen = srv.sys.rd_u64(st + ST_PART_POOL_LEN)
+            if plen < PART_POOL_CAP {
+                let pool = srv.sys.rd_u64(st + ST_PART_POOL_PTR)
+                srv.sys.wr_u64(pool + plen * 8, old_p)
+                srv.sys.wr_u64(st + ST_PART_POOL_LEN, plen + 1)
+            } else {
+                let _ = srv.sys.Linux.munmap(old_p, old_cap)
+            }
+        } else if old_cap > 0 {
+            let _ = srv.sys.Linux.munmap(old_p, old_cap)
+        }
+    }
+    srv.sys.wr_u64(conn + C_PART_PTR, new_p)
+    srv.sys.wr_u16(conn + C_PART_CAP_U16, (new_cap / 128).to_u16())
+    1
+}
+
+/// Appends `[src .. src + n]` to `conn.part_ptr`. Returns 1 on ok, 0 on overflow/OOM.
+@inline(always)
+@overflow(wrap)
+priv fn conn_append_part(st: u64, conn: u64, src: u64, n: u64) -> u8 needs { std.Unsafe, srv.sys.Linux } {
+    if n == 0 { return 1 }
+    let cur_len_i = srv.sys.rd_i32(conn + C_PART_LEN)
+    let cur_len = if cur_len_i > 0 { cur_len_i.to_u64() } else { 0u64 }
+    let total = cur_len + n
+    if conn_ensure_part(st, conn, total) == 0 {
+        return 0
+    }
+    let p = srv.sys.rd_u64(conn + C_PART_PTR)
+    srv.sys.copy_bytes(p + cur_len, src, n)
+    srv.sys.wr_i32(conn + C_PART_LEN, total.to_i32())
+    1
+}
+
+// ============================================================================
+// Send & Close Helpers
+// ============================================================================
+
+/// Initiates `IORING_OP_SEND` on `(ring_idx, slot)` for `[buf .. buf + len]` backed by `aid`.
+@inline(always)
+@overflow(wrap)
+priv fn conn_start_send(st: u64, ring_idx: u64, slot: u32, buf: u64, len: u64, aid: u32, close_after: u8) needs { std.Unsafe, srv.sys.Linux } {
+    let ring = ring_at(st, ring_idx)
+    let conn = conn_at(ring, slot)
+    let flags = srv.sys.rd_u16(conn + C_FLAGS)
+    if (flags & CF_ALIVE) == 0 || (flags & CF_CLOSING) != 0 {
+        arena_unref(st, aid)
+        return
+    }
+    let gen = srv.sys.rd_u32(conn + C_GEN)
+    let len32 = (len & 0x00FF_FFFF).to_u32()
+    let packed = ((aid & 0xFF) << 24) | len32
+    let nflags = (flags & ~CF_REQ_INFLIGHT) | CF_SENDING | (if close_after != 0 { CF_CLOSE_AFTER_SEND } else { 0u16 })
+    srv.sys.wr_u64(conn + C_SEND_PTR, buf)
+    srv.sys.wr_u32(conn + C_SEND_LEN_ARENA, packed)
+    srv.sys.wr_u16(conn + C_FLAGS, nflags)
+    let ud = make_ud(UD_SEND, gen, slot)
+    if srv.uring.push_send_direct(ring, slot, buf, len32, ud) == 0 {
+        // SQ completely jammed even after flush: unref and close cleanly
+        srv.sys.wr_u64(conn + C_SEND_PTR, 0)
+        srv.sys.wr_u32(conn + C_SEND_LEN_ARENA, ARENA_CONST << 24)
+        srv.sys.wr_u16(conn + C_FLAGS, nflags & ~CF_SENDING)
+        arena_unref(st, aid)
+        conn_close(st, ring_idx, slot)
+    }
+}
+
+/// Sends a pre-built zero-copy constant error response (`arena_id = ARENA_CONST`).
+@inline(always)
+@overflow(wrap)
+priv fn conn_send_const(st: u64, ring_idx: u64, slot: u32, err_code: i32, keep_alive: u8) needs { std.Unsafe, srv.sys.Linux } {
+    let ka: u8 = if err_code == srv.http.ERR_BAD_REQ || err_code == srv.http.ERR_INTERNAL { 0 } else { keep_alive }
+    let tmp = st + ST_OUT_PTR_TMP
+    srv.http.get_const_resp(err_code, ka, tmp, tmp + 8)
+    let ptr = srv.sys.rd_u64(tmp)
+    let len = srv.sys.rd_u64(tmp + 8)
+    let close_after: u8 = if ka == 0 { 1 } else { 0 }
+    if ptr != 0 && len > 0 {
+        conn_start_send(st, ring_idx, slot, ptr, len, ARENA_CONST, close_after)
+    } else {
+        conn_close(st, ring_idx, slot)
+    }
+}
+
+/// Gracefully closes `(ring_idx, slot)`. If a `SEND` is in flight, defers close until `UD_SEND` finishes
+/// so the THP arena refcount is guaranteed to release before the direct slot is reused.
+@inline(always)
+@overflow(wrap)
+priv fn conn_close(st: u64, ring_idx: u64, slot: u32) needs { std.Unsafe, srv.sys.Linux } {
+    let ring = ring_at(st, ring_idx)
+    let conn = conn_at(ring, slot)
+    let flags = srv.sys.rd_u16(conn + C_FLAGS)
+    if (flags & CF_CLOSING) != 0 || (flags & CF_ALIVE) == 0 {
+        return
+    }
+    if (flags & CF_SENDING) != 0 {
+        // Defer close until active SEND completes and unrefs arena
+        srv.sys.wr_u16(conn + C_FLAGS, flags | CF_CLOSE_AFTER_SEND)
+        return
+    }
+    srv.sys.wr_u16(conn + C_FLAGS, (flags & ~CF_ALIVE) | CF_CLOSING)
+    conn_free_part(st, conn)
+    let gen = srv.sys.rd_u32(conn + C_GEN)
+    let ud = make_ud(UD_CLOSE, gen, slot)
+    if srv.uring.push_shutdown_close_linked(ring, slot, ud) == 0 {
+        let _ = srv.uring.push_close_direct(ring, slot, ud)
+    }
+}
+
+// ============================================================================
+// ReadyReq Queue (524,288-slot ring buffer) & HeldWrite Queue
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn ready_push(st: u64, ring_idx: u64, slot: u32, gen: u32, kind: u8, keep_alive: u8, post_id: i64, now_ms: u32) -> u8 needs { std.Unsafe } {
+    let head = srv.sys.rd_u64(st + ST_READY_HEAD)
+    let tail = srv.sys.rd_u64(st + ST_READY_TAIL)
+    if (tail - head) >= READY_CAP {
+        return 0
+    }
+    let dst = srv.sys.rd_u64(st + ST_READY_PTR) + (tail & READY_MASK) * READY_SIZE
+    srv.sys.wr_i64(dst + RQ_POST_ID, post_id)
+    srv.sys.wr_u32(dst + RQ_SLOT, slot)
+    srv.sys.wr_u32(dst + RQ_GEN, gen)
+    srv.sys.wr_u32(dst + RQ_QUEUED_MS, now_ms)
+    srv.sys.wr_u8(dst + RQ_RING_IDX, (ring_idx & 0xFF).to_u8())
+    srv.sys.wr_u8(dst + RQ_KIND, kind)
+    srv.sys.wr_u8(dst + RQ_FLAGS, keep_alive)
+    srv.sys.wr_u8(dst + RQ_PAD, 0)
+    srv.sys.wr_u64(st + ST_READY_TAIL, tail + 1)
+    1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn held_push(
+    st: u64,
+    ring_idx: u64,
+    slot: u32,
+    gen: u32,
+    uid: i64,
+    post_id: i64,
+    body_ptr: u64,
+    body_len: u32,
+    uname_ptr: u64,
+    uname_len: u32,
+    is_like: u8,
+    keep_alive: u8,
+    post_verified: u8,
+    now_ms: u32,
+) -> u8 needs { std.Unsafe, srv.sys.Linux } {
+    let hlen = srv.sys.rd_u64(st + ST_HELD_LEN)
+    if hlen >= HELD_CAP {
+        return 0
+    }
+    let bl = if body_len > 4095 { 4095u32 } else { body_len }
+    let ul = if uname_len > 4095 { 4095u32 } else { uname_len }
+    let wused = srv.sys.rd_u64(st + ST_WRITE_USED)
+    let need = bl.to_u64() + ul.to_u64()
+    if wused + need > WRITE_ARENA_CAP {
+        return 0
+    }
+    let wbase = srv.sys.rd_u64(st + ST_WRITE_ARENA)
+    let body_off = wused.to_u32()
+    if bl > 0 && body_ptr != 0 {
+        srv.sys.copy_bytes(wbase + wused, body_ptr, bl.to_u64())
+    }
+    let uname_off = (wused + bl.to_u64()).to_u32()
+    if ul > 0 && uname_ptr != 0 {
+        srv.sys.copy_bytes(wbase + wused + bl.to_u64(), uname_ptr, ul.to_u64())
+    }
+    srv.sys.wr_u64(st + ST_WRITE_USED, wused + need)
+
+    let dst = srv.sys.rd_u64(st + ST_HELD_PTR) + hlen * HELD_SIZE
+    let packed: u32 = (bl & 0xFFF)
+        | ((ul & 0xFFF) << 12)
+        | ((ring_idx.to_u32() & 0xF) << 24)
+        | ((is_like.to_u32() & 1) << 28)
+        | ((keep_alive.to_u32() & 1) << 29)
+        | ((post_verified.to_u32() & 1) << 30)
+    srv.sys.wr_u32(dst + HW_SLOT, slot)
+    srv.sys.wr_u32(dst + HW_GEN, gen)
+    srv.sys.wr_i64(dst + HW_UID, uid)
+    srv.sys.wr_i64(dst + HW_POST_ID, post_id)
+    srv.sys.wr_u32(dst + HW_BODY_OFF, body_off)
+    srv.sys.wr_u32(dst + HW_UNAME_OFF, uname_off)
+    srv.sys.wr_u32(dst + HW_QUEUED_MS, now_ms)
+    srv.sys.wr_u32(dst + HW_PACKED, packed)
+
+    srv.sys.wr_u64(st + ST_HELD_LEN, hlen + 1)
+    if is_like == 0 {
+        srv.sys.wr_u64(st + ST_HELD_CREATES, srv.sys.rd_u64(st + ST_HELD_CREATES) + 1)
+    }
+    1
+}
+
+// ============================================================================
+// HTTP Parsing & Request Dispatch
+// ============================================================================
+
+/// Dispatches one parsed HTTP request on `(ring_idx, slot)`.
+@overflow(wrap)
+priv fn dispatch_parsed_req(st: u64, ring_idx: u64, slot: u32, req: srv.http.ParsedReq) needs { std.Unsafe, srv.sys.Linux, srv.sys.Sqlite } {
+    let ring = ring_at(st, ring_idx)
+    let conn = conn_at(ring, slot)
+    let gen = srv.sys.rd_u32(conn + C_GEN)
+    let ka = req.keep_alive
+
+    // 1) Pre-validated error replies (400 / 401 / 404)
+    if req.err_code != 0 {
+        conn_send_const(st, ring_idx, slot, req.err_code.to_i32(), ka)
+        return
+    }
+
+    let route = req.route
+    if route == srv.http.ROUTE_NOT_FOUND {
+        conn_send_const(st, ring_idx, slot, srv.http.ERR_NOT_FOUND, ka)
+        return
+    }
+
+    // 2) Immediate GET /health
+    if route == srv.http.ROUTE_HEALTH {
+        let ok = srv.db.check_health()
+        let now_ms = srv.sys.rd_u64(st + ST_NOW_MS)
+        let start_ms = srv.sys.rd_u64(st + ST_START_MS)
+        let uptime_s: i64 = if now_ms >= start_ms { ((now_ms - start_ms) / 1000).to_i64() } else { 0 }
+        let tmp = st + ST_OUT_PTR_TMP
+        let buf = arena_alloc(st, SMALL_RESERVE, tmp)
+        if buf == 0 {
+            conn_send_const(st, ring_idx, slot, srv.http.ERR_INTERNAL, 0)
+            return
+        }
+        let aid = srv.sys.rd_u64(tmp)
+        let resp_len = srv.http.write_health_resp(buf, ok, uptime_s, ka)
+        arena_shrink(st, aid, buf + resp_len)
+        conn_start_send(st, ring_idx, slot, buf, resp_len, aid.to_u32(), if ka == 0 { 1 } else { 0 })
+        return
+    }
+
+    let now_ms32 = (srv.sys.rd_u64(st + ST_NOW_MS) & 0xFFFF_FFFF).to_u32()
+
+    // 3) Read routes -> push into ReadyReq ring for DelACK Shield + holyphp micro-phase batching
+    if route == srv.http.ROUTE_FEED || route == srv.http.ROUTE_POST_GET {
+        let flags = srv.sys.rd_u16(conn + C_FLAGS)
+        srv.sys.wr_u16(conn + C_FLAGS, flags | CF_REQ_INFLIGHT)
+        if ready_push(st, ring_idx, slot, gen, route, ka, req.post_id, now_ms32) == 0 {
+            srv.sys.wr_u16(conn + C_FLAGS, flags)
+            conn_send_const(st, ring_idx, slot, srv.http.ERR_INTERNAL, 0)
+        }
+        return
+    }
+
+    // 4) POST /posts/:id/like -> always check existence under TX_READ (O(1) on feed posts,
+    //    dedicated scratch cursor on miss); pack post_verified in bit 30 to skip re-seek in TX_WRITE!
+    if route == srv.http.ROUTE_POST_LIKE {
+        let post_verified: u8 = 0
+        if srv.db.ensure_read_tx() == 0 {
+            if srv.db.post_exists_in_read(req.post_id) != 0 {
+                post_verified = 1
+            } else if srv.sys.rd_u64(st + ST_HELD_CREATES) == 0 {
+                conn_send_const(st, ring_idx, slot, srv.http.ERR_POST_NOT_FOUND, ka)
+                return
+            }
+        }
+        if srv.sys.rd_u64(st + ST_HELD_LEN) >= HELD_CAP {
+            flush_write_batch(st)
+        }
+        let flags = srv.sys.rd_u16(conn + C_FLAGS)
+        srv.sys.wr_u16(conn + C_FLAGS, flags | CF_REQ_INFLIGHT)
+        if held_push(st, ring_idx, slot, gen, req.uid, req.post_id, 0, 0, 0, 0, 1, ka, post_verified, now_ms32) == 0 {
+            srv.sys.wr_u16(conn + C_FLAGS, flags)
+            conn_send_const(st, ring_idx, slot, srv.http.ERR_INTERNAL, 0)
+        }
+        return
+    }
+
+    // 5) POST /posts -> stage pre-validated body & username in 16 MiB write bump arena
+    if route == srv.http.ROUTE_POST_CREATE {
+        let need = req.body_len.to_u64() + req.uname_len.to_u64()
+        if srv.sys.rd_u64(st + ST_HELD_LEN) >= HELD_CAP
+            || srv.sys.rd_u64(st + ST_WRITE_USED) + need > WRITE_ARENA_CAP
+        {
+            flush_write_batch(st)
+        }
+        let flags = srv.sys.rd_u16(conn + C_FLAGS)
+        srv.sys.wr_u16(conn + C_FLAGS, flags | CF_REQ_INFLIGHT)
+        if held_push(
+            st,
+            ring_idx,
+            slot,
+            gen,
+            req.uid,
+            0,
+            req.body_ptr,
+            req.body_len,
+            req.uname_ptr,
+            req.uname_len,
+            0,
+            ka,
+            0,
+            now_ms32,
+        ) == 0 {
+            srv.sys.wr_u16(conn + C_FLAGS, flags)
+            conn_send_const(st, ring_idx, slot, srv.http.ERR_INTERNAL, 0)
+        }
+        return
+    }
+
+    conn_send_const(st, ring_idx, slot, srv.http.ERR_NOT_FOUND, ka)
+}
+
+/// Attempts to parse one HTTP request from `conn.part_ptr`.
+@overflow(wrap)
+priv fn try_parse_conn_buf(st: u64, ring_idx: u64, slot: u32) needs { std.Unsafe, srv.sys.Linux, srv.sys.Sqlite } {
+    let ring = ring_at(st, ring_idx)
+    let conn = conn_at(ring, slot)
+    let flags = srv.sys.rd_u16(conn + C_FLAGS)
+    if (flags & CF_ALIVE) == 0 || (flags & CF_CLOSING) != 0 {
+        return
+    }
+    if (flags & (CF_SENDING | CF_REQ_INFLIGHT)) != 0 {
+        return
+    }
+    let plen_i = srv.sys.rd_i32(conn + C_PART_LEN)
+    if plen_i <= 0 {
+        srv.sys.wr_u16(conn + C_FLAGS, flags & ~CF_HAS_PENDING)
+        return
+    }
+    let pbuf = srv.sys.rd_u64(conn + C_PART_PTR)
+    if pbuf == 0 {
+        srv.sys.wr_i32(conn + C_PART_LEN, 0)
+        return
+    }
+    let plen = plen_i.to_u64()
+    let now_sec = srv.sys.rd_i64(st + ST_NOW_SEC)
+    let scratch = srv.sys.rd_u64(st + ST_SCRATCH_PTR)
+    let req_out = scratch + SCRATCH_REQ_OFF
+    let rc = srv.http.parse_request(pbuf, plen, now_sec, scratch + SCRATCH_PARSE_OFF, req_out)
+    if rc == srv.http.PARSE_INCOMPLETE {
+        srv.sys.wr_u16(conn + C_FLAGS, flags & ~CF_HAS_PENDING)
+        return
+    }
+    if rc == srv.http.PARSE_BAD_REQ {
+        conn_free_part(st, conn)
+        conn_send_const(st, ring_idx, slot, srv.http.ERR_BAD_REQ, 0)
+        return
+    }
+    // PARSE_OK: read ParsedReq before shifting/freeing part_ptr (note: body/uname are inside scratch!)
+    let req = std.ffi.Ptr.from_raw<srv.http.ParsedReq>(req_out).read()
+    let consumed = req.consumed.to_u64()
+    if consumed >= plen {
+        // Consumed all buffered bytes: recycle 4 KiB buffer immediately (0B idle RSS!)
+        conn_free_part(st, conn)
+        srv.sys.wr_u16(conn + C_FLAGS, flags & ~CF_HAS_PENDING)
+    } else {
+        let rem = plen - consumed
+        srv.sys.move_bytes(pbuf, pbuf + consumed, rem)
+        srv.sys.wr_i32(conn + C_PART_LEN, rem.to_i32())
+        srv.sys.wr_u16(conn + C_FLAGS, flags | CF_HAS_PENDING)
+    }
+    dispatch_parsed_req(st, ring_idx, slot, req)
+}
+
+/// Processes newly received bytes `[data_ptr .. data_ptr + data_len]` directly from a pbuf.
+/// Zero-copy fast path when `conn.part_len == 0` and idle!
+@inline(always)
+@overflow(wrap)
+priv fn on_conn_data(st: u64, ring_idx: u64, slot: u32, data_ptr: u64, data_len: u64) needs { std.Unsafe, srv.sys.Linux, srv.sys.Sqlite } {
+    let ring = ring_at(st, ring_idx)
+    let conn = conn_at(ring, slot)
+    let flags = srv.sys.rd_u16(conn + C_FLAGS)
+    if (flags & CF_ALIVE) == 0 || (flags & CF_CLOSING) != 0 {
+        return
+    }
+    let part_len = srv.sys.rd_i32(conn + C_PART_LEN)
+    if part_len == 0 && (flags & (CF_SENDING | CF_REQ_INFLIGHT)) == 0 {
+        // Zero-copy direct parse from provided buffer!
+        let now_sec = srv.sys.rd_i64(st + ST_NOW_SEC)
+        let scratch = srv.sys.rd_u64(st + ST_SCRATCH_PTR)
+        let req_out = scratch + SCRATCH_REQ_OFF
+        let rc = srv.http.parse_request(data_ptr, data_len, now_sec, scratch + SCRATCH_PARSE_OFF, req_out)
+        if rc == srv.http.PARSE_OK {
+            let req = std.ffi.Ptr.from_raw<srv.http.ParsedReq>(req_out).read()
+            let consumed = req.consumed.to_u64()
+            if consumed < data_len {
+                // Pipelined trailing bytes: stash in part_ptr for after SEND finishes
+                if conn_append_part(st, conn, data_ptr + consumed, data_len - consumed) == 0 {
+                    conn_send_const(st, ring_idx, slot, srv.http.ERR_BAD_REQ, 0)
+                    return
+                }
+                srv.sys.wr_u16(conn + C_FLAGS, flags | CF_HAS_PENDING)
+            }
+            dispatch_parsed_req(st, ring_idx, slot, req)
+            return
+        }
+        if rc == srv.http.PARSE_BAD_REQ {
+            conn_send_const(st, ring_idx, slot, srv.http.ERR_BAD_REQ, 0)
+            return
+        }
+        // PARSE_INCOMPLETE: copy into partial buffer
+        if conn_append_part(st, conn, data_ptr, data_len) == 0 {
+            conn_send_const(st, ring_idx, slot, srv.http.ERR_BAD_REQ, 0)
+        }
+        return
+    }
+
+    // Slow path: already has partial bytes or request/send currently in flight
+    if conn_append_part(st, conn, data_ptr, data_len) == 0 {
+        conn_free_part(st, conn)
+        conn_send_const(st, ring_idx, slot, srv.http.ERR_BAD_REQ, 0)
+        return
+    }
+    if (flags & (CF_SENDING | CF_REQ_INFLIGHT)) == 0 {
+        try_parse_conn_buf(st, ring_idx, slot)
+    } else {
+        srv.sys.wr_u16(conn + C_FLAGS, flags | CF_HAS_PENDING)
+    }
+}
+
+// ============================================================================
+// CQE Reaping & Bounded ENOBUFS Recovery
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn enobufs_push(st: u64, ring_idx: u64, slot: u32, gen: u32) needs { std.Unsafe } {
+    let elen = srv.sys.rd_u64(st + ST_ENOBUFS_LEN)
+    if elen >= ENOBUFS_CAP { return }
+    let dst = srv.sys.rd_u64(st + ST_ENOBUFS_PTR) + elen * 8
+    srv.sys.wr_u32(dst + 0, slot)
+    srv.sys.wr_u32(dst + 4, ((ring_idx.to_u32() & 0xF) << 28) | (gen & 0x0FFF_FFFF))
+    srv.sys.wr_u64(st + ST_ENOBUFS_LEN, elen + 1)
+}
+
+/// Reaps up to `max_cqes` completions from `ring_idx`. Returns number of CQEs reaped.
+@overflow(wrap)
+priv fn reap_ring(st: u64, ring_idx: u64, max_cqes: u32) -> u32 needs { std.Unsafe, srv.sys.Linux, srv.sys.Sqlite } {
+    let ring = ring_at(st, ring_idx)
+    let cq_tail_ptr = srv.sys.rd_u64(ring + srv.uring.R_CQ_TAIL_PTR)
+    let cq_tail = srv.sys.rd_u32_acq(cq_tail_ptr)
+    let cq_head = srv.sys.rd_u32(ring + srv.uring.R_CQ_HEAD_LOCAL)
+    let avail = cq_tail - cq_head
+    if avail == 0 {
+        return 0
+    }
+    let to_reap = if avail > max_cqes { max_cqes } else { avail }
+    let cq_mask = srv.sys.rd_u32(ring + srv.uring.R_CQ_MASK)
+    let cqes_ptr = srv.sys.rd_u64(ring + srv.uring.R_CQES_PTR)
+    let pbuf_mem = srv.sys.rd_u64(ring + srv.uring.R_PBUF_MEM_PTR)
+    let nslots = srv.sys.rd_u32(ring + srv.uring.R_NSLOTS)
+
+    let i: u32 = 0
+    while i < to_reap {
+        let cqe = cqes_ptr + ((cq_head + i) & cq_mask).to_u64() * 16
+        let ud = srv.sys.rd_u64(cqe + 0)
+        let res = srv.sys.rd_i32(cqe + 8)
+        let cflags = srv.sys.rd_u32(cqe + 12)
+        let kind = ud_kind(ud)
+
+        if kind == UD_RECV_MSHOT {
+            let slot = ud_slot(ud)
+            let gen = ud_gen(ud)
+            let has_buf = (cflags & srv.sys.IORING_CQE_F_BUFFER) != 0
+            let more = (cflags & srv.sys.IORING_CQE_F_MORE) != 0
+            let bid: u16 = ((cflags >> 16) & 0xFFFF).to_u16()
+
+            if slot < nslots {
+                let conn = conn_at(ring, slot)
+                let cflags_conn = srv.sys.rd_u16(conn + C_FLAGS)
+                let cgen = srv.sys.rd_u32(conn + C_GEN) & 0x0FFF_FFFF
+                if (cflags_conn & CF_ALIVE) != 0 && (cflags_conn & CF_CLOSING) == 0 && cgen == gen {
+                    if !more {
+                        srv.sys.wr_u16(conn + C_FLAGS, cflags_conn & ~CF_RECV_ARMED)
+                    }
+                    if res > 0 && has_buf {
+                        let dptr = pbuf_mem + bid.to_u64() * srv.uring.PBUF_SIZE.to_u64()
+                        on_conn_data(st, ring_idx, slot, dptr, res.to_u64())
+                        srv.uring.pbuf_recycle(ring, bid)
+                        // Re-arm multishot recv if F_MORE was cleared and conn is still alive
+                        if !more {
+                            let nf = srv.sys.rd_u16(conn + C_FLAGS)
+                            if (nf & CF_ALIVE) != 0 && (nf & CF_CLOSING) == 0 && (nf & CF_CLOSE_AFTER_SEND) == 0 {
+                                if srv.uring.push_recv_mshot(ring, slot, make_ud(UD_RECV_MSHOT, cgen, slot)) != 0 {
+                                    srv.sys.wr_u16(conn + C_FLAGS, nf | CF_RECV_ARMED)
+                                }
+                            }
+                        }
+                    } else {
+                        if has_buf {
+                            srv.uring.pbuf_recycle(ring, bid)
+                        }
+                        if res == 0 {
+                            // Peer EOF
+                            let nf = srv.sys.rd_u16(conn + C_FLAGS)
+                            if (nf & (CF_SENDING | CF_REQ_INFLIGHT)) == 0 {
+                                conn_close(st, ring_idx, slot)
+                            } else {
+                                srv.sys.wr_u16(conn + C_FLAGS, nf | CF_CLOSE_AFTER_SEND)
+                            }
+                        } else if res == -srv.sys.ENOBUFS {
+                            // Bounded single-shot MSG_DONTWAIT recovery queue
+                            let nf = srv.sys.rd_u16(conn + C_FLAGS)
+                            srv.sys.wr_u16(conn + C_FLAGS, (nf & ~CF_RECV_ARMED) | CF_NEED_RECV)
+                            enobufs_push(st, ring_idx, slot, cgen)
+                        } else if res == -srv.sys.EAGAIN || res == -srv.sys.EINTR {
+                            if !more {
+                                let nf = srv.sys.rd_u16(conn + C_FLAGS)
+                                if (nf & CF_ALIVE) != 0 && (nf & CF_CLOSING) == 0 {
+                                    if srv.uring.push_recv_mshot(ring, slot, make_ud(UD_RECV_MSHOT, cgen, slot)) != 0 {
+                                        srv.sys.wr_u16(conn + C_FLAGS, nf | CF_RECV_ARMED)
+                                    }
+                                }
+                            }
+                        } else {
+                            conn_close(st, ring_idx, slot)
+                        }
+                    }
+                } else if has_buf {
+                    srv.uring.pbuf_recycle(ring, bid)
+                }
+            } else if has_buf {
+                srv.uring.pbuf_recycle(ring, bid)
+            }
+        } else if kind == UD_SEND {
+            let slot = ud_slot(ud)
+            let gen = ud_gen(ud)
+            if slot < nslots {
+                let conn = conn_at(ring, slot)
+                let cgen = srv.sys.rd_u32(conn + C_GEN) & 0x0FFF_FFFF
+                if cgen == gen {
+                    let sptr = srv.sys.rd_u64(conn + C_SEND_PTR)
+                    let slen_a = srv.sys.rd_u32(conn + C_SEND_LEN_ARENA)
+                    let rem = slen_a & 0x00FF_FFFF
+                    let aid = slen_a >> 24
+                    let cf = srv.sys.rd_u16(conn + C_FLAGS)
+                    if res > 0 && res.to_u32() < rem && (cf & CF_ALIVE) != 0 && (cf & CF_CLOSING) == 0 {
+                        // Partial send: advance pointer and continue with same arena ref
+                        let sent = res.to_u32()
+                        let nptr = sptr + sent.to_u64()
+                        let nrem = rem - sent
+                        srv.sys.wr_u64(conn + C_SEND_PTR, nptr)
+                        srv.sys.wr_u32(conn + C_SEND_LEN_ARENA, (aid << 24) | nrem)
+                        if srv.uring.push_send_direct(ring, slot, nptr, nrem, ud) == 0 {
+                            arena_unref(st, aid)
+                            srv.sys.wr_u64(conn + C_SEND_PTR, 0)
+                            srv.sys.wr_u32(conn + C_SEND_LEN_ARENA, ARENA_CONST << 24)
+                            srv.sys.wr_u16(conn + C_FLAGS, cf & ~CF_SENDING)
+                            conn_close(st, ring_idx, slot)
+                        }
+                    } else {
+                        // Send completed (or errored): release THP arena reference
+                        arena_unref(st, aid)
+                        srv.sys.wr_u64(conn + C_SEND_PTR, 0)
+                        srv.sys.wr_u32(conn + C_SEND_LEN_ARENA, ARENA_CONST << 24)
+                        let nf = cf & ~CF_SENDING
+                        srv.sys.wr_u16(conn + C_FLAGS, nf)
+                        if res <= 0 || (nf & (CF_CLOSE_AFTER_SEND | CF_CLOSING)) != 0 || (nf & CF_ALIVE) == 0 {
+                            if (nf & CF_CLOSING) == 0 {
+                                conn_close(st, ring_idx, slot)
+                            }
+                        } else if (nf & CF_HAS_PENDING) != 0 || srv.sys.rd_i32(conn + C_PART_LEN) > 0 {
+                            // Immediately process next pipelined request!
+                            try_parse_conn_buf(st, ring_idx, slot)
+                        }
+                    }
+                }
+            }
+        } else if kind == UD_ACCEPT {
+            let lidx = ud_slot(ud).to_u64()
+            if lidx < NUM_LISTENERS {
+                let aptr = accept_infl_ptr(st, ring_idx, lidx)
+                let li_cnt = srv.sys.rd_u16(aptr)
+                if li_cnt > 0 {
+                    srv.sys.wr_u16(aptr, li_cnt - 1)
+                }
+            }
+            let inf = srv.sys.rd_u32(ring + srv.uring.R_INFLIGHT_ACCEPTS)
+            let new_inf = if inf > 0 { inf - 1 } else { 0u32 }
+            srv.sys.wr_u32(ring + srv.uring.R_INFLIGHT_ACCEPTS, new_inf)
+
+            if res >= 0 {
+                let slot = res.to_u32()
+                if slot < nslots {
+                    let conn = conn_at(ring, slot)
+                    conn_free_part(st, conn)
+                    let old_gen = srv.sys.rd_u32(conn + C_GEN)
+                    let ngen = (old_gen + 1) & 0x0FFF_FFFF
+                    let gen = if ngen == 0 { 1u32 } else { ngen }
+                    srv.sys.wr_u64(conn + C_PART_PTR, 0)
+                    srv.sys.wr_u64(conn + C_SEND_PTR, 0)
+                    srv.sys.wr_u32(conn + C_GEN, gen)
+                    srv.sys.wr_i32(conn + C_PART_LEN, 0)
+                    srv.sys.wr_u32(conn + C_SEND_LEN_ARENA, ARENA_CONST << 24)
+                    srv.sys.wr_u16(conn + C_PART_CAP_U16, 0)
+                    srv.sys.wr_u16(conn + C_FLAGS, CF_ALIVE | CF_RECV_ARMED)
+                    let oc = srv.sys.rd_u32(ring + srv.uring.R_OPEN_CONNS) + 1
+                    srv.sys.wr_u32(ring + srv.uring.R_OPEN_CONNS, oc)
+                    if srv.uring.push_recv_mshot(ring, slot, make_ud(UD_RECV_MSHOT, gen, slot)) == 0 {
+                        srv.sys.wr_u16(conn + C_FLAGS, CF_ALIVE)
+                        conn_close(st, ring_idx, slot)
+                    }
+                    // Immediately re-arm the EXACT same SO_REUSEPORT listener (zero listener starvation!)
+                    if lidx < NUM_LISTENERS && ring_idx == srv.sys.rd_u64(st + ST_ACCEPT_RING) {
+                        let margin = if nslots > ROLLOVER_MARGIN * 2 { ROLLOVER_MARGIN } else { nslots >> 2 }
+                        let per_l = per_listener_depth(nslots)
+                        let aptr = accept_infl_ptr(st, ring_idx, lidx)
+                        let li_cnt = srv.sys.rd_u16(aptr)
+                        if oc + margin < nslots && oc + new_inf + 128 < nslots && li_cnt < per_l {
+                            let lfd = srv.sys.rd_i32(st + ST_LISTEN_FDS + lidx * 4)
+                            if srv.uring.push_accept_direct(ring, lfd, make_ud(UD_ACCEPT, 0, lidx.to_u32())) != 0 {
+                                srv.sys.wr_u16(aptr, li_cnt + 1)
+                                srv.sys.wr_u32(ring + srv.uring.R_INFLIGHT_ACCEPTS, new_inf + 1)
+                            }
+                        }
+                    }
+                }
+            }
+        } else if kind == UD_CLOSE {
+            let slot = ud_slot(ud)
+            let oc = srv.sys.rd_u32(ring + srv.uring.R_OPEN_CONNS)
+            if oc > 0 {
+                srv.sys.wr_u32(ring + srv.uring.R_OPEN_CONNS, oc - 1)
+            }
+            if slot < nslots {
+                let conn = conn_at(ring, slot)
+                conn_free_part(st, conn)
+                let old_gen = srv.sys.rd_u32(conn + C_GEN)
+                srv.sys.wr_u32(conn + C_GEN, (old_gen + 1) & 0x0FFF_FFFF)
+                srv.sys.wr_u16(conn + C_FLAGS, 0)
+            }
+        } else if kind == UD_RECV_ONESHOT {
+            let slot = ud_slot(ud)
+            let gen = ud_gen(ud)
+            if slot < nslots {
+                let conn = conn_at(ring, slot)
+                let cf = srv.sys.rd_u16(conn + C_FLAGS)
+                let cgen = srv.sys.rd_u32(conn + C_GEN) & 0x0FFF_FFFF
+                if (cf & CF_ALIVE) != 0 && (cf & CF_CLOSING) == 0 && cgen == gen {
+                    srv.sys.wr_u16(conn + C_FLAGS, cf & ~CF_NEED_RECV)
+                    if res > 0 {
+                        let plen = srv.sys.rd_i32(conn + C_PART_LEN)
+                        srv.sys.wr_i32(conn + C_PART_LEN, plen + res)
+                        if (cf & (CF_SENDING | CF_REQ_INFLIGHT)) == 0 {
+                            try_parse_conn_buf(st, ring_idx, slot)
+                        } else {
+                            srv.sys.wr_u16(conn + C_FLAGS, (cf & ~CF_NEED_RECV) | CF_HAS_PENDING)
+                        }
+                        let nf = srv.sys.rd_u16(conn + C_FLAGS)
+                        if (nf & CF_ALIVE) != 0 && (nf & CF_CLOSING) == 0 && (nf & CF_RECV_ARMED) == 0 {
+                            if srv.uring.push_recv_mshot(ring, slot, make_ud(UD_RECV_MSHOT, cgen, slot)) != 0 {
+                                srv.sys.wr_u16(conn + C_FLAGS, nf | CF_RECV_ARMED)
+                            }
+                        }
+                    } else if res == -srv.sys.EAGAIN || res == -srv.sys.EINTR {
+                        let nf = srv.sys.rd_u16(conn + C_FLAGS)
+                        if (nf & CF_RECV_ARMED) == 0 {
+                            if srv.uring.push_recv_mshot(ring, slot, make_ud(UD_RECV_MSHOT, cgen, slot)) != 0 {
+                                srv.sys.wr_u16(conn + C_FLAGS, nf | CF_RECV_ARMED)
+                            }
+                        }
+                    } else {
+                        let nf = srv.sys.rd_u16(conn + C_FLAGS)
+                        if (nf & (CF_SENDING | CF_REQ_INFLIGHT)) == 0 {
+                            conn_close(st, ring_idx, slot)
+                        } else {
+                            srv.sys.wr_u16(conn + C_FLAGS, nf | CF_CLOSE_AFTER_SEND)
+                        }
+                    }
+                }
+            }
+        } else if kind == UD_EVENTFD {
+            srv.sys.wr_u32(st + ST_EFD_ARMED, 0)
+            let efd = srv.sys.rd_i32(st + ST_CK_EFD)
+            if efd >= 0 {
+                let r0 = ring_at(st, 0)
+                if srv.uring.push_read_eventfd(r0, efd, srv.sys.rd_u64(st + ST_EFD_BUF), make_ud(UD_EVENTFD, 0, 0)) != 0 {
+                    srv.sys.wr_u32(st + ST_EFD_ARMED, 1)
+                }
+            }
+            srv.db.ck_tick(srv.sys.rd_u64(st + ST_NOW_MS))
+        }
+        i += 1
+    }
+
+    let new_head = cq_head + to_reap
+    srv.sys.wr_u32(ring + srv.uring.R_CQ_HEAD_LOCAL, new_head)
+    let cq_head_ptr = srv.sys.rd_u64(ring + srv.uring.R_CQ_HEAD_PTR)
+    srv.sys.wr_u32_rel(cq_head_ptr, new_head)
+    srv.uring.pbuf_commit(ring)
+    to_reap
+}
+
+/// Bounded `ENOBUFS` single-shot `MSG_DONTWAIT` recovery rounds (<= 8 rounds, <= 1024/ring).
+@overflow(wrap)
+priv fn run_enobufs_recovery(st: u64) needs { std.Unsafe, srv.sys.Linux, srv.sys.Sqlite } {
+    let round: u32 = 0
+    while round < ENOBUFS_MAX_ROUNDS {
+        let elen = srv.sys.rd_u64(st + ST_ENOBUFS_LEN)
+        if elen == 0 { break }
+        srv.sys.wr_u64(st + ST_ENOBUFS_LEN, 0)
+        let eptr = srv.sys.rd_u64(st + ST_ENOBUFS_PTR)
+        let nrings = srv.sys.rd_u64(st + ST_NUM_RINGS)
+
+        let submitted_any: u8 = 0
+        let i: u64 = 0
+        while i < elen {
+            let slot = srv.sys.rd_u32(eptr + i * 8)
+            let gr = srv.sys.rd_u32(eptr + i * 8 + 4)
+            let ridx = (gr >> 28).to_u64()
+            let gen = gr & 0x0FFF_FFFF
+            if ridx < nrings {
+                let ring = ring_at(st, ridx)
+                let nslots = srv.sys.rd_u32(ring + srv.uring.R_NSLOTS)
+                if slot < nslots {
+                    let conn = conn_at(ring, slot)
+                    let cf = srv.sys.rd_u16(conn + C_FLAGS)
+                    let cgen = srv.sys.rd_u32(conn + C_GEN) & 0x0FFF_FFFF
+                    if (cf & CF_ALIVE) != 0 && (cf & CF_CLOSING) == 0 && cgen == gen {
+                        let plen_i = srv.sys.rd_i32(conn + C_PART_LEN)
+                        let plen = if plen_i > 0 { plen_i.to_u64() } else { 0u64 }
+                        if conn_ensure_part(st, conn, plen + 512) != 0 {
+                            let pbuf = srv.sys.rd_u64(conn + C_PART_PTR)
+                            let cap = srv.sys.rd_u16(conn + C_PART_CAP_U16).to_u64() * 128
+                            let space = if cap > plen { cap - plen } else { 0u64 }
+                            let rlen: u32 = if space > 4096 { 4096 } else { space.to_u32() }
+                            if rlen > 0 && srv.uring.push_recv_oneshot_dontwait(
+                                ring,
+                                slot,
+                                pbuf + plen,
+                                rlen,
+                                make_ud(UD_RECV_ONESHOT, gen, slot),
+                            ) != 0 {
+                                submitted_any = 1
+                            }
+                        } else {
+                            conn_send_const(st, ridx, slot, srv.http.ERR_BAD_REQ, 0)
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+        if submitted_any == 0 { break }
+        let r: u64 = 0
+        while r < nrings {
+            let rp = ring_at(st, r)
+            srv.uring.ring_submit_and_flush(rp)
+            let _ = reap_ring(st, r, ENOBUFS_PER_RING)
+            r += 1
+        }
+        round += 1
+    }
+}
+
+// ============================================================================
+// Phase 1B: slo_head_quota DelACK Shield + holyphp Micro-Phase Read Batching
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn copy_ready24(dst: u64, src: u64) needs { std.Unsafe } {
+    srv.sys.wr_u64(dst + 0, srv.sys.rd_u64(src + 0))
+    srv.sys.wr_u64(dst + 8, srv.sys.rd_u64(src + 8))
+    srv.sys.wr_u64(dst + 16, srv.sys.rd_u64(src + 16))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ready_is_live(st: u64, entry: u64) -> u8 needs { std.Unsafe } {
+    let ridx = srv.sys.rd_u8(entry + RQ_RING_IDX).to_u64()
+    let nrings = srv.sys.rd_u64(st + ST_NUM_RINGS)
+    if ridx >= nrings { return 0 }
+    let ring = ring_at(st, ridx)
+    let slot = srv.sys.rd_u32(entry + RQ_SLOT)
+    if slot >= srv.sys.rd_u32(ring + srv.uring.R_NSLOTS) { return 0 }
+    let conn = conn_at(ring, slot)
+    let cf = srv.sys.rd_u16(conn + C_FLAGS)
+    if (cf & CF_ALIVE) == 0 || (cf & CF_CLOSING) != 0 { return 0 }
+    let gen = srv.sys.rd_u32(entry + RQ_GEN)
+    if srv.sys.rd_u32(conn + C_GEN) != gen { return 0 }
+    1
+}
+
+/// Insertion-sorts `batch_post[0..n]` in place by `post_id ASC` (`holyphp` locality win!).
+@overflow(wrap)
+priv fn sort_posts_asc(base: u64, n: u64) needs { std.Unsafe } {
+    let i: u64 = 1
+    while i < n {
+        let cur = base + i * READY_SIZE
+        let k_pid = srv.sys.rd_i64(cur + RQ_POST_ID)
+        let k_w1 = srv.sys.rd_u64(cur + 8)
+        let k_w2 = srv.sys.rd_u64(cur + 16)
+        let j: u64 = i
+        while j > 0 {
+            let prev = base + (j - 1) * READY_SIZE
+            let prev_pid = srv.sys.rd_i64(prev + RQ_POST_ID)
+            if prev_pid <= k_pid { break }
+            let dst = base + j * READY_SIZE
+            srv.sys.wr_i64(dst + 0, prev_pid)
+            srv.sys.wr_u64(dst + 8, srv.sys.rd_u64(prev + 8))
+            srv.sys.wr_u64(dst + 16, srv.sys.rd_u64(prev + 16))
+            j -= 1
+        }
+        let ins = base + j * READY_SIZE
+        srv.sys.wr_i64(ins + 0, k_pid)
+        srv.sys.wr_u64(ins + 8, k_w1)
+        srv.sys.wr_u64(ins + 16, k_w2)
+        i += 1
+    }
+}
+
+/// Drains up to `ANSWERS` read requests using `slo_head_quota` (DelACK Shield `<35ms` LIFO tail
+/// + guaranteed head salvage `400..950ms` 25%, `950ms..8s` trickle, `8..24s` 50%, `>=24s` 100%)
+/// and executes them in `holyphp` micro-phases: all `GET /feed` first, then `GET /posts/:id`
+/// sorted by `post_id ASC`.
+@overflow(wrap)
+priv fn drain_ready_reads(st: u64) needs { std.Unsafe, srv.sys.Linux, srv.sys.Sqlite } {
+    let head = srv.sys.rd_u64(st + ST_READY_HEAD)
+    let tail = srv.sys.rd_u64(st + ST_READY_TAIL)
+    if head == tail { return }
+
+    let rptr = srv.sys.rd_u64(st + ST_READY_PTR)
+    // Skip any dead entries at head before checking head age
+    while head < tail {
+        let e = rptr + (head & READY_MASK) * READY_SIZE
+        if ready_is_live(st, e) != 0 { break }
+        head += 1
+    }
+    srv.sys.wr_u64(st + ST_READY_HEAD, head)
+    if head == tail { return }
+
+    let qlen = tail - head
+    let cfg_ans = srv.sys.rd_u64(st + ST_CFG_ANSWERS)
+    let budget = if qlen < cfg_ans { qlen } else { cfg_ans }
+
+    let now_ms32 = (srv.sys.rd_u64(st + ST_NOW_MS) & 0xFFFF_FFFF).to_u32()
+    let head_entry = rptr + (head & READY_MASK) * READY_SIZE
+    let head_age = now_ms32 - srv.sys.rd_u32(head_entry + RQ_QUEUED_MS)
+
+    // Exact slo_head_quota schedule + PR #652 mild-burst FIFO guard:
+    // >=24s: 100%, 8..24s: 50%, 950ms..8s: trickle (max(2, budget/16)), 400..950ms: 25%,
+    // <35ms & qlen <= 1024: FIFO (no tail reordering on mild bursts), else 0 (LIFO DelACK Shield)
+    let head_quota: u64 = if head_age >= 24_000 {
+        budget
+    } else if head_age >= 8_000 {
+        budget >> 1
+    } else if head_age >= 950 {
+        let t = budget >> 4
+        if t < 2 { 2 } else { t }
+    } else if head_age >= 400 {
+        let q = budget >> 2
+        if q < 1 { 1 } else { q }
+    } else if head_age < 35 && qlen <= 1024 {
+        budget
+    } else {
+        0
+    }
+    let hq = if head_quota > budget { budget } else { head_quota }
+
+    let b_feed = srv.sys.rd_u64(st + ST_BATCH_FEED)
+    let b_post = srv.sys.rd_u64(st + ST_BATCH_POST)
+    let n_feed: u64 = 0
+    let n_post: u64 = 0
+    let picked: u64 = 0
+
+    // Step 1: Guaranteed head salvage (FIFO from head)
+    while picked < hq && head < tail {
+        let e = rptr + (head & READY_MASK) * READY_SIZE
+        head += 1
+        if ready_is_live(st, e) != 0 {
+            let kind = srv.sys.rd_u8(e + RQ_KIND)
+            if kind == srv.http.ROUTE_FEED {
+                copy_ready24(b_feed + n_feed * READY_SIZE, e)
+                n_feed += 1
+            } else {
+                copy_ready24(b_post + n_post * READY_SIZE, e)
+                n_post += 1
+            }
+            picked += 1
+        }
+    }
+
+    // Step 2: DelACK Shield LIFO tail (fresh <35ms requests first!)
+    while picked < budget && head < tail {
+        tail -= 1
+        let e = rptr + (tail & READY_MASK) * READY_SIZE
+        if ready_is_live(st, e) != 0 {
+            let kind = srv.sys.rd_u8(e + RQ_KIND)
+            if kind == srv.http.ROUTE_FEED {
+                copy_ready24(b_feed + n_feed * READY_SIZE, e)
+                n_feed += 1
+            } else {
+                copy_ready24(b_post + n_post * READY_SIZE, e)
+                n_post += 1
+            }
+            picked += 1
+        }
+    }
+
+    srv.sys.wr_u64(st + ST_READY_HEAD, head)
+    srv.sys.wr_u64(st + ST_READY_TAIL, tail)
+
+    if n_feed == 0 && n_post == 0 {
+        return
+    }
+
+    // Ensure single read snapshot for the whole micro-phase pass
+    if srv.db.ensure_read_tx() != 0 {
+        // Fail batch cleanly with 500
+        let f_i: u64 = 0
+        while f_i < n_feed {
+            let e = b_feed + f_i * READY_SIZE
+            conn_send_const(st, srv.sys.rd_u8(e + RQ_RING_IDX).to_u64(), srv.sys.rd_u32(e + RQ_SLOT), srv.http.ERR_INTERNAL, 0)
+            f_i += 1
+        }
+        let p_i: u64 = 0
+        while p_i < n_post {
+            let e = b_post + p_i * READY_SIZE
+            conn_send_const(st, srv.sys.rd_u8(e + RQ_RING_IDX).to_u64(), srv.sys.rd_u32(e + RQ_SLOT), srv.http.ERR_INTERNAL, 0)
+            p_i += 1
+        }
+        return
+    }
+
+    let tmp = st + ST_OUT_PTR_TMP
+
+    // Micro-phase A: Execute all GET /feed together (scorching L1d locality on tail + likes)
+    let fi: u64 = 0
+    while fi < n_feed {
+        let e = b_feed + fi * READY_SIZE
+        let ridx = srv.sys.rd_u8(e + RQ_RING_IDX).to_u64()
+        let slot = srv.sys.rd_u32(e + RQ_SLOT)
+        let ka = srv.sys.rd_u8(e + RQ_FLAGS)
+        let slot_base = arena_alloc(st, FEED_RESERVE, tmp)
+        if slot_base == 0 {
+            conn_send_const(st, ridx, slot, srv.http.ERR_INTERNAL, 0)
+        } else {
+            let aid = srv.sys.rd_u64(tmp)
+            let out_start_ptr = tmp + 8
+            let resp_len = srv.db.handle_feed(slot_base, ka, out_start_ptr)
+            if resp_len == 0 {
+                arena_cancel(st, aid, slot_base)
+                conn_send_const(st, ridx, slot, srv.http.ERR_INTERNAL, 0)
+            } else {
+                let resp_start = srv.sys.rd_u64(out_start_ptr)
+                arena_shrink(st, aid, resp_start + resp_len)
+                conn_start_send(st, ridx, slot, resp_start, resp_len, aid.to_u32(), if ka == 0 { 1 } else { 0 })
+            }
+        }
+        fi += 1
+    }
+
+    // Micro-phase B: Insertion-sort GET /posts/:id by post_id ASC, then execute
+    if n_post > 1 {
+        sort_posts_asc(b_post, n_post)
+    }
+    let pi: u64 = 0
+    while pi < n_post {
+        let e = b_post + pi * READY_SIZE
+        let pid = srv.sys.rd_i64(e + RQ_POST_ID)
+        let ridx = srv.sys.rd_u8(e + RQ_RING_IDX).to_u64()
+        let slot = srv.sys.rd_u32(e + RQ_SLOT)
+        let ka = srv.sys.rd_u8(e + RQ_FLAGS)
+        let slot_base = arena_alloc(st, POST_RESERVE, tmp)
+        if slot_base == 0 {
+            conn_send_const(st, ridx, slot, srv.http.ERR_INTERNAL, 0)
+        } else {
+            let aid = srv.sys.rd_u64(tmp)
+            let out_start_ptr = tmp + 8
+            let resp_len = srv.db.handle_get_post(pid, slot_base, ka, out_start_ptr)
+            if resp_len == 0 {
+                arena_cancel(st, aid, slot_base)
+                conn_send_const(st, ridx, slot, srv.http.ERR_POST_NOT_FOUND, ka)
+            } else if resp_len == 0xFFFF_FFFF_FFFF_FFFF {
+                arena_cancel(st, aid, slot_base)
+                conn_send_const(st, ridx, slot, srv.http.ERR_INTERNAL, 0)
+            } else {
+                let resp_start = srv.sys.rd_u64(out_start_ptr)
+                arena_shrink(st, aid, resp_start + resp_len)
+                conn_start_send(st, ridx, slot, resp_start, resp_len, aid.to_u32(), if ka == 0 { 1 } else { 0 })
+            }
+        }
+        pi += 1
+    }
+}
+
+// ============================================================================
+// Phase 2 & 3: Write Batch Execution & Post-COMMIT Atomic Response Publish
+// ============================================================================
+
+/// Stably orders `held[0..n]` in place: all `POST /posts` creates first (in exact arrival order),
+/// followed by all `POST /posts/:id/like` sorted stably by `(uid, post_id)` ASC for B-tree leaf locality.
+@overflow(wrap)
+priv fn sort_held_writes(base: u64, n: u64) needs { std.Unsafe } {
+    let i: u64 = 1
+    while i < n {
+        let cur = base + i * HELD_SIZE
+        let w0 = srv.sys.rd_u64(cur + 0)
+        let w1 = srv.sys.rd_u64(cur + 8)
+        let w2 = srv.sys.rd_u64(cur + 16)
+        let w3 = srv.sys.rd_u64(cur + 24)
+        let w4 = srv.sys.rd_u64(cur + 32)
+        let k_uid = srv.sys.rd_i64(cur + HW_UID)
+        let k_pid = srv.sys.rd_i64(cur + HW_POST_ID)
+        let k_like = (srv.sys.rd_u32(cur + HW_PACKED) >> 28) & 1
+        let j: u64 = i
+        while j > 0 {
+            let prev = base + (j - 1) * HELD_SIZE
+            let p_like = (srv.sys.rd_u32(prev + HW_PACKED) >> 28) & 1
+            if k_like == 0 {
+                // Create stays in arrival order relative to earlier creates, moves before likes
+                if p_like == 0 { break }
+            } else {
+                // Like never moves before a create; stably sort likes by (uid, post_id) ASC
+                if p_like == 0 { break }
+                let p_uid = srv.sys.rd_i64(prev + HW_UID)
+                if p_uid < k_uid { break }
+                if p_uid == k_uid && srv.sys.rd_i64(prev + HW_POST_ID) <= k_pid { break }
+            }
+            let dst = base + j * HELD_SIZE
+            srv.sys.wr_u64(dst + 0, srv.sys.rd_u64(prev + 0))
+            srv.sys.wr_u64(dst + 8, srv.sys.rd_u64(prev + 8))
+            srv.sys.wr_u64(dst + 16, srv.sys.rd_u64(prev + 16))
+            srv.sys.wr_u64(dst + 24, srv.sys.rd_u64(prev + 24))
+            srv.sys.wr_u64(dst + 32, srv.sys.rd_u64(prev + 32))
+            j -= 1
+        }
+        if j != i {
+            let ins = base + j * HELD_SIZE
+            srv.sys.wr_u64(ins + 0, w0)
+            srv.sys.wr_u64(ins + 8, w1)
+            srv.sys.wr_u64(ins + 16, w2)
+            srv.sys.wr_u64(ins + 24, w3)
+            srv.sys.wr_u64(ins + 32, w4)
+        }
+        i += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn reset_write_arena(st: u64) needs { std.Unsafe, srv.sys.Linux } {
+    let wused = srv.sys.rd_u64(st + ST_WRITE_USED)
+    if wused > 65_536 {
+        let wbase = srv.sys.rd_u64(st + ST_WRITE_ARENA)
+        let _ = srv.sys.Linux.madvise(wbase + 65_536, WRITE_ARENA_CAP - 65_536, srv.sys.MADV_DONTNEED)
+    }
+    srv.sys.wr_u64(st + ST_HELD_LEN, 0)
+    srv.sys.wr_u64(st + ST_HELD_CREATES, 0)
+    srv.sys.wr_u64(st + ST_WRITE_USED, 0)
+}
+
+@overflow(wrap)
+priv fn flush_write_batch(st: u64) needs { std.Unsafe, srv.sys.Linux, srv.sys.Sqlite } {
+    let hlen = srv.sys.rd_u64(st + ST_HELD_LEN)
+    if hlen == 0 { return }
+
+    let hptr = srv.sys.rd_u64(st + ST_HELD_PTR)
+    let wbase = srv.sys.rd_u64(st + ST_WRITE_ARENA)
+    let staged = srv.sys.rd_u64(st + ST_STAGED_PTR)
+    let nrings = srv.sys.rd_u64(st + ST_NUM_RINGS)
+
+    let rc_b = srv.db.begin_write_batch()
+    if rc_b != 0 {
+        let i: u64 = 0
+        while i < hlen {
+            let hw = hptr + i * HELD_SIZE
+            let slot = srv.sys.rd_u32(hw + HW_SLOT)
+            let gen = srv.sys.rd_u32(hw + HW_GEN)
+            let packed = srv.sys.rd_u32(hw + HW_PACKED)
+            let ridx = ((packed >> 24) & 0xF).to_u64()
+            if ridx < nrings {
+                let ring = ring_at(st, ridx)
+                if slot < srv.sys.rd_u32(ring + srv.uring.R_NSLOTS) {
+                    let conn = conn_at(ring, slot)
+                    if (srv.sys.rd_u16(conn + C_FLAGS) & CF_ALIVE) != 0 && srv.sys.rd_u32(conn + C_GEN) == gen {
+                        conn_send_const(st, ridx, slot, srv.http.ERR_INTERNAL, 0)
+                    }
+                }
+            }
+            i += 1
+        }
+        reset_write_arena(st)
+        return
+    }
+
+    // Stable-sort creates first (arrival order) then likes by (uid, post_id) ASC for B-tree leaf locality
+    let n_creates = srv.sys.rd_u64(st + ST_HELD_CREATES)
+    if hlen >= 2 && hlen > n_creates {
+        sort_held_writes(hptr, hlen)
+    }
+
+    // Format shared 24B UTC timestamp for likes in this batch
+    let like_ts = st + ST_LIKE_TS_BUF
+    srv.http.format_utc_iso24(like_ts, srv.sys.now_real_ns().to_i64())
+
+    // Phase 2: Execute all held writes inside the single BEGIN IMMEDIATE transaction
+    let i: u64 = 0
+    while i < hlen {
+        let hw = hptr + i * HELD_SIZE
+        let slot = srv.sys.rd_u32(hw + HW_SLOT)
+        let gen = srv.sys.rd_u32(hw + HW_GEN)
+        let uid = srv.sys.rd_i64(hw + HW_UID)
+        let post_id = srv.sys.rd_i64(hw + HW_POST_ID)
+        let body_off = srv.sys.rd_u32(hw + HW_BODY_OFF).to_u64()
+        let packed = srv.sys.rd_u32(hw + HW_PACKED)
+        let body_len = (packed & 0xFFF).to_u64()
+        let ridx = ((packed >> 24) & 0xF).to_u64()
+        let is_like = (packed >> 28) & 1
+        let post_verified: u8 = ((packed >> 30) & 1).to_u8()
+
+        let s_row = staged + i * STAGED_SIZE
+        // Skip writes for clients that already disconnected
+        let alive: u8 = if ridx < nrings {
+            let ring = ring_at(st, ridx)
+            if slot < srv.sys.rd_u32(ring + srv.uring.R_NSLOTS) {
+                let conn = conn_at(ring, slot)
+                if (srv.sys.rd_u16(conn + C_FLAGS) & CF_ALIVE) != 0 && srv.sys.rd_u32(conn + C_GEN) == gen { 1 } else { 0 }
+            } else { 0 }
+        } else { 0 }
+
+        if alive == 0 {
+            srv.sys.wr_i64(s_row + 0, -99)
+        } else if is_like == 0 {
+            let new_id = srv.db.exec_create_post(uid, wbase + body_off, body_len, s_row + 8)
+            srv.sys.wr_i64(s_row + 0, new_id)
+        } else {
+            let lrc = srv.db.exec_like_post_v(uid, post_id, like_ts, post_verified)
+            srv.sys.wr_i64(s_row + 0, lrc.to_i64())
+        }
+        i += 1
+    }
+
+    // Phase 3: COMMIT and ONLY THEN submit staged HTTP responses!
+    let rc_c = srv.db.commit_write_batch()
+    srv.sys.wr_u64(st + ST_LAST_COMMIT_MS, srv.sys.now_mono_ms())
+
+    if rc_c != 0 {
+        srv.db.rollback_write_batch()
+        let j: u64 = 0
+        while j < hlen {
+            let hw = hptr + j * HELD_SIZE
+            let slot = srv.sys.rd_u32(hw + HW_SLOT)
+            let gen = srv.sys.rd_u32(hw + HW_GEN)
+            let packed = srv.sys.rd_u32(hw + HW_PACKED)
+            let ridx = ((packed >> 24) & 0xF).to_u64()
+            if ridx < nrings {
+                let ring = ring_at(st, ridx)
+                if slot < srv.sys.rd_u32(ring + srv.uring.R_NSLOTS) {
+                    let conn = conn_at(ring, slot)
+                    if (srv.sys.rd_u16(conn + C_FLAGS) & CF_ALIVE) != 0 && srv.sys.rd_u32(conn + C_GEN) == gen {
+                        conn_send_const(st, ridx, slot, srv.http.ERR_INTERNAL, 0)
+                    }
+                }
+            }
+            j += 1
+        }
+    } else {
+        let tmp = st + ST_OUT_PTR_TMP
+        let j: u64 = 0
+        while j < hlen {
+            let s_row = staged + j * STAGED_SIZE
+            let s_res = srv.sys.rd_i64(s_row + 0)
+            if s_res != -99 {
+                let hw = hptr + j * HELD_SIZE
+                let slot = srv.sys.rd_u32(hw + HW_SLOT)
+                let gen = srv.sys.rd_u32(hw + HW_GEN)
+                let post_id = srv.sys.rd_i64(hw + HW_POST_ID)
+                let body_off = srv.sys.rd_u32(hw + HW_BODY_OFF).to_u64()
+                let uname_off = srv.sys.rd_u32(hw + HW_UNAME_OFF).to_u64()
+                let packed = srv.sys.rd_u32(hw + HW_PACKED)
+                let body_len = (packed & 0xFFF).to_u64()
+                let uname_len = ((packed >> 12) & 0xFFF).to_u64()
+                let ridx = ((packed >> 24) & 0xF).to_u64()
+                let is_like = (packed >> 28) & 1
+                let ka: u8 = ((packed >> 29) & 1).to_u8()
+
+                if ridx < nrings {
+                    let ring = ring_at(st, ridx)
+                    if slot < srv.sys.rd_u32(ring + srv.uring.R_NSLOTS) {
+                        let conn = conn_at(ring, slot)
+                        if (srv.sys.rd_u16(conn + C_FLAGS) & CF_ALIVE) != 0 && srv.sys.rd_u32(conn + C_GEN) == gen {
+                            if is_like == 0 {
+                                if s_res > 0 {
+                                    let buf = arena_alloc(st, POST_RESERVE, tmp)
+                                    if buf == 0 {
+                                        conn_send_const(st, ridx, slot, srv.http.ERR_INTERNAL, 0)
+                                    } else {
+                                        let aid = srv.sys.rd_u64(tmp)
+                                        let rlen = srv.http.write_created_post_resp(
+                                            buf,
+                                            s_res,
+                                            wbase + body_off,
+                                            body_len,
+                                            s_row + 8,
+                                            wbase + uname_off,
+                                            uname_len,
+                                            ka,
+                                        )
+                                        arena_shrink(st, aid, buf + rlen)
+                                        conn_start_send(st, ridx, slot, buf, rlen, aid.to_u32(), if ka == 0 { 1 } else { 0 })
+                                    }
+                                } else {
+                                    conn_send_const(st, ridx, slot, srv.http.ERR_INTERNAL, 0)
+                                }
+                            } else {
+                                if s_res == 1 || s_res == 0 {
+                                    let buf = arena_alloc(st, SMALL_RESERVE, tmp)
+                                    if buf == 0 {
+                                        conn_send_const(st, ridx, slot, srv.http.ERR_INTERNAL, 0)
+                                    } else {
+                                        let aid = srv.sys.rd_u64(tmp)
+                                        let already: u8 = if s_res == 0 { 1 } else { 0 }
+                                        let rlen = srv.http.write_like_resp(buf, post_id, already, ka)
+                                        arena_shrink(st, aid, buf + rlen)
+                                        conn_start_send(st, ridx, slot, buf, rlen, aid.to_u32(), if ka == 0 { 1 } else { 0 })
+                                    }
+                                } else if s_res == -2 {
+                                    conn_send_const(st, ridx, slot, srv.http.ERR_POST_NOT_FOUND, ka)
+                                } else {
+                                    conn_send_const(st, ridx, slot, srv.http.ERR_INTERNAL, 0)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            j += 1
+        }
+    }
+
+    reset_write_arena(st)
+}
+
+// ============================================================================
+// Listener Setup & Accept Ring Rollover Management
+// ============================================================================
+
+@overflow(wrap)
+priv fn set_sockopt_int(st: u64, fd: i32, level: i32, optname: i32, val: i32) needs { std.Unsafe, srv.sys.Linux } {
+    let p = st + ST_OPT_SCRATCH
+    srv.sys.wr_i32(p, val)
+    let _ = srv.sys.Linux.setsockopt_raw(fd, level, optname, p, 4)
+}
+
+@overflow(wrap)
+priv fn create_listeners(st: u64, ip_be: u32, port: u16) -> i32 needs { std.Unsafe, srv.sys.Linux } {
+    let sa = srv.sys.SockaddrIn {
+        sin_family: srv.sys.AF_INET.to_u16(),
+        sin_port: srv.sys.htons(port),
+        sin_addr: ip_be,
+        sin_zero: [0; 8],
+    }
+    let i: u64 = 0
+    while i < NUM_LISTENERS {
+        let fd = try {
+            srv.sys.Linux.socket(srv.sys.AF_INET, srv.sys.SOCK_STREAM | srv.sys.SOCK_NONBLOCK | srv.sys.SOCK_CLOEXEC, 0)?
+        } catch {
+            std.os.Errno { .. } => -1i32,
+        }
+        if fd < 0 {
+            return -1
+        }
+        set_sockopt_int(st, fd, srv.sys.SOL_SOCKET, srv.sys.SO_REUSEADDR, 1)
+        set_sockopt_int(st, fd, srv.sys.SOL_SOCKET, srv.sys.SO_REUSEPORT, 1)
+        set_sockopt_int(st, fd, srv.sys.IPPROTO_TCP, srv.sys.TCP_DEFER_ACCEPT, 1)
+        set_sockopt_int(st, fd, srv.sys.SOL_SOCKET, srv.sys.SO_RCVBUF, 16384)
+        set_sockopt_int(st, fd, srv.sys.IPPROTO_TCP, srv.sys.TCP_NODELAY, 1)
+        let rc_b = try {
+            srv.sys.Linux.bind_in(fd, sa, 16)?
+        } catch {
+            std.os.Errno { .. } => -1i32,
+        }
+        if rc_b < 0 {
+            let _ = srv.sys.Linux.close_fd(fd)
+            return -2
+        }
+        let rc_l = try {
+            srv.sys.Linux.listen(fd, LISTEN_BACKLOG)?
+        } catch {
+            std.os.Errno { .. } => -1i32,
+        }
+        if rc_l < 0 {
+            let _ = srv.sys.Linux.close_fd(fd)
+            return -3
+        }
+        set_sockopt_int(st, fd, srv.sys.IPPROTO_TCP, srv.sys.TCP_QUICKACK, 0)
+        srv.sys.wr_i32(st + ST_LISTEN_FDS + i * 4, fd)
+        i += 1
+    }
+    0
+}
+
+/// Replenishes up to 512 in-flight single-shot direct accepts across all 8 listeners,
+/// automatically rolling over to another ring (or growing up to MAX_RINGS=12) before
+/// `open_conns + margin >= nslots`.
+@overflow(wrap)
+priv fn manage_accept_ring(st: u64) needs { std.Unsafe, srv.sys.Linux } {
+    let nrings = srv.sys.rd_u64(st + ST_NUM_RINGS)
+    let aidx = srv.sys.rd_u64(st + ST_ACCEPT_RING)
+    let aring = ring_at(st, aidx)
+    let nslots = srv.sys.rd_u32(aring + srv.uring.R_NSLOTS)
+    let open = srv.sys.rd_u32(aring + srv.uring.R_OPEN_CONNS)
+    let infl = srv.sys.rd_u32(aring + srv.uring.R_INFLIGHT_ACCEPTS)
+    let margin = if nslots > ROLLOVER_MARGIN * 2 { ROLLOVER_MARGIN } else { nslots >> 2 }
+
+    // Rollover check before direct file table fills
+    if open + infl + margin >= nslots {
+        let best_idx = aidx
+        let best_open = open
+        let r: u64 = 0
+        while r < nrings {
+            let rp = ring_at(st, r)
+            let ro = srv.sys.rd_u32(rp + srv.uring.R_OPEN_CONNS)
+            let ri = srv.sys.rd_u32(rp + srv.uring.R_INFLIGHT_ACCEPTS)
+            let rns = srv.sys.rd_u32(rp + srv.uring.R_NSLOTS)
+            if ro + ri + margin < rns && ro < best_open {
+                best_open = ro
+                best_idx = r
+            }
+            r += 1
+        }
+        if best_idx == aidx && nrings < srv.uring.MAX_RINGS {
+            let new_rp = ring_at(st, nrings)
+            let new_ns = srv.sys.rd_u32(st + ST_NSLOTS)
+            if srv.uring.ring_init_sized(new_rp, new_ns, srv.uring.CQ_ENTRIES_SECONDARY) == 0 {
+                best_idx = nrings
+                srv.sys.wr_u64(st + ST_NUM_RINGS, nrings + 1)
+            }
+        }
+        if best_idx != aidx {
+            srv.sys.wr_u64(st + ST_ACCEPT_RING, best_idx)
+            aidx = best_idx
+            aring = ring_at(st, aidx)
+            nslots = srv.sys.rd_u32(aring + srv.uring.R_NSLOTS)
+            open = srv.sys.rd_u32(aring + srv.uring.R_OPEN_CONNS)
+            infl = srv.sys.rd_u32(aring + srv.uring.R_INFLIGHT_ACCEPTS)
+        }
+    }
+
+    let per_l = per_listener_depth(nslots)
+    let cur_infl = infl
+    let li: u64 = 0
+    while li < NUM_LISTENERS {
+        let aptr = accept_infl_ptr(st, aidx, li)
+        let li_cnt = srv.sys.rd_u16(aptr)
+        let lfd = srv.sys.rd_i32(st + ST_LISTEN_FDS + li * 4)
+        while li_cnt < per_l && open + cur_infl + 128 < nslots {
+            let ud = make_ud(UD_ACCEPT, 0, li.to_u32())
+            if srv.uring.push_accept_direct(aring, lfd, ud) == 0 {
+                break
+            }
+            li_cnt += 1
+            cur_infl += 1
+        }
+        srv.sys.wr_u16(aptr, li_cnt)
+        li += 1
+    }
+    srv.sys.wr_u32(aring + srv.uring.R_INFLIGHT_ACCEPTS, cur_infl)
+}
+
+// ============================================================================
+// Main Server Entry Point (`srv.server.run`)
+// ============================================================================
+
+/// Initializes all 6 io_uring rings, 8 SO_REUSEPORT listeners, THP response arenas,
+/// and runs the 5-phase event loop until `SLOT_SIG` is set (`SIGINT`/`SIGTERM`).
+/// Returns 0 on clean shutdown, non-zero on startup error.
+@overflow(wrap)
+pub fn run(ip_be: u32, port: u16) -> i32 needs { std.Unsafe, srv.sys.Linux, srv.sys.Sqlite } {
+    let _ = srv.sys.ensure_state_page()
+    let st = srv.sys.mmap_anon(ST_TOTAL_SIZE)
+    if st == 0 { return -1 }
+    srv.sys.wr_u64(srv.sys.STATE_PAGE_ADDR + srv.sys.SLOT_SERVER, st)
+    srv.sys.wr_u32_rel(srv.sys.STATE_PAGE_ADDR + srv.sys.SLOT_SERVER + READY_FLAG_OFF, 0)
+
+    // Initialize listener fds to -1
+    let li: u64 = 0
+    while li < NUM_LISTENERS {
+        srv.sys.wr_i32(st + ST_LISTEN_FDS + li * 4, -1)
+        li += 1
+    }
+
+    // Load env-tunable defaults
+    let cfg_answers = env_u64(c"BLOOD_ANSWERS", 256, 16, MAX_ANSWERS)
+    let cfg_wwin = env_u64(c"BLOOD_WWIN", 12, 0, 500)
+    let cfg_wwin_batch = env_u64(c"BLOOD_WWIN_BATCH", 96, 1, 4096)
+    let cfg_wait_us = env_u64(c"BLOOD_WAIT_US", 2000, 50, 50_000)
+    let cfg_wait_min = env_u64(c"BLOOD_WAIT_MIN", 128, 1, 2048)
+    srv.sys.wr_u64(st + ST_CFG_ANSWERS, cfg_answers)
+    srv.sys.wr_u64(st + ST_CFG_WWIN, cfg_wwin)
+    srv.sys.wr_u64(st + ST_CFG_WWIN_BATCH, cfg_wwin_batch)
+    srv.sys.wr_u64(st + ST_CFG_WAIT_US, cfg_wait_us)
+    srv.sys.wr_u64(st + ST_CFG_WAIT_MIN, cfg_wait_min)
+
+    // Allocate core arenas & buffers
+    let rings_ptr = srv.sys.mmap_anon(srv.uring.MAX_RINGS * srv.uring.RING_SIZE)
+    let ready_ptr = srv.sys.mmap_anon(READY_CAP * READY_SIZE)
+    let held_ptr = srv.sys.mmap_anon(HELD_CAP * HELD_SIZE)
+    let write_arena = srv.sys.mmap_anon(WRITE_ARENA_CAP)
+    let staged_ptr = srv.sys.mmap_anon(HELD_CAP * STAGED_SIZE)
+    let arenas_ptr = srv.sys.mmap_anon(ARENA_COUNT * ARENA_DESC_SIZE)
+    let scratch_ptr = srv.sys.mmap_anon(16_384)
+    let batch_feed = srv.sys.mmap_anon(MAX_ANSWERS * READY_SIZE)
+    let batch_post = srv.sys.mmap_anon(MAX_ANSWERS * READY_SIZE)
+    let enobufs_ptr = srv.sys.mmap_anon(ENOBUFS_CAP * 8)
+    let part_pool_ptr = srv.sys.mmap_anon(PART_POOL_CAP * 8)
+    let efd_buf = srv.sys.mmap_anon(64)
+
+    if rings_ptr == 0 || ready_ptr == 0 || held_ptr == 0 || write_arena == 0
+        || staged_ptr == 0 || arenas_ptr == 0 || scratch_ptr == 0
+        || batch_feed == 0 || batch_post == 0 || enobufs_ptr == 0
+        || part_pool_ptr == 0 || efd_buf == 0
+    {
+        return -2
+    }
+
+    srv.sys.wr_u64(st + ST_RINGS_PTR, rings_ptr)
+    srv.sys.wr_u64(st + ST_READY_PTR, ready_ptr)
+    srv.sys.wr_u64(st + ST_HELD_PTR, held_ptr)
+    srv.sys.wr_u64(st + ST_WRITE_ARENA, write_arena)
+    srv.sys.wr_u64(st + ST_STAGED_PTR, staged_ptr)
+    srv.sys.wr_u64(st + ST_ARENAS_PTR, arenas_ptr)
+    srv.sys.wr_u64(st + ST_SCRATCH_PTR, scratch_ptr)
+    srv.sys.wr_u64(st + ST_BATCH_FEED, batch_feed)
+    srv.sys.wr_u64(st + ST_BATCH_POST, batch_post)
+    srv.sys.wr_u64(st + ST_ENOBUFS_PTR, enobufs_ptr)
+    srv.sys.wr_u64(st + ST_PART_POOL_PTR, part_pool_ptr)
+    srv.sys.wr_u64(st + ST_EFD_BUF, efd_buf)
+
+    // Pre-allocate THP output arena 0 (2 MiB MADV_COLLAPSE)
+    let a0 = srv.sys.mmap_thp(ARENA_SIZE.to_u64())
+    if a0 == 0 { return -3 }
+    srv.sys.wr_u64(arenas_ptr + 0, a0)
+
+    // Create 8 SO_REUSEPORT listener sockets
+    let rc_l = create_listeners(st, ip_be, port)
+    if rc_l != 0 {
+        cleanup_server(st)
+        return -4
+    }
+
+    // Pre-allocate 6 io_uring rings (MAX_RINGS=12): r0=32768 CQ, r1..r5=16384 CQ (-8.5 MiB kernel RAM!)
+    let nslots = srv.uring.compute_nslots()
+    srv.sys.wr_u32(st + ST_NSLOTS, nslots)
+    let r: u64 = 0
+    while r < srv.uring.INITIAL_RINGS {
+        let cq_sz = if r == 0 { srv.uring.CQ_ENTRIES_PRIMARY } else { srv.uring.CQ_ENTRIES_SECONDARY }
+        let rc_r = srv.uring.ring_init_sized(ring_at(st, r), nslots, cq_sz)
+        if rc_r != 0 {
+            if r == 0 {
+                cleanup_server(st)
+                return -5
+            }
+            break
+        }
+        r += 1
+    }
+    srv.sys.wr_u64(st + ST_NUM_RINGS, r)
+    srv.sys.wr_u64(st + ST_ACCEPT_RING, 0)
+
+    // Arm checkpoint eventfd read on ring 0
+    let ck_efd = srv.db.ck_eventfd()
+    srv.sys.wr_i32(st + ST_CK_EFD, ck_efd)
+    if ck_efd >= 0 {
+        if srv.uring.push_read_eventfd(ring_at(st, 0), ck_efd, efd_buf, make_ud(UD_EVENTFD, 0, 0)) != 0 {
+            srv.sys.wr_u32(st + ST_EFD_ARMED, 1)
+        }
+    }
+
+    // Post initial 512 accepts on ring 0 and flush
+    manage_accept_ring(st)
+    srv.uring.ring_submit_only(ring_at(st, 0))
+
+    let start_ms = srv.sys.now_mono_ms()
+    srv.sys.wr_u64(st + ST_START_MS, start_ms)
+    srv.sys.wr_u64(st + ST_LAST_COMMIT_MS, start_ms)
+
+    // Cache CLOCK_REALTIME (refreshed every 250 ms; JWT exp has 1s granularity)
+    let cached_now_sec: i64 = (srv.sys.now_real_ns() / 1_000_000_000).to_i64()
+    let last_rt_ms: u64 = start_ms
+    srv.sys.wr_i64(st + ST_NOW_SEC, cached_now_sec)
+
+    // Signal readiness (used by --train)
+    srv.sys.wr_u32_rel(srv.sys.STATE_PAGE_ADDR + srv.sys.SLOT_SERVER + READY_FLAG_OFF, 1)
+
+    // ========================================================================
+    // 5-Phase Main Event Loop
+    // ========================================================================
+    let sig_addr = srv.sys.STATE_PAGE_ADDR + srv.sys.SLOT_SIG
+    let quiet_streak: u32 = 2
+    let prev_waited: u8 = 0
+
+    while srv.sys.rd_u8(sig_addr) == 0 {
+        let now_ms = srv.sys.now_mono_ms()
+        srv.sys.wr_u64(st + ST_NOW_MS, now_ms)
+        if now_ms >= last_rt_ms + 250 {
+            cached_now_sec = (srv.sys.now_real_ns() / 1_000_000_000).to_i64()
+            last_rt_ms = now_ms
+            srv.sys.wr_i64(st + ST_NOW_SEC, cached_now_sec)
+        }
+
+        let nrings = srv.sys.rd_u64(st + ST_NUM_RINGS)
+        let aidx = srv.sys.rd_u64(st + ST_ACCEPT_RING)
+
+        // --------------------------------------------------------------------
+        // Phase 0: Zero-syscall RX harvest across active rings
+        // --------------------------------------------------------------------
+        let r0_i: u64 = 0
+        while r0_i < nrings {
+            let rp = ring_at(st, r0_i)
+            if r0_i == 0
+                || r0_i == aidx
+                || srv.sys.rd_u32(rp + srv.uring.R_OPEN_CONNS) > 0
+                || srv.sys.rd_u32(rp + srv.uring.R_INFLIGHT_ACCEPTS) > 0
+            {
+                srv.uring.ring_harvest_rx(rp)
+            }
+            r0_i += 1
+        }
+
+        // --------------------------------------------------------------------
+        // Phase 1: Reap CQEs (round-robin, up to 4096/ring) + ENOBUFS recovery
+        //          + slo_head_quota DelACK Shield + holyphp micro-phase reads
+        // --------------------------------------------------------------------
+        let rr_start = srv.sys.rd_u64(st + ST_RR_RING)
+        if rr_start >= nrings {
+            rr_start = 0
+        }
+        let tot_cqes: u32 = 0
+        let hit_cq_cap: u8 = 0
+        let k: u64 = 0
+        while k < nrings {
+            let idx = (rr_start + k) % nrings
+            let rp = ring_at(st, idx)
+            if idx == 0
+                || idx == aidx
+                || srv.sys.rd_u32(rp + srv.uring.R_OPEN_CONNS) > 0
+                || srv.sys.rd_u32(rp + srv.uring.R_INFLIGHT_ACCEPTS) > 0
+            {
+                let reaped = reap_ring(st, idx, 4096)
+                tot_cqes += reaped
+                if reaped >= 4096 {
+                    hit_cq_cap = 1
+                }
+            }
+            k += 1
+        }
+        srv.sys.wr_u64(st + ST_RR_RING, (rr_start + 1) % nrings)
+
+        if srv.sys.rd_u64(st + ST_ENOBUFS_LEN) > 0 {
+            run_enobufs_recovery(st)
+        }
+
+        // Drain scheduled read batch (DelACK Shield + head salvage + micro-phase sort)
+        drain_ready_reads(st)
+
+        // --------------------------------------------------------------------
+        // Phase 2 & 3: Write batch trigger -> BEGIN IMMEDIATE -> exec -> COMMIT -> publish
+        // --------------------------------------------------------------------
+        let hlen = srv.sys.rd_u64(st + ST_HELD_LEN)
+        let did_commit: u8 = 0
+        if hlen > 0 {
+            let last_c = srv.sys.rd_u64(st + ST_LAST_COMMIT_MS)
+            let oldest_ms = srv.sys.rd_u32(srv.sys.rd_u64(st + ST_HELD_PTR) + HW_QUEUED_MS)
+            let age_oldest = (now_ms & 0xFFFF_FFFF).to_u32() - oldest_ms
+            if cfg_wwin == 0
+                || hlen >= cfg_wwin_batch
+                || (now_ms >= last_c && (now_ms - last_c) >= cfg_wwin)
+                || age_oldest.to_u64() >= cfg_wwin
+            {
+                flush_write_batch(st)
+                did_commit = 1
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // Phase 4: Checkpoint coordination + Nish read-tx yield + accept replenish
+        //          + Split-phase TX burst + r0_sync-aware batched wait!
+        // --------------------------------------------------------------------
+        let end_ms = if did_commit != 0 { srv.sys.rd_u64(st + ST_LAST_COMMIT_MS) } else { now_ms }
+        srv.db.ck_tick(end_ms)
+        if srv.db.ckpt_wants_turn() != 0 {
+            srv.db.end_read_tx()
+        }
+
+        // Replenish accepts & rollover if approaching nslots
+        manage_accept_ring(st)
+
+        let nrings_now = srv.sys.rd_u64(st + ST_NUM_RINGS)
+        let aidx_now = srv.sys.rd_u64(st + ST_ACCEPT_RING)
+
+        // Split-phase TX burst: submit secondary rings r1..rN WITHOUT GETEVENTS!
+        let other_real_cq: u32 = 0
+        let other_taskrun: u8 = 0
+        let active_rings: u32 = 1
+        let sec_active: u8 = if aidx_now > 0 { 1 } else { 0 }
+
+        let sr: u64 = 1
+        while sr < nrings_now {
+            let rp = ring_at(st, sr)
+            let roc = srv.sys.rd_u32(rp + srv.uring.R_OPEN_CONNS)
+            let rinf = srv.sys.rd_u32(rp + srv.uring.R_INFLIGHT_ACCEPTS)
+            let rj_pend = srv.uring.ring_pending_sqes(rp)
+            let rj_tr = srv.uring.ring_needs_harvest(rp)
+            if roc > 0 || rinf > 0 || sr == aidx_now || rj_pend > 0 || rj_tr != 0 {
+                sec_active = 1
+                if roc > 0 || sr == aidx_now {
+                    active_rings += 1
+                }
+                let rj_sync_raw = srv.uring.ring_sync_sub(rp)
+                let rj_sync = if rj_sync_raw > rj_pend { rj_pend } else { rj_sync_raw }
+                if rj_pend > 0 {
+                    srv.uring.ring_submit_only(rp)
+                }
+                let rdy = srv.uring.ring_cq_ready(rp)
+                let real_rdy = if rj_pend > 0 {
+                    if rdy > rj_sync { rdy - rj_sync } else { 0u32 }
+                } else {
+                    rdy
+                }
+                other_real_cq += real_rdy
+                if rj_tr != 0 || srv.uring.ring_needs_harvest(rp) != 0 {
+                    other_taskrun = 1
+                }
+            }
+            sr += 1
+        }
+
+        // Ring 0 coalesced enter / submit decision (exact r0_sync accounting!)
+        let r0 = ring_at(st, 0)
+        let r0_cq_now = srv.uring.ring_cq_ready(r0)
+        let r0_pend = srv.uring.ring_pending_sqes(r0)
+        let r0_sync_raw = srv.uring.ring_sync_sub(r0)
+        let r0_sync = if r0_sync_raw > r0_pend { r0_pend } else { r0_sync_raw }
+        let r0_open = srv.sys.rd_u32(r0 + srv.uring.R_OPEN_CONNS)
+        let r0_mc_cap = srv.sys.rd_u32(r0 + srv.uring.R_CQ_ENTRIES) >> 2
+
+        if tot_cqes >= 16 {
+            quiet_streak = 0
+        } else if prev_waited != 0 && quiet_streak < 2 {
+            quiet_streak += 1
+        }
+        let active_load = quiet_streak < 2
+
+        let hlen_now = srv.sys.rd_u64(st + ST_HELD_LEN)
+        let last_c_now = srv.sys.rd_u64(st + ST_LAST_COMMIT_MS)
+        let oldest_rem_ms: i64 = cfg_wwin.to_i64()
+        if hlen_now > 0 {
+            let old_ms32 = srv.sys.rd_u32(srv.sys.rd_u64(st + ST_HELD_PTR) + HW_QUEUED_MS)
+            let age_ms = ((end_ms & 0xFFFF_FFFF).to_u32() - old_ms32).to_i64()
+            oldest_rem_ms = cfg_wwin.to_i64() - age_ms
+        }
+        let next_write_ready = hlen_now > 0 && (
+            cfg_wwin == 0
+            || hlen_now >= cfg_wwin_batch
+            || (end_ms >= last_c_now && (end_ms - last_c_now) >= cfg_wwin)
+            || oldest_rem_ms <= 0
+        )
+
+        let pending_real = other_real_cq + r0_cq_now
+        let wake_count: u32 = 128
+        let cq_wake = (!active_load && (pending_real > 0 || other_taskrun != 0)) || pending_real >= wake_count
+        let more_work = srv.sys.rd_u64(st + ST_READY_HEAD) != srv.sys.rd_u64(st + ST_READY_TAIL)
+            || next_write_ready
+            || hit_cq_cap != 0
+            || cq_wake
+
+        if more_work {
+            srv.uring.ring_submit_and_flush(r0)
+            prev_waited = 0
+        } else if hlen_now > 0 {
+            // Writes waiting for write window -> sleep up to min(rem_window, oldest_rem, wait_us)
+            // STILL keep scaled_min under active_load so reads/writes coalesce instead of waking on every CQE!
+            let elap_ms = if end_ms >= last_c_now { (end_ms - last_c_now).to_i64() } else { 0 }
+            let rem_c_ms = cfg_wwin.to_i64() - elap_ms
+            let rem_ms = if oldest_rem_ms < rem_c_ms { oldest_rem_ms } else { rem_c_ms }
+            let rem_us: u64 = if rem_ms <= 0 { 100 } else { rem_ms.to_u64() * 1000 }
+            let w_us = if (sec_active != 0 || active_load) && rem_us > cfg_wait_us {
+                cfg_wait_us
+            } else if rem_us < 100 {
+                100
+            } else {
+                rem_us
+            }
+            let min_c: u32 = if active_load {
+                let per_r = cfg_wait_min.to_u32() / active_rings
+                let smin0 = if per_r < 24 { 24u32 } else { per_r }
+                let smin = if r0_open > 0 && smin0 > r0_open { r0_open } else { smin0 }
+                let raw = r0_cq_now + r0_sync + smin
+                if raw > r0_mc_cap { r0_mc_cap } else { raw }
+            } else {
+                r0_cq_now + r0_sync + 1
+            }
+            srv.uring.ring_enter_wait(r0, min_c, w_us)
+            prev_waited = 1
+        } else if active_load {
+            let per_r = cfg_wait_min.to_u32() / active_rings
+            let smin0 = if per_r < 24 { 24u32 } else { per_r }
+            let smin = if r0_open > 0 && smin0 > r0_open { r0_open } else { smin0 }
+            let raw = r0_cq_now + r0_sync + smin
+            let mc = if raw > r0_mc_cap { r0_mc_cap } else { raw }
+            srv.uring.ring_enter_wait(r0, mc, cfg_wait_us)
+            prev_waited = 1
+        } else if sec_active != 0 {
+            srv.uring.ring_enter_wait(r0, r0_cq_now + r0_sync + 1, 1000)
+            prev_waited = 1
+        } else {
+            // Quiet single ring: wait up to 50 ms for 1 real completion (0 us wake on request!)
+            srv.uring.ring_enter_wait(r0, r0_cq_now + r0_sync + 1, 50_000)
+            prev_waited = 1
+        }
+    }
+
+    // Flush any remaining held writes cleanly on shutdown
+    if srv.sys.rd_u64(st + ST_HELD_LEN) > 0 {
+        flush_write_batch(st)
+    }
+
+    cleanup_server(st)
+    0
+}
+
+@overflow(wrap)
+priv fn cleanup_server(st: u64) needs { std.Unsafe, srv.sys.Linux } {
+    // Close listener fds
+    let i: u64 = 0
+    while i < NUM_LISTENERS {
+        let fd = srv.sys.rd_i32(st + ST_LISTEN_FDS + i * 4)
+        if fd >= 0 {
+            let _ = srv.sys.Linux.close_fd(fd)
+            srv.sys.wr_i32(st + ST_LISTEN_FDS + i * 4, -1)
+        }
+        i += 1
+    }
+    // Close io_uring rings
+    let nrings = srv.sys.rd_u64(st + ST_NUM_RINGS)
+    let r: u64 = 0
+    while r < nrings {
+        srv.uring.ring_close(ring_at(st, r))
+        r += 1
+    }
+    // Free partial-read 4 KiB pool chunks
+    let plen = srv.sys.rd_u64(st + ST_PART_POOL_LEN)
+    let ppool = srv.sys.rd_u64(st + ST_PART_POOL_PTR)
+    if ppool != 0 {
+        let p: u64 = 0
+        while p < plen {
+            let chunk = srv.sys.rd_u64(ppool + p * 8)
+            if chunk != 0 {
+                let _ = srv.sys.Linux.munmap(chunk, PART_CHUNK_SZ)
+            }
+            p += 1
+        }
+        let _ = srv.sys.Linux.munmap(ppool, PART_POOL_CAP * 8)
+    }
+    // Free THP output arenas
+    let arenas_ptr = srv.sys.rd_u64(st + ST_ARENAS_PTR)
+    if arenas_ptr != 0 {
+        let a: u64 = 0
+        while a < ARENA_COUNT {
+            let base = srv.sys.rd_u64(arenas_ptr + a * ARENA_DESC_SIZE)
+            if base != 0 {
+                let _ = srv.sys.Linux.munmap(base, ARENA_SIZE.to_u64())
+            }
+            a += 1
+        }
+        let _ = srv.sys.Linux.munmap(arenas_ptr, ARENA_COUNT * ARENA_DESC_SIZE)
+    }
+    // Unmap core buffers
+    let rptr = srv.sys.rd_u64(st + ST_RINGS_PTR)
+    if rptr != 0 { let _ = srv.sys.Linux.munmap(rptr, srv.uring.MAX_RINGS * srv.uring.RING_SIZE) }
+    let rq = srv.sys.rd_u64(st + ST_READY_PTR)
+    if rq != 0 { let _ = srv.sys.Linux.munmap(rq, READY_CAP * READY_SIZE) }
+    let hw = srv.sys.rd_u64(st + ST_HELD_PTR)
+    if hw != 0 { let _ = srv.sys.Linux.munmap(hw, HELD_CAP * HELD_SIZE) }
+    let wa = srv.sys.rd_u64(st + ST_WRITE_ARENA)
+    if wa != 0 { let _ = srv.sys.Linux.munmap(wa, WRITE_ARENA_CAP) }
+    let sp = srv.sys.rd_u64(st + ST_STAGED_PTR)
+    if sp != 0 { let _ = srv.sys.Linux.munmap(sp, HELD_CAP * STAGED_SIZE) }
+    let sc = srv.sys.rd_u64(st + ST_SCRATCH_PTR)
+    if sc != 0 { let _ = srv.sys.Linux.munmap(sc, 16_384) }
+    let bf = srv.sys.rd_u64(st + ST_BATCH_FEED)
+    if bf != 0 { let _ = srv.sys.Linux.munmap(bf, MAX_ANSWERS * READY_SIZE) }
+    let bp = srv.sys.rd_u64(st + ST_BATCH_POST)
+    if bp != 0 { let _ = srv.sys.Linux.munmap(bp, MAX_ANSWERS * READY_SIZE) }
+    let eb = srv.sys.rd_u64(st + ST_ENOBUFS_PTR)
+    if eb != 0 { let _ = srv.sys.Linux.munmap(eb, ENOBUFS_CAP * 8) }
+    let ef = srv.sys.rd_u64(st + ST_EFD_BUF)
+    if ef != 0 { let _ = srv.sys.Linux.munmap(ef, 64) }
+    let _ = srv.sys.Linux.munmap(st, ST_TOTAL_SIZE)
+}

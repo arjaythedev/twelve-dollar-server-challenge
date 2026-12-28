@@ -1,0 +1,2006 @@
+/// Pure-Blood HTTP/1.1 request parser (AVX2 `u8x32` header scan, zero-copy routing,
+/// strict RFC 8259 JSON body parser with JS whitespace trim & Unicode code point limit),
+/// pre-built constant error responses, and zero-copy in-place JSON response writers.
+namespace srv.http
+
+// ============================================================================
+// Public Route, Parse Status & Error Constants
+// ============================================================================
+
+pub const ROUTE_HEALTH: u8 = 1
+pub const ROUTE_FEED: u8 = 2
+pub const ROUTE_POST_GET: u8 = 3
+pub const ROUTE_POST_CREATE: u8 = 4
+pub const ROUTE_POST_LIKE: u8 = 5
+pub const ROUTE_NOT_FOUND: u8 = 6
+
+pub const PARSE_INCOMPLETE: i32 = 0
+pub const PARSE_OK: i32 = 1
+pub const PARSE_BAD_REQ: i32 = -1
+
+pub const ERR_NONE: i32 = 0
+pub const ERR_BAD_REQ: i32 = 1
+pub const ERR_INVALID_ID: i32 = 2
+pub const ERR_MALFORMED_JSON: i32 = 3
+pub const ERR_BODY_REQUIRED: i32 = 4
+pub const ERR_BODY_TOO_LONG: i32 = 5
+pub const ERR_MISSING_TOKEN: i32 = 6
+pub const ERR_INVALID_TOKEN: i32 = 7
+pub const ERR_INVALID_PAYLOAD: i32 = 8
+pub const ERR_NOT_FOUND: i32 = 9
+pub const ERR_POST_NOT_FOUND: i32 = 10
+pub const ERR_INTERNAL: i32 = 11
+pub const ERR_DEGRADED: i32 = 12
+
+@repr(C)
+@derive(Copy)
+pub struct ParsedReq {
+    pub route: u8 = 0,
+    pub keep_alive: u8 = 0,
+    pub err_code: u8 = 0,
+    pub pad0: u8 = 0,
+    pub consumed: u32 = 0,
+    pub post_id: i64 = 0,
+    pub uid: i64 = 0,
+    pub body_ptr: u64 = 0,
+    pub body_len: u32 = 0,
+    pub uname_len: u32 = 0,
+    pub uname_ptr: u64 = 0,
+}
+
+// ============================================================================
+// Internal Constants & Lookup Tables
+// ============================================================================
+
+priv const MAX_HEAD_LEN: u64 = 16384
+priv const MAX_BODY_LEN: u64 = 1048576
+priv const MAX_SAFE_INT: u64 = 9007199254740991
+priv const MAX_JSON_DEPTH: u32 = 64
+
+// Scratch partitions inside caller's >= 8192B scratch buffer:
+//   [0..4096)    : srv.jwt.verify_bearer (username at [0..1984))
+//   [4096..8000) : unescaped trimmed POST /posts body (max 2000B)
+//   [8000..8024) : temp outputs for verify_bearer (uid, uname_ptr, uname_len)
+priv const SCRATCH_BODY_OFF: u64 = 4096
+priv const SCRATCH_UID_OFF: u64 = 8000
+priv const SCRATCH_UPTR_OFF: u64 = 8008
+priv const SCRATCH_ULEN_OFF: u64 = 8016
+
+// 2-digit decimal little-endian u16 lookup table ("00".."99") for single-instruction wr_u16
+priv const DIGITS2_U16: [u16; 100] = [
+    0x3030, 0x3130, 0x3230, 0x3330, 0x3430, 0x3530, 0x3630, 0x3730, 0x3830, 0x3930,
+    0x3031, 0x3131, 0x3231, 0x3331, 0x3431, 0x3531, 0x3631, 0x3731, 0x3831, 0x3931,
+    0x3032, 0x3132, 0x3232, 0x3332, 0x3432, 0x3532, 0x3632, 0x3732, 0x3832, 0x3932,
+    0x3033, 0x3133, 0x3233, 0x3333, 0x3433, 0x3533, 0x3633, 0x3733, 0x3833, 0x3933,
+    0x3034, 0x3134, 0x3234, 0x3334, 0x3434, 0x3534, 0x3634, 0x3734, 0x3834, 0x3934,
+    0x3035, 0x3135, 0x3235, 0x3335, 0x3435, 0x3535, 0x3635, 0x3735, 0x3835, 0x3935,
+    0x3036, 0x3136, 0x3236, 0x3336, 0x3436, 0x3536, 0x3636, 0x3736, 0x3836, 0x3936,
+    0x3037, 0x3137, 0x3237, 0x3337, 0x3437, 0x3537, 0x3637, 0x3737, 0x3837, 0x3937,
+    0x3038, 0x3138, 0x3238, 0x3338, 0x3438, 0x3538, 0x3638, 0x3738, 0x3838, 0x3938,
+    0x3039, 0x3139, 0x3239, 0x3339, 0x3439, 0x3539, 0x3639, 0x3739, 0x3839, 0x3939,
+]
+
+priv const HEX_LOWER: [u8; 16] = [
+    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102,
+]
+
+// ============================================================================
+// Fast Writers (`@inline(always) @overflow(wrap)`)
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn write_lit(dst: u64, s: str) -> u64 needs { std.Unsafe } {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        srv.sys.wr_u8(dst + i, s.byte(i))
+        i += 1
+    }
+    dst + n
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dec_len_u64(v: u64) -> u64 {
+    if v < 10 { return 1 }
+    if v < 100 { return 2 }
+    if v < 1000 { return 3 }
+    if v < 10000 { return 4 }
+    if v < 100000 { return 5 }
+    if v < 1000000 { return 6 }
+    if v < 10000000 { return 7 }
+    if v < 100000000 { return 8 }
+    if v < 1000000000 { return 9 }
+    if v < 10000000000 { return 10 }
+    let x = v / 10000000000
+    let n: u64 = 10
+    while x > 0 {
+        x = x / 10
+        n += 1
+    }
+    n
+}
+
+@cold
+@overflow(wrap)
+priv fn write_u64_dec_large(dst: u64, val: u64) -> u64 needs { std.Unsafe } {
+    let tmp: [u8; 20] = [0; 20]
+    let pos: u64 = 20
+    let v = val
+    while v >= 100 {
+        let q = v / 100
+        let r = v % 100
+        let pair = DIGITS2_U16[r]
+        pos -= 2
+        tmp[pos] = (pair & 0xFF).to_u8()
+        tmp[pos + 1] = (pair >> 8).to_u8()
+        v = q
+    }
+    if v < 10 {
+        pos -= 1
+        tmp[pos] = (48 + v).to_u8()
+    } else {
+        let pair = DIGITS2_U16[v]
+        pos -= 2
+        tmp[pos] = (pair & 0xFF).to_u8()
+        tmp[pos + 1] = (pair >> 8).to_u8()
+    }
+    let count = 20 - pos
+    let i: u64 = 0
+    while i < count {
+        srv.sys.wr_u8(dst + i, tmp[pos + i])
+        i += 1
+    }
+    dst + count
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn write_u64_dec(dst: u64, val: u64) -> u64 needs { std.Unsafe } {
+    if val < 10 {
+        srv.sys.wr_u8(dst, (48 + val).to_u8())
+        return dst + 1
+    }
+    if val < 100 {
+        srv.sys.wr_u16(dst, DIGITS2_U16[val])
+        return dst + 2
+    }
+    if val < 10000 {
+        let hi = val / 100
+        let lo = val % 100
+        if hi < 10 {
+            srv.sys.wr_u8(dst, (48 + hi).to_u8())
+            srv.sys.wr_u16(dst + 1, DIGITS2_U16[lo])
+            return dst + 3
+        }
+        srv.sys.wr_u16(dst, DIGITS2_U16[hi])
+        srv.sys.wr_u16(dst + 2, DIGITS2_U16[lo])
+        return dst + 4
+    }
+    if val < 1000000 {
+        let hi = val / 10000
+        let rem = val % 10000
+        let mid = rem / 100
+        let lo = rem % 100
+        if hi < 10 {
+            srv.sys.wr_u8(dst, (48 + hi).to_u8())
+            srv.sys.wr_u16(dst + 1, DIGITS2_U16[mid])
+            srv.sys.wr_u16(dst + 3, DIGITS2_U16[lo])
+            return dst + 5
+        }
+        srv.sys.wr_u16(dst, DIGITS2_U16[hi])
+        srv.sys.wr_u16(dst + 2, DIGITS2_U16[mid])
+        srv.sys.wr_u16(dst + 4, DIGITS2_U16[lo])
+        return dst + 6
+    }
+    if val < 100000000 {
+        let top = val / 10000
+        let bot = val % 10000
+        let d67 = top / 100
+        let d45 = top % 100
+        let d23 = bot / 100
+        let d01 = bot % 100
+        if d67 < 10 {
+            srv.sys.wr_u8(dst, (48 + d67).to_u8())
+            srv.sys.wr_u16(dst + 1, DIGITS2_U16[d45])
+            srv.sys.wr_u16(dst + 3, DIGITS2_U16[d23])
+            srv.sys.wr_u16(dst + 5, DIGITS2_U16[d01])
+            return dst + 7
+        }
+        srv.sys.wr_u16(dst, DIGITS2_U16[d67])
+        srv.sys.wr_u16(dst + 2, DIGITS2_U16[d45])
+        srv.sys.wr_u16(dst + 4, DIGITS2_U16[d23])
+        srv.sys.wr_u16(dst + 6, DIGITS2_U16[d01])
+        return dst + 8
+    }
+    write_u64_dec_large(dst, val)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn write_i64_dec(dst: u64, val: i64) -> u64 needs { std.Unsafe } {
+    if val >= 0 {
+        return write_u64_dec(dst, val.to_u64())
+    }
+    srv.sys.wr_u8(dst, 45)
+    let mag: u64 = 0u64 - val.to_u64()
+    write_u64_dec(dst + 1, mag)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_json_esc_byte(p: u64, b: u8) -> u64 needs { std.Unsafe } {
+    if b == 34 {
+        srv.sys.wr_u8(p, 92)
+        srv.sys.wr_u8(p + 1, 34)
+        return p + 2
+    }
+    if b == 92 {
+        srv.sys.wr_u8(p, 92)
+        srv.sys.wr_u8(p + 1, 92)
+        return p + 2
+    }
+    if b == 10 {
+        srv.sys.wr_u8(p, 92)
+        srv.sys.wr_u8(p + 1, 110)
+        return p + 2
+    }
+    if b == 13 {
+        srv.sys.wr_u8(p, 92)
+        srv.sys.wr_u8(p + 1, 114)
+        return p + 2
+    }
+    if b == 9 {
+        srv.sys.wr_u8(p, 92)
+        srv.sys.wr_u8(p + 1, 116)
+        return p + 2
+    }
+    if b == 8 {
+        srv.sys.wr_u8(p, 92)
+        srv.sys.wr_u8(p + 1, 98)
+        return p + 2
+    }
+    if b == 12 {
+        srv.sys.wr_u8(p, 92)
+        srv.sys.wr_u8(p + 1, 102)
+        return p + 2
+    }
+    // Control char < 0x20 -> \u00xx
+    srv.sys.wr_u8(p, 92)
+    srv.sys.wr_u8(p + 1, 117)
+    srv.sys.wr_u8(p + 2, 48)
+    srv.sys.wr_u8(p + 3, 48)
+    srv.sys.wr_u8(p + 4, HEX_LOWER[(b >> 4).to_u64()])
+    srv.sys.wr_u8(p + 5, HEX_LOWER[(b & 15).to_u64()])
+    p + 6
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn swar_needs_json_esc(w: u64) -> bool {
+    let hi: u64 = 0x8080_8080_8080_8080
+    let lt20 = (w - 0x2020_2020_2020_2020) & ~w & hi
+    let xq = w ^ 0x2222_2222_2222_2222
+    let eq_q = (xq - 0x0101_0101_0101_0101) & ~xq & hi
+    let xb = w ^ 0x5C5C_5C5C_5C5C_5C5C
+    let eq_b = (xb - 0x0101_0101_0101_0101) & ~xb & hi
+    (lt20 | eq_q | eq_b) != 0
+}
+
+/// Escapes `"`, `\`, `\n`, `\r`, `\t`, `\b`, `\f`, `< 0x20` as `\u00xx`.
+/// Passes UTF-8 (>= 0x80) and `<>&/` verbatim! Uses 32B AVX2 -> 16B SSE -> 8B SWAR fast paths.
+@inline(always)
+@overflow(wrap)
+pub fn write_json_escaped(dst: u64, src: u64, len: u64) -> u64 needs { std.Unsafe } {
+    let out = dst
+    let i: u64 = 0
+    if len >= 32 {
+        let v_ctrl = std.simd.u8x32.splat(32)
+        let v_quot = std.simd.u8x32.splat(34)
+        let v_bslh = std.simd.u8x32.splat(92)
+        while i + 32 <= len {
+            let chunk = srv.sys.simd_load32(src + i)
+            let need = (chunk < v_ctrl) | (chunk == v_quot) | (chunk == v_bslh)
+            let mask = std.simd.boolx32.bitmask(need)
+            if mask == 0 {
+                std.ffi.MutPtr.from_raw<[u8; 32]>(out).write(std.simd.u8x32.to_array(chunk))
+                out += 32
+                i += 32
+            } else {
+                let clean = std.u32.trailing_zeros(mask).to_u64()
+                let k: u64 = 0
+                while k < clean {
+                    srv.sys.wr_u8(out + k, srv.sys.rd_u8(src + i + k))
+                    k += 1
+                }
+                out += clean
+                i += clean
+                out = write_json_esc_byte(out, srv.sys.rd_u8(src + i))
+                i += 1
+            }
+        }
+    }
+    if i + 16 <= len {
+        let chunk16 = srv.sys.simd_load16(src + i)
+        let need16 = (chunk16 < std.simd.u8x16.splat(32))
+            | (chunk16 == std.simd.u8x16.splat(34))
+            | (chunk16 == std.simd.u8x16.splat(92))
+        if std.simd.boolx16.bitmask(need16) == 0 {
+            std.ffi.MutPtr.from_raw<[u8; 16]>(out).write(std.simd.u8x16.to_array(chunk16))
+            out += 16
+            i += 16
+        }
+    }
+    while i + 8 <= len {
+        let w = srv.sys.rd_u64(src + i)
+        if !swar_needs_json_esc(w) {
+            srv.sys.wr_u64(out, w)
+            out += 8
+            i += 8
+        } else {
+            break
+        }
+    }
+    while i < len {
+        let b = srv.sys.rd_u8(src + i)
+        if b < 32 || b == 34 || b == 92 {
+            out = write_json_esc_byte(out, b)
+        } else {
+            srv.sys.wr_u8(out, b)
+            out += 1
+        }
+        i += 1
+    }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn json_escaped_len(src: u64, len: u64) -> u64 needs { std.Unsafe } {
+    let extra: u64 = 0
+    let i: u64 = 0
+    while i + 8 <= len {
+        let w = srv.sys.rd_u64(src + i)
+        if !swar_needs_json_esc(w) {
+            i += 8
+        } else {
+            break
+        }
+    }
+    while i < len {
+        let b = srv.sys.rd_u8(src + i)
+        if b == 34 || b == 92 || b == 10 || b == 13 || b == 9 || b == 8 || b == 12 {
+            extra += 1
+        } else if b < 32 {
+            extra += 5
+        }
+        i += 1
+    }
+    len + extra
+}
+
+/// Writes exact 24-byte UTC timestamp `YYYY-MM-DDTHH:MM:SS.mmmZ` at `dst`.
+@inline(always)
+@overflow(wrap)
+pub fn format_utc_iso24(dst: u64, real_ns: i64) needs { std.Unsafe } {
+    let ns: u64 = if real_ns < 0 { 0 } else { real_ns.to_u64() }
+    let total_ms = ns / 1_000_000
+    let ms = total_ms % 1000
+    let total_s = total_ms / 1000
+    let sec = total_s % 60
+    let total_m = total_s / 60
+    let min = total_m % 60
+    let total_h = total_m / 60
+    let hour = total_h % 24
+    let days = total_h / 24
+
+    // Howard Hinnant civil_from_days
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    if m <= 2 { y += 1 }
+
+    let y_hi = (y / 100) % 100
+    let y_lo = y % 100
+    let ms_hi = ms / 100
+    let ms_lo = ms % 100
+
+    srv.sys.wr_u16(dst, DIGITS2_U16[y_hi])
+    srv.sys.wr_u16(dst + 2, DIGITS2_U16[y_lo])
+    srv.sys.wr_u8(dst + 4, 45) // '-'
+    srv.sys.wr_u16(dst + 5, DIGITS2_U16[m])
+    srv.sys.wr_u8(dst + 7, 45) // '-'
+    srv.sys.wr_u16(dst + 8, DIGITS2_U16[d])
+    srv.sys.wr_u8(dst + 10, 84) // 'T'
+    srv.sys.wr_u16(dst + 11, DIGITS2_U16[hour])
+    srv.sys.wr_u8(dst + 13, 58) // ':'
+    srv.sys.wr_u16(dst + 14, DIGITS2_U16[min])
+    srv.sys.wr_u8(dst + 16, 58) // ':'
+    srv.sys.wr_u16(dst + 17, DIGITS2_U16[sec])
+    srv.sys.wr_u8(dst + 19, 46) // '.'
+    srv.sys.wr_u8(dst + 20, (48 + ms_hi).to_u8())
+    srv.sys.wr_u16(dst + 21, DIGITS2_U16[ms_lo])
+    srv.sys.wr_u8(dst + 23, 90) // 'Z'
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn status_line_len(status_code: i32) -> u64 {
+    if status_code == 200 { return 17 }
+    if status_code == 201 { return 22 }
+    if status_code == 400 { return 26 }
+    if status_code == 401 { return 27 }
+    if status_code == 404 { return 24 }
+    if status_code == 503 { return 34 }
+    36
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_conn_tail(p: u64, keep_alive: u8) -> u64 needs { std.Unsafe } {
+    if keep_alive != 0 {
+        // "\r\nConnection: keep-alive\r\n\r\n" (28B)
+        srv.sys.wr_u64(p, 0x6365_6E6E_6F43_0A0D)
+        srv.sys.wr_u64(p + 8, 0x656B_203A_6E6F_6974)
+        srv.sys.wr_u64(p + 16, 0x6576_696C_612D_7065)
+        srv.sys.wr_u32(p + 24, 0x0A0D_0A0D)
+        return p + 28
+    }
+    // "\r\nConnection: close\r\n\r\n" (23B)
+    srv.sys.wr_u64(p, 0x6365_6E6E_6F43_0A0D)
+    srv.sys.wr_u64(p + 8, 0x6C63_203A_6E6F_6974)
+    srv.sys.wr_u64(p + 15, 0x0A0D_0A0D_6573_6F6C)
+    p + 23
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_http_hdr(dst: u64, status_code: i32, body_len: u64, keep_alive: u8) -> u64 needs { std.Unsafe } {
+    if status_code == 200 {
+        // "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " (65B)
+        srv.sys.wr_u64(dst, 0x312E_312F_5054_5448)
+        srv.sys.wr_u64(dst + 8, 0x0D4B_4F20_3030_3220)
+        srv.sys.wr_u64(dst + 16, 0x746E_6574_6E6F_430A)
+        srv.sys.wr_u64(dst + 24, 0x6120_3A65_7079_542D)
+        srv.sys.wr_u64(dst + 32, 0x6974_6163_696C_7070)
+        srv.sys.wr_u64(dst + 40, 0x0D6E_6F73_6A2F_6E6F)
+        srv.sys.wr_u64(dst + 48, 0x746E_6574_6E6F_430A)
+        srv.sys.wr_u64(dst + 56, 0x3A68_7467_6E65_4C2D)
+        srv.sys.wr_u8(dst + 64, 32)
+        let p = write_u64_dec(dst + 65, body_len)
+        return write_conn_tail(p, keep_alive)
+    }
+    if status_code == 201 {
+        // "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: " (70B)
+        srv.sys.wr_u64(dst, 0x312E_312F_5054_5448)
+        srv.sys.wr_u64(dst + 8, 0x6572_4320_3130_3220)
+        srv.sys.wr_u64(dst + 16, 0x6F43_0A0D_6465_7461)
+        srv.sys.wr_u64(dst + 24, 0x7954_2D74_6E65_746E)
+        srv.sys.wr_u64(dst + 32, 0x6C70_7061_203A_6570)
+        srv.sys.wr_u64(dst + 40, 0x2F6E_6F69_7461_6369)
+        srv.sys.wr_u64(dst + 48, 0x6F43_0A0D_6E6F_736A)
+        srv.sys.wr_u64(dst + 56, 0x654C_2D74_6E65_746E)
+        srv.sys.wr_u64(dst + 62, 0x203A_6874_676E_654C)
+        let p = write_u64_dec(dst + 70, body_len)
+        return write_conn_tail(p, keep_alive)
+    }
+    let p = dst
+    if status_code == 400 {
+        p = write_lit(p, "HTTP/1.1 400 Bad Request\r\n")
+    } else if status_code == 401 {
+        p = write_lit(p, "HTTP/1.1 401 Unauthorized\r\n")
+    } else if status_code == 404 {
+        p = write_lit(p, "HTTP/1.1 404 Not Found\r\n")
+    } else if status_code == 503 {
+        p = write_lit(p, "HTTP/1.1 503 Service Unavailable\r\n")
+    } else {
+        p = write_lit(p, "HTTP/1.1 500 Internal Server Error\r\n")
+    }
+    p = write_lit(p, "Content-Type: application/json\r\nContent-Length: ")
+    p = write_u64_dec(p, body_len)
+    write_conn_tail(p, keep_alive)
+}
+
+/// Writes exact HTTP header immediately before `body_start` (caller reserves >= 128B headroom
+/// between `base` and `body_start`), stores start pointer in `*out_start_ptr`, returns total length.
+@inline(always)
+@overflow(wrap)
+pub fn write_http_json_resp_inplace(
+    base: u64,
+    status_code: i32,
+    body_start: u64,
+    body_len: u64,
+    keep_alive: u8,
+    out_start_ptr: u64,
+) -> u64 needs { std.Unsafe } {
+    let conn_len: u64 = if keep_alive != 0 { 28 } else { 23 }
+    let hdr_len = status_line_len(status_code) + 48 + dec_len_u64(body_len) + conn_len
+    let hdr_start = if body_start >= base + hdr_len { body_start - hdr_len } else { base }
+    let _ = write_http_hdr(hdr_start, status_code, body_len, keep_alive)
+    srv.sys.wr_u64(out_start_ptr, hdr_start)
+    hdr_len + body_len
+}
+
+/// Writes `GET /health` response (200 ok or 503 degraded) starting at `dst`, returns total length.
+@inline(always)
+@overflow(wrap)
+pub fn write_health_resp(dst: u64, ok: u8, uptime_s: i64, keep_alive: u8) -> u64 needs { std.Unsafe } {
+    if ok != 0 {
+        let up: u64 = if uptime_s < 0 { 0 } else { uptime_s.to_u64() }
+        let body_len = 37 + dec_len_u64(up)
+        let p = write_http_hdr(dst, 200, body_len, keep_alive)
+        p = write_lit(p, "{\"status\":\"ok\",\"db\":\"ok\",\"uptime_s\":")
+        p = write_u64_dec(p, up)
+        srv.sys.wr_u8(p, 125)
+        return (p + 1) - dst
+    }
+    let body = "{\"status\":\"degraded\",\"db\":\"unreachable\",\"error\":\"database unreachable\"}"
+    let p = write_http_hdr(dst, 503, body.len(), keep_alive)
+    p = write_lit(p, body)
+    p - dst
+}
+
+/// Writes `POST /posts/:id/like` response (201 when `already_liked==0`, 200 when `1`), returns total len.
+@inline(always)
+@overflow(wrap)
+pub fn write_like_resp(dst: u64, post_id: i64, already_liked: u8, keep_alive: u8) -> u64 needs { std.Unsafe } {
+    let pid: u64 = if post_id < 0 { 0 } else { post_id.to_u64() }
+    let idlen = dec_len_u64(pid)
+    if already_liked == 0 {
+        let body_len = 47 + idlen
+        let p = write_http_hdr(dst, 201, body_len, keep_alive)
+        // `{"liked":true,"already_liked":false,"post_id":` (46B)
+        srv.sys.wr_u64(p, 0x2264_656B_696C_227B)
+        srv.sys.wr_u64(p + 8, 0x6122_2C65_7572_743A)
+        srv.sys.wr_u64(p + 16, 0x6C5F_7964_6165_726C)
+        srv.sys.wr_u64(p + 24, 0x6166_3A22_6465_6B69)
+        srv.sys.wr_u64(p + 32, 0x736F_7022_2C65_736C)
+        srv.sys.wr_u64(p + 38, 0x3A22_6469_5F74_736F)
+        p = write_u64_dec(p + 46, pid)
+        srv.sys.wr_u8(p, 125)
+        return (p + 1) - dst
+    }
+    let body_len = 46 + idlen
+    let p = write_http_hdr(dst, 200, body_len, keep_alive)
+    // `{"liked":true,"already_liked":true,"post_id":` (45B)
+    srv.sys.wr_u64(p, 0x2264_656B_696C_227B)
+    srv.sys.wr_u64(p + 8, 0x6122_2C65_7572_743A)
+    srv.sys.wr_u64(p + 16, 0x6C5F_7964_6165_726C)
+    srv.sys.wr_u64(p + 24, 0x7274_3A22_6465_6B69)
+    srv.sys.wr_u64(p + 32, 0x7473_6F70_222C_6575)
+    srv.sys.wr_u64(p + 37, 0x3A22_6469_5F74_736F)
+    p = write_u64_dec(p + 45, pid)
+    srv.sys.wr_u8(p, 125)
+    (p + 1) - dst
+}
+
+/// Writes `POST /posts` 201 Created response starting at `dst`, returns total length.
+@inline(always)
+@overflow(wrap)
+pub fn write_created_post_resp(
+    dst: u64,
+    id: i64,
+    body_ptr: u64,
+    body_len: u64,
+    ts_ptr: u64,
+    author_ptr: u64,
+    author_len: u64,
+    keep_alive: u8,
+) -> u64 needs { std.Unsafe } {
+    let uid_val: u64 = if id < 0 { 0 } else { id.to_u64() }
+    let idlen = dec_len_u64(uid_val)
+    let ebody_len = json_escaped_len(body_ptr, body_len)
+    let eauth_len = json_escaped_len(author_ptr, author_len)
+    // {"post":{"id": (14) + id + ,"body":" (9) + ebody + ","created_at":" (16) + 24 + ","author":" (12) + eauth + ","like_count":0}} (18) = 93
+    let json_len = 93 + idlen + ebody_len + eauth_len
+    let p = write_http_hdr(dst, 201, json_len, keep_alive)
+    // `{"post":{"id":` (14B)
+    srv.sys.wr_u64(p, 0x3A22_7473_6F70_227B)
+    srv.sys.wr_u64(p + 6, 0x3A22_6469_227B_3A22)
+    p = write_u64_dec(p + 14, uid_val)
+    // `,"body":"` (9B)
+    srv.sys.wr_u64(p, 0x3A22_7964_6F62_222C)
+    srv.sys.wr_u8(p + 8, 34)
+    p = write_json_escaped(p + 9, body_ptr, body_len)
+    // `","created_at":"` (16B)
+    srv.sys.wr_u64(p, 0x7461_6572_6322_2C22)
+    srv.sys.wr_u64(p + 8, 0x223A_2274_615F_6465)
+    // 24B UTC timestamp (3 x u64 copy)
+    srv.sys.wr_u64(p + 16, srv.sys.rd_u64(ts_ptr))
+    srv.sys.wr_u64(p + 24, srv.sys.rd_u64(ts_ptr + 8))
+    srv.sys.wr_u64(p + 32, srv.sys.rd_u64(ts_ptr + 16))
+    // `","author":"` (12B)
+    srv.sys.wr_u64(p + 40, 0x6F68_7475_6122_2C22)
+    srv.sys.wr_u32(p + 48, 0x223A_2272)
+    p = write_json_escaped(p + 52, author_ptr, author_len)
+    // `","like_count":0}}` (18B)
+    srv.sys.wr_u64(p, 0x5F65_6B69_6C22_2C22)
+    srv.sys.wr_u64(p + 8, 0x303A_2274_6E75_6F63)
+    srv.sys.wr_u16(p + 16, 0x7D7D)
+    (p + 18) - dst
+}
+
+// ============================================================================
+// Pre-Built Constant Error Responses (Single 4 KiB Mmap Page)
+// ============================================================================
+
+@overflow(wrap)
+priv fn store_const_entry(page: u64, err_code: i32, status: i32, body: str, mut cursor: u64) needs { std.Unsafe } {
+    let idx_base = ((err_code - 1) * 2).to_u64()
+    let ka: u8 = 0
+    while ka < 2 {
+        let off = cursor
+        let p = write_http_hdr(page + off, status, body.len(), ka)
+        p = write_lit(p, body)
+        let rlen = p - (page + off)
+        let dir_off = (idx_base + ka.to_u64()) * 4
+        srv.sys.wr_u16(page + dir_off, off.to_u16())
+        srv.sys.wr_u16(page + dir_off + 2, rlen.to_u16())
+        cursor = off + rlen
+        ka += 1
+    }
+}
+
+/// Pre-builds all constant error responses (both `close` and `keep-alive`) into a single 4 KiB page.
+@overflow(wrap)
+pub fn init_const_resps() needs { std.Unsafe, srv.sys.Linux } {
+    let _ = srv.sys.ensure_state_page()
+    let page = srv.sys.mmap_anon(4096)
+    if page == 0 { return }
+
+    // Directory: 12 errors x 2 variants x 4B (u16 off, u16 len) = 96B
+    let cursor: u64 = 96
+    store_const_entry(page, ERR_BAD_REQ, 400, "{\"error\":\"bad request\"}", mut cursor)
+    store_const_entry(page, ERR_INVALID_ID, 400, "{\"error\":\"invalid post id\"}", mut cursor)
+    store_const_entry(page, ERR_MALFORMED_JSON, 400, "{\"error\":\"malformed JSON body\"}", mut cursor)
+    store_const_entry(page, ERR_BODY_REQUIRED, 400, "{\"error\":\"body is required\"}", mut cursor)
+    store_const_entry(page, ERR_BODY_TOO_LONG, 400, "{\"error\":\"body must be at most 500 characters\"}", mut cursor)
+    store_const_entry(page, ERR_MISSING_TOKEN, 401, "{\"error\":\"missing bearer token\"}", mut cursor)
+    store_const_entry(page, ERR_INVALID_TOKEN, 401, "{\"error\":\"invalid or expired token\"}", mut cursor)
+    store_const_entry(page, ERR_INVALID_PAYLOAD, 401, "{\"error\":\"invalid token payload\"}", mut cursor)
+    store_const_entry(page, ERR_NOT_FOUND, 404, "{\"error\":\"not found\"}", mut cursor)
+    store_const_entry(page, ERR_POST_NOT_FOUND, 404, "{\"error\":\"post not found\"}", mut cursor)
+    store_const_entry(page, ERR_INTERNAL, 500, "{\"error\":\"internal server error\"}", mut cursor)
+    store_const_entry(page, ERR_DEGRADED, 503, "{\"status\":\"degraded\",\"db\":\"unreachable\",\"error\":\"database unreachable\"}", mut cursor)
+
+    srv.sys.wr_u64(srv.sys.STATE_PAGE_ADDR + srv.sys.SLOT_HTTP, page)
+}
+
+/// Fetches pre-built constant error response pointer and length for `(err_code, keep_alive)`.
+@inline(always)
+@overflow(wrap)
+pub fn get_const_resp(err_code: i32, keep_alive: u8, out_ptr_ptr: u64, out_len_ptr: u64) needs { std.Unsafe } {
+    let page = srv.sys.rd_u64(srv.sys.STATE_PAGE_ADDR + srv.sys.SLOT_HTTP)
+    let code = if err_code >= 1 && err_code <= 12 { err_code } else { ERR_INTERNAL }
+    let ka: u64 = if keep_alive != 0 { 1 } else { 0 }
+    let dir_off = (((code - 1) * 2).to_u64() + ka) * 4
+    let off = srv.sys.rd_u16(page + dir_off).to_u64()
+    let rlen = srv.sys.rd_u16(page + dir_off + 2).to_u64()
+    srv.sys.wr_u64(out_ptr_ptr, page + off)
+    srv.sys.wr_u64(out_len_ptr, rlen)
+}
+
+// ============================================================================
+// Zero-Copy AVX2 HTTP Header Scanner & Helper Functions
+// ============================================================================
+
+/// Scans `buf[0..scan_len]` for `\r\n\r\n` using AVX2 `u8x32` (`srv.sys.simd_load32`).
+/// Uses an overlapping final 32B vector load when `scan_len >= 32` to avoid scalar tail loops.
+/// Returns offset immediately after `\r\n\r\n`, or 0 if not found.
+@inline(always)
+@overflow(wrap)
+priv fn find_header_end(buf: u64, scan_len: u64) -> u64 needs { std.Unsafe } {
+    if scan_len < 4 { return 0 }
+    if scan_len >= 32 {
+        let v_cr = std.simd.u8x32.splat(13)
+        let pos: u64 = 0
+        while pos + 32 <= scan_len {
+            let chunk = srv.sys.simd_load32(buf + pos)
+            let mask = std.simd.boolx32.bitmask(chunk == v_cr)
+            while mask != 0 {
+                let bit = std.u32.trailing_zeros(mask).to_u64()
+                let p = pos + bit
+                if p + 4 <= scan_len && srv.sys.rd_u32(buf + p) == 0x0A0D_0A0D {
+                    return p + 4
+                }
+                mask = mask & (mask - 1)
+            }
+            pos += 32
+        }
+        if pos < scan_len {
+            let tail_base = scan_len - 32
+            let chunk = srv.sys.simd_load32(buf + tail_base)
+            let mask = std.simd.boolx32.bitmask(chunk == v_cr)
+            while mask != 0 {
+                let bit = std.u32.trailing_zeros(mask).to_u64()
+                let p = tail_base + bit
+                if p + 4 <= scan_len && srv.sys.rd_u32(buf + p) == 0x0A0D_0A0D {
+                    return p + 4
+                }
+                mask = mask & (mask - 1)
+            }
+        }
+        return 0
+    }
+    let pos: u64 = 0
+    let limit = scan_len - 3
+    while pos < limit {
+        if srv.sys.rd_u32(buf + pos) == 0x0A0D_0A0D {
+            return pos + 4
+        }
+        pos += 1
+    }
+    0
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn is_hdr_content_length(p: u64) -> bool needs { std.Unsafe } {
+    // 14B: "content-" + "leng" + "th" (safe under | 0x20 since header names have no control chars)
+    (srv.sys.rd_u64(p) | 0x2020_2020_2020_2020) == 0x2D74_6E65_746E_6F63
+        && (srv.sys.rd_u32(p + 8) | 0x2020_2020) == 0x676E_656C
+        && (srv.sys.rd_u16(p + 12) | 0x2020) == 0x6874
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn is_hdr_transfer_encoding(p: u64) -> bool needs { std.Unsafe } {
+    // 17B: "transfer" + "-encodin" + "g"
+    (srv.sys.rd_u64(p) | 0x2020_2020_2020_2020) == 0x7265_6673_6E61_7274
+        && (srv.sys.rd_u64(p + 8) | 0x2020_2020_2020_2020) == 0x6E69_646F_636E_652D
+        && (srv.sys.rd_u8(p + 16) | 0x20) == 103
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn is_hdr_connection(p: u64) -> bool needs { std.Unsafe } {
+    // 10B: "connecti" + "on"
+    (srv.sys.rd_u64(p) | 0x2020_2020_2020_2020) == 0x6974_6365_6E6E_6F63
+        && (srv.sys.rd_u16(p + 8) | 0x2020) == 0x6E6F
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn is_hdr_authorization(p: u64) -> bool needs { std.Unsafe } {
+    // 13B: "authoriz" + "atio" + "n"
+    (srv.sys.rd_u64(p) | 0x2020_2020_2020_2020) == 0x7A69_726F_6874_7561
+        && (srv.sys.rd_u32(p + 8) | 0x2020_2020) == 0x6F69_7461
+        && (srv.sys.rd_u8(p + 12) | 0x20) == 110
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn eq_ci_lit(ptr: u64, len: u64, lit: str) -> bool needs { std.Unsafe } {
+    if len != lit.len() { return false }
+    let i: u64 = 0
+    while i < len {
+        if ascii_lower(srv.sys.rd_u8(ptr + i)) != lit.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn eq_exact_lit(ptr: u64, len: u64, lit: str) -> bool needs { std.Unsafe } {
+    if len != lit.len() { return false }
+    let i: u64 = 0
+    while i < len {
+        if srv.sys.rd_u8(ptr + i) != lit.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Parses strict `[1-9][0-9]*` <= `MAX_SAFE_INT` (`2^53 - 1`). Returns > 0 or -1.
+@inline(always)
+@overflow(wrap)
+priv fn parse_post_id(ptr: u64, len: u64) -> i64 needs { std.Unsafe } {
+    if len == 0 || len > 16 { return -1 }
+    let first = srv.sys.rd_u8(ptr)
+    if first < 49 || first > 57 { return -1 }
+    let acc = (first - 48).to_u64()
+    let i: u64 = 1
+    while i < len {
+        let b = srv.sys.rd_u8(ptr + i)
+        if b < 48 || b > 57 { return -1 }
+        acc = acc * 10 + (b - 48).to_u64()
+        if acc > MAX_SAFE_INT { return -1 }
+        i += 1
+    }
+    acc.to_i64()
+}
+
+/// Parses strict non-negative Content-Length `[0-9]+` <= `MAX_BODY_LEN`. Returns >= 0 or -1.
+@inline(always)
+@overflow(wrap)
+priv fn parse_content_length(ptr: u64, len: u64) -> i64 needs { std.Unsafe } {
+    if len == 0 || len > 10 { return -1 }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        let b = srv.sys.rd_u8(ptr + i)
+        if b < 48 || b > 57 { return -1 }
+        acc = acc * 10 + (b - 48).to_u64()
+        if acc > MAX_BODY_LEN { return -1 }
+        i += 1
+    }
+    acc.to_i64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn scan_connection_tokens(ptr: u64, len: u64, mut saw_close: u8, mut saw_keep: u8) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < len {
+        while i < len {
+            let b = srv.sys.rd_u8(ptr + i)
+            if b == 32 || b == 9 || b == 44 { i += 1 } else { break }
+        }
+        let start = i
+        while i < len && srv.sys.rd_u8(ptr + i) != 44 {
+            i += 1
+        }
+        let end = i
+        while end > start {
+            let b = srv.sys.rd_u8(ptr + end - 1)
+            if b == 32 || b == 9 { end -= 1 } else { break }
+        }
+        let tlen = end - start
+        if tlen == 5 && eq_ci_lit(ptr + start, 5, "close") {
+            saw_close = 1
+        } else if tlen == 10 && eq_ci_lit(ptr + start, 10, "keep-alive") {
+            saw_keep = 1
+        }
+        if i < len { i += 1 }
+    }
+}
+
+// ============================================================================
+// Strict RFC 8259 JSON Body Parser for `POST /posts`
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn is_js_whitespace(cp: u32) -> bool {
+    if cp == 0x20 { return true }
+    if cp < 0x80 { return cp >= 0x09 && cp <= 0x0D }
+    if cp == 0x00A0 || cp == 0x1680 || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000 || cp == 0xFEFF {
+        return true
+    }
+    cp >= 0x2000 && cp <= 0x200A
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn j_skip_ws(p: u64, len: u64, pos_in: u64) -> u64 needs { std.Unsafe } {
+    let pos = pos_in
+    while pos < len {
+        let b = srv.sys.rd_u8(p + pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 { pos += 1 } else { break }
+    }
+    pos
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn j_hex_digit(b: u8) -> i32 {
+    if b >= 48 && b <= 57 { return (b - 48).to_i32() }
+    if b >= 65 && b <= 70 { return (b - 55).to_i32() }
+    if b >= 97 && b <= 102 { return (b - 87).to_i32() }
+    -1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn j_parse_hex4(p: u64, len: u64, pos: u64) -> i32 needs { std.Unsafe } {
+    if pos + 4 > len { return -1 }
+    let d0 = j_hex_digit(srv.sys.rd_u8(p + pos))
+    let d1 = j_hex_digit(srv.sys.rd_u8(p + pos + 1))
+    let d2 = j_hex_digit(srv.sys.rd_u8(p + pos + 2))
+    let d3 = j_hex_digit(srv.sys.rd_u8(p + pos + 3))
+    if (d0 | d1 | d2 | d3) < 0 { return -1 }
+    (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+}
+
+/// Decodes and validates one UTF-8 scalar at `p + pos` (first byte >= 0x80).
+/// Stores decoded code point in `out_cp`, returns byte length (2..4) or -1.
+@inline(always)
+@overflow(wrap)
+priv fn j_decode_utf8(p: u64, len: u64, pos: u64, mut out_cp: u32) -> i64 needs { std.Unsafe } {
+    let b0 = srv.sys.rd_u8(p + pos)
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        if pos + 2 > len { return -1 }
+        let b1 = srv.sys.rd_u8(p + pos + 1)
+        if (b1 & 0xC0) != 0x80 { return -1 }
+        out_cp = ((b0 & 0x1F).to_u32() << 6) | (b1 & 0x3F).to_u32()
+        return 2
+    }
+    if b0 >= 0xE0 && b0 <= 0xEF {
+        if pos + 3 > len { return -1 }
+        let b1 = srv.sys.rd_u8(p + pos + 1)
+        let b2 = srv.sys.rd_u8(p + pos + 2)
+        if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return -1 }
+        if b0 == 0xE0 && b1 < 0xA0 { return -1 }
+        if b0 == 0xED && b1 >= 0xA0 { return -1 }
+        out_cp = ((b0 & 0x0F).to_u32() << 12) | ((b1 & 0x3F).to_u32() << 6) | (b2 & 0x3F).to_u32()
+        return 3
+    }
+    if b0 >= 0xF0 && b0 <= 0xF4 {
+        if pos + 4 > len { return -1 }
+        let b1 = srv.sys.rd_u8(p + pos + 1)
+        let b2 = srv.sys.rd_u8(p + pos + 2)
+        let b3 = srv.sys.rd_u8(p + pos + 3)
+        if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { return -1 }
+        if b0 == 0xF0 && b1 < 0x90 { return -1 }
+        if b0 == 0xF4 && b1 >= 0x90 { return -1 }
+        out_cp = ((b0 & 0x07).to_u32() << 18)
+            | ((b1 & 0x3F).to_u32() << 12)
+            | ((b2 & 0x3F).to_u32() << 6)
+            | (b3 & 0x3F).to_u32()
+        return 4
+    }
+    -1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn j_write_utf8(dst: u64, off: u64, cp: u32) -> u64 needs { std.Unsafe } {
+    if cp < 0x80 {
+        srv.sys.wr_u8(dst + off, cp.to_u8())
+        return off + 1
+    }
+    if cp < 0x800 {
+        srv.sys.wr_u8(dst + off, (0xC0 | (cp >> 6)).to_u8())
+        srv.sys.wr_u8(dst + off + 1, (0x80 | (cp & 0x3F)).to_u8())
+        return off + 2
+    }
+    if cp < 0x10000 {
+        srv.sys.wr_u8(dst + off, (0xE0 | (cp >> 12)).to_u8())
+        srv.sys.wr_u8(dst + off + 1, (0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        srv.sys.wr_u8(dst + off + 2, (0x80 | (cp & 0x3F)).to_u8())
+        return off + 3
+    }
+    srv.sys.wr_u8(dst + off, (0xF0 | (cp >> 18)).to_u8())
+    srv.sys.wr_u8(dst + off + 1, (0x80 | ((cp >> 12) & 0x3F)).to_u8())
+    srv.sys.wr_u8(dst + off + 2, (0x80 | ((cp >> 6) & 0x3F)).to_u8())
+    srv.sys.wr_u8(dst + off + 3, (0x80 | (cp & 0x3F)).to_u8())
+    off + 4
+}
+
+@overflow(wrap)
+priv fn j_skip_string(p: u64, len: u64, pos_in: u64) -> i64 needs { std.Unsafe } {
+    if pos_in >= len || srv.sys.rd_u8(p + pos_in) != 34 { return -1 }
+    let pos = pos_in + 1
+    while pos < len {
+        let b = srv.sys.rd_u8(p + pos)
+        if b == 34 { return (pos + 1).to_i64() }
+        if b == 92 {
+            pos += 1
+            if pos >= len { return -1 }
+            let esc = srv.sys.rd_u8(p + pos)
+            if esc == 34 || esc == 92 || esc == 47 || esc == 98 || esc == 102 || esc == 110 || esc == 114 || esc == 116 {
+                pos += 1
+            } else if esc == 117 {
+                let h1 = j_parse_hex4(p, len, pos + 1)
+                if h1 < 0 { return -1 }
+                pos += 5
+                let cp = h1.to_u32()
+                if cp >= 0xDC00 && cp <= 0xDFFF { return -1 }
+                if cp >= 0xD800 && cp <= 0xDBFF {
+                    if pos + 6 > len || srv.sys.rd_u8(p + pos) != 92 || srv.sys.rd_u8(p + pos + 1) != 117 {
+                        return -1
+                    }
+                    let h2 = j_parse_hex4(p, len, pos + 2)
+                    if h2 < 0 { return -1 }
+                    let lo = h2.to_u32()
+                    if lo < 0xDC00 || lo > 0xDFFF { return -1 }
+                    pos += 6
+                }
+            } else {
+                return -1
+            }
+        } else if b < 0x20 {
+            return -1
+        } else if b < 0x80 {
+            pos += 1
+        } else {
+            let cp: u32 = 0
+            let slen = j_decode_utf8(p, len, pos, mut cp)
+            if slen < 0 { return -1 }
+            pos += slen.to_u64()
+        }
+    }
+    -1
+}
+
+@overflow(wrap)
+priv fn j_skip_number(p: u64, len: u64, pos_in: u64) -> i64 needs { std.Unsafe } {
+    let pos = pos_in
+    if pos >= len { return -1 }
+    if srv.sys.rd_u8(p + pos) == 45 {
+        pos += 1
+        if pos >= len { return -1 }
+    }
+    let first = srv.sys.rd_u8(p + pos)
+    if first == 48 {
+        pos += 1
+    } else if first >= 49 && first <= 57 {
+        pos += 1
+        while pos < len {
+            let b = srv.sys.rd_u8(p + pos)
+            if b >= 48 && b <= 57 { pos += 1 } else { break }
+        }
+    } else {
+        return -1
+    }
+    if pos < len && srv.sys.rd_u8(p + pos) == 46 {
+        pos += 1
+        if pos >= len { return -1 }
+        let fd = srv.sys.rd_u8(p + pos)
+        if fd < 48 || fd > 57 { return -1 }
+        pos += 1
+        while pos < len {
+            let b = srv.sys.rd_u8(p + pos)
+            if b >= 48 && b <= 57 { pos += 1 } else { break }
+        }
+    }
+    if pos < len {
+        let e = srv.sys.rd_u8(p + pos)
+        if e == 101 || e == 69 {
+            pos += 1
+            if pos < len {
+                let s = srv.sys.rd_u8(p + pos)
+                if s == 43 || s == 45 { pos += 1 }
+            }
+            if pos >= len { return -1 }
+            let ed = srv.sys.rd_u8(p + pos)
+            if ed < 48 || ed > 57 { return -1 }
+            pos += 1
+            while pos < len {
+                let b = srv.sys.rd_u8(p + pos)
+                if b >= 48 && b <= 57 { pos += 1 } else { break }
+            }
+        }
+    }
+    pos.to_i64()
+}
+
+@overflow(wrap)
+priv fn j_skip_value(p: u64, len: u64, pos_in: u64, depth: u32) -> i64 needs { std.Unsafe } {
+    if depth > MAX_JSON_DEPTH { return -1 }
+    let pos = j_skip_ws(p, len, pos_in)
+    if pos >= len { return -1 }
+    let b = srv.sys.rd_u8(p + pos)
+    if b == 34 { return j_skip_string(p, len, pos) }
+    if b == 45 || (b >= 48 && b <= 57) { return j_skip_number(p, len, pos) }
+    if b == 116 {
+        if pos + 4 <= len && srv.sys.rd_u32(p + pos) == 0x6575_7274 { return (pos + 4).to_i64() }
+        return -1
+    }
+    if b == 102 {
+        if pos + 5 <= len && srv.sys.rd_u32(p + pos) == 0x736C_6166 && srv.sys.rd_u8(p + pos + 4) == 101 {
+            return (pos + 5).to_i64()
+        }
+        return -1
+    }
+    if b == 110 {
+        if pos + 4 <= len && srv.sys.rd_u32(p + pos) == 0x6C6C_756E { return (pos + 4).to_i64() }
+        return -1
+    }
+    if b == 91 {
+        let cur = j_skip_ws(p, len, pos + 1)
+        if cur >= len { return -1 }
+        if srv.sys.rd_u8(p + cur) == 93 { return (cur + 1).to_i64() }
+        while true {
+            let next = j_skip_value(p, len, cur, depth + 1)
+            if next < 0 { return -1 }
+            cur = j_skip_ws(p, len, next.to_u64())
+            if cur >= len { return -1 }
+            let sep = srv.sys.rd_u8(p + cur)
+            if sep == 93 { return (cur + 1).to_i64() }
+            if sep != 44 { return -1 }
+            cur += 1
+        }
+        return -1
+    }
+    if b == 123 {
+        let cur = j_skip_ws(p, len, pos + 1)
+        if cur >= len { return -1 }
+        if srv.sys.rd_u8(p + cur) == 125 { return (cur + 1).to_i64() }
+        while true {
+            cur = j_skip_ws(p, len, cur)
+            let k_end = j_skip_string(p, len, cur)
+            if k_end < 0 { return -1 }
+            cur = j_skip_ws(p, len, k_end.to_u64())
+            if cur >= len || srv.sys.rd_u8(p + cur) != 58 { return -1 }
+            let v_end = j_skip_value(p, len, cur + 1, depth + 1)
+            if v_end < 0 { return -1 }
+            cur = j_skip_ws(p, len, v_end.to_u64())
+            if cur >= len { return -1 }
+            let sep = srv.sys.rd_u8(p + cur)
+            if sep == 125 { return (cur + 1).to_i64() }
+            if sep != 44 { return -1 }
+            cur += 1
+        }
+        return -1
+    }
+    -1
+}
+
+/// Checks if JSON string key at `pos_in` equals `"body"` (supports escaped keys too).
+/// Always validates full JSON string grammar. Sets `is_body` to 1 or 0; returns pos after `"` or -1.
+@overflow(wrap)
+priv fn j_parse_key_is_body(p: u64, len: u64, pos_in: u64, mut is_body: u8) -> i64 needs { std.Unsafe } {
+    if pos_in >= len || srv.sys.rd_u8(p + pos_in) != 34 { return -1 }
+    // Fast path: literal `"body"` (6 bytes)
+    if pos_in + 6 <= len
+        && srv.sys.rd_u32(p + pos_in + 1) == 0x7964_6F62
+        && srv.sys.rd_u8(p + pos_in + 5) == 34
+    {
+        is_body = 1
+        return (pos_in + 6).to_i64()
+    }
+    // Check if there is any escape; if not, just validate and know it's not "body"
+    let pos = pos_in + 1
+    let kbuf: [u8; 4] = [0; 4]
+    let ki: u64 = 0
+    let too_long: u8 = 0
+    while pos < len {
+        let b = srv.sys.rd_u8(p + pos)
+        if b == 34 {
+            is_body = if too_long == 0 && ki == 4 && kbuf[0] == 98 && kbuf[1] == 111 && kbuf[2] == 100 && kbuf[3] == 121 { 1 } else { 0 }
+            return (pos + 1).to_i64()
+        }
+        if b == 92 {
+            pos += 1
+            if pos >= len { return -1 }
+            let esc = srv.sys.rd_u8(p + pos)
+            let cp: u32 = 0
+            if esc == 34 || esc == 92 || esc == 47 {
+                cp = esc.to_u32()
+                pos += 1
+            } else if esc == 98 {
+                cp = 8
+                pos += 1
+            } else if esc == 102 {
+                cp = 12
+                pos += 1
+            } else if esc == 110 {
+                cp = 10
+                pos += 1
+            } else if esc == 114 {
+                cp = 13
+                pos += 1
+            } else if esc == 116 {
+                cp = 9
+                pos += 1
+            } else if esc == 117 {
+                let h1 = j_parse_hex4(p, len, pos + 1)
+                if h1 < 0 { return -1 }
+                pos += 5
+                cp = h1.to_u32()
+                if cp >= 0xDC00 && cp <= 0xDFFF { return -1 }
+                if cp >= 0xD800 && cp <= 0xDBFF {
+                    if pos + 6 > len || srv.sys.rd_u8(p + pos) != 92 || srv.sys.rd_u8(p + pos + 1) != 117 {
+                        return -1
+                    }
+                    let h2 = j_parse_hex4(p, len, pos + 2)
+                    if h2 < 0 { return -1 }
+                    let lo = h2.to_u32()
+                    if lo < 0xDC00 || lo > 0xDFFF { return -1 }
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                    pos += 6
+                }
+            } else {
+                return -1
+            }
+            if cp < 0x80 && ki < 4 {
+                kbuf[ki] = cp.to_u8()
+                ki += 1
+            } else {
+                too_long = 1
+            }
+        } else if b < 0x20 {
+            return -1
+        } else if b < 0x80 {
+            if ki < 4 {
+                kbuf[ki] = b
+                ki += 1
+            } else {
+                too_long = 1
+            }
+            pos += 1
+        } else {
+            let cp: u32 = 0
+            let slen = j_decode_utf8(p, len, pos, mut cp)
+            if slen < 0 { return -1 }
+            too_long = 1
+            pos += slen.to_u64()
+        }
+    }
+    -1
+}
+
+/// Decodes, JS-trims, and codepoint-counts the `"body"` JSON string into `dst` (at most 2000B written).
+/// Always validates the full JSON string even when > 500 code points.
+/// Returns pos after closing quote, or -1 on malformed JSON string.
+@overflow(wrap)
+priv fn j_parse_body_string(
+    p: u64,
+    len: u64,
+    pos_in: u64,
+    dst: u64,
+    mut out_bytes: u64,
+    mut out_cps: u64,
+    mut out_too_long: u8,
+) -> i64 needs { std.Unsafe } {
+    if pos_in >= len || srv.sys.rd_u8(p + pos_in) != 34 { return -1 }
+    let pos = pos_in + 1
+    let di: u64 = 0
+    let cur_cps: u64 = 0
+    let trimmed_bytes: u64 = 0
+    let trimmed_cps: u64 = 0
+    let too_long: u8 = 0
+
+    while pos < len {
+        let b = srv.sys.rd_u8(p + pos)
+        if b == 34 {
+            out_bytes = trimmed_bytes
+            out_cps = trimmed_cps
+            out_too_long = too_long
+            return (pos + 1).to_i64()
+        }
+
+        let cp: u32 = 0
+        if b == 92 {
+            pos += 1
+            if pos >= len { return -1 }
+            let esc = srv.sys.rd_u8(p + pos)
+            if esc == 34 || esc == 92 || esc == 47 {
+                cp = esc.to_u32()
+                pos += 1
+            } else if esc == 98 {
+                cp = 8
+                pos += 1
+            } else if esc == 102 {
+                cp = 12
+                pos += 1
+            } else if esc == 110 {
+                cp = 10
+                pos += 1
+            } else if esc == 114 {
+                cp = 13
+                pos += 1
+            } else if esc == 116 {
+                cp = 9
+                pos += 1
+            } else if esc == 117 {
+                let h1 = j_parse_hex4(p, len, pos + 1)
+                if h1 < 0 { return -1 }
+                pos += 5
+                cp = h1.to_u32()
+                if cp >= 0xDC00 && cp <= 0xDFFF { return -1 }
+                if cp >= 0xD800 && cp <= 0xDBFF {
+                    if pos + 6 > len || srv.sys.rd_u8(p + pos) != 92 || srv.sys.rd_u8(p + pos + 1) != 117 {
+                        return -1
+                    }
+                    let h2 = j_parse_hex4(p, len, pos + 2)
+                    if h2 < 0 { return -1 }
+                    let lo = h2.to_u32()
+                    if lo < 0xDC00 || lo > 0xDFFF { return -1 }
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                    pos += 6
+                }
+            } else {
+                return -1
+            }
+        } else if b < 0x20 {
+            return -1
+        } else if b < 0x80 {
+            cp = b.to_u32()
+            pos += 1
+        } else {
+            let slen = j_decode_utf8(p, len, pos, mut cp)
+            if slen < 0 { return -1 }
+            pos += slen.to_u64()
+        }
+
+        // Streaming leading/trailing JS whitespace trim + exact Unicode codepoint count <= 500
+        let ws = is_js_whitespace(cp)
+        if cur_cps == 0 && ws {
+            // Skip leading whitespace without buffering
+        } else {
+            cur_cps += 1
+            if ws {
+                if cur_cps <= 500 && too_long == 0 {
+                    di = j_write_utf8(dst, di, cp)
+                }
+            } else {
+                if cur_cps > 500 {
+                    too_long = 1
+                } else {
+                    di = j_write_utf8(dst, di, cp)
+                    trimmed_bytes = di
+                    trimmed_cps = cur_cps
+                }
+            }
+        }
+    }
+    -1
+}
+
+/// Parses `POST /posts` JSON body into `body_dst` (max 2000B written).
+/// Returns `ERR_NONE`, `ERR_MALFORMED_JSON`, `ERR_BODY_REQUIRED`, or `ERR_BODY_TOO_LONG`.
+@overflow(wrap)
+priv fn parse_create_post_body(
+    p: u64,
+    len: u64,
+    body_dst: u64,
+    mut out_body_len: u64,
+) -> i32 needs { std.Unsafe } {
+    let cur = j_skip_ws(p, len, 0)
+    if cur >= len { return ERR_MALFORMED_JSON }
+    if srv.sys.rd_u8(p + cur) != 123 {
+        // Not a JSON object: still validate full JSON syntax to distinguish malformed vs body required
+        let end_v = j_skip_value(p, len, cur, 0)
+        if end_v < 0 { return ERR_MALFORMED_JSON }
+        let trail = j_skip_ws(p, len, end_v.to_u64())
+        if trail != len { return ERR_MALFORMED_JSON }
+        return ERR_BODY_REQUIRED
+    }
+
+    cur = j_skip_ws(p, len, cur + 1)
+    if cur >= len { return ERR_MALFORMED_JSON }
+    if srv.sys.rd_u8(p + cur) == 125 {
+        let trail = j_skip_ws(p, len, cur + 1)
+        if trail != len { return ERR_MALFORMED_JSON }
+        return ERR_BODY_REQUIRED
+    }
+
+    let body_state: u8 = 0  // 0=missing/non-str, 1=valid str, 2=too_long
+    let body_bytes: u64 = 0
+    let body_cps: u64 = 0
+
+    while true {
+        cur = j_skip_ws(p, len, cur)
+        let is_body: u8 = 0
+        let k_end = j_parse_key_is_body(p, len, cur, mut is_body)
+        if k_end < 0 { return ERR_MALFORMED_JSON }
+        cur = j_skip_ws(p, len, k_end.to_u64())
+        if cur >= len || srv.sys.rd_u8(p + cur) != 58 { return ERR_MALFORMED_JSON }
+        cur = j_skip_ws(p, len, cur + 1)
+        if cur >= len { return ERR_MALFORMED_JSON }
+
+        if is_body != 0 {
+            if srv.sys.rd_u8(p + cur) == 34 {
+                let nb: u64 = 0
+                let nc: u64 = 0
+                let tl: u8 = 0
+                let v_end = j_parse_body_string(p, len, cur, body_dst, mut nb, mut nc, mut tl)
+                if v_end < 0 { return ERR_MALFORMED_JSON }
+                if tl != 0 {
+                    body_state = 2
+                    body_bytes = 0
+                    body_cps = 0
+                } else {
+                    body_state = 1
+                    body_bytes = nb
+                    body_cps = nc
+                }
+                cur = v_end.to_u64()
+            } else {
+                let v_end = j_skip_value(p, len, cur, 1)
+                if v_end < 0 { return ERR_MALFORMED_JSON }
+                body_state = 0
+                body_bytes = 0
+                body_cps = 0
+                cur = v_end.to_u64()
+            }
+        } else {
+            let v_end = j_skip_value(p, len, cur, 1)
+            if v_end < 0 { return ERR_MALFORMED_JSON }
+            cur = v_end.to_u64()
+        }
+
+        cur = j_skip_ws(p, len, cur)
+        if cur >= len { return ERR_MALFORMED_JSON }
+        let sep = srv.sys.rd_u8(p + cur)
+        if sep == 125 {
+            let trail = j_skip_ws(p, len, cur + 1)
+            if trail != len { return ERR_MALFORMED_JSON }
+            break
+        }
+        if sep != 44 { return ERR_MALFORMED_JSON }
+        cur += 1
+    }
+
+    if body_state == 2 { return ERR_BODY_TOO_LONG }
+    if body_state == 0 || body_cps == 0 { return ERR_BODY_REQUIRED }
+    out_body_len = body_bytes
+    ERR_NONE
+}
+
+// ============================================================================
+// Public HTTP/1.1 Request Parser Entrypoint
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn fail_bad_req(out_req: u64) -> i32 needs { std.Unsafe } {
+    let req = ParsedReq {
+        route: ROUTE_NOT_FOUND,
+        keep_alive: 0,
+        err_code: ERR_BAD_REQ.to_u8(),
+    }
+    std.ffi.MutPtr.from_raw<ParsedReq>(out_req).write(req)
+    PARSE_BAD_REQ
+}
+
+/// Exact 24-byte 3-word check for `"Connection: keep-alive\r\n"` (also handles lowercase
+/// `"connection:"` and title-case `"Keep-Alive"`). Every byte is strictly validated.
+@inline(always)
+@overflow(wrap)
+priv fn is_keep_alive_line24(p: u64) -> bool needs { std.Unsafe } {
+    (srv.sys.rd_u64(p) | 0x20) == 0x6974_6365_6E6E_6F63
+        && (srv.sys.rd_u64(p + 8) | 0x0000_0020_0000_0000) == 0x7065_656B_203A_6E6F
+        && (srv.sys.rd_u64(p + 16) | 0x0000_0000_0000_2000) == 0x0A0D_6576_696C_612D
+}
+
+/// Scans `buf[start..hdr_stop]` 8 bytes at a time via SWAR for `\r` or `\n`.
+/// Returns offset of `\r` when followed by `\n`, or -1 on bare `\r` or bare `\n`.
+@inline(always)
+@overflow(wrap)
+priv fn find_crlf_line_end(buf: u64, start: u64, hdr_stop: u64, head_end: u64) -> i64 needs { std.Unsafe } {
+    let lend = start
+    let hi: u64 = 0x8080_8080_8080_8080
+    while lend + 8 <= hdr_stop {
+        let w = srv.sys.rd_u64(buf + lend)
+        let xr = w ^ 0x0D0D_0D0D_0D0D_0D0D
+        let has_cr = (xr - 0x0101_0101_0101_0101) & ~xr & hi
+        let xn = w ^ 0x0A0A_0A0A_0A0A_0A0A
+        let has_lf = (xn - 0x0101_0101_0101_0101) & ~xn & hi
+        let m = has_cr | has_lf
+        if m == 0 {
+            lend += 8
+        } else {
+            lend += std.u64.trailing_zeros(m) >> 3
+            if srv.sys.rd_u8(buf + lend) != 13 || lend + 1 >= head_end || srv.sys.rd_u8(buf + lend + 1) != 10 {
+                return -1
+            }
+            return lend.to_i64()
+        }
+    }
+    while lend < hdr_stop {
+        let b = srv.sys.rd_u8(buf + lend)
+        if b == 13 {
+            if lend + 1 >= head_end || srv.sys.rd_u8(buf + lend + 1) != 10 {
+                return -1
+            }
+            return lend.to_i64()
+        }
+        if b == 10 { return -1 }
+        lend += 1
+    }
+    lend.to_i64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn finish_get_fast(
+    buf: u64,
+    len: u64,
+    head_end: u64,
+    hpos_in: u64,
+    route: u8,
+    post_id: i64,
+    out_req: u64,
+) -> i32 needs { std.Unsafe } {
+    let has_cl: u8 = 0
+    let content_len: u64 = 0
+    let conn_close: u8 = 0
+    let conn_keep: u8 = 0
+    let hpos = hpos_in
+    let hdr_stop = head_end - 2
+
+    while hpos < hdr_stop {
+        let c0 = srv.sys.rd_u8(buf + hpos) | 0x20
+        // 1. 3-word fast skip for "Connection: keep-alive\r\n" (24B)
+        if c0 == 99 && hpos + 24 <= hdr_stop && is_keep_alive_line24(buf + hpos) {
+            conn_keep = 1
+            hpos += 24
+        } else if c0 == 104
+            && hpos + 5 <= hdr_stop
+            && (srv.sys.rd_u32(buf + hpos) | 0x2020_2020) == 0x7473_6F68
+            && srv.sys.rd_u8(buf + hpos + 4) == 58
+        {
+            // 2. Fast skip for "Host:"
+            let lend = find_crlf_line_end(buf, hpos + 5, hdr_stop, head_end)
+            if lend < 0 { return fail_bad_req(out_req) }
+            hpos = lend.to_u64() + 2
+        } else if c0 == 117
+            && hpos + 11 <= hdr_stop
+            && (srv.sys.rd_u64(buf + hpos) | 0x2020_2000_2020_2020) == 0x6567_612D_7265_7375
+            && (srv.sys.rd_u16(buf + hpos + 8) | 0x2020) == 0x746E
+            && srv.sys.rd_u8(buf + hpos + 10) == 58
+        {
+            // 3. Fast skip for "User-Agent:" (0x00 mask on '-' prevents '\r' false match)
+            let lend = find_crlf_line_end(buf, hpos + 11, hdr_stop, head_end)
+            if lend < 0 { return fail_bad_req(out_req) }
+            hpos = lend.to_u64() + 2
+        } else if c0 == 97
+            && hpos + 7 <= hdr_stop
+            && (srv.sys.rd_u32(buf + hpos) | 0x2020_2020) == 0x6563_6361
+            && (srv.sys.rd_u16(buf + hpos + 4) | 0x2020) == 0x7470
+            && srv.sys.rd_u8(buf + hpos + 6) == 58
+        {
+            // 4a. Fast skip for "Accept:"
+            let lend = find_crlf_line_end(buf, hpos + 7, hdr_stop, head_end)
+            if lend < 0 { return fail_bad_req(out_req) }
+            hpos = lend.to_u64() + 2
+        } else if c0 == 97
+            && hpos + 16 <= hdr_stop
+            && (srv.sys.rd_u32(buf + hpos) | 0x2020_2020) == 0x6563_6361
+            && (srv.sys.rd_u16(buf + hpos + 4) | 0x2020) == 0x7470
+            && (srv.sys.rd_u64(buf + hpos + 6) | 0x2020_2020_2020_2000) == 0x6E69_646F_636E_652D
+            && (srv.sys.rd_u8(buf + hpos + 14) | 0x20) == 103
+            && srv.sys.rd_u8(buf + hpos + 15) == 58
+        {
+            // 4b. Fast skip for "Accept-Encoding:" (0x00 mask on '-' prevents '\r' false match)
+            let lend = find_crlf_line_end(buf, hpos + 16, hdr_stop, head_end)
+            if lend < 0 { return fail_bad_req(out_req) }
+            hpos = lend.to_u64() + 2
+        } else {
+            let lend_i = find_crlf_line_end(buf, hpos, hdr_stop, head_end)
+            if lend_i < 0 { return fail_bad_req(out_req) }
+            let lend = lend_i.to_u64()
+            let colon = hpos
+            while colon < lend && srv.sys.rd_u8(buf + colon) != 58 {
+                let nb = srv.sys.rd_u8(buf + colon)
+                if nb == 32 || nb == 9 || nb < 33 || nb > 126 {
+                    return fail_bad_req(out_req)
+                }
+                colon += 1
+            }
+            if colon == hpos || colon >= lend {
+                return fail_bad_req(out_req)
+            }
+            // Only Connection, Content-Length ('c'), and Transfer-Encoding ('t') matter on GET!
+            if c0 == 99 || c0 == 116 {
+                let nptr = buf + hpos
+                let nlen = colon - hpos
+                if nlen == 10 && is_hdr_connection(nptr) {
+                    let vstart = colon + 1
+                    while vstart < lend {
+                        let vb = srv.sys.rd_u8(buf + vstart)
+                        if vb == 32 || vb == 9 { vstart += 1 } else { break }
+                    }
+                    let vend = lend
+                    while vend > vstart {
+                        let vb = srv.sys.rd_u8(buf + vend - 1)
+                        if vb == 32 || vb == 9 { vend -= 1 } else { break }
+                    }
+                    scan_connection_tokens(buf + vstart, vend - vstart, mut conn_close, mut conn_keep)
+                } else if nlen == 14 && is_hdr_content_length(nptr) {
+                    let vstart = colon + 1
+                    while vstart < lend {
+                        let vb = srv.sys.rd_u8(buf + vstart)
+                        if vb == 32 || vb == 9 { vstart += 1 } else { break }
+                    }
+                    let vend = lend
+                    while vend > vstart {
+                        let vb = srv.sys.rd_u8(buf + vend - 1)
+                        if vb == 32 || vb == 9 { vend -= 1 } else { break }
+                    }
+                    let cl = parse_content_length(buf + vstart, vend - vstart)
+                    if cl < 0 { return fail_bad_req(out_req) }
+                    if has_cl != 0 && cl.to_u64() != content_len {
+                        return fail_bad_req(out_req)
+                    }
+                    has_cl = 1
+                    content_len = cl.to_u64()
+                } else if nlen == 17 && is_hdr_transfer_encoding(nptr) {
+                    return fail_bad_req(out_req)
+                }
+            }
+            hpos = lend + 2
+        }
+    }
+
+    let total_len = head_end + content_len
+    if len < total_len {
+        return PARSE_INCOMPLETE
+    }
+    let req = ParsedReq {
+        route,
+        keep_alive: if conn_close != 0 { 0 } else { 1 },
+        err_code: ERR_NONE.to_u8(),
+        consumed: total_len.to_u32(),
+        post_id,
+    }
+    std.ffi.MutPtr.from_raw<ParsedReq>(out_req).write(req)
+    PARSE_OK
+}
+
+/// Parses one HTTP/1.1 (or HTTP/1.0) request from `buf[0..len]`.
+/// Returns `PARSE_INCOMPLETE` (0), `PARSE_OK` (1), or `PARSE_BAD_REQ` (-1).
+/// Caller guarantees `scratch` has >= 8192 bytes available.
+@overflow(wrap)
+pub fn parse_request(
+    buf: u64,
+    len: u64,
+    now_sec: i64,
+    scratch: u64,
+    out_req: u64,
+) -> i32 needs { std.Unsafe } {
+    if len == 0 { return PARSE_INCOMPLETE }
+
+    // 1. AVX2 `\r\n\r\n` scan (max 16 KiB header)
+    let scan_len = if len > MAX_HEAD_LEN { MAX_HEAD_LEN } else { len }
+    let head_end = find_header_end(buf, scan_len)
+    if head_end == 0 {
+        if len >= MAX_HEAD_LEN {
+            return fail_bad_req(out_req)
+        }
+        return PARSE_INCOMPLETE
+    }
+
+    // 2. Ultra-fast word-level dispatch for HTTP/1.1 GET /feed, GET /posts/:id, GET /health (92% of traffic!)
+    if head_end >= 22 {
+        let w0 = srv.sys.rd_u64(buf)
+        if w0 == 0x6565_662F_2054_4547 {
+            // "GET /fee" -> check "d HTTP/1.1\r\n" (20B)
+            if srv.sys.rd_u64(buf + 8) == 0x312F_5054_5448_2064
+                && srv.sys.rd_u32(buf + 16) == 0x0A0D_312E
+            {
+                return finish_get_fast(buf, len, head_end, 20, ROUTE_FEED, 0, out_req)
+            }
+        } else if w0 == 0x736F_702F_2054_4547 {
+            // "GET /pos" -> check "sts/" at +7, then parse positive decimal id + " HTTP/1.1\r\n"
+            if head_end >= 24 && srv.sys.rd_u32(buf + 7) == 0x2F73_7473 {
+                let d0 = srv.sys.rd_u8(buf + 11)
+                if d0 >= 49 && d0 <= 57 {
+                    let pid: u64 = (d0 - 48).to_u64()
+                    let idp: u64 = 12
+                    let id_limit = head_end - 11
+                    let id_ok: u8 = 1
+                    while idp < id_limit {
+                        let b = srv.sys.rd_u8(buf + idp)
+                        if b == 32 { break }
+                        if b < 48 || b > 57 {
+                            id_ok = 0
+                            break
+                        }
+                        pid = pid * 10 + (b - 48).to_u64()
+                        if pid > MAX_SAFE_INT {
+                            id_ok = 0
+                            break
+                        }
+                        idp += 1
+                    }
+                    if id_ok != 0
+                        && idp + 11 <= head_end
+                        && srv.sys.rd_u8(buf + idp) == 32
+                        && srv.sys.rd_u64(buf + idp + 1) == 0x312E_312F_5054_5448
+                        && srv.sys.rd_u16(buf + idp + 9) == 0x0A0D
+                    {
+                        return finish_get_fast(buf, len, head_end, idp + 11, ROUTE_POST_GET, pid.to_i64(), out_req)
+                    }
+                }
+            }
+        } else if w0 == 0x6165_682F_2054_4547 {
+            // "GET /hea" -> check "lth HTTP/1.1\r\n" (22B)
+            if head_end >= 24
+                && srv.sys.rd_u64(buf + 8) == 0x5054_5448_2068_746C
+                && srv.sys.rd_u64(buf + 14) == 0x0A0D_312E_312F_5054
+            {
+                return finish_get_fast(buf, len, head_end, 22, ROUTE_HEALTH, 0, out_req)
+            }
+        }
+    }
+
+    // 3. General request line: METHOD SP TARGET SP HTTP/1.x\r\n
+    let rl_end: u64 = 0
+    let p: u64 = 0
+    let head_limit = head_end - 2
+    while p < head_limit {
+        if srv.sys.rd_u8(buf + p) == 13 {
+            if p + 1 < head_end && srv.sys.rd_u8(buf + p + 1) == 10 {
+                rl_end = p
+                break
+            }
+            return fail_bad_req(out_req)
+        }
+        if srv.sys.rd_u8(buf + p) == 10 {
+            return fail_bad_req(out_req)
+        }
+        p += 1
+    }
+    if rl_end < 12 {
+        return fail_bad_req(out_req)
+    }
+
+    // Locate first and second SP in request line
+    let sp1: u64 = 0
+    let sp2: u64 = 0
+    let ri: u64 = 0
+    while ri < rl_end {
+        if srv.sys.rd_u8(buf + ri) == 32 {
+            sp1 = ri
+            break
+        }
+        ri += 1
+    }
+    if sp1 == 0 || sp1 + 1 >= rl_end {
+        return fail_bad_req(out_req)
+    }
+    ri = sp1 + 1
+    while ri < rl_end {
+        if srv.sys.rd_u8(buf + ri) == 32 {
+            sp2 = ri
+            break
+        }
+        ri += 1
+    }
+    if sp2 <= sp1 + 1 || rl_end - (sp2 + 1) != 8 {
+        return fail_bad_req(out_req)
+    }
+
+    // Check HTTP version: "HTTP/1.1" (LE 0x312E_312F_5054_5448) or "HTTP/1.0" (0x302E_312F_5054_5448)
+    let ver64 = srv.sys.rd_u64(buf + sp2 + 1)
+    let is_http11: u8 = 0
+    if ver64 == 0x312E_312F_5054_5448 {
+        is_http11 = 1
+    } else if ver64 == 0x302E_312F_5054_5448 {
+        is_http11 = 0
+    } else {
+        return fail_bad_req(out_req)
+    }
+
+    // Method: GET=1, POST=2, other valid token=0
+    let meth: u8 = 0
+    if sp1 == 3 && srv.sys.rd_u8(buf) == 71 && srv.sys.rd_u8(buf + 1) == 69 && srv.sys.rd_u8(buf + 2) == 84 {
+        meth = 1
+    } else if sp1 == 4 && srv.sys.rd_u32(buf) == 0x5453_4F50 {
+        meth = 2
+    } else {
+        let mi: u64 = 0
+        while mi < sp1 {
+            let mb = srv.sys.rd_u8(buf + mi)
+            if mb < 65 || mb > 90 { return fail_bad_req(out_req) }
+            mi += 1
+        }
+    }
+
+    // 4. Parse HTTP headers (word-level case-folded name checks)
+    let has_cl: u8 = 0
+    let content_len: u64 = 0
+    let conn_close: u8 = 0
+    let conn_keep: u8 = 0
+    let auth_ptr: u64 = 0
+    let auth_len: u64 = 0
+
+    let hpos = rl_end + 2
+    let hdr_stop = head_end - 2
+    while hpos < hdr_stop {
+        let c0 = srv.sys.rd_u8(buf + hpos) | 0x20
+        if c0 == 99 && hpos + 24 <= hdr_stop && is_keep_alive_line24(buf + hpos) {
+            conn_keep = 1
+            hpos += 24
+        } else {
+            let lend_i = find_crlf_line_end(buf, hpos, hdr_stop, head_end)
+            if lend_i < 0 { return fail_bad_req(out_req) }
+            let lend = lend_i.to_u64()
+            // Find ':'
+            let colon = hpos
+            while colon < lend && srv.sys.rd_u8(buf + colon) != 58 {
+                let nb = srv.sys.rd_u8(buf + colon)
+                if nb == 32 || nb == 9 || nb < 33 || nb > 126 {
+                    return fail_bad_req(out_req)
+                }
+                colon += 1
+            }
+            if colon == hpos || colon >= lend {
+                return fail_bad_req(out_req)
+            }
+            let nptr = buf + hpos
+            let nlen = colon - hpos
+            if c0 == 99 || c0 == 97 || c0 == 116 {
+                let vstart = colon + 1
+                while vstart < lend {
+                    let vb = srv.sys.rd_u8(buf + vstart)
+                    if vb == 32 || vb == 9 { vstart += 1 } else { break }
+                }
+                let vend = lend
+                while vend > vstart {
+                    let vb = srv.sys.rd_u8(buf + vend - 1)
+                    if vb == 32 || vb == 9 { vend -= 1 } else { break }
+                }
+                let vptr = buf + vstart
+                let vlen = vend - vstart
+
+                if nlen == 14 && is_hdr_content_length(nptr) {
+                    let cl = parse_content_length(vptr, vlen)
+                    if cl < 0 { return fail_bad_req(out_req) }
+                    if has_cl != 0 && cl.to_u64() != content_len {
+                        return fail_bad_req(out_req)
+                    }
+                    has_cl = 1
+                    content_len = cl.to_u64()
+                } else if nlen == 17 && is_hdr_transfer_encoding(nptr) {
+                    return fail_bad_req(out_req)
+                } else if nlen == 10 && is_hdr_connection(nptr) {
+                    scan_connection_tokens(vptr, vlen, mut conn_close, mut conn_keep)
+                } else if nlen == 13 && is_hdr_authorization(nptr) {
+                    auth_ptr = vptr
+                    auth_len = vlen
+                }
+            }
+
+            hpos = lend + 2
+        }
+    }
+
+    // 4. Total framing check
+    let total_len = head_end + content_len
+    if len < total_len {
+        return PARSE_INCOMPLETE
+    }
+
+    let keep_alive: u8 = if conn_close != 0 {
+        0
+    } else if is_http11 != 0 {
+        1
+    } else {
+        conn_keep
+    }
+
+    let req = ParsedReq {
+        route: ROUTE_NOT_FOUND,
+        keep_alive,
+        err_code: ERR_NOT_FOUND.to_u8(),
+        consumed: total_len.to_u32(),
+    }
+
+    let path_ptr = buf + sp1 + 1
+    let path_len = sp2 - (sp1 + 1)
+    let raw_body_ptr = buf + head_end
+
+    // 5. Routing + exact #20 error precedence
+    if meth == 1 {
+        // GET
+        if path_len == 5 && eq_exact_lit(path_ptr, 5, "/feed") {
+            req.route = ROUTE_FEED
+            req.err_code = ERR_NONE.to_u8()
+        } else if path_len > 7 && eq_exact_lit(path_ptr, 7, "/posts/") {
+            // Ensure no extra '/' in :id segment
+            let seg_ptr = path_ptr + 7
+            let seg_len = path_len - 7
+            let has_slash: u8 = 0
+            let si: u64 = 0
+            while si < seg_len {
+                if srv.sys.rd_u8(seg_ptr + si) == 47 {
+                    has_slash = 1
+                    break
+                }
+                si += 1
+            }
+            if has_slash == 0 {
+                req.route = ROUTE_POST_GET
+                let pid = parse_post_id(seg_ptr, seg_len)
+                if pid > 0 {
+                    req.post_id = pid
+                    req.err_code = ERR_NONE.to_u8()
+                } else {
+                    req.err_code = ERR_INVALID_ID.to_u8()
+                }
+            }
+        } else if path_len == 7 && eq_exact_lit(path_ptr, 7, "/health") {
+            req.route = ROUTE_HEALTH
+            req.err_code = ERR_NONE.to_u8()
+        }
+    } else if meth == 2 {
+        // POST
+        if path_len == 6 && eq_exact_lit(path_ptr, 6, "/posts") {
+            req.route = ROUTE_POST_CREATE
+            // Step A: Verify Bearer JWT FIRST!
+            let jrc = srv.jwt.verify_bearer(
+                auth_ptr,
+                auth_len,
+                now_sec,
+                scratch + SCRATCH_UID_OFF,
+                scratch + SCRATCH_UPTR_OFF,
+                scratch + SCRATCH_ULEN_OFF,
+                scratch,
+            )
+            if jrc == 1 {
+                req.err_code = ERR_MISSING_TOKEN.to_u8()
+            } else if jrc == 2 {
+                req.err_code = ERR_INVALID_TOKEN.to_u8()
+            } else if jrc == 3 {
+                req.err_code = ERR_INVALID_PAYLOAD.to_u8()
+            } else {
+                req.uid = srv.sys.rd_i64(scratch + SCRATCH_UID_OFF)
+                req.uname_ptr = srv.sys.rd_u64(scratch + SCRATCH_UPTR_OFF)
+                req.uname_len = srv.sys.rd_u64(scratch + SCRATCH_ULEN_OFF).to_u32()
+                // Step B: Strict RFC 8259 JSON body parse + trim + 500 code points
+                let blen: u64 = 0
+                let berr = parse_create_post_body(raw_body_ptr, content_len, scratch + SCRATCH_BODY_OFF, mut blen)
+                if berr == ERR_NONE {
+                    req.body_ptr = scratch + SCRATCH_BODY_OFF
+                    req.body_len = blen.to_u32()
+                    req.err_code = ERR_NONE.to_u8()
+                } else {
+                    req.err_code = berr.to_u8()
+                }
+            }
+        } else if path_len > 12
+            && eq_exact_lit(path_ptr, 7, "/posts/")
+            && eq_exact_lit(path_ptr + path_len - 5, 5, "/like")
+        {
+            let seg_ptr = path_ptr + 7
+            let seg_len = path_len - 12
+            let has_slash: u8 = 0
+            let si: u64 = 0
+            while si < seg_len {
+                if srv.sys.rd_u8(seg_ptr + si) == 47 {
+                    has_slash = 1
+                    break
+                }
+                si += 1
+            }
+            if has_slash == 0 {
+                req.route = ROUTE_POST_LIKE
+                // Step A: Verify Bearer JWT FIRST! (Auth before :id per #20!)
+                let jrc = srv.jwt.verify_bearer(
+                    auth_ptr,
+                    auth_len,
+                    now_sec,
+                    scratch + SCRATCH_UID_OFF,
+                    scratch + SCRATCH_UPTR_OFF,
+                    scratch + SCRATCH_ULEN_OFF,
+                    scratch,
+                )
+                if jrc == 1 {
+                    req.err_code = ERR_MISSING_TOKEN.to_u8()
+                } else if jrc == 2 {
+                    req.err_code = ERR_INVALID_TOKEN.to_u8()
+                } else if jrc == 3 {
+                    req.err_code = ERR_INVALID_PAYLOAD.to_u8()
+                } else {
+                    req.uid = srv.sys.rd_i64(scratch + SCRATCH_UID_OFF)
+                    req.uname_ptr = srv.sys.rd_u64(scratch + SCRATCH_UPTR_OFF)
+                    req.uname_len = srv.sys.rd_u64(scratch + SCRATCH_ULEN_OFF).to_u32()
+                    // Step B: Validate :id
+                    let pid = parse_post_id(seg_ptr, seg_len)
+                    if pid > 0 {
+                        req.post_id = pid
+                        req.err_code = ERR_NONE.to_u8()
+                    } else {
+                        req.err_code = ERR_INVALID_ID.to_u8()
+                    }
+                }
+            }
+        }
+    }
+
+    std.ffi.MutPtr.from_raw<ParsedReq>(out_req).write(req)
+    PARSE_OK
+}

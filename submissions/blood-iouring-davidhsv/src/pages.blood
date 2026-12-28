@@ -1,0 +1,481 @@
+/// Pure-Blood anonymous code/rodata page migration (`Pages.fs` algorithm).
+/// Converts resident file-backed `.text`/`.rodata`/`.data` pages into anonymous RAM
+/// via `/proc/self/mem` `pwrite` (safe while executing `.text`!), `MADV_POPULATE_WRITE`,
+/// and atomic `mremap` for stable read-only shared mappings.
+/// Rule 11 compliant: ONLY calls `posix_fadvise(DONTNEED)` on paths under our own exe dir.
+namespace srv.pages
+
+// ============================================================================
+// State Buffer Layout (256 KiB anonymous mmap stored at STATE_PAGE_ADDR + SLOT_PAGES)
+// ============================================================================
+
+priv const STATE_MMAP_SIZE: u64 = 262144
+priv const OFF_EXE_DIR: u64 = 0          // 4096B: NUL-terminated exe dir ending with '/'
+priv const OFF_EXE_DIR_LEN: u64 = 4096   // u64
+priv const OFF_SEEN_COUNT: u64 = 4104    // u64 (max 256)
+priv const OFF_SEEN_TABLE: u64 = 4112    // 256 * 16B = 4096B (start: u64, end: u64)
+priv const OFF_MAPS_BUF: u64 = 8208      // 131072B (128 KiB)
+priv const MAPS_BUF_CAP: u64 = 131072
+priv const OFF_PM_BUF: u64 = 139280      // 65536B (8192 * 8B pagemap entries)
+priv const PM_CHUNK_PAGES: u64 = 8192
+priv const OFF_PATH_CSTR: u64 = 204816   // 4096B NUL-terminated path scratch
+priv const MAX_SEEN_SHARED: u64 = 256
+
+// ============================================================================
+// Parsing Helpers
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn hex_val(b: u8) -> i32 {
+    if b >= 48 && b <= 57 { return (b - 48).to_i32() }
+    if b >= 97 && b <= 102 { return (b - 87).to_i32() }
+    if b >= 65 && b <= 70 { return (b - 55).to_i32() }
+    -1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn parse_hex_u64(buf: u64, end: u64, mut pos: u64, mut out_val: u64) -> bool needs { std.Unsafe } {
+    let start = pos
+    let acc: u64 = 0
+    while pos < end {
+        let d = hex_val(srv.sys.rd_u8(buf + pos))
+        if d < 0 { break }
+        acc = (acc << 4) | d.to_u64()
+        pos += 1
+    }
+    if pos == start { return false }
+    out_val = acc
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn parse_dec_u64(buf: u64, end: u64, mut pos: u64, mut out_val: u64) -> bool needs { std.Unsafe } {
+    let start = pos
+    let acc: u64 = 0
+    while pos < end {
+        let b = srv.sys.rd_u8(buf + pos)
+        if b < 48 || b > 57 { break }
+        acc = acc * 10 + (b - 48).to_u64()
+        pos += 1
+    }
+    if pos == start { return false }
+    out_val = acc
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn skip_spaces(buf: u64, end: u64, pos_in: u64) -> u64 needs { std.Unsafe } {
+    let pos = pos_in
+    while pos < end {
+        let b = srv.sys.rd_u8(buf + pos)
+        if b == 32 || b == 9 { pos += 1 } else { break }
+    }
+    pos
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bytes_starts_with(ptr: u64, len: u64, lit: str) -> bool needs { std.Unsafe } {
+    let n = lit.len()
+    if len < n { return false }
+    let i: u64 = 0
+    while i < n {
+        if srv.sys.rd_u8(ptr + i) != lit.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bytes_ends_with(ptr: u64, len: u64, lit: str) -> bool needs { std.Unsafe } {
+    let n = lit.len()
+    if len < n { return false }
+    let off = len - n
+    let i: u64 = 0
+    while i < n {
+        if srv.sys.rd_u8(ptr + off + i) != lit.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bytes_eq_raw(a: u64, b: u64, n: u64) -> bool needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < n {
+        if srv.sys.rd_u8(a + i) != srv.sys.rd_u8(b + i) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Checks if `(start, end)` was already recorded in `seen_shared`; if not, records it and returns false.
+@overflow(wrap)
+priv fn check_or_record_seen_shared(state: u64, start: u64, end: u64) -> bool needs { std.Unsafe } {
+    let count = srv.sys.rd_u64(state + OFF_SEEN_COUNT)
+    let tbl = state + OFF_SEEN_TABLE
+    let i: u64 = 0
+    while i < count {
+        let s = srv.sys.rd_u64(tbl + i * 16)
+        let e = srv.sys.rd_u64(tbl + i * 16 + 8)
+        if s == start && e == end {
+            return true
+        }
+        i += 1
+    }
+    if count < MAX_SEEN_SHARED {
+        srv.sys.wr_u64(tbl + count * 16, start)
+        srv.sys.wr_u64(tbl + count * 16 + 8, end)
+        srv.sys.wr_u64(state + OFF_SEEN_COUNT, count + 1)
+    }
+    false
+}
+
+// ============================================================================
+// Page Run Migration Helpers
+// ============================================================================
+
+@overflow(wrap)
+priv fn pwrite_all(fd: i32, buf: u64, len: u64, off: i64) -> bool needs { srv.sys.Linux } {
+    let done: u64 = 0
+    while done < len {
+        let n = srv.sys.Linux.pwrite_raw(fd, buf + done, len - done, off + done.to_i64())
+        if n <= 0 { return false }
+        done += n.to_u64()
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn pread_all(fd: i32, buf: u64, len: u64, off: i64) -> bool needs { srv.sys.Linux } {
+    let done: u64 = 0
+    while done < len {
+        let n = srv.sys.Linux.pread_raw(fd, buf + done, len - done, off + done.to_i64())
+        if n <= 0 { return false }
+        done += n.to_u64()
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn migrate_run(
+    kind: u8,
+    prot: i32,
+    mem_fd: i32,
+    run_start: u64,
+    run_len: u64,
+    file_fd: i32,
+    file_off: u64,
+    map_start: u64,
+) -> i64 needs { std.Unsafe, srv.sys.Linux } {
+    if run_len == 0 { return 0 }
+    let ok: bool = false
+    if kind == 2 {
+        // Private writable (`rw*p`): kernel COWs to anonymous RAM
+        let rc = srv.sys.Linux.madvise(run_start, run_len, srv.sys.MADV_POPULATE_WRITE)
+        ok = rc == 0
+    } else if kind == 1 {
+        // Private non-writable (`.text` `r-xp`, `.rodata` `r--p`):
+        // `/proc/self/mem` pwrite performs COW without changing page protections or unmapping `.text`!
+        if mem_fd >= 0 {
+            ok = pwrite_all(mem_fd, run_start, run_len, run_start.to_i64())
+        } else {
+            let rc1 = srv.sys.Linux.mprotect(run_start, run_len, prot | srv.sys.PROT_WRITE)
+            if rc1 == 0 {
+                let rc2 = srv.sys.Linux.madvise(run_start, run_len, srv.sys.MADV_POPULATE_WRITE)
+                let _ = srv.sys.Linux.mprotect(run_start, run_len, prot)
+                ok = rc2 == 0
+            }
+        }
+    } else if kind == 3 {
+        // Shared read-only (`r-*s`, seen on >= 2 passes): copy into anon page + atomic mremap
+        let tmp = srv.sys.mmap_anon(run_len)
+        if tmp != 0 {
+            let copied = if mem_fd >= 0 {
+                pread_all(mem_fd, tmp, run_len, run_start.to_i64())
+            } else {
+                srv.sys.copy_bytes(tmp, run_start, run_len)
+                true
+            }
+            if copied {
+                let rc_mp = srv.sys.Linux.mprotect(tmp, run_len, prot)
+                if rc_mp == 0 {
+                    let res = srv.sys.Linux.mremap(
+                        tmp,
+                        run_len,
+                        run_len,
+                        srv.sys.MREMAP_MAYMOVE | srv.sys.MREMAP_FIXED,
+                        run_start,
+                    )
+                    if res != srv.sys.MAP_FAILED {
+                        ok = true
+                    } else {
+                        let _ = srv.sys.Linux.munmap(tmp, run_len)
+                    }
+                } else {
+                    let _ = srv.sys.Linux.munmap(tmp, run_len)
+                }
+            } else {
+                let _ = srv.sys.Linux.munmap(tmp, run_len)
+            }
+        }
+    }
+
+    if !ok { return 0 }
+
+    // Rule 11: `file_fd` is ONLY >= 0 for paths under our own exe_dir!
+    if file_fd >= 0 {
+        let foff = (file_off + (run_start - map_start)).to_i64()
+        let _ = srv.sys.Linux.posix_fadvise(file_fd, foff, run_len.to_i64(), srv.sys.POSIX_FADV_DONTNEED)
+    }
+
+    (run_len >> 12).to_i64()
+}
+
+// ============================================================================
+// Public API
+// ============================================================================
+
+/// Initializes our own executable directory prefix (for Rule 11 compliant `posix_fadvise`)
+/// and allocates the reusable 256 KiB page-migration scratch buffer.
+@overflow(wrap)
+pub fn init_exe_dir() needs { std.Unsafe, srv.sys.Linux } {
+    let _ = srv.sys.ensure_state_page()
+    let existing = srv.sys.rd_u64(srv.sys.STATE_PAGE_ADDR + srv.sys.SLOT_PAGES)
+    if existing != 0 { return }
+
+    let state = srv.sys.mmap_anon(STATE_MMAP_SIZE)
+    if state == 0 { return }
+
+    let n = srv.sys.Linux.readlink_cstr(c"/proc/self/exe", state + OFF_EXE_DIR, 4095)
+    if n > 0 {
+        let un = n.to_u64()
+        // Keep up to and including the last '/'
+        let last_slash: u64 = 0
+        let i: u64 = 0
+        while i < un {
+            if srv.sys.rd_u8(state + OFF_EXE_DIR + i) == 47 {
+                last_slash = i + 1
+            }
+            i += 1
+        }
+        srv.sys.wr_u8(state + OFF_EXE_DIR + last_slash, 0)
+        srv.sys.wr_u64(state + OFF_EXE_DIR_LEN, last_slash)
+    }
+
+    srv.sys.wr_u64(srv.sys.STATE_PAGE_ADDR + srv.sys.SLOT_PAGES, state)
+}
+
+/// Runs one pass over `/proc/self/maps` + `/proc/self/pagemap`, migrating resident file-backed
+/// executable/rodata/data pages into anonymous RAM. Returns count of 4 KiB pages migrated.
+@overflow(wrap)
+pub fn migrate_pass() -> i64 needs { std.Unsafe, srv.sys.Linux } {
+    let state = srv.sys.rd_u64(srv.sys.STATE_PAGE_ADDR + srv.sys.SLOT_PAGES)
+    if state == 0 { return 0 }
+
+    let pm_fd = srv.sys.Linux.open_cstr(c"/proc/self/pagemap", srv.sys.O_RDONLY | srv.sys.O_CLOEXEC, 0)
+    if pm_fd < 0 { return 0 }
+
+    let mem_fd = srv.sys.Linux.open_cstr(c"/proc/self/mem", srv.sys.O_RDWR | srv.sys.O_CLOEXEC, 0)
+
+    let maps_fd = srv.sys.Linux.open_cstr(c"/proc/self/maps", srv.sys.O_RDONLY | srv.sys.O_CLOEXEC, 0)
+    if maps_fd < 0 {
+        if mem_fd >= 0 { let _ = srv.sys.Linux.close_fd(mem_fd) }
+        let _ = srv.sys.Linux.close_fd(pm_fd)
+        return 0
+    }
+
+    let maps_buf = state + OFF_MAPS_BUF
+    let maps_len: u64 = 0
+    while maps_len < MAPS_BUF_CAP {
+        let n = srv.sys.Linux.read_raw(maps_fd, maps_buf + maps_len, MAPS_BUF_CAP - maps_len)
+        if n <= 0 { break }
+        maps_len += n.to_u64()
+    }
+    let _ = srv.sys.Linux.close_fd(maps_fd)
+
+    let exe_dir_ptr = state + OFF_EXE_DIR
+    let exe_dir_len = srv.sys.rd_u64(state + OFF_EXE_DIR_LEN)
+    let pm_buf = state + OFF_PM_BUF
+    let path_cstr = state + OFF_PATH_CSTR
+
+    let total_moved: i64 = 0
+    let pos: u64 = 0
+
+    while pos < maps_len {
+        let lend = pos
+        while lend < maps_len && srv.sys.rd_u8(maps_buf + lend) != 10 {
+            lend += 1
+        }
+        let next_pos = if lend < maps_len { lend + 1 } else { lend }
+
+        // Parse: <start>-<end> <perms:4> <offset> <dev> <inode> [path]
+        let cur = pos
+        let start_addr: u64 = 0
+        let end_addr: u64 = 0
+        let file_off: u64 = 0
+        let inode: u64 = 0
+
+        let ok_line: bool = parse_hex_u64(maps_buf, lend, mut cur, mut start_addr)
+        if ok_line && cur < lend && srv.sys.rd_u8(maps_buf + cur) == 45 {
+            cur += 1
+            ok_line = parse_hex_u64(maps_buf, lend, mut cur, mut end_addr)
+        } else {
+            ok_line = false
+        }
+
+        if ok_line && start_addr < end_addr && (start_addr & 4095) == 0 && (end_addr & 4095) == 0 {
+            cur = skip_spaces(maps_buf, lend, cur)
+            if cur + 4 <= lend {
+                let p0 = srv.sys.rd_u8(maps_buf + cur)
+                let p1 = srv.sys.rd_u8(maps_buf + cur + 1)
+                let p2 = srv.sys.rd_u8(maps_buf + cur + 2)
+                let p3 = srv.sys.rd_u8(maps_buf + cur + 3)
+                cur += 4
+
+                // Only readable mappings: Kind 1 (r-*p), Kind 2 (rw*p), Kind 3 (r-*s)
+                let kind: u8 = 0
+                if p0 == 114 {
+                    if p3 == 112 {
+                        kind = if p1 == 119 { 2 } else { 1 }
+                    } else if p3 == 115 && p1 != 119 {
+                        kind = 3
+                    }
+                }
+
+                if kind != 0 {
+                    cur = skip_spaces(maps_buf, lend, cur)
+                    if parse_hex_u64(maps_buf, lend, mut cur, mut file_off) {
+                        // Skip dev field
+                        cur = skip_spaces(maps_buf, lend, cur)
+                        while cur < lend {
+                            let b = srv.sys.rd_u8(maps_buf + cur)
+                            if b == 32 || b == 9 { break }
+                            cur += 1
+                        }
+                        cur = skip_spaces(maps_buf, lend, cur)
+                        if parse_dec_u64(maps_buf, lend, mut cur, mut inode) && inode != 0 {
+                            cur = skip_spaces(maps_buf, lend, cur)
+                            let path_ptr = maps_buf + cur
+                            let path_len = lend - cur
+                            if path_len > 1
+                                && srv.sys.rd_u8(path_ptr) == 47
+                                && !bytes_starts_with(path_ptr, path_len, "/dev/")
+                                && !bytes_ends_with(path_ptr, path_len, " (deleted)")
+                            {
+                                let proceed: bool = true
+                                if kind == 3 {
+                                    proceed = check_or_record_seen_shared(state, start_addr, end_addr)
+                                }
+
+                                if proceed {
+                                    let prot = srv.sys.PROT_READ
+                                        | (if p1 == 119 { srv.sys.PROT_WRITE } else { 0 })
+                                        | (if p2 == 120 { srv.sys.PROT_EXEC } else { 0 })
+
+                                    // Rule 11: ONLY fadvise files strictly inside our own exe_dir!
+                                    let file_fd: i32 = -1
+                                    if exe_dir_len > 0
+                                        && path_len >= exe_dir_len
+                                        && path_len < 4095
+                                        && bytes_eq_raw(path_ptr, exe_dir_ptr, exe_dir_len)
+                                    {
+                                        srv.sys.copy_bytes(path_cstr, path_ptr, path_len)
+                                        srv.sys.wr_u8(path_cstr + path_len, 0)
+                                        file_fd = srv.sys.Linux.open_raw(
+                                            path_cstr,
+                                            srv.sys.O_RDONLY | srv.sys.O_CLOEXEC,
+                                            0,
+                                        )
+                                    }
+
+                                    let max_gap: u64 = if kind == 3 { 8 } else { 0 }
+                                    let run_active: u8 = 0
+                                    let run_start: u64 = 0
+                                    let run_end: u64 = 0
+                                    let gap_pages: u64 = 0
+
+                                    let page_addr = start_addr
+                                    while page_addr < end_addr {
+                                        let rem_pages = (end_addr - page_addr) >> 12
+                                        let chunk = if rem_pages > PM_CHUNK_PAGES { PM_CHUNK_PAGES } else { rem_pages }
+                                        let pm_off = ((page_addr >> 12) * 8).to_i64()
+                                        let got = srv.sys.Linux.pread_raw(pm_fd, pm_buf, chunk * 8, pm_off)
+                                        if got <= 0 { break }
+                                        let entries = got.to_u64() >> 3
+                                        if entries == 0 { break }
+
+                                        let ei: u64 = 0
+                                        while ei < entries {
+                                            let ent = srv.sys.rd_u64(pm_buf + ei * 8)
+                                            let paddr = page_addr + (ei << 12)
+                                            // Bit 63 present=1, bit 62 swapped=0, bit 61 file-page=1 -> (ent >> 61) == 5
+                                            if (ent >> 61) == 5 {
+                                                if run_active == 0 {
+                                                    run_active = 1
+                                                    run_start = paddr
+                                                    run_end = paddr + 4096
+                                                    gap_pages = 0
+                                                } else {
+                                                    run_end = paddr + 4096
+                                                    gap_pages = 0
+                                                }
+                                            } else if run_active != 0 {
+                                                gap_pages += 1
+                                                if gap_pages > max_gap {
+                                                    total_moved += migrate_run(
+                                                        kind,
+                                                        prot,
+                                                        mem_fd,
+                                                        run_start,
+                                                        run_end - run_start,
+                                                        file_fd,
+                                                        file_off,
+                                                        start_addr,
+                                                    )
+                                                    run_active = 0
+                                                    gap_pages = 0
+                                                }
+                                            }
+                                            ei += 1
+                                        }
+                                        page_addr += entries << 12
+                                    }
+
+                                    if run_active != 0 {
+                                        total_moved += migrate_run(
+                                            kind,
+                                            prot,
+                                            mem_fd,
+                                            run_start,
+                                            run_end - run_start,
+                                            file_fd,
+                                            file_off,
+                                            start_addr,
+                                        )
+                                    }
+
+                                    if file_fd >= 0 {
+                                        let _ = srv.sys.Linux.close_fd(file_fd)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        pos = next_pos
+    }
+
+    if mem_fd >= 0 { let _ = srv.sys.Linux.close_fd(mem_fd) }
+    let _ = srv.sys.Linux.close_fd(pm_fd)
+    total_moved
+}

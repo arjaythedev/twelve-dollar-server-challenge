@@ -1,0 +1,1981 @@
+/// Pure-Blood SQLite 3.54.1 high-performance storage engine (zero C shims):
+/// - Direct stock B-tree cursor reads (`sqlite3Btree*` pure API, zero private BtCursor field writes)
+/// - Monotonic `posts` tail invariant (`CUR_POSTS_TAIL` permanently parked at `BTCF_AtLast`)
+/// - Shared 32-slot `pid & 31` post/user/likes cursor pools across BOTH `/feed` and `/posts/:id`
+///   with snapshot-scoped cursor-position hints (0 collisions across 20 feed posts -> 0 TableMoveto!)
+/// - Bidirectional ping-pong `likes_post_id_idx` scans (`-1` left, `+1` right, `2` EOF via BtreeLast)
+///   and O(1) `LIKES_TALLY[v - lo]` feed range tally
+/// - Jump-table-free inline record decoders + 64-bit word JSON template stores
+/// - LIFO cursor-close stack (O(1) unlink from `BtShared.pCursor` head)
+/// - Dedicated `nice 19` (env `BLOOD_CK_NICE`) background checkpointer thread over `blood-ck` VFS
+/// - Prepared SQLite write batching (`INSERT INTO posts`, `INSERT INTO likes ... ON CONFLICT DO NOTHING`).
+namespace srv.db
+
+// ============================================================================
+// DbState Memory Layout (64 KiB mmap, pointer stored at STATE_PAGE + SLOT_DB)
+// ============================================================================
+
+priv const DB_STATE_SIZE: u64 = 65536
+priv const OVF_BUF_SIZE: u64 = 16384
+
+// Header fields (+0..511)
+priv const DB_OFF_DB: u64 = 0
+priv const DB_OFF_CK_DB: u64 = 8
+priv const DB_OFF_BT: u64 = 16
+priv const DB_OFF_CUR_STRIDE: u64 = 24
+priv const DB_OFF_ROOT_USERS: u64 = 32
+priv const DB_OFF_ROOT_POSTS: u64 = 36
+priv const DB_OFF_ROOT_LIKES: u64 = 40
+priv const DB_OFF_ROOT_POSTS_IDX: u64 = 44
+priv const DB_OFF_ROOT_LIKES_IDX: u64 = 48
+priv const DB_OFF_TX_STATE: u64 = 52       // 0=none, 1=read, 2=write
+priv const DB_OFF_POSTS_TAIL_OK: u64 = 56  // 1 if posts rowid DESC == (created_at DESC, id DESC)
+priv const DB_OFF_CK_NICE: u64 = 60        // i32 nice value for checkpointer thread (default 19)
+priv const DB_OFF_STMT_HEALTH: u64 = 64
+priv const DB_OFF_STMT_INS_POST: u64 = 72
+priv const DB_OFF_STMT_INS_LIKE: u64 = 80
+priv const DB_OFF_STMT_BEGIN: u64 = 88
+priv const DB_OFF_STMT_COMMIT: u64 = 96
+priv const DB_OFF_STMT_ROLLBACK: u64 = 104
+priv const DB_OFF_KI_LIKES: u64 = 112
+priv const DB_OFF_KI_POSTS_IDX: u64 = 120
+priv const DB_OFF_UNPACKED_LIKES: u64 = 128
+priv const DB_OFF_MEM_LIKES: u64 = 136
+priv const DB_OFF_CK_EFD: u64 = 144        // non-blocking eventfd watched by ring 0
+priv const DB_OFF_CK_KICK_EFD: u64 = 148   // blocking eventfd waited on by checkpointer thread
+priv const DB_OFF_CK_WANT: u64 = 152       // atomic u32: 0=idle, 1=running, 2=exit
+priv const DB_OFF_CK_NEED_REL: u64 = 156   // u32: 1-shot flag for event loop to release TX_READ once per ckpt
+priv const DB_OFF_WAL_FRAMES: u64 = 160    // atomic i32: updated by blood_wal_hook
+priv const DB_OFF_CK_THRESHOLD: u64 = 164  // i32: default 8000, env BLOOD_CKPASS
+priv const DB_OFF_CK_LAST_MS: u64 = 168
+priv const DB_OFF_OPEN_COUNT: u64 = 176    // u32 LIFO stack depth
+priv const DB_OFF_FEED_LIKES_DIR: u64 = 180
+priv const DB_OFF_FEED_LIKES_LO: u64 = 184
+priv const DB_OFF_FEED_LIKES_HI: u64 = 192
+priv const DB_OFF_CK_RUNNING: u64 = 200    // atomic u32
+priv const DB_OFF_MAX_TS: u64 = 208        // 24 bytes (+208..231)
+priv const DB_OFF_HAS_MAX_TS: u64 = 232    // u32
+priv const DB_OFF_CK_TID: u64 = 240        // u64 pthread_t
+priv const DB_OFF_CUR_SLAB: u64 = 248      // u64 mmap ptr to 101 * cur_stride
+priv const DB_OFF_OVF_BUF: u64 = 256       // u64 16 KiB overflow scratch
+priv const DB_OFF_CK_THREAD_ALIVE: u64 = 264 // u32
+priv const DB_OFF_CK_DB_FD: u64 = 268      // persistent O_RDONLY fd on feed.db for periodic fadvise
+priv const DB_OFF_COPIED_MARK: u64 = 272   // i32: last confirmed backfilled n_ckpt (event-loop owned)
+priv const DB_OFF_CK_LAST_LOG: u64 = 276   // atomic i32: worker-published n_log
+priv const DB_OFF_CK_LAST_CKPT: u64 = 280  // atomic i32: worker-published n_ckpt
+priv const DB_OFF_CK_LAST_RC: u64 = 284    // atomic i32: worker-published rc
+priv const DB_OFF_CK_DONE: u64 = 288       // atomic u32: 1 when worker finished a pass
+priv const DB_OFF_CK_SOFT_LIM: u64 = 292   // i32: min(8 GiB, free_disk/2) / 4120 frames
+priv const DB_OFF_CK_REQ_KIND: u64 = 296   // atomic u32: 1=PASSIVE, 2=SYNC_TAIL near soft_limit
+priv const DB_OFF_CK_REWIND_PEND: u64 = 300 // u32: 1 when full WAL copied near soft_limit awaiting rewind
+priv const DB_OFF_CK_COOLDOWN_MS: u64 = 304 // u64: 500ms backoff after checkpoint error
+
+// Embedded tables inside DbState (+512..65535)
+priv const DB_OFF_CUR_OPEN: u64 = 512      // u8[101]
+priv const DB_OFF_OPEN_STACK: u64 = 640    // u32[128]
+priv const DB_OFF_POST_HINT_PID: u64 = 1152 // i64[32] (indexed by pid & 31)
+priv const DB_OFF_USER_HINT_UID: u64 = 1408 // i64[32] (indexed by pid & 31 — 0% collisions on feed!)
+priv const DB_OFF_LIKES_PID: u64 = 1664    // i64[32]
+priv const DB_OFF_LIKES_DIR: u64 = 1920    // i32[32]: 0=unparked, -1=left, 1=right, 2=EOF
+priv const DB_OFF_DB_PATH: u64 = 2048      // 512B NUL-terminated db path
+priv const DB_OFF_WAL_PATH: u64 = 2560     // 512B NUL-terminated db-wal path
+priv const DB_OFF_UNPACKED_BUF: u64 = 3072 // UnpackedRecord (64B) + Mem (64B)
+priv const DB_OFF_FEED_PIDS: u64 = 3200    // i64[20]
+priv const DB_OFF_FEED_LIKES: u64 = 3360   // i64[20]
+priv const DB_OFF_LIKES_TALLY: u64 = 3520  // i64[256] (2048 bytes -> +3520..5567)
+priv const DB_OFF_FEED_ARENA: u64 = 6144   // overflow/fallback scratch
+
+// Cursor slot indices (total 101 slots)
+priv const CUR_SLOT_POSTS_TAIL: u64 = 0
+priv const CUR_SLOT_TOP: u64 = 1
+priv const CUR_SLOT_LIKES: u64 = 2
+priv const CUR_SLOT_POSTS_WALK: u64 = 3
+priv const CUR_SLOT_POST_POOL: u64 = 4     // 4..35  (32 slots: pid & 31)
+priv const CUR_SLOT_USER_POOL: u64 = 36    // 36..67 (32 slots: pid & 31)
+priv const CUR_SLOT_LIKES_POOL: u64 = 68   // 68..99 (32 slots: pid & 31)
+priv const CUR_SLOT_TOTAL: u64 = 100
+
+priv const TX_NONE: i32 = 0
+priv const TX_READ: i32 = 1
+priv const TX_WRITE: i32 = 2
+priv const DEFAULT_CKPASS: i32 = 8000
+priv const DEFAULT_CK_NICE: i32 = 19
+priv const LIKES_SPAN_MAX: i64 = 256
+priv const DB_ERR_U64: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+// Precomputed little-endian 64-bit JSON key templates
+priv const JSON_FEED_OPEN_0: u64 = 0x2273_7473_6F70_227B // `{"posts"`
+priv const JSON_FEED_OPEN_1: u16 = 0x5B3A                // `:[`
+priv const JSON_POST_OPEN_0: u64 = 0x3A22_7473_6F70_227B // `{"post":`
+priv const JSON_ID_KEY_0: u32 = 0x6469_227B              // `{"id`
+priv const JSON_ID_KEY_1: u16 = 0x3A22                   // `":`
+priv const JSON_BODY_KEY_0: u64 = 0x3A22_7964_6F62_222C  // `,"body":`
+priv const JSON_TS_KEY_0: u64 = 0x7461_6572_6322_2C22    // `","creat`
+priv const JSON_TS_KEY_1: u64 = 0x223A_2274_615F_6465    // `ed_at":"`
+priv const JSON_AUTHOR_KEY_0: u64 = 0x6F68_7475_6122_2C22 // `","autho`
+priv const JSON_AUTHOR_KEY_1: u32 = 0x223A_2272          // `r":"`
+priv const JSON_LIKES_KEY_0: u64 = 0x5F65_6B69_6C22_2C22 // `","like_`
+priv const JSON_LIKES_KEY_1: u32 = 0x6E75_6F63           // `coun`
+priv const JSON_LIKES_KEY_2: u16 = 0x2274                // `t"`
+
+@inline(always)
+@overflow(wrap)
+priv fn db_st() -> u64 needs { std.Unsafe } {
+    srv.sys.rd_u64(srv.sys.STATE_PAGE_ADDR + srv.sys.SLOT_DB)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cur_ptr(st: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    srv.sys.rd_u64(st + DB_OFF_CUR_SLAB) + slot * srv.sys.rd_u64(st + DB_OFF_CUR_STRIDE)
+}
+
+// ============================================================================
+// Pure-Unsafe Fast Byte Copy Helpers (no Linux service needed)
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn copy_raw_fast(dst: u64, src: u64, len: u64) needs { std.Unsafe } {
+    let i: u64 = 0
+    while i + 8 <= len {
+        srv.sys.wr_u64(dst + i, srv.sys.rd_u64(src + i))
+        i += 8
+    }
+    while i < len {
+        srv.sys.wr_u8(dst + i, srv.sys.rd_u8(src + i))
+        i += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cmp_bytes24(a: u64, b: u64) -> i32 needs { std.Unsafe } {
+    for i in 0..24u64 {
+        let x = srv.sys.rd_u8(a + i)
+        let y = srv.sys.rd_u8(b + i)
+        if x < y { return -1 }
+        if x > y { return 1 }
+    }
+    0
+}
+
+// ============================================================================
+// SQLite 3.54.1 Record Decoding (hot inline fast paths + general fallback)
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn read_varint(ptr: u64, mut out_val: u64) -> u64 needs { std.Unsafe } {
+    let b0 = srv.sys.rd_u8(ptr).to_u64()
+    if b0 < 0x80 {
+        out_val = b0
+        return 1
+    }
+    let b1 = srv.sys.rd_u8(ptr + 1).to_u64()
+    if b1 < 0x80 {
+        out_val = ((b0 & 0x7F) << 7) | b1
+        return 2
+    }
+    let v = ((b0 & 0x7F) << 7) | (b1 & 0x7F)
+    let i: u64 = 2
+    while i < 8 {
+        let b = srv.sys.rd_u8(ptr + i).to_u64()
+        v = (v << 7) | (b & 0x7F)
+        i += 1
+        if b < 0x80 {
+            out_val = v
+            return i
+        }
+    }
+    let b8 = srv.sys.rd_u8(ptr + 8).to_u64()
+    out_val = (v << 8) | b8
+    9
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn serial_len(st: u64) -> u64 {
+    if st >= 12 {
+        (st - 12) >> 1
+    } else if st <= 4 {
+        st
+    } else if st == 5 {
+        6
+    } else if st <= 7 {
+        8
+    } else {
+        0
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn read_serial_i64(ptr: u64, st: u64) -> i64 needs { std.Unsafe } {
+    if st == 2 {
+        srv.sys.rd_u16_be(ptr).to_i16().to_i64()
+    } else if st == 3 {
+        let b0 = srv.sys.rd_u8(ptr).to_i8().to_i64()
+        let b1 = srv.sys.rd_u8(ptr + 1).to_u64().to_i64()
+        let b2 = srv.sys.rd_u8(ptr + 2).to_u64().to_i64()
+        (b0 << 16) | (b1 << 8) | b2
+    } else if st == 1 {
+        srv.sys.rd_u8(ptr).to_i8().to_i64()
+    } else if st == 4 {
+        srv.sys.rd_u32_be(ptr).to_i32().to_i64()
+    } else if st == 5 {
+        let hi = srv.sys.rd_u16_be(ptr).to_i16().to_i64()
+        let lo = srv.sys.rd_u32_be(ptr + 2).to_u64().to_i64()
+        (hi << 32) | lo
+    } else if st == 6 {
+        srv.sys.rd_u64_be(ptr).to_i64()
+    } else if st == 8 {
+        0
+    } else if st == 9 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Fetches a full B-tree record pointer. Zero-copy directly on SQLite's page when the
+/// entire payload is local (99.9%+ of rows); falls back to `sqlite3BtreePayload` into
+/// `ovf_buf` for overflow records.
+/// Pass `hint_hit = true` ONLY when the cursor was already parsed at this exact local
+/// row in the current `TX_READ` snapshot (skips `btree_payload_size`!).
+@inline(always)
+@overflow(wrap)
+priv fn fetch_record_full(st: u64, cur: u64, hint_hit: bool, mut out_len: u64) -> u64 needs { std.Unsafe, srv.sys.Sqlite } {
+    if hint_hit {
+        let local_amt: u32 = 0
+        let p = srv.sys.Sqlite.btree_payload_fetch(cur, mut local_amt)
+        if p == 0 {
+            out_len = 0
+            return 0
+        }
+        out_len = local_amt.to_u64()
+        return p
+    }
+    let total = srv.sys.Sqlite.btree_payload_size(cur)
+    let local_amt: u32 = 0
+    let p = srv.sys.Sqlite.btree_payload_fetch(cur, mut local_amt)
+    if p == 0 {
+        out_len = 0
+        return 0
+    }
+    if local_amt >= total {
+        out_len = total.to_u64()
+        return p
+    }
+    if total.to_u64() > OVF_BUF_SIZE {
+        out_len = 0
+        return 0
+    }
+    let buf = srv.sys.rd_u64(st + DB_OFF_OVF_BUF)
+    let rc = srv.sys.Sqlite.btree_payload(cur, 0, total, buf)
+    if rc != srv.sys.SQLITE_OK {
+        out_len = 0
+        return 0
+    }
+    out_len = total.to_u64()
+    buf
+}
+
+/// Jump-table-free fast inline decoder for col 0 (`post_id`) of `likes_post_id_idx`.
+@inline(always)
+@overflow(wrap)
+priv fn read_idx_col0_i64(cur: u64) -> i64 needs { std.Unsafe, srv.sys.Sqlite } {
+    let _ = srv.sys.Sqlite.btree_payload_size(cur)
+    let amt: u32 = 0
+    let p = srv.sys.Sqlite.btree_payload_fetch(cur, mut amt)
+    if p == 0 || amt < 3 { return -1 }
+    let hdr = srv.sys.rd_u8(p).to_u64()
+    let t = srv.sys.rd_u8(p + 1)
+    if t == 3u8 && hdr >= 2 && hdr < 0x80 {
+        if hdr + 4 <= amt.to_u64() {
+            return (srv.sys.rd_u32_be(p + hdr).to_i32() >> 8).to_i64()
+        }
+        if hdr + 3 <= amt.to_u64() {
+            let b0 = srv.sys.rd_u8(p + hdr).to_i8().to_i64()
+            let b1 = srv.sys.rd_u8(p + hdr + 1).to_u64().to_i64()
+            let b2 = srv.sys.rd_u8(p + hdr + 2).to_u64().to_i64()
+            return (b0 << 16) | (b1 << 8) | b2
+        }
+    }
+    if t == 2u8 && hdr >= 2 && hdr < 0x80 && hdr + 2 <= amt.to_u64() {
+        return srv.sys.rd_u16_be(p + hdr).to_i16().to_i64()
+    }
+    let hdr_len: u64 = 0
+    let off = read_varint(p, mut hdr_len)
+    let st0: u64 = 0
+    let _ = read_varint(p + off, mut st0)
+    read_serial_i64(p + hdr_len, st0)
+}
+
+/// Cold general decoder for non-standard `posts` record headers (<0.1% of rows).
+@cold
+@overflow(wrap)
+priv fn decode_post_record_slow(
+    p: u64,
+    rec_len: u64,
+    mut out_uid: i64,
+    mut out_body_ptr: u64,
+    mut out_body_len: u64,
+    mut out_ts_ptr: u64,
+    mut out_ts_len: u64,
+) -> bool needs { std.Unsafe } {
+    if p == 0 || rec_len < 5 { return false }
+    let hdr_len: u64 = 0
+    let pos = read_varint(p, mut hdr_len)
+    if hdr_len > rec_len { return false }
+    let st0: u64 = 0
+    pos += read_varint(p + pos, mut st0)
+    let st1: u64 = 0
+    pos += read_varint(p + pos, mut st1)
+    let st2: u64 = 0
+    pos += read_varint(p + pos, mut st2)
+    let st3: u64 = 0
+    let _ = read_varint(p + pos, mut st3)
+
+    let data_off = hdr_len + serial_len(st0)
+    let uid = read_serial_i64(p + data_off, st1)
+    let body_off = data_off + serial_len(st1)
+    let body_len = serial_len(st2)
+    let ts_off = body_off + body_len
+    let ts_len = serial_len(st3)
+    if ts_off + ts_len > rec_len { return false }
+
+    out_uid = uid
+    out_body_ptr = p + body_off
+    out_body_len = body_len
+    out_ts_ptr = p + ts_off
+    out_ts_len = ts_len
+    true
+}
+
+/// Hot inline decoder for 99.9%+ `posts` records (6B or 5B header, 24B created_at).
+@inline(always)
+@overflow(wrap)
+priv fn decode_post_record(
+    p: u64,
+    rec_len: u64,
+    mut out_uid: i64,
+    mut out_body_ptr: u64,
+    mut out_body_len: u64,
+    mut out_ts_ptr: u64,
+    mut out_ts_len: u64,
+) -> bool needs { std.Unsafe } {
+    if p == 0 || rec_len < 30 {
+        return decode_post_record_slow(p, rec_len, mut out_uid, mut out_body_ptr, mut out_body_len, mut out_ts_ptr, mut out_ts_len)
+    }
+    let h0 = srv.sys.rd_u8(p)
+    let t0 = srv.sys.rd_u8(p + 1)
+    // Most common seeded post: 6B header (body >= 58 bytes -> 2B varint serial type), 1B/2B/3B or const-1 (t1=9) user_id, 24B created_at (st=61)
+    if h0 == 6u8 && t0 == 0u8 && srv.sys.rd_u8(p + 5) == 61u8 {
+        let t1 = srv.sys.rd_u8(p + 2)
+        let b3 = srv.sys.rd_u8(p + 3)
+        let b4 = srv.sys.rd_u8(p + 4)
+        if ((t1 >= 1u8 && t1 <= 3u8) || t1 == 9u8) && b3 >= 0x80u8 && b4 < 0x80u8 && (b4 & 1u8) == 1u8 {
+            let st2 = (((b3 & 0x7Fu8).to_u64()) << 7) | b4.to_u64()
+            let blen = (st2 - 12) >> 1
+            let uid_sz: u64 = if t1 == 9u8 { 0 } else { t1.to_u64() }
+            let d2 = 6u64 + uid_sz
+            let d3 = d2 + blen
+            if d3 + 24 <= rec_len {
+                let uid: i64 = if t1 == 2u8 {
+                    srv.sys.rd_u16_be(p + 6).to_i16().to_i64()
+                } else if t1 == 3u8 {
+                    (srv.sys.rd_u8(p + 6).to_i8().to_i64() << 16)
+                        | (srv.sys.rd_u8(p + 7).to_u64().to_i64() << 8)
+                        | srv.sys.rd_u8(p + 8).to_u64().to_i64()
+                } else if t1 == 9u8 {
+                    1
+                } else {
+                    srv.sys.rd_u8(p + 6).to_i8().to_i64()
+                }
+                out_uid = uid
+                out_body_ptr = p + d2
+                out_body_len = blen
+                out_ts_ptr = p + d3
+                out_ts_len = 24
+                return true
+            }
+        }
+    }
+    // Short post body (< 58 bytes): 5B header, 1B body serial type, 24B created_at (st=61)
+    if h0 == 5u8 && t0 == 0u8 && srv.sys.rd_u8(p + 4) == 61u8 {
+        let t1 = srv.sys.rd_u8(p + 2)
+        let b3 = srv.sys.rd_u8(p + 3)
+        if ((t1 >= 1u8 && t1 <= 3u8) || t1 == 9u8) && b3 >= 13u8 && b3 < 0x80u8 && (b3 & 1u8) == 1u8 {
+            let blen = ((b3 - 12u8) >> 1).to_u64()
+            let uid_sz: u64 = if t1 == 9u8 { 0 } else { t1.to_u64() }
+            let d2 = 5u64 + uid_sz
+            let d3 = d2 + blen
+            if d3 + 24 <= rec_len {
+                let uid: i64 = if t1 == 2u8 {
+                    srv.sys.rd_u16_be(p + 5).to_i16().to_i64()
+                } else if t1 == 3u8 {
+                    (srv.sys.rd_u8(p + 5).to_i8().to_i64() << 16)
+                        | (srv.sys.rd_u8(p + 6).to_u64().to_i64() << 8)
+                        | srv.sys.rd_u8(p + 7).to_u64().to_i64()
+                } else if t1 == 9u8 {
+                    1
+                } else {
+                    srv.sys.rd_u8(p + 5).to_i8().to_i64()
+                }
+                out_uid = uid
+                out_body_ptr = p + d2
+                out_body_len = blen
+                out_ts_ptr = p + d3
+                out_ts_len = 24
+                return true
+            }
+        }
+    }
+    decode_post_record_slow(p, rec_len, mut out_uid, mut out_body_ptr, mut out_body_len, mut out_ts_ptr, mut out_ts_len)
+}
+
+/// Cold general decoder for non-standard `users` record headers.
+@cold
+@overflow(wrap)
+priv fn decode_user_record_slow(p: u64, rec_len: u64, mut out_uname_ptr: u64, mut out_uname_len: u64) -> bool needs { std.Unsafe } {
+    if p == 0 || rec_len < 3 { return false }
+    let hdr_len: u64 = 0
+    let pos = read_varint(p, mut hdr_len)
+    if hdr_len > rec_len { return false }
+    let st0: u64 = 0
+    pos += read_varint(p + pos, mut st0)
+    let st1: u64 = 0
+    let _ = read_varint(p + pos, mut st1)
+
+    let uname_off = hdr_len + serial_len(st0)
+    let uname_len = serial_len(st1)
+    if uname_off + uname_len > rec_len { return false }
+    out_uname_ptr = p + uname_off
+    out_uname_len = uname_len
+    true
+}
+
+/// Hot 3-instruction inline decoder for 99.9%+ `users` rows (`hdr=4, t0=0, t1=13+2*len`).
+@inline(always)
+@overflow(wrap)
+priv fn decode_user_record(p: u64, rec_len: u64, mut out_uname_ptr: u64, mut out_uname_len: u64) -> bool needs { std.Unsafe } {
+    if p != 0 && rec_len >= 5 && srv.sys.rd_u8(p) == 4u8 && srv.sys.rd_u8(p + 1) == 0u8 {
+        let t1 = srv.sys.rd_u8(p + 2)
+        if t1 >= 13u8 && t1 < 0x80u8 && (t1 & 1u8) == 1u8 {
+            let ulen = ((t1 - 12u8) >> 1).to_u64()
+            if 4 + ulen <= rec_len {
+                out_uname_ptr = p + 4
+                out_uname_len = ulen
+                return true
+            }
+        }
+    }
+    decode_user_record_slow(p, rec_len, mut out_uname_ptr, mut out_uname_len)
+}
+
+/// Decodes `posts_created_at_id_idx` record: col 0 = created_at, col 1 = id.
+@inline(always)
+@overflow(wrap)
+priv fn decode_posts_idx_pid(cur: u64) -> i64 needs { std.Unsafe, srv.sys.Sqlite } {
+    let _ = srv.sys.Sqlite.btree_payload_size(cur)
+    let amt: u32 = 0
+    let p = srv.sys.Sqlite.btree_payload_fetch(cur, mut amt)
+    if p == 0 || amt < 5 { return -1 }
+    let hdr_len: u64 = 0
+    let pos = read_varint(p, mut hdr_len)
+    let st0: u64 = 0
+    pos += read_varint(p + pos, mut st0)
+    let st1: u64 = 0
+    let _ = read_varint(p + pos, mut st1)
+    let off1 = hdr_len + serial_len(st0)
+    read_serial_i64(p + off1, st1)
+}
+
+// ============================================================================
+// Cursor Lifecycle & LIFO Close Stack
+// ============================================================================
+
+@cold
+@overflow(wrap)
+priv fn open_cursor_slot_slow(st: u64, slot: u64, root: u32, ki: u64) -> i32 needs { std.Unsafe, srv.sys.Sqlite } {
+    let cur = cur_ptr(st, slot)
+    srv.sys.Sqlite.btree_cursor_zero(cur)
+    let bt = srv.sys.rd_u64(st + DB_OFF_BT)
+    let rc = srv.sys.Sqlite.btree_cursor(bt, root, 0, ki, cur)
+    if rc != srv.sys.SQLITE_OK { return rc }
+    srv.sys.wr_u8(st + DB_OFF_CUR_OPEN + slot, 1)
+    let cnt = srv.sys.rd_u32(st + DB_OFF_OPEN_COUNT).to_u64()
+    srv.sys.wr_u32(st + DB_OFF_OPEN_STACK + cnt * 4, slot.to_u32())
+    srv.sys.wr_u32(st + DB_OFF_OPEN_COUNT, (cnt + 1).to_u32())
+    srv.sys.SQLITE_OK
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn open_cursor_slot(st: u64, slot: u64, root: u32, ki: u64) -> i32 needs { std.Unsafe, srv.sys.Sqlite } {
+    if srv.sys.rd_u8(st + DB_OFF_CUR_OPEN + slot) != 0 {
+        return srv.sys.SQLITE_OK
+    }
+    open_cursor_slot_slow(st, slot, root, ki)
+}
+
+@overflow(wrap)
+priv fn close_all_cursors_lifo(st: u64) needs { std.Unsafe, srv.sys.Sqlite } {
+    let cnt = srv.sys.rd_u32(st + DB_OFF_OPEN_COUNT).to_u64()
+    while cnt > 0 {
+        cnt -= 1
+        let slot = srv.sys.rd_u32(st + DB_OFF_OPEN_STACK + cnt * 4).to_u64()
+        if srv.sys.rd_u8(st + DB_OFF_CUR_OPEN + slot) != 0 {
+            let _ = srv.sys.Sqlite.btree_close_cursor(cur_ptr(st, slot))
+            srv.sys.wr_u8(st + DB_OFF_CUR_OPEN + slot, 0)
+        }
+    }
+    srv.sys.wr_u32(st + DB_OFF_OPEN_COUNT, 0)
+    srv.sys.wr_i32(st + DB_OFF_FEED_LIKES_DIR, 0)
+    for i in 0..32u64 {
+        srv.sys.wr_i64(st + DB_OFF_POST_HINT_PID + i * 8, 0)
+        srv.sys.wr_i64(st + DB_OFF_USER_HINT_UID + i * 8, 0)
+        srv.sys.wr_i64(st + DB_OFF_LIKES_PID + i * 8, 0)
+        srv.sys.wr_i32(st + DB_OFF_LIKES_DIR + i * 4, 0)
+    }
+}
+
+// ============================================================================
+// Ping-Pong Bidirectional Likes Counting on `likes_post_id_idx`
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn seek_likes_first_ge(st: u64, cur: u64, target_pid: i64) -> bool needs { std.Unsafe, srv.sys.Sqlite } {
+    let mem = srv.sys.rd_u64(st + DB_OFF_MEM_LIKES)
+    let unp = srv.sys.rd_u64(st + DB_OFF_UNPACKED_LIKES)
+    srv.sys.wr_i64(mem + srv.sys.SQLITE_MEM_OFF_INT, target_pid)
+    srv.sys.wr_u16(mem + srv.sys.SQLITE_MEM_OFF_FLAGS, srv.sys.SQLITE_MEM_INT)
+    srv.sys.wr_u8(unp + srv.sys.SQLITE_UNPACKED_OFF_DEFAULT_RC, 1u8)
+
+    let res: i32 = 0
+    let rc = srv.sys.Sqlite.btree_index_moveto(cur, unp, mut res)
+    if rc != srv.sys.SQLITE_OK { return false }
+    if res < 0 {
+        let rc2 = srv.sys.Sqlite.btree_next(cur, 0)
+        if rc2 != srv.sys.SQLITE_OK { return false }
+    }
+    srv.sys.Sqlite.btree_eof(cur) == 0
+}
+
+/// Bidirectional ping-pong like counter on `CUR_LIKES_POOL[pid & 31]`:
+/// `dir`: 0=unparked, 1=parked on first entry > pid, -1=parked on last entry < pid, 2=at EOF past pid.
+@overflow(wrap)
+priv fn count_likes_for_post(st: u64, pid: i64) -> i64 needs { std.Unsafe, srv.sys.Sqlite } {
+    let pool_idx = (pid & 31).to_u64()
+    let slot = CUR_SLOT_LIKES_POOL + pool_idx
+    let cur = cur_ptr(st, slot)
+    let is_open = srv.sys.rd_u8(st + DB_OFF_CUR_OPEN + slot) != 0
+    let prev_pid = srv.sys.rd_i64(st + DB_OFF_LIKES_PID + pool_idx * 8)
+    let prev_dir = srv.sys.rd_i32(st + DB_OFF_LIKES_DIR + pool_idx * 4)
+
+    if is_open && prev_pid == pid {
+        // Case 1: parked at RIGHT edge (on first entry > pid) -> walk BACKWARD to left edge
+        if prev_dir == 1 {
+            let cnt: i64 = 0
+            let rc = srv.sys.Sqlite.btree_previous(cur, 0)
+            while rc == srv.sys.SQLITE_OK {
+                let k = read_idx_col0_i64(cur)
+                if k != pid {
+                    srv.sys.wr_i32(st + DB_OFF_LIKES_DIR + pool_idx * 4, -1)
+                    return cnt
+                }
+                cnt += 1
+                rc = srv.sys.Sqlite.btree_previous(cur, 0)
+            }
+            srv.sys.wr_i32(st + DB_OFF_LIKES_DIR + pool_idx * 4, 0)
+            return cnt
+        }
+        // Case 2: parked at LEFT edge (on last entry < pid) -> walk FORWARD to right edge / EOF
+        if prev_dir == -1 {
+            let cnt: i64 = 0
+            let rc = srv.sys.Sqlite.btree_next(cur, 0)
+            while rc == srv.sys.SQLITE_OK {
+                let k = read_idx_col0_i64(cur)
+                if k != pid {
+                    srv.sys.wr_i32(st + DB_OFF_LIKES_DIR + pool_idx * 4, 1)
+                    return cnt
+                }
+                cnt += 1
+                rc = srv.sys.Sqlite.btree_next(cur, 0)
+            }
+            srv.sys.wr_i32(st + DB_OFF_LIKES_DIR + pool_idx * 4, 2)
+            return cnt
+        }
+        // Case 3: parked at EOF past pid (e.g. newest post 500000!) -> 3-inst BtreeLast & walk BACKWARD
+        if prev_dir == 2 {
+            let empty: i32 = 0
+            if srv.sys.Sqlite.btree_last(cur, mut empty) == srv.sys.SQLITE_OK && empty == 0 {
+                let cnt: i64 = 0
+                loop {
+                    let k = read_idx_col0_i64(cur)
+                    if k < pid {
+                        srv.sys.wr_i32(st + DB_OFF_LIKES_DIR + pool_idx * 4, -1)
+                        return cnt
+                    }
+                    if k == pid { cnt += 1 } else { break }
+                    let rc = srv.sys.Sqlite.btree_previous(cur, 0)
+                    if rc != srv.sys.SQLITE_OK {
+                        srv.sys.wr_i32(st + DB_OFF_LIKES_DIR + pool_idx * 4, 0)
+                        return cnt
+                    }
+                }
+            }
+            srv.sys.wr_i32(st + DB_OFF_LIKES_DIR + pool_idx * 4, 0)
+        }
+    }
+
+    // Cold seek path
+    let root = srv.sys.rd_u32(st + DB_OFF_ROOT_LIKES_IDX)
+    let ki = srv.sys.rd_u64(st + DB_OFF_KI_LIKES)
+    if open_cursor_slot(st, slot, root, ki) != srv.sys.SQLITE_OK { return 0 }
+    let has = seek_likes_first_ge(st, cur, pid)
+    let cnt: i64 = 0
+    while has {
+        let k = read_idx_col0_i64(cur)
+        if k != pid {
+            srv.sys.wr_i64(st + DB_OFF_LIKES_PID + pool_idx * 8, pid)
+            srv.sys.wr_i32(st + DB_OFF_LIKES_DIR + pool_idx * 4, 1)
+            return cnt
+        }
+        cnt += 1
+        let rc = srv.sys.Sqlite.btree_next(cur, 0)
+        has = rc == srv.sys.SQLITE_OK
+    }
+    srv.sys.wr_i64(st + DB_OFF_LIKES_PID + pool_idx * 8, pid)
+    srv.sys.wr_i32(st + DB_OFF_LIKES_DIR + pool_idx * 4, 2)
+    cnt
+}
+
+/// Tallies like counts for ALL `post_id` in `[lo..hi]` (`hi - lo < 256`) into `DB_OFF_LIKES_TALLY[0..(hi-lo)]`
+/// using O(1) direct indexing `tally[v - lo] += 1` and bidirectional ping-pong walking on `CUR_LIKES`
+/// (starting from `BtreeLast` when unparked — zero 3-level `IndexMoveto` descents!).
+@overflow(wrap)
+priv fn tally_feed_likes_range(st: u64, lo: i64, hi: i64) -> bool needs { std.Unsafe, srv.sys.Sqlite } {
+    let span = (hi - lo + 1).to_u64()
+    if span == 0 || span > LIKES_SPAN_MAX.to_u64() { return false }
+    let tally = st + DB_OFF_LIKES_TALLY
+    for z in 0..span {
+        srv.sys.wr_i64(tally + z * 8, 0)
+    }
+
+    let root = srv.sys.rd_u32(st + DB_OFF_ROOT_LIKES_IDX)
+    let ki = srv.sys.rd_u64(st + DB_OFF_KI_LIKES)
+    if open_cursor_slot(st, CUR_SLOT_LIKES, root, ki) != srv.sys.SQLITE_OK { return false }
+    let cur = cur_ptr(st, CUR_SLOT_LIKES)
+    let dir = srv.sys.rd_i32(st + DB_OFF_FEED_LIKES_DIR)
+    let prev_lo = srv.sys.rd_i64(st + DB_OFF_FEED_LIKES_LO)
+    let prev_hi = srv.sys.rd_i64(st + DB_OFF_FEED_LIKES_HI)
+
+    // Ping-pong Case 1: parked at LEFT edge (largest entry < lo) -> walk FORWARD
+    if dir == -1 && prev_lo == lo && prev_hi == hi && srv.sys.Sqlite.btree_eof(cur) == 0 {
+        let rc = srv.sys.Sqlite.btree_next(cur, 0)
+        while rc == srv.sys.SQLITE_OK {
+            let k = read_idx_col0_i64(cur)
+            if k > hi {
+                srv.sys.wr_i32(st + DB_OFF_FEED_LIKES_DIR, 1)
+                return true
+            }
+            if k >= lo {
+                let off = (k - lo).to_u64() * 8
+                srv.sys.wr_i64(tally + off, srv.sys.rd_i64(tally + off) + 1)
+            }
+            rc = srv.sys.Sqlite.btree_next(cur, 0)
+        }
+        srv.sys.wr_i32(st + DB_OFF_FEED_LIKES_DIR, 0)
+        return true
+    }
+
+    // Ping-pong Case 2: parked at RIGHT edge (first entry > hi) -> walk BACKWARD
+    if dir == 1 && prev_lo == lo && prev_hi == hi && srv.sys.Sqlite.btree_eof(cur) == 0 {
+        let rc = srv.sys.Sqlite.btree_previous(cur, 0)
+        while rc == srv.sys.SQLITE_OK {
+            let k = read_idx_col0_i64(cur)
+            if k < lo {
+                srv.sys.wr_i32(st + DB_OFF_FEED_LIKES_DIR, -1)
+                return true
+            }
+            if k <= hi {
+                let off = (k - lo).to_u64() * 8
+                srv.sys.wr_i64(tally + off, srv.sys.rd_i64(tally + off) + 1)
+            }
+            rc = srv.sys.Sqlite.btree_previous(cur, 0)
+        }
+        srv.sys.wr_i32(st + DB_OFF_FEED_LIKES_DIR, 0)
+        return true
+    }
+
+    // Unparked / EOF: jump directly to tail of likes_post_id_idx via BtreeLast & walk backward!
+    srv.sys.wr_i64(st + DB_OFF_FEED_LIKES_LO, lo)
+    srv.sys.wr_i64(st + DB_OFF_FEED_LIKES_HI, hi)
+    let empty: i32 = 0
+    if srv.sys.Sqlite.btree_last(cur, mut empty) != srv.sys.SQLITE_OK {
+        srv.sys.wr_i32(st + DB_OFF_FEED_LIKES_DIR, 0)
+        return false
+    }
+    if empty != 0 {
+        srv.sys.wr_i32(st + DB_OFF_FEED_LIKES_DIR, 0)
+        return true
+    }
+    let v = read_idx_col0_i64(cur)
+    if v < lo {
+        srv.sys.wr_i32(st + DB_OFF_FEED_LIKES_DIR, -1)
+        return true
+    }
+    if v <= hi + 64 {
+        let above_skips: i64 = 0
+        loop {
+            if v < lo {
+                srv.sys.wr_i32(st + DB_OFF_FEED_LIKES_DIR, -1)
+                return true
+            }
+            if v <= hi {
+                let off = (v - lo).to_u64() * 8
+                srv.sys.wr_i64(tally + off, srv.sys.rd_i64(tally + off) + 1)
+            } else {
+                above_skips += 1
+                if above_skips > 64 { break }
+            }
+            let rc = srv.sys.Sqlite.btree_previous(cur, 0)
+            if rc != srv.sys.SQLITE_OK {
+                srv.sys.wr_i32(st + DB_OFF_FEED_LIKES_DIR, 0)
+                return true
+            }
+            v = read_idx_col0_i64(cur)
+        }
+        // Reset tally if >64 likes existed above hi and fall through to IndexMoveto
+        for z in 0..span {
+            srv.sys.wr_i64(tally + z * 8, 0)
+        }
+    }
+
+    // Fallback: seek lo and walk forward
+    srv.sys.wr_i32(st + DB_OFF_FEED_LIKES_DIR, 0)
+    let has = seek_likes_first_ge(st, cur, lo)
+    while has {
+        let k = read_idx_col0_i64(cur)
+        if k > hi {
+            srv.sys.wr_i32(st + DB_OFF_FEED_LIKES_DIR, 1)
+            return true
+        }
+        if k >= lo {
+            let off = (k - lo).to_u64() * 8
+            srv.sys.wr_i64(tally + off, srv.sys.rd_i64(tally + off) + 1)
+        }
+        let rc = srv.sys.Sqlite.btree_next(cur, 0)
+        has = rc == srv.sys.SQLITE_OK
+    }
+    true
+}
+
+// ============================================================================
+// Shared `pid & 31` Post & User Cursor Lookups (0% collisions on /feed!)
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn lookup_user_by_slot(st: u64, pool_idx: u64, uid: i64, mut out_ptr: u64, mut out_len: u64) -> bool needs { std.Unsafe, srv.sys.Sqlite } {
+    let slot = CUR_SLOT_USER_POOL + pool_idx
+    let cur = cur_ptr(st, slot)
+    let hint_addr = st + DB_OFF_USER_HINT_UID + pool_idx * 8
+    let hit = uid != 0 && srv.sys.rd_u8(st + DB_OFF_CUR_OPEN + slot) != 0 && srv.sys.rd_i64(hint_addr) == uid
+    if !hit {
+        let root = srv.sys.rd_u32(st + DB_OFF_ROOT_USERS)
+        if open_cursor_slot(st, slot, root, 0) != srv.sys.SQLITE_OK { return false }
+        let res: i32 = 0
+        let rc = srv.sys.Sqlite.btree_table_moveto(cur, uid, 0, mut res)
+        if rc != srv.sys.SQLITE_OK || res != 0 {
+            srv.sys.wr_i64(hint_addr, 0)
+            return false
+        }
+    }
+    let rec_len: u64 = 0
+    let rec = fetch_record_full(st, cur, hit, mut rec_len)
+    if !hit {
+        let ovf = srv.sys.rd_u64(st + DB_OFF_OVF_BUF)
+        srv.sys.wr_i64(hint_addr, if rec != 0 && rec != ovf { uid } else { 0 })
+    }
+    decode_user_record(rec, rec_len, mut out_ptr, mut out_len)
+}
+
+/// Writes one post JSON object using 64-bit word stores in exact golden key order:
+/// `{"id":<id>,"body":"<esc>","created_at":"<ts>","author":"<esc>","like_count":<n>}`
+@inline(always)
+@overflow(wrap)
+priv fn write_post_json(
+    dst: u64,
+    id: i64,
+    body_ptr: u64,
+    body_len: u64,
+    ts_ptr: u64,
+    ts_len: u64,
+    author_ptr: u64,
+    author_len: u64,
+    likes: i64,
+) -> u64 needs { std.Unsafe } {
+    // `{"id":` (6 bytes)
+    srv.sys.wr_u32(dst, JSON_ID_KEY_0)
+    srv.sys.wr_u16(dst + 4, JSON_ID_KEY_1)
+    let p = srv.http.write_i64_dec(dst + 6, id)
+    // `,"body":"` (9 bytes)
+    srv.sys.wr_u64(p, JSON_BODY_KEY_0)
+    srv.sys.wr_u8(p + 8, '"')
+    p = srv.http.write_json_escaped(p + 9, body_ptr, body_len)
+    // `","created_at":"` (16 bytes)
+    srv.sys.wr_u64(p, JSON_TS_KEY_0)
+    srv.sys.wr_u64(p + 8, JSON_TS_KEY_1)
+    p += 16
+    if ts_len == 24 {
+        srv.sys.wr_u64(p, srv.sys.rd_u64(ts_ptr))
+        srv.sys.wr_u64(p + 8, srv.sys.rd_u64(ts_ptr + 8))
+        srv.sys.wr_u64(p + 16, srv.sys.rd_u64(ts_ptr + 16))
+        p += 24
+    } else {
+        copy_raw_fast(p, ts_ptr, ts_len)
+        p += ts_len
+    }
+    // `","author":"` (12 bytes)
+    srv.sys.wr_u64(p, JSON_AUTHOR_KEY_0)
+    srv.sys.wr_u32(p + 8, JSON_AUTHOR_KEY_1)
+    p = srv.http.write_json_escaped(p + 12, author_ptr, author_len)
+    // `","like_count":` (15 bytes)
+    srv.sys.wr_u64(p, JSON_LIKES_KEY_0)
+    srv.sys.wr_u32(p + 8, JSON_LIKES_KEY_1)
+    srv.sys.wr_u16(p + 12, JSON_LIKES_KEY_2)
+    srv.sys.wr_u8(p + 14, ':')
+    p = srv.http.write_i64_dec(p + 15, likes)
+    srv.sys.wr_u8(p, '}')
+    p + 1
+}
+
+// ============================================================================
+// WAL Hook & Dedicated Nice-19 Checkpointer Thread
+// ============================================================================
+
+@c_fn("blood_wal_hook")
+@overflow(wrap)
+pub fn blood_wal_hook(arg: u64, _db: u64, _z_db: u64, n_pages: i32) -> i32 {
+    provide { std.Unsafe } {
+        if arg != 0 {
+            srv.sys.wr_u32_rel(arg + DB_OFF_WAL_FRAMES, n_pages.to_u32())
+        }
+        srv.vfs.set_live_wal_frames(n_pages)
+    }
+    srv.sys.SQLITE_OK
+}
+
+@c_fn("blood_ck_thread")
+@overflow(wrap)
+pub fn blood_ck_thread(st: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { srv.sys.Linux } {
+            provide { srv.sys.Sqlite } {
+                let ck_nice = srv.sys.rd_i32(st + DB_OFF_CK_NICE)
+                let _ = srv.sys.Linux.setpriority(srv.sys.PRIO_PROCESS, 0, ck_nice)
+                let kick_fd = srv.sys.rd_i32(st + DB_OFF_CK_KICK_EFD)
+                let done_fd = srv.sys.rd_i32(st + DB_OFF_CK_EFD)
+                let ck_db = srv.sys.rd_u64(st + DB_OFF_CK_DB)
+
+                let scratch = srv.sys.mmap_anon(4096)
+                if scratch == 0 { return 0 }
+                let efd_buf = scratch
+                let pn_log_ptr = scratch + 16
+                let pn_ckpt_ptr = scratch + 24
+
+                loop {
+                    let n = srv.sys.Linux.read_raw(kick_fd, efd_buf, 8)
+                    let want = srv.sys.rd_u32_acq(st + DB_OFF_CK_WANT)
+                    if want == 2 { break }
+                    if n <= 0 { continue }
+
+                    let req_kind = srv.sys.rd_u32_acq(st + DB_OFF_CK_REQ_KIND)
+                    srv.sys.wr_u32_rel(st + DB_OFF_CK_RUNNING, 1)
+                    srv.sys.wr_i32(pn_log_ptr, -1)
+                    srv.sys.wr_i32(pn_ckpt_ptr, -2)
+                    let rc = srv.sys.Sqlite.wal_checkpoint_v2(
+                        ck_db,
+                        0,
+                        srv.sys.SQLITE_CHECKPOINT_PASSIVE,
+                        pn_log_ptr,
+                        pn_ckpt_ptr,
+                    )
+                    let n_log = srv.sys.rd_i32(pn_log_ptr)
+                    let n_ckpt = srv.sys.rd_i32(pn_ckpt_ptr)
+                    if rc == srv.sys.SQLITE_OK && n_ckpt > 0 {
+                        srv.vfs.ck_evict_wal_prefix(n_ckpt)
+                        let db_fd = srv.sys.rd_i32(st + DB_OFF_CK_DB_FD)
+                        if db_fd >= 0 {
+                            let live_frames = srv.sys.rd_u32_acq(st + DB_OFF_WAL_FRAMES).to_i32()
+                            if n_log == n_ckpt && n_ckpt == live_frames {
+                                let _ = srv.sys.Linux.posix_fadvise(db_fd, 0, 0, srv.sys.POSIX_FADV_DONTNEED)
+                            } else if req_kind == 2 {
+                                let _ = srv.sys.Linux.fdatasync_fd(db_fd)
+                                let _ = srv.sys.Linux.posix_fadvise(db_fd, 0, 0, srv.sys.POSIX_FADV_DONTNEED)
+                            }
+                        }
+                    }
+                    srv.sys.wr_u32_rel(st + DB_OFF_CK_LAST_RC, rc.to_u32())
+                    srv.sys.wr_u32_rel(st + DB_OFF_CK_LAST_LOG, n_log.to_u32())
+                    srv.sys.wr_u32_rel(st + DB_OFF_CK_LAST_CKPT, n_ckpt.to_u32())
+                    srv.sys.wr_u32_rel(st + DB_OFF_CK_RUNNING, 0)
+                    srv.sys.wr_u32_rel(st + DB_OFF_CK_DONE, 1)
+                    if srv.sys.rd_u32_acq(st + DB_OFF_CK_WANT) == 1 {
+                        srv.sys.wr_u32_rel(st + DB_OFF_CK_WANT, 0)
+                    }
+                    srv.sys.wr_u64(efd_buf, 1)
+                    let _ = srv.sys.Linux.write_raw(done_fd, efd_buf, 8)
+                }
+                let _ = srv.sys.Linux.munmap(scratch, 4096)
+            }
+        }
+    }
+    0
+}
+
+// ============================================================================
+// Startup Helpers: Rootpages, Env, Monotonic Tail Check, Parity, Warm-up
+// ============================================================================
+
+@overflow(wrap)
+priv fn query_rootpage(db: u64, sql: std.ffi.CStr) -> u32 needs { std.Unsafe, srv.sys.Sqlite } {
+    let stmt: u64 = 0
+    let rc = srv.sys.Sqlite.prepare_v3(db, sql, -1, 0, mut stmt, 0)
+    if rc != srv.sys.SQLITE_OK || stmt == 0 { return 0 }
+    let root: u32 = 0
+    if srv.sys.Sqlite.step(stmt) == srv.sys.SQLITE_ROW {
+        root = srv.sys.Sqlite.column_int64(stmt, 0).to_u32()
+    }
+    let _ = srv.sys.Sqlite.finalize(stmt)
+    root
+}
+
+@overflow(wrap)
+priv fn run_scalar_warmup(db: u64, sql: std.ffi.CStr) needs { std.Unsafe, srv.sys.Sqlite } {
+    let stmt: u64 = 0
+    let rc = srv.sys.Sqlite.prepare_v3(db, sql, -1, 0, mut stmt, 0)
+    if rc != srv.sys.SQLITE_OK || stmt == 0 { return }
+    let _ = srv.sys.Sqlite.step(stmt)
+    let _ = srv.sys.Sqlite.finalize(stmt)
+}
+
+@overflow(wrap)
+priv fn parse_env_i32_signed(name: std.ffi.CStr, fallback: i32) -> i32 needs { std.Unsafe, srv.sys.Linux } {
+    let p = srv.sys.Linux.getenv_cstr(name)
+    if p == 0 { return fallback }
+    let i: u64 = 0
+    let neg = false
+    if srv.sys.rd_u8(p) == '-' {
+        neg = true
+        i = 1
+    }
+    let v: i64 = 0
+    let any = false
+    while true {
+        let c = srv.sys.rd_u8(p + i)
+        if c < '0' || c > '9' { break }
+        v = v * 10 + (c - '0').to_i64()
+        any = true
+        i += 1
+    }
+    if !any { return fallback }
+    if neg { (-v).to_i32() } else { v.to_i32() }
+}
+
+/// Checks whether the newest 20 rows in `posts` by rowid DESC match `(created_at DESC, id DESC)`
+/// and caches `max_created_at`. Also runs startup B-tree vs SQL parity check on the newest post.
+@overflow(wrap)
+priv fn verify_tail_and_parity(st: u64) -> i32 needs { std.Unsafe, srv.sys.Sqlite } {
+    let db = srv.sys.rd_u64(st + DB_OFF_DB)
+    let stmt: u64 = 0
+    let rc = srv.sys.Sqlite.prepare_v3(
+        db,
+        c"SELECT p.id, p.user_id, p.created_at, (SELECT COUNT(*) FROM likes l WHERE l.post_id = p.id) FROM posts p ORDER BY p.created_at DESC, p.id DESC LIMIT 20",
+        -1,
+        0,
+        mut stmt,
+        0,
+    )
+    if rc != srv.sys.SQLITE_OK || stmt == 0 { return 1161 }
+
+    let sql_ids: [i64; 20] = [0; 20]
+    let sql_uids: [i64; 20] = [0; 20]
+    let sql_likes: [i64; 20] = [0; 20]
+    let n_sql: u64 = 0
+    while n_sql < 20 && srv.sys.Sqlite.step(stmt) == srv.sys.SQLITE_ROW {
+        sql_ids[n_sql] = srv.sys.Sqlite.column_int64(stmt, 0)
+        sql_uids[n_sql] = srv.sys.Sqlite.column_int64(stmt, 1)
+        if n_sql == 0 {
+            let ts_p = srv.sys.Sqlite.column_text_raw(stmt, 2)
+            let ts_n = srv.sys.Sqlite.column_bytes(stmt, 2)
+            if ts_p != 0 && ts_n == 24 {
+                copy_raw_fast(st + DB_OFF_MAX_TS, ts_p, 24)
+                srv.sys.wr_u32(st + DB_OFF_HAS_MAX_TS, 1)
+            }
+        }
+        sql_likes[n_sql] = srv.sys.Sqlite.column_int64(stmt, 3)
+        n_sql += 1
+    }
+    let _ = srv.sys.Sqlite.finalize(stmt)
+
+    if n_sql == 0 {
+        srv.sys.wr_u32(st + DB_OFF_POSTS_TAIL_OK, 1)
+        return 0
+    }
+
+    let rc_tx = ensure_read_tx()
+    if rc_tx != srv.sys.SQLITE_OK { return 116200 + rc_tx }
+    let root_posts = srv.sys.rd_u32(st + DB_OFF_ROOT_POSTS)
+    let rc_cur = open_cursor_slot(st, CUR_SLOT_POSTS_TAIL, root_posts, 0)
+    if rc_cur != srv.sys.SQLITE_OK {
+        end_read_tx()
+        return 116300 + rc_cur
+    }
+    let cur = cur_ptr(st, CUR_SLOT_POSTS_TAIL)
+    let empty: i32 = 0
+    let tail_ok = srv.sys.Sqlite.btree_last(cur, mut empty) == srv.sys.SQLITE_OK && empty == 0
+    let idx: u64 = 0
+    while tail_ok && idx < n_sql {
+        let bt_id = srv.sys.Sqlite.btree_integer_key(cur)
+        if bt_id != sql_ids[idx] {
+            tail_ok = false
+            break
+        }
+        if idx == 0 {
+            let rlen: u64 = 0
+            let rec = fetch_record_full(st, cur, false, mut rlen)
+            let duid: i64 = 0
+            let bp: u64 = 0
+            let bl: u64 = 0
+            let tp: u64 = 0
+            let tl: u64 = 0
+            if !decode_post_record(rec, rlen, mut duid, mut bp, mut bl, mut tp, mut tl) {
+                end_read_tx()
+                return 1164
+            }
+            if duid != sql_uids[0] {
+                end_read_tx()
+                return 1165
+            }
+            let bt_likes = count_likes_for_post(st, bt_id)
+            if bt_likes != sql_likes[0] {
+                end_read_tx()
+                return 116600 + bt_likes.to_i32() * 100 + sql_likes[0].to_i32()
+            }
+        }
+        idx += 1
+        if idx < n_sql {
+            if srv.sys.Sqlite.btree_previous(cur, 0) != srv.sys.SQLITE_OK || srv.sys.Sqlite.btree_eof(cur) != 0 {
+                tail_ok = false
+                break
+            }
+        }
+    }
+    end_read_tx()
+
+    srv.sys.wr_u32(st + DB_OFF_POSTS_TAIL_OK, if tail_ok { 1u32 } else { 0u32 })
+    0
+}
+
+/// Warms SQLite's 50 MiB THP pagecache in MRU-preserving order:
+/// 1) `likes` PK (~30 MiB) -> 2) `posts_user_id_idx` (~5.3 MiB) -> 3) `users` (~2.5 MiB)
+/// -> 4) hot tail of `likes_post_id_idx` & hot 200 newest `posts` (at MRU!),
+/// then evicts `feed.db` from OS page cache via persistent O_RDONLY fd.
+@overflow(wrap)
+priv fn warmup_cache_and_evict_os(st: u64) needs { std.Unsafe, srv.sys.Linux, srv.sys.Sqlite } {
+    let db = srv.sys.rd_u64(st + DB_OFF_DB)
+    // 1. Largest random-access indexes first so hottest sets sit at MRU
+    run_scalar_warmup(db, c"SELECT sum(user_id + post_id) FROM likes")
+    run_scalar_warmup(db, c"SELECT count(user_id) FROM posts")
+    run_scalar_warmup(db, c"SELECT sum(length(created_at)) FROM users")
+    run_scalar_warmup(db, c"SELECT sum(length(body)) FROM (SELECT body FROM posts ORDER BY created_at DESC, id DESC LIMIT 200)")
+
+    // 2. Pin hot tail of likes_post_id_idx & newest 200 posts/authors at MRU
+    if ensure_read_tx() == srv.sys.SQLITE_OK {
+        let root_li = srv.sys.rd_u32(st + DB_OFF_ROOT_LIKES_IDX)
+        let ki_li = srv.sys.rd_u64(st + DB_OFF_KI_LIKES)
+        if open_cursor_slot(st, CUR_SLOT_LIKES, root_li, ki_li) == srv.sys.SQLITE_OK {
+            let cur = cur_ptr(st, CUR_SLOT_LIKES)
+            let empty: i32 = 0
+            if srv.sys.Sqlite.btree_last(cur, mut empty) == srv.sys.SQLITE_OK && empty == 0 {
+                let steps: u64 = 0
+                while steps < 4096 {
+                    let _ = read_idx_col0_i64(cur)
+                    if srv.sys.Sqlite.btree_previous(cur, 0) != srv.sys.SQLITE_OK { break }
+                    steps += 1
+                }
+            }
+        }
+        let root_p = srv.sys.rd_u32(st + DB_OFF_ROOT_POSTS)
+        if open_cursor_slot(st, CUR_SLOT_POSTS_WALK, root_p, 0) == srv.sys.SQLITE_OK {
+            let cur = cur_ptr(st, CUR_SLOT_POSTS_WALK)
+            let empty: i32 = 0
+            if srv.sys.Sqlite.btree_last(cur, mut empty) == srv.sys.SQLITE_OK && empty == 0 {
+                let i: u64 = 0
+                while i < 200 {
+                    let pid = srv.sys.Sqlite.btree_integer_key(cur)
+                    let rlen: u64 = 0
+                    let rec = fetch_record_full(st, cur, false, mut rlen)
+                    let uid: i64 = 0
+                    let bp: u64 = 0
+                    let bl: u64 = 0
+                    let tp: u64 = 0
+                    let tl: u64 = 0
+                    if decode_post_record(rec, rlen, mut uid, mut bp, mut bl, mut tp, mut tl) {
+                        let up: u64 = 0
+                        let ul: u64 = 0
+                        let _ = lookup_user_by_slot(st, (pid & 31).to_u64(), uid, mut up, mut ul)
+                    }
+                    if srv.sys.Sqlite.btree_previous(cur, 0) != srv.sys.SQLITE_OK { break }
+                    i += 1
+                }
+            }
+        }
+        end_read_tx()
+    }
+
+    // 3. Evict feed.db from OS page cache using persistent O_RDONLY fd (never closed mid-run!)
+    let db_fd = srv.sys.rd_i32(st + DB_OFF_CK_DB_FD)
+    if db_fd >= 0 {
+        let _ = srv.sys.Linux.posix_fadvise(db_fd, 0, 0, srv.sys.POSIX_FADV_DONTNEED)
+    }
+}
+
+// ============================================================================
+// Public `srv.db` API (exact contract per #25)
+// ============================================================================
+
+@overflow(wrap)
+pub fn init(db_path_ptr: u64, db_path_len: u64) -> i32 needs { std.Unsafe, srv.sys.Linux, srv.sys.Sqlite, std.sys.Threads } {
+    let rc_vfs = srv.vfs.init_sqlite_storage()
+    if rc_vfs != srv.sys.SQLITE_OK { return rc_vfs }
+
+    let st = srv.sys.mmap_anon(DB_STATE_SIZE)
+    if st == 0 { return srv.sys.SQLITE_NOMEM }
+    srv.sys.wr_u64(srv.sys.STATE_PAGE_ADDR + srv.sys.SLOT_DB, st)
+    srv.sys.wr_i32(st + DB_OFF_CK_EFD, -1)
+    srv.sys.wr_i32(st + DB_OFF_CK_KICK_EFD, -1)
+    srv.sys.wr_i32(st + DB_OFF_CK_DB_FD, -1)
+
+    if db_path_len == 0 || db_path_len >= 500 { return 101 }
+    let db_path = st + DB_OFF_DB_PATH
+    let wal_path = st + DB_OFF_WAL_PATH
+    srv.sys.copy_bytes(db_path, db_path_ptr, db_path_len)
+    srv.sys.wr_u8(db_path + db_path_len, 0)
+    srv.sys.copy_bytes(wal_path, db_path_ptr, db_path_len)
+    srv.sys.wr_u8(wal_path + db_path_len, '-')
+    srv.sys.wr_u8(wal_path + db_path_len + 1, 'w')
+    srv.sys.wr_u8(wal_path + db_path_len + 2, 'a')
+    srv.sys.wr_u8(wal_path + db_path_len + 3, 'l')
+    srv.sys.wr_u8(wal_path + db_path_len + 4, 0)
+    srv.vfs.set_wal_path(wal_path)
+
+    // Compute WAL soft limit = min(8 GiB, free_disk / 2) in 4120-byte frames (floor 8 MiB)
+    let max_wal_bytes: u64 = 8_589_934_592 // 8 GiB
+    let svfs_buf = st + DB_OFF_FEED_ARENA
+    srv.sys.zero_bytes(svfs_buf, 128)
+    if srv.sys.Linux.statvfs_raw(db_path, svfs_buf) == 0 {
+        let f_frsize = srv.sys.rd_u64(svfs_buf + 8)
+        let f_bavail = srv.sys.rd_u64(svfs_buf + 32)
+        if f_frsize > 0 && f_bavail > 0 {
+            let max_blocks = (max_wal_bytes * 2) / f_frsize
+            if f_bavail < max_blocks {
+                let half_free = (f_bavail * f_frsize) >> 1
+                if half_free < max_wal_bytes {
+                    max_wal_bytes = if half_free < 8_388_608 { 8_388_608u64 } else { half_free }
+                }
+            }
+        }
+    }
+    let env_holdmax = parse_env_i32_signed(c"BLOOD_HOLDMAX", 0)
+    let soft_lim: i32 = if env_holdmax > 0 {
+        env_holdmax
+    } else {
+        let f = max_wal_bytes / 4120
+        if f > 2_000_000_000 { 2_000_000_000i32 } else if f < 2048 { 2048i32 } else { f.to_i32() }
+    }
+    srv.sys.wr_i32(st + DB_OFF_CK_SOFT_LIM, soft_lim)
+
+    // Open persistent O_RDONLY fd on feed.db (kept open so close never drops POSIX fcntl locks!)
+    let db_ro_fd = srv.sys.Linux.open_raw(db_path, srv.sys.O_RDONLY | srv.sys.O_CLOEXEC, 0)
+    srv.sys.wr_i32(st + DB_OFF_CK_DB_FD, db_ro_fd)
+
+    // Open main connection on `blood-wal` VFS
+    let db: u64 = 0
+    let wal_vfs_ptr = srv.sys.Sqlite.vfs_find(c"blood-wal")
+    if wal_vfs_ptr == 0 { return 102 }
+    let wal_vfs_name = srv.sys.rd_u64(wal_vfs_ptr + srv.sys.SQLITE_VFS_OFF_NAME)
+    let rc_open = srv.sys.Sqlite.open_v2_raw(
+        db_path,
+        mut db,
+        srv.sys.SQLITE_OPEN_READWRITE | srv.sys.SQLITE_OPEN_CREATE,
+        wal_vfs_name,
+    )
+    if rc_open != srv.sys.SQLITE_OK || db == 0 { return 103000 + rc_open }
+    srv.sys.wr_u64(st + DB_OFF_DB, db)
+
+    let _ = srv.sys.Sqlite.wal_autocheckpoint(db, 0)
+    let _ = srv.sys.Sqlite.exec(db, c"PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=11856; PRAGMA mmap_size=0; PRAGMA temp_store=MEMORY; PRAGMA journal_size_limit=-1;", 0, 0, 0)
+    let chunk_buf = st + DB_OFF_UNPACKED_BUF
+    srv.sys.wr_i32(chunk_buf, 67_108_864)
+    let _ = srv.sys.Sqlite.file_control(db, c"main", srv.sys.SQLITE_FCNTL_CHUNK_SIZE, chunk_buf)
+    // Start clean: truncate any leftover WAL from an earlier run
+    let init_log_ptr = st + DB_OFF_FEED_ARENA
+    let init_ckpt_ptr = st + DB_OFF_FEED_ARENA + 8
+    srv.sys.wr_i32(init_log_ptr, 0)
+    srv.sys.wr_i32(init_ckpt_ptr, 0)
+    let _ = srv.sys.Sqlite.wal_checkpoint_v2(db, 0, srv.sys.SQLITE_CHECKPOINT_TRUNCATE, init_log_ptr, init_ckpt_ptr)
+    srv.sys.wr_u32_rel(st + DB_OFF_WAL_FRAMES, 0)
+    srv.sys.wr_i32(st + DB_OFF_COPIED_MARK, 0)
+    let _ = srv.sys.Sqlite.wal_hook(db, srv.sys.Sqlite.fp_wal_hook().raw(), st)
+    srv.sys.zero_bytes(chunk_buf, 128)
+
+    // Resolve Btree pointer & cursor stride (64B-aligned)
+    let bt = srv.sys.Sqlite.db_name_to_btree(db, c"main")
+    if bt == 0 { return 106 }
+    srv.sys.wr_u64(st + DB_OFF_BT, bt)
+    let raw_csz = srv.sys.Sqlite.btree_cursor_size().to_u64()
+    let stride = (raw_csz + 63) & ~63u64
+    srv.sys.wr_u64(st + DB_OFF_CUR_STRIDE, stride)
+
+    let cur_slab = srv.sys.mmap_anon(CUR_SLOT_TOTAL * stride)
+    let ovf_buf = srv.sys.mmap_anon(OVF_BUF_SIZE)
+    if cur_slab == 0 || ovf_buf == 0 { return 107 }
+    srv.sys.wr_u64(st + DB_OFF_CUR_SLAB, cur_slab)
+    srv.sys.wr_u64(st + DB_OFF_OVF_BUF, ovf_buf)
+
+    // Query sqlite_master for exact table & index rootpages
+    let r_users = query_rootpage(db, c"SELECT rootpage FROM sqlite_master WHERE type='table' AND name='users'")
+    let r_posts = query_rootpage(db, c"SELECT rootpage FROM sqlite_master WHERE type='table' AND name='posts'")
+    let r_likes = query_rootpage(db, c"SELECT rootpage FROM sqlite_master WHERE type='table' AND name='likes'")
+    let r_posts_idx = query_rootpage(db, c"SELECT rootpage FROM sqlite_master WHERE type='index' AND name='posts_created_at_id_idx'")
+    let r_likes_idx = query_rootpage(db, c"SELECT rootpage FROM sqlite_master WHERE type='index' AND name='likes_post_id_idx'")
+    if r_users == 0 || r_posts == 0 || r_likes_idx == 0 { return 108 }
+    srv.sys.wr_u32(st + DB_OFF_ROOT_USERS, r_users)
+    srv.sys.wr_u32(st + DB_OFF_ROOT_POSTS, r_posts)
+    srv.sys.wr_u32(st + DB_OFF_ROOT_LIKES, r_likes)
+    srv.sys.wr_u32(st + DB_OFF_ROOT_POSTS_IDX, r_posts_idx)
+    srv.sys.wr_u32(st + DB_OFF_ROOT_LIKES_IDX, r_likes_idx)
+
+    // Allocate KeyInfo for likes_post_id_idx & posts_created_at_id_idx
+    let ki_likes = srv.sys.Sqlite.key_info_alloc(db, 1, 1)
+    if ki_likes == 0 { return 109 }
+    let dflt_coll = srv.sys.rd_u64(db + srv.sys.SQLITE_DB_OFF_DFLT_COLL)
+    srv.sys.wr_u64(ki_likes + srv.sys.SQLITE_KEYINFO_OFF_COLL, dflt_coll)
+    let sf_likes = srv.sys.rd_u64(ki_likes + srv.sys.SQLITE_KEYINFO_OFF_SORT_FLAGS)
+    if sf_likes != 0 { srv.sys.wr_u8(sf_likes, 0) }
+    srv.sys.wr_u64(st + DB_OFF_KI_LIKES, ki_likes)
+
+    let ki_posts = srv.sys.Sqlite.key_info_alloc(db, 2, 1)
+    if ki_posts != 0 {
+        srv.sys.wr_u64(ki_posts + srv.sys.SQLITE_KEYINFO_OFF_COLL, dflt_coll)
+        srv.sys.wr_u64(ki_posts + srv.sys.SQLITE_KEYINFO_OFF_COLL + 8, dflt_coll)
+        let sf_p = srv.sys.rd_u64(ki_posts + srv.sys.SQLITE_KEYINFO_OFF_SORT_FLAGS)
+        if sf_p != 0 {
+            srv.sys.wr_u8(sf_p, srv.sys.SQLITE_KEYINFO_ORDER_DESC)
+            srv.sys.wr_u8(sf_p + 1, srv.sys.SQLITE_KEYINFO_ORDER_DESC)
+        }
+        srv.sys.wr_u64(st + DB_OFF_KI_POSTS_IDX, ki_posts)
+    }
+
+    // Pre-initialize UnpackedRecord + Mem for likes_post_id_idx seeks
+    let unp = st + DB_OFF_UNPACKED_BUF
+    let mem = st + DB_OFF_UNPACKED_BUF + 64
+    srv.sys.zero_bytes(unp, 128)
+    srv.sys.wr_u64(unp + srv.sys.SQLITE_UNPACKED_OFF_KEYINFO, ki_likes)
+    srv.sys.wr_u64(unp + srv.sys.SQLITE_UNPACKED_OFF_AMEM, mem)
+    srv.sys.wr_u16(unp + srv.sys.SQLITE_UNPACKED_OFF_NFIELD, 1)
+    srv.sys.wr_u8(unp + srv.sys.SQLITE_UNPACKED_OFF_DEFAULT_RC, 1)
+    srv.sys.wr_u64(st + DB_OFF_UNPACKED_LIKES, unp)
+    srv.sys.wr_u64(st + DB_OFF_MEM_LIKES, mem)
+
+    // Prepare persistent SQL statements
+    let s_health: u64 = 0
+    let s_post: u64 = 0
+    let s_like: u64 = 0
+    let s_beg: u64 = 0
+    let s_com: u64 = 0
+    let s_rb: u64 = 0
+    if srv.sys.Sqlite.prepare_v3(db, c"SELECT 1", -1, srv.sys.SQLITE_PREPARE_PERSISTENT, mut s_health, 0) != srv.sys.SQLITE_OK { return 110 }
+    if srv.sys.Sqlite.prepare_v3(db, c"INSERT INTO posts (user_id, body, created_at) VALUES (?1, ?2, ?3)", -1, srv.sys.SQLITE_PREPARE_PERSISTENT, mut s_post, 0) != srv.sys.SQLITE_OK { return 111 }
+    if srv.sys.Sqlite.prepare_v3(db, c"INSERT INTO likes (user_id, post_id, created_at) VALUES (?1, ?2, ?3) ON CONFLICT (user_id, post_id) DO NOTHING", -1, srv.sys.SQLITE_PREPARE_PERSISTENT, mut s_like, 0) != srv.sys.SQLITE_OK { return 112 }
+    if srv.sys.Sqlite.prepare_v3(db, c"BEGIN IMMEDIATE", -1, srv.sys.SQLITE_PREPARE_PERSISTENT, mut s_beg, 0) != srv.sys.SQLITE_OK { return 113 }
+    if srv.sys.Sqlite.prepare_v3(db, c"COMMIT", -1, srv.sys.SQLITE_PREPARE_PERSISTENT, mut s_com, 0) != srv.sys.SQLITE_OK { return 114 }
+    if srv.sys.Sqlite.prepare_v3(db, c"ROLLBACK", -1, srv.sys.SQLITE_PREPARE_PERSISTENT, mut s_rb, 0) != srv.sys.SQLITE_OK { return 115 }
+    srv.sys.wr_u64(st + DB_OFF_STMT_HEALTH, s_health)
+    srv.sys.wr_u64(st + DB_OFF_STMT_INS_POST, s_post)
+    srv.sys.wr_u64(st + DB_OFF_STMT_INS_LIKE, s_like)
+    srv.sys.wr_u64(st + DB_OFF_STMT_BEGIN, s_beg)
+    srv.sys.wr_u64(st + DB_OFF_STMT_COMMIT, s_com)
+    srv.sys.wr_u64(st + DB_OFF_STMT_ROLLBACK, s_rb)
+
+    // Verify monotonic posts tail & B-tree vs SQL parity at startup
+    let rc_par = verify_tail_and_parity(st)
+    if rc_par != 0 { return rc_par }
+
+    // Warm up 50 MiB THP pagecache slab & evict feed.db from OS page cache
+    warmup_cache_and_evict_os(st)
+
+    // Open checkpoint connection on `blood-ck` VFS AFTER main DB init & warmup
+    let ck_db: u64 = 0
+    let ck_vfs_ptr = srv.sys.Sqlite.vfs_find(c"blood-ck")
+    if ck_vfs_ptr == 0 { return 104 }
+    let ck_vfs_name = srv.sys.rd_u64(ck_vfs_ptr + srv.sys.SQLITE_VFS_OFF_NAME)
+    let rc_ck = srv.sys.Sqlite.open_v2_raw(
+        db_path,
+        mut ck_db,
+        srv.sys.SQLITE_OPEN_READWRITE,
+        ck_vfs_name,
+    )
+    if rc_ck != srv.sys.SQLITE_OK || ck_db == 0 { return 105000 + rc_ck }
+    srv.sys.wr_u64(st + DB_OFF_CK_DB, ck_db)
+
+    let _ = srv.sys.Sqlite.wal_autocheckpoint(ck_db, 0)
+    let _ = srv.sys.Sqlite.exec(ck_db, c"PRAGMA synchronous=NORMAL; PRAGMA cache_size=16; PRAGMA mmap_size=0; PRAGMA journal_size_limit=-1;", 0, 0, 0)
+    let ck_chunk_buf = st + DB_OFF_FEED_ARENA
+    srv.sys.wr_i32(ck_chunk_buf, 67_108_864)
+    let _ = srv.sys.Sqlite.file_control(ck_db, c"main", srv.sys.SQLITE_FCNTL_CHUNK_SIZE, ck_chunk_buf)
+
+    // Create eventfds & spawn dedicated nice-19 checkpointer thread
+    let ck_thr = parse_env_i32_signed(c"BLOOD_CKPASS", DEFAULT_CKPASS)
+    let ck_nice = parse_env_i32_signed(c"BLOOD_CK_NICE", DEFAULT_CK_NICE)
+    srv.sys.wr_i32(st + DB_OFF_CK_THRESHOLD, if ck_thr > 0 { ck_thr } else { DEFAULT_CKPASS })
+    srv.sys.wr_i32(st + DB_OFF_CK_NICE, ck_nice)
+    srv.sys.wr_u64(st + DB_OFF_CK_LAST_MS, srv.sys.now_mono_ms())
+
+    // Blocking eventfd (EFD_CLOEXEC only, NO EFD_NONBLOCK!) so io_uring polls natively via
+    // poll_wait and never spins on immediate -EAGAIN on Ubuntu 6.8 kernels.
+    let ck_efd = try { srv.sys.Linux.eventfd(0, srv.sys.EFD_CLOEXEC)? } catch { std.os.Errno { .. } => -1 }
+    let kick_efd = try { srv.sys.Linux.eventfd(0, srv.sys.EFD_CLOEXEC)? } catch { std.os.Errno { .. } => -1 }
+    if ck_efd < 0 || kick_efd < 0 { return 117 }
+    srv.sys.wr_i32(st + DB_OFF_CK_EFD, ck_efd)
+    srv.sys.wr_i32(st + DB_OFF_CK_KICK_EFD, kick_efd)
+
+    let tid: u64 = 0
+    let rc_pt = srv.sys.Linux.pthread_create(mut tid, 0, srv.sys.Sqlite.fp_ck_thread().raw(), st)
+    if rc_pt != 0 { return 118 }
+    srv.sys.wr_u64(st + DB_OFF_CK_TID, tid)
+    srv.sys.wr_u32(st + DB_OFF_CK_THREAD_ALIVE, 1)
+
+    srv.sys.SQLITE_OK
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn ck_eventfd() -> i32 needs { std.Unsafe } {
+    let st = db_st()
+    if st == 0 { -1 } else { srv.sys.rd_i32(st + DB_OFF_CK_EFD) }
+}
+
+/// Returns `1` ONLY when a soft-limit rewind requires releasing the WAL read mark
+/// (cleared by `end_read_tx`). Normal PASSIVE passes never set this flag.
+@inline(always)
+@overflow(wrap)
+pub fn ckpt_wants_turn() -> u8 needs { std.Unsafe } {
+    let st = db_st()
+    if st == 0 { return 0 }
+    if srv.sys.rd_u32(st + DB_OFF_CK_NEED_REL) != 0 { 1 } else { 0 }
+}
+
+@overflow(wrap)
+pub fn ck_tick(now_ms: u64) needs { std.Unsafe, srv.sys.Linux } {
+    let st = db_st()
+    if st == 0 { return }
+
+    let frames = srv.sys.rd_u32_acq(st + DB_OFF_WAL_FRAMES).to_i32()
+    let soft_lim = srv.sys.rd_i32(st + DB_OFF_CK_SOFT_LIM)
+
+    // 1. Reap completed worker pass and advance copied_mark
+    if srv.sys.rd_u32_acq(st + DB_OFF_CK_DONE) != 0 {
+        srv.sys.wr_u32_rel(st + DB_OFF_CK_DONE, 0)
+        let rc = srv.sys.rd_u32_acq(st + DB_OFF_CK_LAST_RC).to_i32()
+        let n_log = srv.sys.rd_u32_acq(st + DB_OFF_CK_LAST_LOG).to_i32()
+        let n_ckpt = srv.sys.rd_u32_acq(st + DB_OFF_CK_LAST_CKPT).to_i32()
+        if rc == srv.sys.SQLITE_OK && n_ckpt >= 0 {
+            srv.sys.wr_i32(st + DB_OFF_COPIED_MARK, n_ckpt)
+            if n_log == n_ckpt && n_ckpt == frames && frames > 0 && frames >= soft_lim {
+                // Entire live WAL copied near soft limit: release read tx once so next commit rewinds cleanly
+                srv.sys.wr_u32(st + DB_OFF_CK_NEED_REL, 1)
+                srv.sys.wr_u32(st + DB_OFF_CK_REWIND_PEND, 1)
+                return
+            }
+        } else {
+            srv.sys.wr_u64(st + DB_OFF_CK_COOLDOWN_MS, now_ms + 500)
+            return
+        }
+    }
+
+    // 2. Detect WAL rewind (frames dropped below copied_mark) or forward drift past pending rewind
+    let copied = srv.sys.rd_i32(st + DB_OFF_COPIED_MARK)
+    let rpend = srv.sys.rd_u32(st + DB_OFF_CK_REWIND_PEND)
+    if frames < copied {
+        copied = 0
+        srv.sys.wr_i32(st + DB_OFF_COPIED_MARK, 0)
+        srv.sys.wr_u32(st + DB_OFF_CK_REWIND_PEND, 0)
+        rpend = 0
+    } else if rpend != 0 && frames != copied {
+        srv.sys.wr_u32(st + DB_OFF_CK_REWIND_PEND, 0)
+        rpend = 0
+    }
+
+    if srv.sys.rd_u32_acq(st + DB_OFF_CK_WANT) != 0 || rpend != 0 { return }
+    if now_ms < srv.sys.rd_u64(st + DB_OFF_CK_COOLDOWN_MS) { return }
+
+    let uncopied = frames - copied
+    let thr = srv.sys.rd_i32(st + DB_OFF_CK_THRESHOLD)
+
+    // 3. Near disk soft limit: release read tx and run sync-tail pass so WAL can rewind cleanly
+    if frames >= soft_lim && uncopied > 0 {
+        srv.sys.wr_u64(st + DB_OFF_CK_LAST_MS, now_ms)
+        srv.sys.wr_u32(st + DB_OFF_CK_NEED_REL, 1)
+        srv.sys.wr_u32_rel(st + DB_OFF_CK_REQ_KIND, 2)
+        srv.sys.wr_u32_rel(st + DB_OFF_CK_WANT, 1)
+        let kick_fd = srv.sys.rd_i32(st + DB_OFF_CK_KICK_EFD)
+        let wbuf = st + DB_OFF_UNPACKED_BUF + 120
+        srv.sys.wr_u64(wbuf, 1)
+        let _ = srv.sys.Linux.write_raw(kick_fd, wbuf, 8)
+        return
+    }
+
+    // 4. Normal PASSIVE pass every `CKPASS` uncopied frames — NEVER drops TX_READ or forces WAL rewind!
+    if uncopied >= thr {
+        srv.sys.wr_u64(st + DB_OFF_CK_LAST_MS, now_ms)
+        srv.sys.wr_u32_rel(st + DB_OFF_CK_REQ_KIND, 1)
+        srv.sys.wr_u32_rel(st + DB_OFF_CK_WANT, 1)
+        let kick_fd = srv.sys.rd_i32(st + DB_OFF_CK_KICK_EFD)
+        let wbuf = st + DB_OFF_UNPACKED_BUF + 120
+        srv.sys.wr_u64(wbuf, 1)
+        let _ = srv.sys.Linux.write_raw(kick_fd, wbuf, 8)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn ensure_read_tx() -> i32 needs { std.Unsafe, srv.sys.Sqlite } {
+    let st = db_st()
+    if srv.sys.rd_i32(st + DB_OFF_TX_STATE) == TX_READ {
+        return srv.sys.SQLITE_OK
+    }
+    let bt = srv.sys.rd_u64(st + DB_OFF_BT)
+    let rc = srv.sys.Sqlite.btree_begin_trans(bt, 0, 0)
+    if rc == srv.sys.SQLITE_OK {
+        srv.sys.wr_i32(st + DB_OFF_TX_STATE, TX_READ)
+    }
+    rc
+}
+
+@overflow(wrap)
+pub fn end_read_tx() needs { std.Unsafe, srv.sys.Sqlite } {
+    let st = db_st()
+    if st == 0 { return }
+    srv.sys.wr_u32(st + DB_OFF_CK_NEED_REL, 0)
+    close_all_cursors_lifo(st)
+    if srv.sys.rd_i32(st + DB_OFF_TX_STATE) == TX_READ {
+        let bt = srv.sys.rd_u64(st + DB_OFF_BT)
+        if bt != 0 {
+            let _ = srv.sys.Sqlite.btree_commit(bt)
+        }
+        srv.sys.wr_i32(st + DB_OFF_TX_STATE, TX_NONE)
+    }
+}
+
+/// Cold fallback for `GET /feed` when `< 20` posts or deleted-post ID gaps exist in tail.
+@cold
+@overflow(wrap)
+priv fn handle_feed_tail_walk(st: u64, buf_base: u64, keep_alive: u8, out_start_ptr: u64) -> u64 needs { std.Unsafe, srv.sys.Sqlite } {
+    let root_p = srv.sys.rd_u32(st + DB_OFF_ROOT_POSTS)
+    if open_cursor_slot(st, CUR_SLOT_POSTS_WALK, root_p, 0) != srv.sys.SQLITE_OK { return 0 }
+    let cur = cur_ptr(st, CUR_SLOT_POSTS_WALK)
+    let empty: i32 = 0
+    if srv.sys.Sqlite.btree_last(cur, mut empty) != srv.sys.SQLITE_OK { return 0 }
+
+    let body_start = buf_base + 128
+    srv.sys.wr_u64(body_start, JSON_FEED_OPEN_0)
+    srv.sys.wr_u16(body_start + 8, JSON_FEED_OPEN_1)
+    let p = body_start + 10
+
+    if empty == 0 {
+        let count: u64 = 0
+        while count < 20 {
+            let pid = srv.sys.Sqlite.btree_integer_key(cur)
+            let rlen: u64 = 0
+            let rec = fetch_record_full(st, cur, false, mut rlen)
+            let uid: i64 = 0
+            let bp: u64 = 0
+            let bl: u64 = 0
+            let tp: u64 = 0
+            let tl: u64 = 0
+            if decode_post_record(rec, rlen, mut uid, mut bp, mut bl, mut tp, mut tl) {
+                let ovf = srv.sys.rd_u64(st + DB_OFF_OVF_BUF)
+                if rec == ovf {
+                    let arena = st + DB_OFF_FEED_ARENA
+                    copy_raw_fast(arena, bp, bl)
+                    copy_raw_fast(arena + bl, tp, tl)
+                    bp = arena
+                    tp = arena + bl
+                }
+                let up: u64 = 0
+                let ul: u64 = 0
+                let _ = lookup_user_by_slot(st, (pid & 31).to_u64(), uid, mut up, mut ul)
+                let likes = count_likes_for_post(st, pid)
+                if count > 0 {
+                    srv.sys.wr_u8(p, ',')
+                    p += 1
+                }
+                p = write_post_json(p, pid, bp, bl, tp, tl, up, ul, likes)
+                count += 1
+            }
+            if count >= 20 { break }
+            if srv.sys.Sqlite.btree_previous(cur, 0) != srv.sys.SQLITE_OK || srv.sys.Sqlite.btree_eof(cur) != 0 { break }
+        }
+    }
+    srv.sys.wr_u8(p, ']')
+    srv.sys.wr_u8(p + 1, '}')
+    p += 2
+    srv.http.write_http_json_resp_inplace(buf_base, 200, body_start, p - body_start, keep_alive, out_start_ptr)
+}
+
+/// Cold fallback for `GET /feed` when timestamps ever go non-monotonic (`posts_created_at_id_idx`).
+@cold
+@overflow(wrap)
+priv fn handle_feed_index(st: u64, buf_base: u64, keep_alive: u8, out_start_ptr: u64) -> u64 needs { std.Unsafe, srv.sys.Sqlite } {
+    let root_pi = srv.sys.rd_u32(st + DB_OFF_ROOT_POSTS_IDX)
+    let ki_pi = srv.sys.rd_u64(st + DB_OFF_KI_POSTS_IDX)
+    if open_cursor_slot(st, CUR_SLOT_TOP, root_pi, ki_pi) != srv.sys.SQLITE_OK { return 0 }
+    let cur_top = cur_ptr(st, CUR_SLOT_TOP)
+    let empty: i32 = 0
+    if srv.sys.Sqlite.btree_first(cur_top, mut empty) != srv.sys.SQLITE_OK { return 0 }
+
+    let count: u64 = 0
+    let lo: i64 = 0x7FFF_FFFF_FFFF_FFFF
+    let hi: i64 = -1
+    if empty == 0 {
+        while count < 20 {
+            let pid = decode_posts_idx_pid(cur_top)
+            if pid > 0 {
+                srv.sys.wr_i64(st + DB_OFF_FEED_PIDS + count * 8, pid)
+                if pid < lo { lo = pid }
+                if pid > hi { hi = pid }
+                count += 1
+            }
+            if count >= 20 { break }
+            if srv.sys.Sqlite.btree_next(cur_top, 0) != srv.sys.SQLITE_OK || srv.sys.Sqlite.btree_eof(cur_top) != 0 { break }
+        }
+    }
+
+    let use_tally = count > 0 && hi >= lo && (hi - lo) < LIKES_SPAN_MAX && tally_feed_likes_range(st, lo, hi)
+    let tally = st + DB_OFF_LIKES_TALLY
+    let root_p = srv.sys.rd_u32(st + DB_OFF_ROOT_POSTS)
+
+    let body_start = buf_base + 128
+    srv.sys.wr_u64(body_start, JSON_FEED_OPEN_0)
+    srv.sys.wr_u16(body_start + 8, JSON_FEED_OPEN_1)
+    let p = body_start + 10
+
+    for i in 0..count {
+        let pid = srv.sys.rd_i64(st + DB_OFF_FEED_PIDS + i * 8)
+        let pool_idx = (pid & 31).to_u64()
+        let pslot = CUR_SLOT_POST_POOL + pool_idx
+        let pcur = cur_ptr(st, pslot)
+        let phint = st + DB_OFF_POST_HINT_PID + pool_idx * 8
+        let phit = srv.sys.rd_u8(st + DB_OFF_CUR_OPEN + pslot) != 0 && srv.sys.rd_i64(phint) == pid
+        if !phit {
+            if open_cursor_slot(st, pslot, root_p, 0) != srv.sys.SQLITE_OK { return 0 }
+            let res: i32 = 0
+            if srv.sys.Sqlite.btree_table_moveto(pcur, pid, 0, mut res) != srv.sys.SQLITE_OK || res != 0 {
+                srv.sys.wr_i64(phint, 0)
+                continue
+            }
+        }
+        let rlen: u64 = 0
+        let rec = fetch_record_full(st, pcur, phit, mut rlen)
+        let ovf = srv.sys.rd_u64(st + DB_OFF_OVF_BUF)
+        if !phit {
+            srv.sys.wr_i64(phint, if rec != 0 && rec != ovf { pid } else { 0 })
+        }
+        let uid: i64 = 0
+        let bp: u64 = 0
+        let bl: u64 = 0
+        let tp: u64 = 0
+        let tl: u64 = 0
+        if !decode_post_record(rec, rlen, mut uid, mut bp, mut bl, mut tp, mut tl) { return 0 }
+        if rec == ovf {
+            let arena = st + DB_OFF_FEED_ARENA
+            copy_raw_fast(arena, bp, bl)
+            copy_raw_fast(arena + bl, tp, tl)
+            bp = arena
+            tp = arena + bl
+        }
+        let up: u64 = 0
+        let ul: u64 = 0
+        let _ = lookup_user_by_slot(st, pool_idx, uid, mut up, mut ul)
+        let likes = if use_tally {
+            srv.sys.rd_i64(tally + (pid - lo).to_u64() * 8)
+        } else {
+            count_likes_for_post(st, pid)
+        }
+        if i > 0 {
+            srv.sys.wr_u8(p, ',')
+            p += 1
+        }
+        p = write_post_json(p, pid, bp, bl, tp, tl, up, ul, likes)
+    }
+    srv.sys.wr_u8(p, ']')
+    srv.sys.wr_u8(p + 1, '}')
+    p += 2
+    srv.http.write_http_json_resp_inplace(buf_base, 200, body_start, p - body_start, keep_alive, out_start_ptr)
+}
+
+/// Ultra-fast zero-copy `GET /feed`:
+/// 1. `CUR_POSTS_TAIL` stays permanently parked at `BTCF_AtLast` (3-inst O(1) `BtreeLast` -> `hi`).
+/// 2. `tally_feed_likes_range(lo, hi)` tallies all 20 posts' likes in ONE O(1)-indexed ping-pong scan.
+/// 3. Shared `CUR_POST_POOL[pid&31]` + `CUR_USER_POOL[pid&31]` have 0 collisions across all 20 feed posts
+///    and `GET /posts/:id` -> 100% parsed cursor-hint hit rate, ZERO `TableMoveto`, ZERO `FEED_ARENA` copy!
+@overflow(wrap)
+pub fn handle_feed(buf_base: u64, keep_alive: u8, out_start_ptr: u64) -> u64 needs { std.Unsafe, srv.sys.Sqlite } {
+    let st = db_st()
+    if ensure_read_tx() != srv.sys.SQLITE_OK { return 0 }
+
+    if srv.sys.rd_u32(st + DB_OFF_POSTS_TAIL_OK) == 0 {
+        return handle_feed_index(st, buf_base, keep_alive, out_start_ptr)
+    }
+
+    let root_p = srv.sys.rd_u32(st + DB_OFF_ROOT_POSTS)
+    if open_cursor_slot(st, CUR_SLOT_POSTS_TAIL, root_p, 0) != srv.sys.SQLITE_OK { return 0 }
+    let tail_cur = cur_ptr(st, CUR_SLOT_POSTS_TAIL)
+    let empty: i32 = 0
+    if srv.sys.Sqlite.btree_last(tail_cur, mut empty) != srv.sys.SQLITE_OK { return 0 }
+    if empty != 0 {
+        let body_start = buf_base + 128
+        srv.sys.wr_u64(body_start, JSON_FEED_OPEN_0)
+        srv.sys.wr_u16(body_start + 8, JSON_FEED_OPEN_1)
+        srv.sys.wr_u8(body_start + 10, ']')
+        srv.sys.wr_u8(body_start + 11, '}')
+        return srv.http.write_http_json_resp_inplace(buf_base, 200, body_start, 12, keep_alive, out_start_ptr)
+    }
+
+    let hi = srv.sys.Sqlite.btree_integer_key(tail_cur)
+    if hi < 20 {
+        return handle_feed_tail_walk(st, buf_base, keep_alive, out_start_ptr)
+    }
+    let lo = hi - 19
+    if !tally_feed_likes_range(st, lo, hi) {
+        return handle_feed_tail_walk(st, buf_base, keep_alive, out_start_ptr)
+    }
+
+    let tally = st + DB_OFF_LIKES_TALLY
+    let ovf = srv.sys.rd_u64(st + DB_OFF_OVF_BUF)
+    let body_start = buf_base + 128
+    srv.sys.wr_u64(body_start, JSON_FEED_OPEN_0)
+    srv.sys.wr_u16(body_start + 8, JSON_FEED_OPEN_1)
+    let p = body_start + 10
+
+    let k: i64 = 0
+    while k < 20 {
+        let pid = hi - k
+        let pool_idx = (pid & 31).to_u64()
+        let pslot = CUR_SLOT_POST_POOL + pool_idx
+        let pcur = cur_ptr(st, pslot)
+        let phint = st + DB_OFF_POST_HINT_PID + pool_idx * 8
+        let phit = srv.sys.rd_u8(st + DB_OFF_CUR_OPEN + pslot) != 0 && srv.sys.rd_i64(phint) == pid
+        if !phit {
+            if open_cursor_slot(st, pslot, root_p, 0) != srv.sys.SQLITE_OK { return 0 }
+            let res: i32 = 0
+            let rc = srv.sys.Sqlite.btree_table_moveto(pcur, pid, 0, mut res)
+            if rc != srv.sys.SQLITE_OK || res != 0 {
+                srv.sys.wr_i64(phint, 0)
+                return handle_feed_tail_walk(st, buf_base, keep_alive, out_start_ptr)
+            }
+        }
+        let rlen: u64 = 0
+        let rec = fetch_record_full(st, pcur, phit, mut rlen)
+        if !phit {
+            srv.sys.wr_i64(phint, if rec != 0 && rec != ovf { pid } else { 0 })
+        }
+        let uid: i64 = 0
+        let bp: u64 = 0
+        let bl: u64 = 0
+        let tp: u64 = 0
+        let tl: u64 = 0
+        if !decode_post_record(rec, rlen, mut uid, mut bp, mut bl, mut tp, mut tl) {
+            srv.sys.wr_i64(phint, 0)
+            return handle_feed_tail_walk(st, buf_base, keep_alive, out_start_ptr)
+        }
+        if rec == ovf {
+            let arena = st + DB_OFF_FEED_ARENA
+            copy_raw_fast(arena, bp, bl)
+            copy_raw_fast(arena + bl, tp, tl)
+            bp = arena
+            tp = arena + bl
+        }
+
+        let up: u64 = 0
+        let ul: u64 = 0
+        if !lookup_user_by_slot(st, pool_idx, uid, mut up, mut ul) {
+            return handle_feed_tail_walk(st, buf_base, keep_alive, out_start_ptr)
+        }
+        let likes = srv.sys.rd_i64(tally + (pid - lo).to_u64() * 8)
+        if k > 0 {
+            srv.sys.wr_u8(p, ',')
+            p += 1
+        }
+        p = write_post_json(p, pid, bp, bl, tp, tl, up, ul, likes)
+        k += 1
+    }
+
+    srv.sys.wr_u8(p, ']')
+    srv.sys.wr_u8(p + 1, '}')
+    p += 2
+    srv.http.write_http_json_resp_inplace(buf_base, 200, body_start, p - body_start, keep_alive, out_start_ptr)
+}
+
+/// Executes `GET /posts/:id` using shared `pid & 31` post/user/ping-pong-likes cursor pools.
+/// Returns: total HTTP response length (>0), `0` if post not found (404), or `0xFFFFFFFFFFFFFFFF` on DB error.
+@overflow(wrap)
+pub fn handle_get_post(pid: i64, buf_base: u64, keep_alive: u8, out_start_ptr: u64) -> u64 needs { std.Unsafe, srv.sys.Sqlite } {
+    let st = db_st()
+    if ensure_read_tx() != srv.sys.SQLITE_OK { return DB_ERR_U64 }
+
+    let pool_idx = (pid & 31).to_u64()
+    let slot = CUR_SLOT_POST_POOL + pool_idx
+    let cur = cur_ptr(st, slot)
+    let hint_addr = st + DB_OFF_POST_HINT_PID + pool_idx * 8
+    let hit = pid != 0 && srv.sys.rd_u8(st + DB_OFF_CUR_OPEN + slot) != 0 && srv.sys.rd_i64(hint_addr) == pid
+    if !hit {
+        let root_p = srv.sys.rd_u32(st + DB_OFF_ROOT_POSTS)
+        if open_cursor_slot(st, slot, root_p, 0) != srv.sys.SQLITE_OK { return DB_ERR_U64 }
+        let res: i32 = 0
+        let rc = srv.sys.Sqlite.btree_table_moveto(cur, pid, 0, mut res)
+        if rc != srv.sys.SQLITE_OK {
+            srv.sys.wr_i64(hint_addr, 0)
+            return DB_ERR_U64
+        }
+        if res != 0 {
+            srv.sys.wr_i64(hint_addr, 0)
+            return 0
+        }
+    }
+
+    let rlen: u64 = 0
+    let rec = fetch_record_full(st, cur, hit, mut rlen)
+    let ovf = srv.sys.rd_u64(st + DB_OFF_OVF_BUF)
+    if !hit {
+        srv.sys.wr_i64(hint_addr, if rec != 0 && rec != ovf { pid } else { 0 })
+    }
+    let uid: i64 = 0
+    let bp: u64 = 0
+    let bl: u64 = 0
+    let tp: u64 = 0
+    let tl: u64 = 0
+    if !decode_post_record(rec, rlen, mut uid, mut bp, mut bl, mut tp, mut tl) {
+        srv.sys.wr_i64(hint_addr, 0)
+        return DB_ERR_U64
+    }
+
+    if rec == ovf {
+        let arena = st + DB_OFF_FEED_ARENA
+        copy_raw_fast(arena, bp, bl)
+        copy_raw_fast(arena + bl, tp, tl)
+        bp = arena
+        tp = arena + bl
+    }
+
+    let up: u64 = 0
+    let ul: u64 = 0
+    if !lookup_user_by_slot(st, pool_idx, uid, mut up, mut ul) { return 0 }
+    let likes = count_likes_for_post(st, pid)
+
+    let body_start = buf_base + 128
+    srv.sys.wr_u64(body_start, JSON_POST_OPEN_0)
+    let p = write_post_json(body_start + 8, pid, bp, bl, tp, tl, up, ul, likes)
+    srv.sys.wr_u8(p, '}')
+    p += 1
+
+    srv.http.write_http_json_resp_inplace(buf_base, 200, body_start, p - body_start, keep_alive, out_start_ptr)
+}
+
+/// Fast B-tree existence check under `TX_READ` before escalating `POST /posts/:id/like` to write!
+/// Checks hot `CUR_POST_POOL[pid & 31]` first (O(1) for feed posts); on miss seeks using dedicated
+/// scratch `CUR_SLOT_POSTS_WALK` so hot `/feed` cursors are never evicted!
+@overflow(wrap)
+pub fn post_exists_in_read(pid: i64) -> u8 needs { std.Unsafe, srv.sys.Sqlite } {
+    let st = db_st()
+    if ensure_read_tx() != srv.sys.SQLITE_OK { return 0 }
+    let pool_idx = (pid & 31).to_u64()
+    let slot = CUR_SLOT_POST_POOL + pool_idx
+    let hint_addr = st + DB_OFF_POST_HINT_PID + pool_idx * 8
+    if pid != 0 && srv.sys.rd_u8(st + DB_OFF_CUR_OPEN + slot) != 0 && srv.sys.rd_i64(hint_addr) == pid {
+        return 1
+    }
+    let root_p = srv.sys.rd_u32(st + DB_OFF_ROOT_POSTS)
+    if open_cursor_slot(st, CUR_SLOT_POSTS_WALK, root_p, 0) != srv.sys.SQLITE_OK { return 0 }
+    let cur = cur_ptr(st, CUR_SLOT_POSTS_WALK)
+    let res: i32 = 0
+    let rc = srv.sys.Sqlite.btree_table_moveto(cur, pid, 0, mut res)
+    if rc == srv.sys.SQLITE_OK && res == 0 { 1 } else { 0 }
+}
+
+/// Closes all read cursors (LIFO), ends `TX_READ`, and executes `BEGIN IMMEDIATE`.
+@overflow(wrap)
+pub fn begin_write_batch() -> i32 needs { std.Unsafe, srv.sys.Sqlite } {
+    let st = db_st()
+    end_read_tx()
+    let stmt = srv.sys.rd_u64(st + DB_OFF_STMT_BEGIN)
+    let rc = srv.sys.Sqlite.step(stmt)
+    let _ = srv.sys.Sqlite.reset(stmt)
+    if rc == srv.sys.SQLITE_DONE || rc == srv.sys.SQLITE_OK {
+        srv.sys.wr_i32(st + DB_OFF_TX_STATE, TX_WRITE)
+        srv.sys.SQLITE_OK
+    } else {
+        rc
+    }
+}
+
+/// Formats UTC `YYYY-MM-DDTHH:MM:SS.mmmZ` into `ts_out_24`, checks monotonic invariant,
+/// executes prepared `INSERT INTO posts`, returns `new_id` (>0) or `-1`.
+@overflow(wrap)
+pub fn exec_create_post(uid: i64, body_ptr: u64, body_len: u64, ts_out_24: u64) -> i64 needs { std.Unsafe, srv.sys.Linux, srv.sys.Sqlite } {
+    let st = db_st()
+    let real_ns = srv.sys.now_real_ns().to_i64()
+    srv.http.format_utc_iso24(ts_out_24, real_ns)
+
+    if srv.sys.rd_u32(st + DB_OFF_HAS_MAX_TS) != 0 {
+        if cmp_bytes24(ts_out_24, st + DB_OFF_MAX_TS) < 0 {
+            srv.sys.wr_u32(st + DB_OFF_POSTS_TAIL_OK, 0)
+        } else {
+            copy_raw_fast(st + DB_OFF_MAX_TS, ts_out_24, 24)
+        }
+    } else {
+        copy_raw_fast(st + DB_OFF_MAX_TS, ts_out_24, 24)
+        srv.sys.wr_u32(st + DB_OFF_HAS_MAX_TS, 1)
+    }
+
+    let stmt = srv.sys.rd_u64(st + DB_OFF_STMT_INS_POST)
+    let _ = srv.sys.Sqlite.bind_int64(stmt, 1, uid)
+    let _ = srv.sys.Sqlite.bind_text_raw(stmt, 2, body_ptr, body_len.to_i32(), srv.sys.SQLITE_STATIC)
+    let _ = srv.sys.Sqlite.bind_text_raw(stmt, 3, ts_out_24, 24, srv.sys.SQLITE_STATIC)
+    let rc = srv.sys.Sqlite.step(stmt)
+    let _ = srv.sys.Sqlite.reset(stmt)
+    if rc != srv.sys.SQLITE_DONE { return -1 }
+    srv.sys.Sqlite.last_insert_rowid(srv.sys.rd_u64(st + DB_OFF_DB))
+}
+
+/// Executes `INSERT INTO likes ... ON CONFLICT (user_id, post_id) DO NOTHING`.
+/// When `post_verified != 0`, skips the redundant `posts` B-tree existence seek (posts are never deleted).
+/// Returns `1` (201 new like), `0` (200 already liked), `-2` (404 post not found), `-1` (error).
+@overflow(wrap)
+pub fn exec_like_post_v(uid: i64, pid: i64, ts_ptr_24: u64, post_verified: u8) -> i32 needs { std.Unsafe, srv.sys.Sqlite } {
+    let st = db_st()
+    if post_verified == 0 {
+        let bt = srv.sys.rd_u64(st + DB_OFF_BT)
+        let root_p = srv.sys.rd_u32(st + DB_OFF_ROOT_POSTS)
+        let cur = cur_ptr(st, CUR_SLOT_POSTS_WALK)
+        srv.sys.Sqlite.btree_cursor_zero(cur)
+        if srv.sys.Sqlite.btree_cursor(bt, root_p, 0, 0, cur) != srv.sys.SQLITE_OK { return -1 }
+        let res: i32 = 0
+        let rc_mv = srv.sys.Sqlite.btree_table_moveto(cur, pid, 0, mut res)
+        let _ = srv.sys.Sqlite.btree_close_cursor(cur)
+        if rc_mv != srv.sys.SQLITE_OK { return -1 }
+        if res != 0 { return -2 }
+    }
+
+    let stmt = srv.sys.rd_u64(st + DB_OFF_STMT_INS_LIKE)
+    let _ = srv.sys.Sqlite.bind_int64(stmt, 1, uid)
+    let _ = srv.sys.Sqlite.bind_int64(stmt, 2, pid)
+    let _ = srv.sys.Sqlite.bind_text_raw(stmt, 3, ts_ptr_24, 24, srv.sys.SQLITE_STATIC)
+    let rc = srv.sys.Sqlite.step(stmt)
+    let _ = srv.sys.Sqlite.reset(stmt)
+    if rc != srv.sys.SQLITE_DONE { return -1 }
+    if srv.sys.Sqlite.changes(srv.sys.rd_u64(st + DB_OFF_DB)) > 0 { 1 } else { 0 }
+}
+
+/// Backwards-compatible wrapper that verifies post existence inside the active write transaction.
+pub fn exec_like_post(uid: i64, pid: i64, ts_ptr_24: u64) -> i32 needs { std.Unsafe, srv.sys.Sqlite } {
+    exec_like_post_v(uid, pid, ts_ptr_24, 0)
+}
+
+@overflow(wrap)
+pub fn commit_write_batch() -> i32 needs { std.Unsafe, srv.sys.Sqlite } {
+    let st = db_st()
+    let stmt = srv.sys.rd_u64(st + DB_OFF_STMT_COMMIT)
+    let rc = srv.sys.Sqlite.step(stmt)
+    let _ = srv.sys.Sqlite.reset(stmt)
+    srv.sys.wr_i32(st + DB_OFF_TX_STATE, TX_NONE)
+    if rc == srv.sys.SQLITE_DONE || rc == srv.sys.SQLITE_OK {
+        srv.sys.SQLITE_OK
+    } else {
+        rc
+    }
+}
+
+@overflow(wrap)
+pub fn rollback_write_batch() needs { std.Unsafe, srv.sys.Sqlite } {
+    let st = db_st()
+    let stmt = srv.sys.rd_u64(st + DB_OFF_STMT_ROLLBACK)
+    let _ = srv.sys.Sqlite.step(stmt)
+    let _ = srv.sys.Sqlite.reset(stmt)
+    srv.sys.wr_i32(st + DB_OFF_TX_STATE, TX_NONE)
+}
+
+@overflow(wrap)
+pub fn check_health() -> u8 needs { std.Unsafe, srv.sys.Sqlite } {
+    let st = db_st()
+    if st == 0 { return 0 }
+    let stmt = srv.sys.rd_u64(st + DB_OFF_STMT_HEALTH)
+    let rc = srv.sys.Sqlite.step(stmt)
+    let _ = srv.sys.Sqlite.reset(stmt)
+    if rc == srv.sys.SQLITE_ROW { 1 } else { 0 }
+}
+
+@overflow(wrap)
+pub fn close_all() needs { std.Unsafe, srv.sys.Linux, srv.sys.Sqlite } {
+    let st = db_st()
+    if st == 0 { return }
+
+    if srv.sys.rd_u32(st + DB_OFF_CK_THREAD_ALIVE) != 0 {
+        srv.sys.wr_u32_rel(st + DB_OFF_CK_WANT, 2)
+        let kick_fd = srv.sys.rd_i32(st + DB_OFF_CK_KICK_EFD)
+        if kick_fd >= 0 {
+            let wbuf = st + DB_OFF_UNPACKED_BUF + 120
+            srv.sys.wr_u64(wbuf, 1)
+            let _ = srv.sys.Linux.write_raw(kick_fd, wbuf, 8)
+        }
+        let tid = srv.sys.rd_u64(st + DB_OFF_CK_TID)
+        let _ = srv.sys.Linux.pthread_join(tid, 0)
+        srv.sys.wr_u32(st + DB_OFF_CK_THREAD_ALIVE, 0)
+    }
+
+    end_read_tx()
+    let s0 = srv.sys.rd_u64(st + DB_OFF_STMT_HEALTH)
+    if s0 != 0 { let _ = srv.sys.Sqlite.finalize(s0) }
+    let s1 = srv.sys.rd_u64(st + DB_OFF_STMT_INS_POST)
+    if s1 != 0 { let _ = srv.sys.Sqlite.finalize(s1) }
+    let s2 = srv.sys.rd_u64(st + DB_OFF_STMT_INS_LIKE)
+    if s2 != 0 { let _ = srv.sys.Sqlite.finalize(s2) }
+    let s3 = srv.sys.rd_u64(st + DB_OFF_STMT_BEGIN)
+    if s3 != 0 { let _ = srv.sys.Sqlite.finalize(s3) }
+    let s4 = srv.sys.rd_u64(st + DB_OFF_STMT_COMMIT)
+    if s4 != 0 { let _ = srv.sys.Sqlite.finalize(s4) }
+    let s5 = srv.sys.rd_u64(st + DB_OFF_STMT_ROLLBACK)
+    if s5 != 0 { let _ = srv.sys.Sqlite.finalize(s5) }
+
+    let ck_db = srv.sys.rd_u64(st + DB_OFF_CK_DB)
+    if ck_db != 0 { let _ = srv.sys.Sqlite.close_v2(ck_db) }
+    let db = srv.sys.rd_u64(st + DB_OFF_DB)
+    if db != 0 { let _ = srv.sys.Sqlite.close_v2(db) }
+    srv.vfs.close_wal_fd()
+
+    let db_fd = srv.sys.rd_i32(st + DB_OFF_CK_DB_FD)
+    if db_fd >= 0 { let _ = srv.sys.Linux.close_fd(db_fd) }
+    let efd1 = srv.sys.rd_i32(st + DB_OFF_CK_EFD)
+    if efd1 >= 0 { let _ = srv.sys.Linux.close_fd(efd1) }
+    let efd2 = srv.sys.rd_i32(st + DB_OFF_CK_KICK_EFD)
+    if efd2 >= 0 { let _ = srv.sys.Linux.close_fd(efd2) }
+
+    srv.sys.wr_u64(srv.sys.STATE_PAGE_ADDR + srv.sys.SLOT_DB, 0)
+}

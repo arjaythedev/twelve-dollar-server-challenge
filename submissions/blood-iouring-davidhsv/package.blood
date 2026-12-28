@@ -1,0 +1,61 @@
+Package {
+    name: "srv"
+    entry: "srv.main"
+    src: "src"
+    ffi: Ffi {
+        symbols: [
+            "@indirect",
+            "blood_*",
+            "sqlite3_*",
+            "sqlite3Btree*",
+            "sqlite3DbNameToBtree",
+            "sqlite3KeyInfoAlloc",
+            "syscall",
+            "mmap",
+            "munmap",
+            "mremap",
+            "madvise",
+            "mprotect",
+            "posix_fadvise",
+            "sync_file_range",
+            "socket",
+            "setsockopt",
+            "bind",
+            "listen",
+            "close",
+            "open",
+            "read",
+            "pread",
+            "pwrite",
+            "write",
+            "fstat",
+            "ftruncate",
+            "fsync",
+            "fdatasync",
+            "unlink",
+            "readlink",
+            "eventfd",
+            "clock_gettime",
+            "setpriority",
+            "getpriority",
+            "nanosleep",
+            "usleep",
+            "getenv",
+            "getrlimit",
+            "setrlimit",
+            "statvfs",
+            "signal",
+            "memcpy",
+            "memmove",
+            "memset",
+            "memcmp",
+            "pthread_create",
+            "pthread_join",
+        ]
+        linux: Link {
+            lib_dirs: ["vendor/lib"]
+            libs: ["sqlite3td"]
+            ld_flags: ["-pthread"]
+        }
+    }
+}

@@ -3,7 +3,8 @@
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq --no-install-recommends build-essential ca-certificates clang curl lld unzip
+apt-get install -y -qq --no-install-recommends build-essential ca-certificates clang curl \
+    libclang-rt-18-dev lld llvm unzip
 case "$(uname -m)" in
   x86_64) arch=x86_64; sha=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 ;;
   aarch64) arch=arm64; sha=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249 ;;

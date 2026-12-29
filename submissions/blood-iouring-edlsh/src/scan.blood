@@ -27,7 +27,10 @@ fn user_id(p: [u8], mut pos: u64) -> i64 {
     id
 }
 
-fn emit_row(scan: u64, id: i64, likes: i64, p: [u8], mut scratch: [u8], mut out: std.bytes.Bytes) -> bool needs { SQL } {
+/// Appends one row to `page` at `used`, or straight to `out` when a field needs
+/// escaping. A row in `out` always comes after everything collected in `page`.
+fn emit_row(scan: u64, slot: u32, id: i64, likes: i64, p: [u8], mut scratch: [u8], mut page: [u8],
+            mut used: u64, first: bool, mut out: std.bytes.Bytes) -> bool needs { SQL } {
     if p.len < 5 || p[1] != 0 { return false }
     let h: u64 = 3
     let b = serial(p, mut h)
@@ -37,7 +40,7 @@ fn emit_row(scan: u64, id: i64, likes: i64, p: [u8], mut scratch: [u8], mut out:
     let uid = user_id(p, mut pos)
     let middle = pos + (b-13)/2
     if uid <= 0 || middle + (t-13)/2 != p.len { return false }
-    let size = SQL.lookup(scan, 1, id.to_u32(), uid, mut scratch)
+    let size = SQL.lookup(scan, 1, slot, uid, mut scratch)
     if size < 4 || scratch[1] != 0 { return false }
     let u = scratch[..size.to_u64()]
     let where: u64 = 2
@@ -46,32 +49,48 @@ fn emit_row(scan: u64, id: i64, likes: i64, p: [u8], mut scratch: [u8], mut out:
     if a < 13 || (a & 1) == 0 || start <= where { return false }
     let last = start + (a-13)/2
     if last > u.len { return false }
+    let end = fast_post(mut page, used, id, p, pos, middle, u, start, last, likes)
+    if end != 0 { used = end; return true }
+    flush(page, mut used, mut out)
+    if !first { out.push_byte(',') }
     post(mut out, id, p[pos..middle], p[middle..], u[start..last], likes)
     true
 }
 
+/// The first row of a reply has no comma in front of it.
+@inline
+fn flush(page: [u8], mut used: u64, mut out: std.bytes.Bytes) {
+    if used != 0 {
+        let last = out.byte(out.len() - 1)
+        let skip: u64 = if last == '[' || last == ':' { 1 } else { 0 }
+        out.push_bytes(page[skip..used])
+        used = 0
+    }
+}
+
 /// Each request walks the chronological index anew. When even the last
 /// likes index entry sorts before a post, that post's count must be zero.
-fn scan_rows(scan: u64, id: i64, mut out: std.bytes.Bytes) -> bool needs { SQL } {
+/// SQLite overwrites p and u before each use, and only the bytes it wrote are read.
+fn scan_rows(scan: u64, id: i64, mut p: [u8], mut u: [u8], mut page: [u8], mut out: std.bytes.Bytes) -> bool needs { SQL } {
     let ids: [i64; 20] = [0; 20]
     ids[0] = id
     let feed = id == 0
     let count = if feed { SQL.newest(scan, mut ids) } else { 1 }
     if count < 0 { return false }
-    let high = if feed { SQL.last_like(scan) } else { id }
+    let high = SQL.last_like(scan)
     if high < 0 { return false }
-    let p: [u8; 2112] = [0; 2112]
-    let u: [u8; 1024] = [0; 1024]
     begin(mut out)
     out.push_str(if feed { "{\"posts\":[" } else { "{\"post\":" })
+    let used: u64 = 0
     for i in 0..count.to_u64() {
         let k = ids[i]
-        let n = SQL.lookup(scan, 0, k.to_u32(), k, mut p)
+        let slot = if feed { k.to_u32() & 31 } else { 32 }
+        let n = SQL.lookup(scan, 0, slot, k, mut p)
         if n < 0 { return false }
         let likes = if k > high { 0 } else { SQL.count(scan, k) }
-        if i != 0 { out.push_byte(',') }
-        if likes < 0 || !emit_row(scan, k, likes, p[..n.to_u64()], mut u, mut out) { return false }
+        if likes < 0 || !emit_row(scan, slot, k, likes, p[..n.to_u64()], mut u, mut page, mut used, i == 0, mut out) { return false }
     }
+    flush(page, mut used, mut out)
     if feed { out.push_byte(']') }
     out.push_byte('}')
     true
@@ -85,12 +104,18 @@ fn Database.finish(mut d: Database) needs { SQL } {
     }
 }
 
+/// Keeps the snapshot and its cursors for another pass only while no process
+/// has committed anything since. Reads then see exactly what a new one would.
+fn Database.renew(mut d: Database) needs { SQL } {
+    if d.reading && SQL.current(d.scan) == 0 { d.finish() }
+}
+
 fn Database.read(mut d: Database, id: i64, mut out: std.bytes.Bytes) -> i32 needs { SQL } {
     if d.scan != 0 && !d.reading && run(d.snapshot) == DONE {
         d.reading = SQL.begin_scan(d.scan) == 1
         if !d.reading { let _ = run(d.rollback) }
     }
-    if d.reading && scan_rows(d.scan, id, mut out) { return 200 }
+    if d.reading && scan_rows(d.scan, id, mut d.post_row, mut d.user_row, mut d.page, mut out) { return 200 }
     d.finish()
     d.query(id, mut out)
 }

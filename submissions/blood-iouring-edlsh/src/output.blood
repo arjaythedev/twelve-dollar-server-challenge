@@ -76,7 +76,12 @@ fn special(s: [u8], pos: u64) -> bool {
 fn escaped(mut out: std.bytes.Bytes, s: [u8]) {
     let start: u64 = 0
     let pos: u64 = 0
-    if s.len >= 16 {
+    if s.len < 16 {
+        // One check covers a short field. The padding is an ordinary letter.
+        let v = std.simd.u8x16.load_tail(s, 0, 'x')
+        if !((v == std.simd.u8x16.splat('"')) | (v == std.simd.u8x16.splat('\\')) |
+             (v < std.simd.u8x16.splat(32))).any() { out.push_bytes(s); return }
+    } else {
         let last = s.len - 16
         while pos < last && !special(s, pos) { pos += 16 }
         if pos >= last && !special(s, last) { out.push_bytes(s); return }
@@ -112,4 +117,60 @@ fn post(mut out: std.bytes.Bytes, id: i64, body: [u8], created: [u8], author: [u
     out.push_str("\",\"like_count\":")
     out.push_i64(likes)
     out.push_byte('}')
+}
+
+/// Any byte of the block that JSON has to escape.
+@inline
+fn dirty(v: simd<u8, 16>) -> simd<bool, 16> {
+    (v == std.simd.u8x16.splat('"')) | (v == std.simd.u8x16.splat('\\')) | (v < std.simd.u8x16.splat(32))
+}
+
+const ROW_SPACE: u64 = 1024
+
+/// Writes `,{"id":...}` at `at` and returns its end, or zero when the row
+/// needs the general path in post(). Fields are copied and checked in the same
+/// pass, in whole 16-byte blocks. The next field overwrites what a block wrote
+/// past its end. In both records a timestamp follows the text field, so blocks
+/// that start inside the field stay inside the record.
+fn fast_post(mut to: [u8], from: u64, id: i64, p: [u8], body: u64, middle: u64,
+             u: [u8], name: u64, last: u64, likes: i64) -> u64 {
+    if to.len < ROW_SPACE || from > to.len - ROW_SPACE || middle - body > 640 || last - name > 64 ||
+       middle + 24 != p.len || last + 16 > u.len || id < 0 || likes < 0 { return 0 }
+    let at = from
+    std.simd.u8x16.store(std.simd.u8x16.load(b",{\"id\":.........", 0), mut to, at)
+    at = std.text.write_decimal(mut to, at + 7, id.to_u64())
+    std.simd.u8x16.store(std.simd.u8x16.load(b",\"body\":\".......", 0), mut to, at)
+    at += 9
+    let bad = std.simd.boolx16.splat(false)
+    let i = body
+    while i < middle {
+        let v = std.simd.u8x16.load(p, i)
+        bad = bad | dirty(v)
+        std.simd.u8x16.store(v, mut to, at + (i - body))
+        i += 16
+    }
+    at += middle - body
+    std.simd.u8x16.store(std.simd.u8x16.load(b"\",\"created_at\":\"", 0), mut to, at)
+    at += 16
+    let t0 = std.simd.u8x16.load(p, middle)
+    let t1 = std.simd.u8x16.load(p, middle + 8)
+    bad = bad | dirty(t0) | dirty(t1)
+    std.simd.u8x16.store(t0, mut to, at)
+    std.simd.u8x16.store(t1, mut to, at + 8)
+    at += 24
+    std.simd.u8x16.store(std.simd.u8x16.load(b"\",\"author\":\"....", 0), mut to, at)
+    at += 12
+    i = name
+    while i < last {
+        let v = std.simd.u8x16.load(u, i)
+        bad = bad | dirty(v)
+        std.simd.u8x16.store(v, mut to, at + (i - name))
+        i += 16
+    }
+    at += last - name
+    std.simd.u8x16.store(std.simd.u8x16.load(b"\",\"like_count\":.", 0), mut to, at)
+    at = std.text.write_decimal(mut to, at + 15, likes.to_u64())
+    if bad.any() { return 0 }
+    to[at] = '}'
+    at + 1
 }

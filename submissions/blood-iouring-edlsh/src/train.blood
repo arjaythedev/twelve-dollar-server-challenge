@@ -1,0 +1,139 @@
+namespace train
+
+/// Exercises the instrumented server for the profile-guided build. build.sh
+/// runs it on a scratch database over loopback, then deletes both. It covers
+/// every route, short and long posts, escapes, keep-alive and common errors.
+const USERS: u64 = 4000
+const POSTS: u64 = 40000
+const CLIENTS: u64 = 64
+
+/// The fixed schema and made-up rows, spread like any small social feed.
+fn seed(path: [u8]) -> bool needs { stream.SQL } {
+    let db = stream.SQL.open(path)
+    if db == 0 { return false }
+    for sql in [
+        c"CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))"
+        c"CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 500), created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))"
+        c"CREATE TABLE likes (user_id INTEGER NOT NULL REFERENCES users(id), post_id INTEGER NOT NULL REFERENCES posts(id), created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), PRIMARY KEY (user_id, post_id))"
+        c"CREATE INDEX posts_created_at_id_idx ON posts (created_at DESC, id DESC)"
+        c"CREATE INDEX posts_user_id_idx ON posts (user_id)"
+        c"CREATE INDEX likes_post_id_idx ON likes (post_id)"
+        c"BEGIN"
+        c"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4000) INSERT INTO users(id,username) SELECT i, 'member' || i FROM n"
+        c"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<40000) INSERT INTO posts(id,user_id,body,created_at) SELECT i, 1+(i*7919)%4000, CASE i%8 WHEN 0 THEN 'Post ' || i WHEN 1 THEN 'He said \"' || i || '\" twice' ELSE substr('A longer message about the weather, lunch, and the state of the trains into town today. ', 1, 20+i%68) || i END, strftime('%Y-%m-%dT%H:%M:%fZ', 1700000000+i*31, 'unixepoch') FROM n"
+        c"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<160000) INSERT OR IGNORE INTO likes(user_id,post_id) SELECT 1+(i*31)%4000, 1+(i*17+i/4000)%40000 FROM n"
+        c"COMMIT"
+    ] {
+        let st = stream.SQL.plan(db, sql)
+        if st == 0 || stream.SQL.step(st) != 101 { return false }
+    }
+    true
+}
+
+fn segment(mut out: std.bytes.Bytes, p: [u8]) {
+    let text: [u8; 512] = [0; 512]
+    let n = std.enc.base64_encode_into(p, .UrlNoPad, mut text)
+    out.push_bytes(text[..n])
+}
+
+fn token(key: std.crypto.HmacSha256, id: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    segment(mut out, std.bytes.of_str("{\"alg\":\"HS256\",\"typ\":\"JWT\"}"))
+    out.push_byte('.')
+    segment(mut out, std.bytes.of_str("{\"sub\":\"$id\",\"username\":\"member$id\",\"iat\":1700000000,\"exp\":4100000000}"))
+    let mac = key.fork()
+    mac.update(out.view_of())
+    let sum = mac.finish()
+    out.push_byte('.')
+    segment(mut out, sum)
+    out
+}
+
+/// A plain spread over the API: reads, likes, new posts and a few errors.
+fn request(mut out: std.bytes.Bytes, key: std.crypto.HmacSha256, n: u64) {
+    let id = POSTS - (n * 7919) % (if n % 3 == 0 { 40 } else { POSTS })
+    let user = 1 + (n * 104729) % USERS
+    let end = " HTTP/1.1\r\nHost: localhost\r\nUser-Agent: trainer\r\nAccept: */*\r\n"
+    out.clear()
+    let kind = n % 32
+    if kind < 14 { out.push_str("GET /feed$end\r\n") }
+    else if kind < 28 { out.push_str("GET /posts/$id$end\r\n") }
+    else if kind < 30 {
+        out.push_str("POST /posts/$id/like${end}Authorization: Bearer ")
+        out.push_bytes(token(key, user).view_of())
+        out.push_str("\r\nContent-Length: 0\r\n\r\n")
+    } else if kind == 30 {
+        let body = "{\"body\":\"Hello number $n from member$user, \\\"quoted\\\" and plain\"}"
+        out.push_str("POST /posts${end}Authorization: Bearer ")
+        out.push_bytes(token(key, user).view_of())
+        out.push_str("\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+    }
+    else if n % 5 == 0 { out.push_str("GET /posts/99999999$end\r\n") }
+    else if n % 5 == 1 { out.push_str("GET /posts/x$end\r\n") }
+    else if n % 5 == 2 { out.push_str("POST /posts/$id/like${end}Content-Length: 0\r\n\r\n") }
+    else if n % 5 == 3 { out.push_str("GET /nowhere$end\r\n") }
+    else { out.push_str("GET /health$end\r\n") }
+}
+
+/// True once p holds a whole response.
+fn whole(p: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 4 <= p.len {
+        if p[i] == '\r' && p[i+1] == '\n' && p[i+2] == '\r' && p[i+3] == '\n' {
+            let n: u64 = 0
+            let scale: u64 = 1
+            let j = i
+            while j > 0 && p[j-1] >= '0' && p[j-1] <= '9' {
+                j -= 1
+                n += (p[j] - '0').to_u64() * scale
+                scale *= 10
+            }
+            return p.len >= i + 4 + n
+        }
+        i += 1
+    }
+    false
+}
+
+fn drive(fds: Vec<std.os.Fd>, secret: [u8], total: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let key = std.crypto.HmacSha256.new(secret)
+    let out = std.bytes.Bytes.new()
+    let input = std.bytes.Bytes.new()
+    let n: u64 = 0
+    while n < total {
+        // Vary how many requests arrive together.
+        let batch = 1 + (n * 31) % CLIENTS
+        for i in 0..batch { request(mut out, key, n + i); std.sys.Net.send(fds[i], out.view_of())? }
+        for i in 0..batch {
+            input.clear()
+            while !whole(input.view_of()) {
+                if std.sys.Net.recv_upto(fds[i], mut input, 65536)? == 0 { return }
+            }
+        }
+        n += batch
+    }
+}
+
+/// Without PORT, fill the empty database file at SQLITE_PATH. With it, send traffic.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net } {
+    let .Some(port) = std.sys.Env.var("PORT") else {
+        let .Some(path) = std.os.env_bytes("SQLITE_PATH") else { return 1 }
+        path.push_byte(0)
+        return if (provide { stream.SQL } { seed(path) }) { 0 } else { 1 }
+    }
+    let .Some(secret) = std.os.env_bytes("JWT_SECRET") else { return 1 }
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, std.num.parse_u16(port) ?? 0)
+    let fds = Vec.new_linear<std.os.Fd>()
+    for _ in 0..CLIENTS {
+        try { fds.push_linear(std.sys.Net.connect(addr, .None)?) } catch { std.sys.IoError { .. } => break }
+    }
+    let ok = fds.len() == CLIENTS
+    if !ok { std.sys.Stdio.eprintln("training client: cannot connect") }
+    else {
+        try { drive(fds, secret, 60000)? } catch {
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("training client: $kind"); ok = false }
+        }
+    }
+    (move fds).drain_with() { move fd => std.sys.Net.close_quiet(move fd) }
+    if ok { 0 } else { 1 }
+}

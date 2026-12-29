@@ -4,6 +4,7 @@ extern service SQL {
     fn scan(db: u64) -> u64 = "db_scan";
     fn begin_scan(scan: u64) -> i32 = "db_begin_scan";
     fn end_scan(scan: u64) = "db_end_scan";
+    fn current(scan: u64) -> i32 = "db_current";
     fn newest(scan: u64, mut ids: [i64]) -> i32 = "db_newest";
     fn lookup(scan: u64, author: i32, slot: u32, id: i64, mut record: [u8]) -> i32 = "db_lookup";
     fn last_like(scan: u64) -> i64 = "db_last_like";
@@ -38,6 +39,11 @@ struct Database {
     start: u64
     commit: u64
     rollback: u64
+    // Scratch for one encoded row each. Kept to avoid clearing 3 KiB per read.
+    post_row: Vec<u8>
+    user_row: Vec<u8>
+    // The rows of one reply, before a single copy into its own buffer.
+    page: Vec<u8>
 }
 
 fn Database.open(path: [u8]) -> Option<Database> needs { SQL } {
@@ -56,6 +62,9 @@ fn Database.open(path: [u8]) -> Option<Database> needs { SQL } {
         start: SQL.plan(db, c"BEGIN IMMEDIATE")
         commit: SQL.plan(db, c"COMMIT")
         rollback: SQL.plan(db, c"ROLLBACK")
+        post_row: Vec.filled<u8>(2112, 0)
+        user_row: Vec.filled<u8>(1024, 0)
+        page: Vec.filled<u8>(32768, 0)
     }
     if d.snapshot == 0 || d.check_db == 0 || d.feed == 0 || d.single == 0 || d.create == 0 ||
        d.like == 0 || d.exists == 0 || d.start == 0 || d.commit == 0 || d.rollback == 0 {
@@ -145,11 +154,15 @@ fn Database.write(d: Database, c: Change, mut out: std.bytes.Bytes) -> i32 needs
         if SQL.step(st) != DONE { return internal(mut out) }
         return 201
     }
-    if SQL.integer(d.exists, 1, c.post_id) != 0 { return internal(mut out) }
-    let rc = run(d.exists)
-    if rc == DONE { return absent(mut out) }
-    if rc != ROW || SQL.integer(d.like, 1, c.author.id) != 0 ||
-       SQL.integer(d.like, 2, c.post_id) != 0 || run(d.like) != DONE { return internal(mut out) }
+    if SQL.integer(d.like, 1, c.author.id) != 0 || SQL.integer(d.like, 2, c.post_id) != 0 {
+        return internal(mut out)
+    }
+    // The foreign keys already look up the post, so only a failed insert
+    // asks again. That tells a missing post from a missing author.
+    if run(d.like) != DONE {
+        if SQL.integer(d.exists, 1, c.post_id) != 0 || run(d.exists) != DONE { return internal(mut out) }
+        return absent(mut out)
+    }
     let fresh = SQL.changes(d.db) == 1
     out.push_str("{\"liked\":true,\"already_liked\":")
     out.push_str(if fresh { "false" } else { "true" })

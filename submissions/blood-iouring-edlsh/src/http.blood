@@ -42,18 +42,18 @@ fn decimal(s: [u8]) -> i64 {
 }
 
 fn route(method: [u8], path: [u8], mut r: Request) {
-    if method == std.bytes.of_str("GET") {
-        if path == std.bytes.of_str("/feed") { r.route = .Feed }
-        else if path == std.bytes.of_str("/health") { r.route = .Health }
-        else if path.len > 7 && path[..7] == std.bytes.of_str("/posts/") &&
+    if method == b"GET" {
+        if path == b"/feed" { r.route = .Feed }
+        else if path == b"/health" { r.route = .Health }
+        else if path.len > 7 && path[..7] == b"/posts/" &&
                 std.bytes.find_byte(path, 7, path.len, '/') == path.len {
             r.route = .Post
             r.id = decimal(path[7..])
         }
-    } else if method == std.bytes.of_str("POST") {
-        if path == std.bytes.of_str("/posts") { r.route = .Create }
-        else if path.len > 12 && path[..7] == std.bytes.of_str("/posts/") &&
-                path[path.len-5..] == std.bytes.of_str("/like") &&
+    } else if method == b"POST" {
+        if path == b"/posts" { r.route = .Create }
+        else if path.len > 12 && path[..7] == b"/posts/" &&
+                path[path.len-5..] == b"/like" &&
                 std.bytes.find_byte(path, 7, path.len-5, '/') == path.len-5 {
             r.route = .Like
             r.id = decimal(path[7..path.len-5])
@@ -91,8 +91,8 @@ fn frame(p: [u8]) -> Frame {
     let last = std.bytes.find_byte(p, first+1, line-1, ' ')
     if last <= first+1 || last >= line-1 || p[first+1] != '/' { return .Bad }
     let version = p[last+1..line-1]
-    let old = version == std.bytes.of_str("HTTP/1.0")
-    if !old && version != std.bytes.of_str("HTTP/1.1") { return .Bad }
+    let old = version == b"HTTP/1.0"
+    if !old && version != b"HTTP/1.1" { return .Bad }
     let r = Request {}
     let path_end = std.bytes.find_byte(p, first+1, last, '?')
     route(p[..first], p[first+1..path_end], mut r)

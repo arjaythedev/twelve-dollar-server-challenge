@@ -39,7 +39,9 @@ fn Server.dispatch(mut s: Server, k: u64, e: u64, r: Request) -> i32 needs { Net
         .Like | .Create => {
             match try change(k, r, s.pool[e].input, s.key, Net.seconds()) {
                 .Ok(c) => {
-                    if s.pending.len() == 0 { s.deadline = Net.now() + 5 }
+                    // Writes that land close together share one commit. Pages that
+                    // several of them touch are then logged only once.
+                    if s.pending.len() == 0 { s.deadline = Net.now() + 12 }
                     s.pending.push(move c)
                     0
                 }
@@ -96,9 +98,10 @@ fn start() -> u8 needs { Net, SQL, std.sys.Stdio, std.sys.Env } {
     let s = Server {
         db, listeners, tickets, slots, started: Net.now()
         key: std.crypto.HmacSha256.new(secret)
-        rings: [], peers: [], pool: [Exchange.new()], free: [], pending: []
-        ready: std.VecDeque.new<Read>(), older: std.VecDeque.new<Read>()
+        rings: [], spare: [], peers: [], pool: [Exchange.new()], free: [], pending: []
+        ready: std.VecDeque.new<Read>()
     }
+    s.prepare()
     s.run()
     1
 }

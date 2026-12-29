@@ -1,0 +1,144 @@
+namespace stream
+
+const HEADER_LIMIT: u64 = 16384
+const BODY_LIMIT: u64 = 16384
+
+@derive(Copy)
+enum Route {
+    Feed
+    Post
+    Like
+    Create
+    Health
+    Missing
+}
+
+@derive(Copy)
+struct Request {
+    route: Route = .Missing
+    id: i64 = 0
+    auth_from: u64 = 0
+    auth_to: u64 = 0
+    head: u64 = 0
+    size: u64 = 0
+    close: bool = false
+}
+
+@derive(Copy)
+enum Frame { More, Bad, Large, Complete(Request) }
+
+/// Returns -1 for empty input, overflow or a nondecimal byte.
+@inline
+fn decimal(s: [u8]) -> i64 {
+    if s.len == 0 { return -1 }
+    let n: i64 = 0
+    for b in s {
+        if b < '0' || b > '9' { return -1 }
+        let d = (b - '0').to_i64()
+        if n > 922337203685477580 || (n == 922337203685477580 && d > 7) { return -1 }
+        n = n * 10 + d
+    }
+    n
+}
+
+fn route(method: [u8], path: [u8], mut r: Request) {
+    if method == b"GET" {
+        if path == b"/feed" { r.route = .Feed }
+        else if path == b"/health" { r.route = .Health }
+        else if path.len > 7 && path[..7] == b"/posts/" &&
+                std.bytes.find_byte(path, 7, path.len, '/') == path.len {
+            r.route = .Post
+            r.id = decimal(path[7..])
+        }
+    } else if method == b"POST" {
+        if path == b"/posts" { r.route = .Create }
+        else if path.len > 12 && path[..7] == b"/posts/" &&
+                path[path.len-5..] == b"/like" &&
+                std.bytes.find_byte(path, 7, path.len-5, '/') == path.len-5 {
+            r.route = .Like
+            r.id = decimal(path[7..path.len-5])
+        }
+    }
+}
+
+fn blank(b: u8) -> bool { b == ' ' || b == '\t' }
+
+fn header_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+    std.bytes.find_byte("!#$$%&'*+-.^_\x60|~", 0, 15, b) != 15
+}
+
+priv fn connection(v: [u8], mut closing: bool, mut keep: bool) {
+    let pos: u64 = 0
+    while pos < v.len {
+        let sep = std.bytes.find_byte(v, pos, v.len, ',')
+        let end = sep
+        while pos < end && blank(v[pos]) { pos += 1 }
+        while end > pos && blank(v[end - 1]) { end -= 1 }
+        if std.bytes.eq_ignore_ascii_case(v, pos, end, "close") { closing = true }
+        if std.bytes.eq_ignore_ascii_case(v, pos, end, "keep-alive") { keep = true }
+        pos = sep + 1
+    }
+}
+
+fn frame(p: [u8]) -> Frame {
+    let stop = std.num.min(p.len, HEADER_LIMIT)
+    let line = std.bytes.find_byte(p, 0, stop, '\n')
+    if line == stop { return if stop == HEADER_LIMIT { .Large } else { .More } }
+    if line < 12 || p[line-1] != '\r' { return .Bad }
+    let first = std.bytes.find_byte(p, 0, line-1, ' ')
+    if first == 0 || first >= line-1 { return .Bad }
+    let last = std.bytes.find_byte(p, first+1, line-1, ' ')
+    if last <= first+1 || last >= line-1 || p[first+1] != '/' { return .Bad }
+    let version = p[last+1..line-1]
+    let old = version == b"HTTP/1.0"
+    if !old && version != b"HTTP/1.1" { return .Bad }
+    let r = Request {}
+    let path_end = std.bytes.find_byte(p, first+1, last, '?')
+    route(p[..first], p[first+1..path_end], mut r)
+
+    let size: i64 = -1
+    let seen_auth = false
+    let keep = false
+    let i = line + 1
+    while true {
+        let nl = std.bytes.find_byte(p, i, stop, '\n')
+        if nl == stop { return if stop == HEADER_LIMIT { .Large } else { .More } }
+        if nl == i || p[nl-1] != '\r' { return .Bad }
+        if nl == i + 1 { r.head = nl+1; break }
+        let end = nl-1
+        let colon = std.bytes.find_byte(p, i, end, ':')
+        if colon == i || colon == end { return .Bad }
+        for j in i..colon { if !header_byte(p[j]) { return .Bad } }
+        let from = colon+1
+        while from < end && blank(p[from]) { from += 1 }
+        while end > from && blank(p[end-1]) { end -= 1 }
+        for j in from..end {
+            let b = p[j]
+            if (b < 32 && b != '\t') || b == 127 { return .Bad }
+        }
+        if std.bytes.eq_ignore_ascii_case(p, i, colon, "content-length") {
+            let n = decimal(p[from..end])
+            if n < 0 || (size >= 0 && n != size) { return .Bad }
+            if n > BODY_LIMIT.to_i64() { return .Large }
+            size = n
+        } else if std.bytes.eq_ignore_ascii_case(p, i, colon, "transfer-encoding") {
+            // We accept only explicitly framed bodies. Never parse rejected bytes as another request.
+            return .Bad
+        } else if std.bytes.eq_ignore_ascii_case(p, i, colon, "authorization") {
+            if seen_auth { return .Bad }
+            seen_auth = true
+            if end >= from+7 && std.bytes.eq_ignore_ascii_case(p, from, from+7, "bearer ") {
+                r.auth_from = from+7
+                while r.auth_from < end && p[r.auth_from] == ' ' { r.auth_from += 1 }
+                r.auth_to = end
+            }
+        } else if std.bytes.eq_ignore_ascii_case(p, i, colon, "connection") {
+            connection(p[from..end], mut r.close, mut keep)
+        }
+        i = nl+1
+    }
+    r.close = r.close || (old && !keep)
+    r.size = r.head + std.num.max(size, 0).to_u64()
+    if p.len < r.size { .More } else { .Complete(r) }
+}

@@ -1,0 +1,121 @@
+namespace stream
+
+/// Decode only the fixed schema's four columns. The SQLite binding has
+/// already fetched the entire record, including overflow pages. A record
+/// outside the supported layout takes the prepared-statement path instead.
+@inline
+fn serial(p: [u8], mut at: u64) -> u64 {
+    if at >= p.len { return 0 }
+    let b = p[at].to_u64()
+    at += 1
+    if b < 128 { return b }
+    if at >= p.len || p[at] >= 128 { return 0 }
+    at += 1
+    (b - 128) * 128 + p[at-1].to_u64()
+}
+
+@inline
+fn user_id(p: [u8], mut pos: u64) -> i64 {
+    let kind = p[2]
+    if kind == 9 { return 1 }
+    if kind < 1 || kind > 6 { return 0 }
+    let width: u64 = if kind == 6 { 8 } else if kind == 5 { 6 } else { kind.to_u64() }
+    if pos + width > p.len || p[pos] >= 128 { return 0 }
+    let id: i64 = 0
+    for i in pos..pos+width { id = (id << 8) | p[i].to_i64() }
+    pos += width
+    id
+}
+
+/// Appends one row to `page` at `used`, or straight to `out` when a field needs
+/// escaping. A row in `out` always comes after everything collected in `page`.
+fn emit_row(scan: u64, slot: u32, id: i64, likes: i64, p: [u8], mut scratch: [u8], mut page: [u8],
+            mut used: u64, first: bool, mut out: std.bytes.Bytes) -> bool needs { SQL } {
+    if p.len < 5 || p[1] != 0 { return false }
+    let h: u64 = 3
+    let b = serial(p, mut h)
+    let t = serial(p, mut h)
+    if h != p[0].to_u64() || b < 13 || (b & 1) == 0 || t < 13 || (t & 1) == 0 { return false }
+    let pos = h
+    let uid = user_id(p, mut pos)
+    let middle = pos + (b-13)/2
+    if uid <= 0 || middle + (t-13)/2 != p.len { return false }
+    let size = SQL.lookup(scan, 1, slot, uid, mut scratch)
+    if size < 4 || scratch[1] != 0 { return false }
+    let u = scratch[..size.to_u64()]
+    let where: u64 = 2
+    let a = serial(u, mut where)
+    let start = u[0].to_u64()
+    if a < 13 || (a & 1) == 0 || start <= where { return false }
+    let last = start + (a-13)/2
+    if last > u.len { return false }
+    let end = fast_post(mut page, used, id, p, pos, middle, u, start, last, likes)
+    if end != 0 { used = end; return true }
+    flush(page, mut used, mut out)
+    if !first { out.push_byte(',') }
+    post(mut out, id, p[pos..middle], p[middle..], u[start..last], likes)
+    true
+}
+
+/// The first row of a reply has no comma in front of it.
+@inline
+fn flush(page: [u8], mut used: u64, mut out: std.bytes.Bytes) {
+    if used != 0 {
+        let last = out.byte(out.len() - 1)
+        let skip: u64 = if last == '[' || last == ':' { 1 } else { 0 }
+        out.push_bytes(page[skip..used])
+        used = 0
+    }
+}
+
+/// Each request walks the chronological index anew. When even the last
+/// likes index entry sorts before a post, that post's count must be zero.
+/// SQLite overwrites p and u before each use, and only the bytes it wrote are read.
+fn scan_rows(scan: u64, id: i64, mut p: [u8], mut u: [u8], mut page: [u8], mut out: std.bytes.Bytes) -> bool needs { SQL } {
+    let ids: [i64; 20] = [0; 20]
+    ids[0] = id
+    let feed = id == 0
+    let count = if feed { SQL.newest(scan, mut ids) } else { 1 }
+    if count < 0 { return false }
+    let high = SQL.last_like(scan)
+    if high < 0 { return false }
+    begin(mut out)
+    out.push_str(if feed { "{\"posts\":[" } else { "{\"post\":" })
+    let used: u64 = 0
+    for i in 0..count.to_u64() {
+        let k = ids[i]
+        let slot = if feed { k.to_u32() & 31 } else { 32 }
+        let n = SQL.lookup(scan, 0, slot, k, mut p)
+        if n < 0 { return false }
+        let likes = if k > high { 0 } else { SQL.count(scan, k) }
+        if likes < 0 || !emit_row(scan, slot, k, likes, p[..n.to_u64()], mut u, mut page, mut used, i == 0, mut out) { return false }
+    }
+    flush(page, mut used, mut out)
+    if feed { out.push_byte(']') }
+    out.push_byte('}')
+    true
+}
+
+fn Database.finish(mut d: Database) needs { SQL } {
+    if d.reading {
+        SQL.end_scan(d.scan)
+        d.reading = false
+        if run(d.commit) != DONE { let _ = run(d.rollback) }
+    }
+}
+
+/// Keeps the snapshot and its cursors for another pass only while no process
+/// has committed anything since. Reads then see exactly what a new one would.
+fn Database.renew(mut d: Database) needs { SQL } {
+    if d.reading && SQL.current(d.scan) == 0 { d.finish() }
+}
+
+fn Database.read(mut d: Database, id: i64, mut out: std.bytes.Bytes) -> i32 needs { SQL } {
+    if d.scan != 0 && !d.reading && run(d.snapshot) == DONE {
+        d.reading = SQL.begin_scan(d.scan) == 1
+        if !d.reading { let _ = run(d.rollback) }
+    }
+    if d.reading && scan_rows(d.scan, id, mut d.post_row, mut d.user_row, mut d.page, mut out) { return 200 }
+    d.finish()
+    d.query(id, mut out)
+}

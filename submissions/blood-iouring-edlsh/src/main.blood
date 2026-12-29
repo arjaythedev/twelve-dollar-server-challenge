@@ -1,0 +1,111 @@
+namespace stream
+
+fn Server.commit(mut s: Server) needs { Net, SQL } {
+    if s.pending.len() == 0 { return }
+    // Keep serving reads while SQLite syncs. Bound the extra write
+    // queue and the delay even if storage can't keep up.
+    if s.pending.len() < 256 && SQL.checkpointing() != 0 && Net.now() < s.deadline + 80 { return }
+    s.db.finish()
+    let ok = run(s.db.start) == DONE
+    if ok {
+        for c in s.pending {
+            let e = s.peers[c.slot].active.to_u64()
+            let code = s.db.write(c, mut s.pool[e].output)
+            s.pool[e].status = code
+            if code == 500 && SQL.automatic(s.db.db) != 0 { ok = false; break }
+        }
+        ok = ok && run(s.db.commit) == DONE
+        if !ok && SQL.automatic(s.db.db) == 0 { let _ = run(s.db.rollback) }
+    }
+    // Never put a response in the ring until the transaction has committed.
+    for i in 0..s.pending.len() {
+        let k = s.pending[i].slot
+        let e = s.peers[k].active.to_u64()
+        let status = if ok { s.pool[e].status } else { internal(mut s.pool[e].output) }
+        s.respond(k, status)
+    }
+    s.pending.clear()
+}
+
+fn Server.dispatch(mut s: Server, k: u64, e: u64, r: Request) -> i32 needs { Net, SQL } {
+    match r.route {
+        .Feed | .Post => {
+            if (r.route is .Post) && r.id <= 0 { return reject(mut s.pool[e].output, .Id) }
+            s.ready.push_back(Read { slot: k, id: r.id, arrived: Net.now() })
+            0
+        }
+        .Health => s.db.health((Net.now() - s.started) / 1000, mut s.pool[e].output)
+        .Missing => error(mut s.pool[e].output, 404, "not found")
+        .Like | .Create => {
+            match try change(k, r, s.pool[e].input, s.key, Net.seconds()) {
+                .Ok(c) => {
+                    // Writes that land close together share one commit. Pages that
+                    // several of them touch are then logged only once.
+                    if s.pending.len() == 0 { s.deadline = Net.now() + 12 }
+                    s.pending.push(move c)
+                    0
+                }
+                .Err(reason) => reject(mut s.pool[e].output, reason)
+            }
+        }
+    }
+}
+
+fn Server.process(mut s: Server, k: u64, e: u64) needs { Net, SQL } {
+    match frame(s.pool[e].input) {
+        .More => { if s.pool[e].eof { s.detach(k) } }
+        .Bad | .Large => {
+            s.pool[e].close = true
+            let code = error(mut s.pool[e].output, 400, "bad request")
+            s.respond(k, code)
+        }
+        .Complete(r) => {
+            s.pool[e].close = r.close
+            let status = s.dispatch(k, e, r)
+            s.pool[e].input.consume(r.size)
+            s.pool[e].busy = true
+            if status != 0 { s.respond(k, status) }
+            else if (r.route is .Feed | .Post) && s.pool[e].input.len() == 0 &&
+                    !s.pool[e].close && !s.pool[e].eof {
+                // A queued read needs no retained receive or response capacity.
+                s.release(k)
+                s.peers[k].active = PARKED
+            } else if s.pending.len() >= 96 { s.commit() }
+        }
+    }
+}
+
+fn start() -> u8 needs { Net, SQL, std.sys.Stdio, std.sys.Env } {
+    let .Some(path) = std.os.env_bytes("SQLITE_PATH") else { std.sys.Stdio.eprintln("SQLITE_PATH is required"); return 1 }
+    let .Some(secret) = std.os.env_bytes("JWT_SECRET") else { std.sys.Stdio.eprintln("JWT_SECRET is required"); return 1 }
+    let .Some(host) = std.os.env_bytes("HOST") else { std.sys.Stdio.eprintln("HOST is required"); return 1 }
+    let .Some(raw) = std.os.env_bytes("PORT") else { std.sys.Stdio.eprintln("PORT is required"); return 1 }
+    if secret.len() == 0 || path.len() == 0 { std.sys.Stdio.eprintln("Empty configuration"); return 1 }
+    let port = decimal(raw)
+    let slots = Net.slots().to_u64()
+    if port < 1 || port > 65535 || slots == 0 { std.sys.Stdio.eprintln("Invalid port or descriptor limit"); return 1 }
+    path.push_byte(0)
+    host.push_byte(0)
+    let .Some(db) = Database.open(path) else { return 1 }
+    let listeners: Vec<i32> = []
+    let tickets: Vec<u64> = []
+    for _ in 0..LISTENERS {
+        let fd = Net.listen(host, port.to_i32())
+        if fd < 0 { std.sys.Stdio.eprintln("Cannot listen ($fd)"); return 1 }
+        listeners.push(fd)
+    }
+    for i in 0..IN_FLIGHT { tickets.push(i % LISTENERS) }
+    let s = Server {
+        db, listeners, tickets, slots, started: Net.now()
+        key: std.crypto.HmacSha256.new(secret)
+        rings: [], spare: [], peers: [], pool: [Exchange.new()], free: [], pending: []
+        ready: std.VecDeque.new<Read>()
+    }
+    s.prepare()
+    s.run()
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    provide { Net, SQL } { start() }
+}

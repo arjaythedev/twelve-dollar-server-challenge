@@ -1,0 +1,246 @@
+/// HTTP/1.1 request parsing. Anything two parsers could read differently is refused: bare
+/// line feeds, folded lines, a space before a colon, disagreeing lengths, transfer codings.
+namespace feed
+
+@derive(Copy)
+pub enum Method { Get, Post, Other }
+
+@derive(Copy)
+pub enum Parsed {
+    Incomplete
+    Complete
+    Bad
+    /// The head is over MAX_HEAD or the body over MAX_BODY.
+    TooLarge
+}
+
+pub const MAX_HEAD: u64 = 8192
+pub const MAX_BODY: u64 = 16_384
+
+/// `from..to` in the buffer that was parsed.
+@derive(Copy)
+pub struct Range {
+    from: u64 = 0
+    to: u64 = 0
+}
+
+@derive(Copy)
+pub struct Req {
+    method: Method = .Other
+    /// Without the query string.
+    path: Range = Range {}
+    /// There is an Authorization header that starts with "Bearer ".
+    bearer: bool = false
+    token: Range = Range {}
+    body: Range = Range {}
+    close: bool = false
+    /// Where the next request starts.
+    next: u64 = 0
+}
+
+/// The first control byte (tab aside) in `p[i..end]`, or `end`.
+@inline
+@overflow(wrap)
+priv fn control(p: [u8], from: u64, end: u64) -> u64 {
+    let i = from
+    while i < end && p.len - i >= 32 {
+        let v = std.simd.u8x32.load(p, i)
+        let low = (std.simd.u8x32.min(v, std.simd.u8x32.splat(0x1F)) == v).bitmask()
+        let tab = (v == std.simd.u8x32.splat('\t')).bitmask()
+        let del = (v == std.simd.u8x32.splat(0x7F)).bitmask()
+        let hit = (low & ~tab) | del
+        if hit != 0 { return std.num.min(i + hit.trailing_zeros().to_u64(), end) }
+        i += 32
+    }
+    while i < end && ((p[i] >= 0x20 && p[i] != 0x7F) || p[i] == '\t') { i += 1 }
+    std.num.min(i, end)
+}
+
+/// `p[r]` compared with a lower-case `name`, ignoring case.
+@inline
+@overflow(wrap)
+priv fn named(p: [u8], from: u64, to: u64, name: [u8]) -> bool {
+    if to - from != name.len || to > p.len { return false }
+    for k in 0..name.len {
+        let c = p[from + k]
+        let low = if c >= 'A' && c <= 'Z' { c | 0x20 } else { c }
+        if low != name[k] { return false }
+    }
+    true
+}
+
+@inline(always)
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+/// Whether the comma-separated list `p[from..to]` holds `word`.
+priv fn listed(p: [u8], from: u64, to: u64, word: [u8]) -> bool {
+    let i = from
+    while i < to {
+        while i < to && (blank(p[i]) || p[i] == ',') { i += 1 }
+        let e = i
+        while e < to && p[e] != ',' { e += 1 }
+        let last = e
+        while last > i && blank(p[last - 1]) { last -= 1 }
+        if named(p, i, last, word) { return true }
+        i = e
+    }
+    false
+}
+
+/// A decimal number of at most 18 digits, or `None`.
+pub fn digits(p: [u8], from: u64, to: u64) -> Option<u64> {
+    if from >= to || to > p.len || to - from > 18 { return .None }
+    let v: u64 = 0
+    for i in from..to {
+        let c = p[i]
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    .Some(v)
+}
+
+/// Parses the request that starts at `p[from]`; `p[from..end]` has arrived. `r` holds a
+/// request only on `Complete`.
+pub fn parse_request(p: [u8], from: u64, end: u64, mut r: Req) -> Parsed requires from <= end && end <= p.len {
+    r = Req {}
+    let short: Parsed = if end - from > MAX_HEAD { .TooLarge } else { .Incomplete }
+    let i = from
+    // An empty line before a request is ignored (RFC 9112, section 2.2).
+    while end - i >= 2 && p[i] == '\r' && p[i + 1] == '\n' { i += 2 }
+
+    let eol = control(p, i, end)
+    if eol == end { return short }
+    if p[eol] != '\r' { return .Bad }
+    if eol + 1 == end { return short }
+    if p[eol + 1] != '\n' || eol - i < 14 { return .Bad }
+    if !same(p[eol - 9..eol - 1], " HTTP/1.") { return .Bad }
+    let old = p[eol - 1] == '0'
+    if !old && p[eol - 1] != '1' { return .Bad }
+    let at: u64 = i
+    if same(p[i..i + 4], "GET ") {
+        r.method = .Get
+        at = i + 4
+    } else if same(p[i..i + 5], "POST ") {
+        r.method = .Post
+        at = i + 5
+    } else {
+        while p[at] >= 'A' && p[at] <= 'Z' { at += 1 }
+        if at == i || p[at] != ' ' { return .Bad }
+        at += 1
+    }
+    let last = eol - 9
+    if at >= last { return .Bad }
+    let q = last
+    for k in at..last {
+        let c = p[k]
+        if blank(c) { return .Bad }
+        if c == '?' && q == last { q = k }
+    }
+    r.path = Range { from: at, to: q }
+    r.close = old
+
+    let length: u64 = 0
+    let sized = false
+    i = eol + 2
+    while true {
+        let e = control(p, i, end)
+        if e == end { return short }
+        if p[e] != '\r' { return .Bad }
+        if e + 1 == end { return short }
+        if p[e + 1] != '\n' { return .Bad }
+        if e == i { break }
+        let colon = i
+        while colon < e && p[colon] != ':' {
+            if blank(p[colon]) { return .Bad }
+            colon += 1
+        }
+        if colon == e || colon == i { return .Bad }
+        let from_v = colon + 1
+        while from_v < e && blank(p[from_v]) { from_v += 1 }
+        let to_v = e
+        while to_v > from_v && blank(p[to_v - 1]) { to_v -= 1 }
+        match colon - i {
+            13 => {
+                if !r.bearer && named(p, i, colon, "authorization") && to_v - from_v > 7
+                    && same(p[from_v..from_v + 7], "Bearer ") {
+                    r.bearer = true
+                    r.token = Range { from: from_v + 7, to: to_v }
+                }
+            }
+            14 => {
+                if named(p, i, colon, "content-length") {
+                    let .Some(n) = digits(p, from_v, to_v) else { return .Bad }
+                    if sized && n != length { return .Bad }
+                    length = n
+                    sized = true
+                }
+            }
+            10 => {
+                if named(p, i, colon, "connection") {
+                    if listed(p, from_v, to_v, "close") { r.close = true }
+                    else if old && listed(p, from_v, to_v, "keep-alive") { r.close = false }
+                }
+            }
+            17 => {
+                if named(p, i, colon, "transfer-encoding") { return .Bad }
+            }
+            _ => {}
+        }
+        i = e + 2
+    }
+    i += 2
+    if i - from > MAX_HEAD || length > MAX_BODY { return .TooLarge }
+    if end - i < length { return .Incomplete }
+    r.body = Range { from: i, to: i + length }
+    r.next = i + length
+    .Complete
+}
+
+@inline
+pub fn same(a: [u8], b: [u8]) -> bool { a.eq(b) }
+
+@derive(Copy)
+pub enum Route {
+    Feed
+    Health
+    /// `GET /posts/:id`; the id, or 0 if it is not a positive integer.
+    Post(i64)
+    Create
+    /// `POST /posts/:id/like`.
+    Like(i64)
+    Unknown
+}
+
+/// A post id: decimal digits with no leading zero. A number too long for SQLite's 64 bits is
+/// still a positive integer, one that no post has.
+@inline
+priv fn post_id(p: [u8], from: u64, to: u64) -> i64 {
+    if from >= to || p[from] == '0' { return 0 }
+    for i in from..to {
+        if p[i] < '0' || p[i] > '9' { return 0 }
+    }
+    if to - from > 18 { return std.i64.MAX }
+    (digits(p, from, to) ?? 0).to_i64()
+}
+
+pub fn route(p: [u8], r: Req) -> Route requires r.path.from <= r.path.to && r.path.to <= p.len {
+    let path = p[r.path.from..r.path.to]
+    let n = path.len
+    if r.method is .Get {
+        if same(path, "/feed") { return .Feed }
+        if n > 7 && same(path[..7], "/posts/") {
+            for i in 7..n { if path[i] == '/' { return .Unknown } }
+            return .Post(post_id(path, 7, n))
+        }
+        if same(path, "/health") { return .Health }
+        return .Unknown
+    }
+    if r.method is .Post {
+        if n > 12 && same(path[..7], "/posts/") && same(path[n - 5..], "/like") {
+            for i in 7..n - 5 { if path[i] == '/' { return .Unknown } }
+            return .Like(post_id(path, 7, n - 5))
+        }
+        if same(path, "/posts") { return .Create }
+    }
+    .Unknown
+}

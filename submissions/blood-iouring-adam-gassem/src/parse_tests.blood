@@ -1,0 +1,221 @@
+/// Tests of everything that reads untrusted bytes. build.sh runs them before it builds.
+namespace feed
+
+const SECRET: str = "twelve-dollar-challenge"
+const NOW: i64 = 1_800_000_000
+
+fn enc64(s: [u8]) -> str { std.enc.base64_str(s, .UrlNoPad) }
+
+fn sign(head: str, pay: str) -> str {
+    let signed = "${enc64(head)}.${enc64(pay)}"
+    let h = std.crypto.HmacSha256.new(SECRET)
+    h.update(signed)
+    let mac = h.finish()
+    "$signed.${enc64(mac)}"
+}
+
+fn token(pay: str) -> str { sign("{\"alg\":\"HS256\",\"typ\":\"JWT\"}", pay) }
+
+fn check(tok: str) -> Verdict {
+    let j = Jwt.new(SECRET)
+    j.verify(tok, NOW)
+}
+
+fn claims(tok: str) -> (i64, str) {
+    let j = Jwt.new(SECRET)
+    if j.verify(tok, NOW) is .Ok { (j.user, std.text.from_utf8_lossy(j.name.view_of()[..j.name_len])) } else { (-1, "") }
+}
+
+test "a good token names its user" {
+    assert claims(token("{\"sub\":\"1\",\"username\":\"golden_ember_1\",\"iat\":1,\"exp\":1800000001}")) == (1, "golden_ember_1")
+    assert claims(token(" { \"exp\" : 1.9e9 , \"username\" : \"\" , \"sub\" : \"20000\" } ")) == (20000, "")
+    assert claims(token("{\"s\\u0075b\":\"\\u0031\",\"username\":\"a\\u00e9\\n\\ud83d\\ude00\",\"exp\":1900000000}")) == (1, "aé\n😀")
+    assert claims(token("{\"sub\":\"1\",\"sub\":\"2\",\"username\":\"x\",\"exp\":1900000000}")) == (2, "x")
+}
+
+test "expiry" {
+    assert check(token("{\"sub\":\"1\",\"username\":\"x\",\"exp\":1800000000}")) is .Invalid
+    assert check(token("{\"sub\":\"1\",\"username\":\"x\",\"exp\":1799999999.9}")) is .Invalid
+    assert check(token("{\"sub\":\"1\",\"username\":\"x\",\"exp\":1800000000.5}")) is .Ok
+    assert check(token("{\"sub\":\"1\",\"username\":\"x\",\"exp\":18000000000e-1}")) is .Invalid
+    assert check(token("{\"sub\":\"1\",\"username\":\"x\",\"exp\":-1}")) is .Invalid
+    assert check(token("{\"sub\":\"1\",\"username\":\"x\",\"exp\":\"1900000000\"}")) is .Invalid
+    assert check(token("{\"sub\":\"1\",\"username\":\"x\",\"exp\":null}")) is .Invalid
+    assert check(token("{\"sub\":\"1\",\"username\":\"x\"}")) is .Invalid
+}
+
+test "payload" {
+    for sub in ["\"abc\"", "\"0\"", "\"-1\"", "\"1.5\"", "\"\"", "1", "null", "\" 1\"", "\"9999999999999999999999\""] {
+        assert check(token("{\"sub\":$sub,\"username\":\"x\",\"exp\":1900000000}")) is .BadPayload
+    }
+    assert check(token("{\"sub\":\"1\",\"exp\":1900000000}")) is .BadPayload
+    assert check(token("{\"sub\":\"1\",\"username\":1,\"exp\":1900000000}")) is .BadPayload
+    assert check(token("{\"username\":\"x\",\"exp\":1900000000}")) is .BadPayload
+    assert check(token("[]")) is .Invalid
+    assert check(token("nope")) is .Invalid
+}
+
+test "signature and header" {
+    let pay = "{\"sub\":\"1\",\"username\":\"x\",\"exp\":1900000000}"
+    let good = token(pay)
+    assert check(good) is .Ok
+    assert check("$good=") is .Invalid
+    assert check("${good}A") is .Invalid
+    assert check("A$good") is .Invalid
+    assert check("") is .Invalid
+    assert check("abc") is .Invalid
+    assert check("a.b.c") is .Invalid
+    for head in ["{\"alg\":\"none\"}", "{\"alg\":\"HS384\"}", "{\"alg\":\"hs256\"}", "{}", "[]", "{\"alg\":256}", "{\"typ\":\"HS256\"}"] {
+        assert check(sign(head, pay)) is .Invalid
+    }
+    // Every single-character change is refused, spare low bits of the last one included.
+    let n = good.len()
+    for i in 0..n {
+        let t = std.slice.to_vec<u8>(good)
+        t[i] = if t[i] == 'A' { 'B' } else { 'A' }
+        let j = Jwt.new(SECRET)
+        assert j.verify(t, NOW) is .Invalid
+    }
+    let t = std.slice.to_vec<u8>(good)
+    t[n - 1] = t[n - 1] ^ 1
+    let j = Jwt.new(SECRET)
+    assert j.verify(t, NOW) is .Invalid
+    let other = Jwt.new("another secret")
+    assert other.verify(good, NOW) is .Invalid
+}
+
+/// Parses `text` whole, and checks that no shorter prefix of it is taken for a request.
+fn parse(text: str, mut r: Req) -> Parsed {
+    let p: [u8] = text
+    let out = parse_request(p, 0, p.len, mut r)
+    if out is .Complete {
+        for cut in 0..r.next {
+            let t = Req {}
+            assert parse_request(p, 0, cut, mut t) is .Incomplete
+        }
+    }
+    out
+}
+
+test "requests" {
+    let r = Req {}
+    let get = "GET /posts/42?x=1 HTTP/1.1\r\nHost: a\r\nAuthorization:  Bearer abc.def.ghi \r\nConnection: x, Close\r\n\r\nGET"
+    assert parse(get, mut r) is .Complete
+    assert route(get, r) is .Post(42)
+    assert r.bearer && r.close
+    let g: [u8] = get
+    assert same(g[r.token.from..r.token.to], "abc.def.ghi")
+    assert r.next == g.len - 3
+    let post = "\r\nPOST /posts HTTP/1.1\r\ncontent-LENGTH: 12\r\nContent-Length: 12\r\n\r\n{\"body\":\"x\"}"
+    assert parse(post, mut r) is .Complete
+    assert route(post, r) is .Create
+    assert !r.bearer && !r.close
+    let q: [u8] = post
+    assert same(q[r.body.from..r.body.to], "{\"body\":\"x\"}")
+    assert parse("GET / HTTP/1.0\r\n\r\n", mut r) is .Complete
+    assert r.close
+    assert parse("GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", mut r) is .Complete
+    assert !r.close
+    assert parse("GET / HTTP/1.1\r\nAuthorization: Bearer\r\n\r\n", mut r) is .Complete
+    assert !r.bearer
+    assert parse("GET / HTTP/1.1\r\nAuthorization: Bearer  \r\n\r\n", mut r) is .Complete
+    assert !r.bearer
+    assert parse("GET / HTTP/1.1\r\nX: a\tb\r\nE:\r\n\r\n", mut r) is .Complete
+}
+
+test "requests that two parsers could read differently" {
+    let r = Req {}
+    for text in [
+        "GET / HTTP/1.1\nHost: a\n\n", "GET / HTTP/1.1\r\nHost: a\n\r\n", "GET / HTTP/1.1\r\nHost: a\r\n b\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost : a\r\n\r\n", "GET / HTTP/1.1\r\n: a\r\n\r\n", "GET / HTTP/1.1\r\nHost\r\n\r\n",
+        "GET / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab", "GET / HTTP/1.1\r\nContent-Length: -1\r\n\r\n",
+        "GET / HTTP/1.1\r\nContent-Length: +1\r\n\r\nx", "GET / HTTP/1.1\r\nContent-Length: 1, 1\r\n\r\nx",
+        "GET / HTTP/1.1\r\nContent-Length:\r\n\r\n", "GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "GET / HTTP/1.1\r\nA: \x00\r\n\r\n", "GET / HTTP/1.1\r\nA: b\rc\r\n\r\n", "GET / HTTP/2.0\r\n\r\n", "GET / HTTP/1.2\r\n\r\n",
+        "GET /a b HTTP/1.1\r\n\r\n", "GET  / HTTP/1.1\r\n\r\n", "GET /\r\n\r\n", "get / HTTP/1.1\r\n\r\n", " GET / HTTP/1.1\r\n\r\n", "GET HTTP/1.1\r\n\r\n",
+        "GET / http/1.1\r\n\r\n",
+    ] {
+        assert parse(text, mut r) is .Bad
+    }
+}
+
+test "size limits" {
+    let r = Req {}
+    let long = std.text.repeat("a", 9000)
+    assert parse("GET /$long HTTP/1.1\r\n\r\n", mut r) is .TooLarge
+    assert parse("GET / HTTP/1.1\r\nA: $long", mut r) is .TooLarge
+    assert parse("GET / HTTP/1.1\r\nContent-Length: 16385\r\n\r\n", mut r) is .TooLarge
+    assert parse("GET / HTTP/1.1\r\nContent-Length: 16384\r\n\r\n", mut r) is .Incomplete
+}
+
+fn at(method: str, path: str) -> Route {
+    let text = "$method $path HTTP/1.1\r\n\r\n"
+    let r = Req {}
+    assert parse(text, mut r) is .Complete
+    route(text, r)
+}
+
+test "routes" {
+    assert at("GET", "/feed") is .Feed
+    assert at("GET", "/feed?page=2") is .Feed
+    assert at("GET", "/health") is .Health
+    assert at("GET", "/posts/7") is .Post(7)
+    for id in ["0", "-1", "abc", "1.5", "01", "+1", "1a", "%31"] {
+        assert at("GET", "/posts/$id") is .Post(0)
+        assert at("POST", "/posts/$id/like") is .Like(0)
+    }
+    assert at("GET", "/posts/99999999999999999999") is .Post(std.i64.MAX)
+    assert at("POST", "/posts/12/like") is .Like(12)
+    assert at("POST", "/posts") is .Create
+    for path in ["/", "/nope", "/feed/", "/posts", "/posts/", "/posts/1/", "/posts/1/like", "/posts//1", "/Feed"] {
+        assert at("GET", path) is .Unknown
+    }
+    for path in ["/", "/feed", "/posts/", "/posts/like", "/posts/1", "/posts//like", "/posts/1/2/like"] {
+        assert at("POST", path) is .Unknown
+    }
+    assert at("DELETE", "/posts/1") is .Unknown
+    assert at("HEAD", "/feed") is .Unknown
+}
+
+fn text_of(doc: str) -> str {
+    let dst = Vec.zeroed_u8(doc.len() + 1)
+    match read_body(doc, mut dst) {
+        .Text(r) => std.text.from_utf8_lossy(dst.view_of()[r.from..r.to])
+        .Malformed => "!malformed"
+        .Required => "!required"
+        .TooLong => "!long"
+    }
+}
+
+test "post bodies" {
+    assert text_of("{\"body\":\"hi\"}") == "hi"
+    assert text_of(" {\"a\":[1,{\"body\":\"no\"}],\"body\":\"  test: <b>&amp;</b> \\\"quoted\\\" / café ✓  \"} ") == "test: <b>&amp;</b> \"quoted\" / café ✓"
+    assert text_of("{\"body\":\"a\",\"body\":\"b\"}") == "b"
+    assert text_of("{\"body\":\"\\u00a0\\u2003x\\ty\\u3000\\ufeff\\n\"}") == "x\ty"
+    assert text_of("{\"body\":\"\\ud83d\\ude00\\ud800\\udc00x\\ud800\"}") == "😀𐀀x\u{FFFD}"
+    assert text_of("{\"b\\u006fdy\":\"k\"}") == "k"
+    for doc in ["{}", "[]", "null", "3", "\"body\"", "{\"body\":123}", "{\"body\":null}", "{\"body\":\"\"}", "{\"body\":\"   \"}", "{\"body\":[\"a\"]}", "{\"body\":\"\\u2028\"}", "{\"Body\":\"x\"}"] {
+        assert text_of(doc) == "!required"
+    }
+    for doc in [
+        "", " ", "{bad json", "{\"body\":\"x\"", "{\"body\":\"x\"}}", "{\"body\":\"x\"} x", "{\"body\":\"x\",}", "{\"body\" \"x\"}", "{'body':'x'}",
+        "{\"body\":\"a\nb\"}", "{\"body\":\"\\x\"}", "{\"body\":\"\\u12\"}", "{\"a\":01,\"body\":\"x\"}", "{\"a\":1.,\"body\":\"x\"}", "{\"a\":+1}", "{\"a\":nul}",
+        "{\"a\":tru,\"body\":\"x\"}", "{\"a\":[1,],\"body\":\"x\"}", "{\"a\":{,},\"body\":\"x\"}", "[1,2", "{\"a\":\"\\ud8\"}", "{body:\"x\"}", "{\"a\":NaN}", "\u{FEFF}{}",
+    ] {
+        assert text_of(doc) == "!malformed"
+    }
+}
+
+test "post length counts characters" {
+    let a500 = std.text.repeat("é", 500)
+    assert text_of("{\"body\":\"  $a500 \"}") == a500
+    assert text_of("{\"body\":\"${a500}b\"}") == "!long"
+    let e500 = std.text.repeat("\\u0061", 500)
+    assert text_of("{\"body\":\"$e500\"}") == std.text.repeat("a", 500)
+}
+
+test "a body that is not UTF-8" {
+    let doc: [u8] = b"{\"body\":\"\xff\"}"
+    let dst = Vec.zeroed_u8(64)
+    assert read_body(doc, mut dst) is .Malformed
+}

@@ -1,0 +1,284 @@
+/// Every read or write through an address Blood does not own is in this file: SQLite's pages,
+/// the kernel's rings, the connection table and the response arenas. Callers state how much
+/// they need up front (`Out.reserve`, `Rec.decode`) and the functions here stay inside it.
+namespace feed
+
+@derive(Copy)
+@repr(C)
+priv struct V32 { b: [u8; 32] }
+
+@derive(Copy)
+@repr(C)
+priv struct V8 { b: [u8; 8] }
+
+@inline(always)
+pub fn rd8(a: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(a).read() }
+/// Aligned words.
+@inline(always)
+pub fn rd32(a: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(a).read() }
+@inline(always)
+pub fn rd64(a: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(a).read() }
+@inline(always)
+pub fn wr8(a: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(a).write(v) }
+@inline(always)
+pub fn wr16(a: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(a).write(v) }
+@inline(always)
+pub fn wr32(a: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(a).write(v) }
+@inline(always)
+pub fn wr64(a: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(a).write(v) }
+
+/// 32 bytes at any address.
+@inline(always)
+priv fn ld32(a: u64) -> simd<u8, 32> needs { std.Unsafe } { std.simd.u8x32.from_array(std.ffi.Ptr.from_raw<V32>(a).read().b) }
+@inline(always)
+priv fn st32(a: u64, v: simd<u8, 32>) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<V32>(a).write(V32 { b: std.simd.u8x32.to_array(v) })
+}
+@inline(always)
+priv fn cp8(d: u64, s: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<V8>(d).write(std.ffi.Ptr.from_raw<V8>(s).read()) }
+
+/// A range of memory Blood does not own.
+@derive(Copy)
+pub struct Span {
+    at: u64 = 0
+    len: u64 = 0
+}
+
+/// Room an `Out` keeps past its limit, so that it can copy in whole 32-byte steps.
+pub const SLACK: u64 = 64
+
+/// Writes forward through memory from `at`. A caller reserves what it is about to write; a
+/// reservation that does not fit sets `full`, and the response is then an error.
+@derive(Copy)
+pub struct Out {
+    at: u64
+    end: u64
+    full: bool = false
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Out.reserve(mut o: Out, n: u64) -> bool {
+    if o.end - o.at >= n && o.end >= o.at { return true }
+    o.full = true
+    false
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Out.byte(mut o: Out, b: u8) needs { std.Unsafe } {
+    wr8(o.at, b)
+    o.at += 1
+}
+
+/// Up to 32 bytes of literal text, padded so that it is written in one store.
+@derive(Copy)
+pub struct Lit {
+    b: [u8; 32]
+    n: u64
+}
+
+pub fn lit(s: str) -> Lit {
+    let p: [u8] = s
+    let b: [u8; 32] = [0; 32]
+    for i in 0..p.len { b[i] = p[i] }
+    Lit { b, n: p.len }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Out.lit(mut o: Out, s: Lit) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<V32>(o.at).write(V32 { b: s.b })
+    o.at += s.n
+}
+
+/// A slice of any length.
+@overflow(wrap)
+pub fn Out.bytes(mut o: Out, s: [u8]) needs { C } {
+    C.copy_in(o.at, s, s.len())
+    o.at += s.len()
+}
+
+/// Raw memory, eight bytes at a time; may write up to 7 bytes past `n`, inside the slack.
+@inline(always)
+@overflow(wrap)
+pub fn Out.stamp(mut o: Out, s: u64) needs { std.Unsafe } {
+    cp8(o.at, s)
+    cp8(o.at + 8, s + 8)
+    cp8(o.at + 16, s + 16)
+    o.at += 24
+}
+
+@inline
+@overflow(wrap)
+pub fn Out.num(mut o: Out, v: u64) needs { std.Unsafe } {
+    if v < 10 {
+        o.byte((v + '0').to_u8())
+        return
+    }
+    let n: u64 = 1
+    let t = v / 10
+    while t != 0 { n += 1; t = t / 10 }
+    let p = o.at + n
+    o.at = p
+    t = v
+    while t >= 10 {
+        p -= 1
+        wr8(p, (t % 10 + '0').to_u8())
+        t = t / 10
+    }
+    wr8(p - 1, (t + '0').to_u8())
+}
+
+/// JSON string contents: quotes, backslashes and control characters are escaped, everything
+/// else is copied. The caller has reserved six bytes for every byte of `s`.
+@inline
+@overflow(wrap)
+pub fn Out.json(mut o: Out, s: Span) needs { std.Unsafe } {
+    let i: u64 = 0
+    while s.len - i >= 32 && i <= s.len {
+        let v = ld32(s.at + i)
+        st32(o.at, v)
+        let bad = escapes(v)
+        if bad != 0 {
+            o.escape(s, mut i, bad.trailing_zeros().to_u64())
+            continue
+        }
+        i += 32
+        o.at += 32
+    }
+    while i < s.len {
+        let c = rd8(s.at + i)
+        if c < 0x20 || c == '"' || c == '\\' { o.escape(s, mut i, 0) } else {
+            o.byte(c)
+            i += 1
+        }
+    }
+}
+
+@inline(always)
+priv fn escapes(v: simd<u8, 32>) -> u32 {
+    let low = std.simd.u8x32.min(v, std.simd.u8x32.splat(0x1F)) == v
+    let quote = v == std.simd.u8x32.splat('"')
+    let slash = v == std.simd.u8x32.splat('\\')
+    low.bitmask() | quote.bitmask() | slash.bitmask()
+}
+
+/// Keeps `clean` bytes just copied, then escapes the byte after them.
+@inline(never)
+@overflow(wrap)
+priv fn Out.escape(mut o: Out, s: Span, mut i: u64, clean: u64) needs { std.Unsafe } {
+    o.at += clean
+    let c = rd8(s.at + i + clean)
+    i += clean + 1
+    o.byte('\\')
+    match c {
+        '"' => o.byte('"')
+        '\\' => o.byte('\\')
+        '\n' => o.byte('n')
+        '\r' => o.byte('r')
+        '\t' => o.byte('t')
+        0x08 => o.byte('b')
+        0x0C => o.byte('f')
+        _ => {
+            o.byte('u')
+            o.byte('0')
+            o.byte('0')
+            o.byte(hex(c >> 4))
+            o.byte(hex(c & 15))
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn hex(d: u8) -> u8 { if d < 10 { d + '0' } else { d + 87 } }
+
+/// Up to four columns of an SQLite record (https://www.sqlite.org/fileformat2.html#record_format):
+/// a header of varint types, then the values.
+@derive(Copy)
+pub struct Rec {
+    at: [u64; 4] = [0; 4]
+    ty: [u64; 4] = [0; 4]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn varint(mut p: u64, end: u64) -> u64 needs { std.Unsafe } {
+    if p >= end { return 0 }
+    let b = rd8(p).to_u64()
+    p += 1
+    if b < 0x80 { return b }
+    let v = b & 0x7F
+    // A column of this schema never needs more than five bytes.
+    for _ in 0..4u64 {
+        if p >= end { return 0 }
+        let c = rd8(p).to_u64()
+        p += 1
+        v = (v << 7) | (c & 0x7F)
+        if c < 0x80 { return v }
+    }
+    std.u32.MAX.to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn width(t: u64) -> u64 {
+    if t >= 12 { return (t - 12) >> 1 }
+    if t < 5 { return t }
+    if t == 5 { return 6 }
+    if t < 8 { 8 } else { 0 }
+}
+
+/// Finds the first `n` columns of the record `s`. False if it does not hold them.
+@inline
+@overflow(wrap)
+pub fn Rec.decode(mut r: Rec, s: Span, n: u64) -> bool needs { std.Unsafe } requires n <= 4 {
+    let p = s.at
+    let head = varint(mut p, s.at + s.len)
+    if head > s.len { return false }
+    let head_end = s.at + head
+    let off = head
+    for i in 0..n {
+        if p >= head_end { return false }
+        let t = varint(mut p, head_end)
+        r.at[i] = s.at + off
+        r.ty[i] = t
+        off += width(t)
+        if off > s.len { return false }
+    }
+    true
+}
+
+@inline(always)
+pub fn Rec.text(r: Rec, i: u64) -> Span requires i < 4 { Span { at: r.at[i], len: width(r.ty[i]) } }
+
+/// Column `i` as an integer; anything else reads as 0.
+@inline(always)
+@overflow(wrap)
+pub fn Rec.int(r: Rec, i: u64) -> i64 needs { std.Unsafe } requires i < 4 { int_at(r.at[i], r.ty[i]) }
+
+@inline(always)
+@overflow(wrap)
+priv fn int_at(p: u64, t: u64) -> i64 needs { std.Unsafe } {
+    if t == 9 { return 1 }
+    if t == 0 || t > 6 { return 0 }
+    let n = width(t)
+    let v: u64 = 0
+    for k in 0..n { v = (v << 8) | rd8(p + k).to_u64() }
+    let pad = (64 - n * 8).to_i64()
+    (v << pad.to_u64()).to_i64() >> pad
+}
+
+/// The first column of an index entry, or -1 if the entry cannot be read.
+@inline(always)
+@overflow(wrap)
+pub fn first_int(s: Span) -> i64 needs { std.Unsafe } {
+    if s.len < 2 { return -1 }
+    let p = s.at
+    let head = varint(mut p, s.at + s.len)
+    if head > s.len || head < 2 { return -1 }
+    let t = varint(mut p, s.at + head)
+    if head + width(t) > s.len { return -1 }
+    int_at(s.at + head, t)
+}

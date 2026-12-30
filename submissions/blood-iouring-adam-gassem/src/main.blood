@@ -1,0 +1,55 @@
+/// Reads the environment and runs the server.
+namespace feed
+
+fn env(name: str, default: str) -> Vec<u8> needs { std.sys.Env } {
+    if std.os.env_bytes(name) is .Some(b) { std.slice.to_vec<u8>(b.view_of()) } else { std.slice.to_vec<u8>(default) }
+}
+
+/// The same with a trailing NUL, for C.
+fn env_c(name: str, default: str) -> Vec<u8> needs { std.sys.Env } {
+    let v = env(name, default)
+    v.push(0)
+    v
+}
+
+/// Settings for measurements and tests. The start script sets none of them.
+fn setting(name: str, default: u64) -> u64 needs { std.sys.Env } {
+    let v = env(name, "")
+    digits(v, 0, v.len()) ?? default
+}
+
+fn serve() needs { Io, std.sys.Env, std.sys.Stdio } fails { Fatal } {
+    let p = env("PORT", "3000")
+    let port = digits(p, 0, p.len()) ?? 0
+    if port < 1 || port > 65_535 { fail Fatal { why: "PORT must be a number from 1 to 65535" } }
+    let path = env_c("SQLITE_PATH", "")
+    if path.len() == 1 { fail Fatal { why: "SQLITE_PATH is required" } }
+    let secret = env("JWT_SECRET", "")
+    if secret.len() == 0 { fail Fatal { why: "JWT_SECRET is required" } }
+    let tune = Tune {
+        window_us: setting("FEED_WINDOW_US", 40_000).to_i64()
+        good_us: setting("FEED_GOOD_US", 450_000).to_i64()
+        late_us: std.num.min(setting("FEED_LATE_US", 900_000), 8_000_000).to_i64()
+        wait_us: setting("FEED_WAIT_US", 2000).to_u32()
+        wait_min: setting("FEED_WAIT_MIN", 128).to_u32()
+        budget: setting("FEED_BUDGET", 192)
+        rings: setting("FEED_RINGS", 6)
+        table: setting("FEED_TABLE", 0).to_u32()
+        bufs: setting("FEED_BUFS", 2048).to_u32()
+        stats: setting("FEED_STATS", 0) != 0
+    }
+    let s = Server.new(
+        path, env_c("HOST", "127.0.0.1"), port.to_i32(), secret, setting("FEED_CACHE_KB", 32_768).to_i32(),
+        setting("FEED_WRITER_CACHE_KB", 65_536).to_i32(), setting("FEED_WAL_FRAMES", 32_768).to_u32(), tune,
+    )?
+    let locked = C.lock_code() >> 10
+    std.sys.Stdio.eprintln("listening on port $port; $locked KB of code locked in memory")
+    s.run()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    provide { std.Unsafe, C } {
+        try { serve()? } catch { Fatal { why } => std.sys.Stdio.eprintln(why) }
+    }
+    1
+}

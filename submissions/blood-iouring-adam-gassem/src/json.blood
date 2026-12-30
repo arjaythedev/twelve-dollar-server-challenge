@@ -1,0 +1,146 @@
+/// The two JSON documents this server reads: a token's parts and the body of a new post.
+/// The standard library checks the grammar (RFC 8259); this file picks out members.
+namespace feed
+
+/// Not the JSON it had to be.
+pub struct Bad {}
+
+/// Walks the object that is all of `p` and finds the values of up to three members. If a name
+/// is repeated the last one counts, as in JSON.parse. An absent member's range is empty. False
+/// if `p` is some other JSON value.
+pub fn members(p: [u8], names: [[u8]; 3], mut found: [Range; 3]) -> bool fails { Bad } {
+    found = [Range {}; 3]
+    let i = std.json.skip_ws(p, 0)
+    if i >= p.len || p[i] != '{' {
+        value(p, mut i, 0)?
+        if std.json.skip_ws(p, i) != p.len { fail Bad {} }
+        return false
+    }
+    i = std.json.skip_ws(p, i + 1)
+    if peek(p, i) == '}' {
+        if std.json.skip_ws(p, i + 1) != p.len { fail Bad {} }
+        return true
+    }
+    while true {
+        i = std.json.skip_ws(p, i)
+        if peek(p, i) != '"' { fail Bad {} }
+        let key = i
+        value(p, mut i, 1)?
+        let key_end = i
+        i = std.json.skip_ws(p, i)
+        if peek(p, i) != ':' { fail Bad {} }
+        i = std.json.skip_ws(p, i + 1)
+        let from = i
+        value(p, mut i, 1)?
+        let k = which(p, Range { from: key, to: key_end }, names)
+        if k < 3 { found[k] = Range { from, to: i } }
+        i = std.json.skip_ws(p, i)
+        let c = peek(p, i)
+        i += 1
+        if c == '}' { break }
+        if c != ',' { fail Bad {} }
+    }
+    if std.json.skip_ws(p, i) != p.len { fail Bad {} }
+    true
+}
+
+/// The byte at `i`, or 0, which starts no JSON token.
+@inline(always)
+priv fn peek(p: [u8], i: u64) -> u8 { if i < p.len { p[i] } else { 0 } }
+
+priv fn value(p: [u8], mut i: u64, depth: u64) fails { Bad } {
+    try { std.json.skip_value_at(p, mut i, depth)? } catch { std.json.Bad { .. } => fail Bad {} }
+}
+
+/// Which of `names` the string `p[r]` (quotes included) spells, or 3.
+priv fn which(p: [u8], r: Range, names: [[u8]; 3]) -> u64 {
+    // No name is over 8 bytes, and an escape spells one in at most six times its length.
+    if r.to - r.from > 50 { return 3 }
+    let plain: [u8; 50] = [0; 50]
+    let n = unescape(p, r, mut plain)
+    for k in 0..3u64 {
+        if names[k].len != 0 && same(plain[..n], names[k]) { return k }
+    }
+    3
+}
+
+@inline(always)
+pub fn is_string(p: [u8], r: Range) -> bool { r.to > r.from && p[r.from] == '"' }
+
+/// Decodes the string `p[r]`, which has been checked, into `dst` and returns its length.
+/// Unpaired surrogates become U+FFFD: they have no UTF-8 form. `dst` is at least as long as
+/// the range; no escape is shorter than what it stands for.
+pub fn unescape(p: [u8], r: Range, mut dst: [u8]) -> u64 requires r.to <= p.len {
+    let n: u64 = 0
+    let i = r.from + 1
+    while i + 1 < r.to {
+        let c = p[i]
+        if c != '\\' {
+            dst[n] = c
+            n += 1
+            i += 1
+            continue
+        }
+        let .Some(e) = std.json.decode_escape_at(p, i, .Replace) else { break }
+        n += try { std.bytes.encode_utf8_at(mut dst, n, e.cp)? } catch { std.Malformed { .. } => 0 }
+        i = e.next
+    }
+    n
+}
+
+@derive(Copy)
+pub enum Body {
+    /// Trimmed text at `dst[from..to]`.
+    Text(Range)
+    Malformed
+    Required
+    TooLong
+}
+
+pub const MAX_CHARS: u64 = 500
+
+/// Reads `{"body": "..."}` into `dst`, which is at least as long as `p`.
+pub fn read_body(p: [u8], mut dst: [u8]) -> Body {
+    if !std.bytes.is_valid_utf8(p) { return .Malformed }
+    let at = [Range {}; 3]
+    let object = try { members(p, ["body", "", ""], mut at)? } catch { Bad { .. } => return .Malformed }
+    if !object || !is_string(p, at[0]) { return .Required }
+    let end = unescape(p, at[0], mut dst)
+    let from: u64 = 0
+    while from < end {
+        let w = space(dst, from, end)
+        if w == 0 { break }
+        from += w
+    }
+    while end > from {
+        // Step back to the start of the last character.
+        let k = end - 1
+        while k > from && (dst[k] & 0xC0) == 0x80 { k -= 1 }
+        if space(dst, k, end) == 0 { break }
+        end = k
+    }
+    if from == end { return .Required }
+    let chars: u64 = 0
+    for k in from..end { if (dst[k] & 0xC0) != 0x80 { chars += 1 } }
+    if chars > MAX_CHARS { return .TooLong }
+    .Text(Range { from, to: end })
+}
+
+/// The length in bytes of the white-space character at `s[i]`, by JavaScript's `trim`; 0 if
+/// it is another character.
+priv fn space(s: [u8], i: u64, end: u64) -> u64 {
+    let c = s[i]
+    if c == ' ' || (c >= 0x09 && c <= 0x0D) { return 1 }
+    if c < 0xC2 { return 0 }
+    if c == 0xC2 { return if i + 1 < end && s[i + 1] == 0xA0 { 2 } else { 0 } }
+    if i + 2 >= end { return 0 }
+    let v = (s[i + 1].to_u32() << 8) | s[i + 2].to_u32()
+    let hit = match c {
+        0xE1 => v == 0x9A80 // U+1680
+        0xE2 => (v >= 0x8080 && v <= 0x808A) || v == 0x80A8 || v == 0x80A9 || v == 0x80AF || v == 0x819F
+        0xE3 => v == 0x8080 // U+3000
+        0xEF => v == 0xBBBF // U+FEFF
+        _ => false
+    }
+    if hit { 3 } else { 0 }
+}

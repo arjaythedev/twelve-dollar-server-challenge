@@ -1,0 +1,10 @@
+/// The feed server. build.sh compiles csrc/shim.c, with SQLite in it, to build/libtds.a.
+Package {
+    name: "feed"
+    src: "src"
+    entry: "feed.main"
+    ffi: Ffi {
+        symbols: ["tds_*"]
+        linux: Link { libs: ["tds", "m", "pthread"], lib_dirs: ["build"] }
+    }
+}

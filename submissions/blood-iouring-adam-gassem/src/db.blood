@@ -1,0 +1,231 @@
+/// The two reads, as walks over SQLite's own B-tree cursors. They follow the plans SQLite
+/// picks for SPEC.md's queries, on one snapshot of the database, and every request walks the
+/// tables for itself. SQL statements remain for everything else, in csrc/shim.c.
+namespace feed
+
+/// The server cannot start or go on.
+pub struct Fatal { why: str }
+
+const FEED: u64 = 20
+/// The most a record that is not in one piece can take: a body of 500 characters, or a user
+/// name far longer than any here.
+const SPILL: u64 = 262_144
+/// A snapshot is not kept longer than this: checkpoints cannot pass it.
+const SNAP_US: i64 = 100_000
+
+const POST_ID: Lit = lit("{\"id\":")
+const POST_BODY: Lit = lit(",\"body\":\"")
+const POST_CREATED: Lit = lit("\",\"created_at\":\"")
+const POST_AUTHOR: Lit = lit("\",\"author\":\"")
+const POST_LIKES: Lit = lit("\",\"like_count\":")
+
+pub struct Db {
+    posts: u64
+    recent: u64
+    likes: u64
+    /// Cursors on users. A post's author is looked up with the one its id picks, so that a
+    /// cursor often starts on or near the right page.
+    users: [u64; 32]
+    spill: u64
+    open: bool = false
+    opened: i64 = 0
+    /// A commit happened that the snapshot does not show.
+    stale: bool = false
+    /// On this snapshot the 20 newest posts by (created_at, id) are the last 20 rows of posts.
+    tail: bool = false
+    snaps: u64 = 0
+}
+
+@derive(Copy)
+pub enum Found { Yes, No, Error }
+
+pub fn Db.new(path: [u8], cache_kb: i32) -> Db needs { C } fails { Fatal } {
+    if C.reader_open(path, cache_kb) != 0 { fail Fatal { why: "cannot open the database at SQLITE_PATH" } }
+    let posts = cursor(
+        c"posts",
+        c"CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 500), created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))",
+        0,
+    )?
+    let recent = cursor(
+        c"posts_created_at_id_idx", c"CREATE INDEX posts_created_at_id_idx ON posts (created_at DESC, id DESC)", 2,
+    )?
+    let likes = cursor(c"likes_post_id_idx", c"CREATE INDEX likes_post_id_idx ON likes (post_id)", 1)?
+    let users: [u64; 32] = [0; 32]
+    for i in 0..32u64 {
+        users[i] = cursor(
+            c"users",
+            c"CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))",
+            0,
+        )?
+    }
+    let spill = C.map(2 * SPILL + 64)
+    Db { posts, recent, likes, users, spill }
+}
+
+priv fn cursor(name: std.ffi.CStr, expect: std.ffi.CStr, keys: i32) -> u64 needs { C } fails { Fatal } {
+    let root = C.root(name, expect)
+    if root == 0 { fail Fatal { why: "the database does not have the challenge's schema" } }
+    let c = C.cursor_new(root, keys)
+    if c == 0 { fail Fatal { why: "out of memory" } }
+    c
+}
+
+pub fn Db.close(mut d: Db) needs { C } {
+    if !d.open { return }
+    C.cursor_close(d.posts)
+    C.cursor_close(d.recent)
+    C.cursor_close(d.likes)
+    for c in d.users { C.cursor_close(c) }
+    let _ = C.read_end()
+    d.open = false
+}
+
+@inline(always)
+pub fn Db.outdated(d: Db, now: i64) -> bool { d.open && (d.stale || now - d.opened >= SNAP_US) }
+
+/// Makes sure the snapshot shows every commit that has been acknowledged.
+@inline
+pub fn Db.fresh(mut d: Db, now: i64) -> bool needs { C, std.Unsafe } {
+    if d.open && !d.outdated(now) { return true }
+    d.reopen(now)
+}
+
+@inline(never)
+priv fn Db.reopen(mut d: Db, now: i64) -> bool needs { C, std.Unsafe } {
+    d.close()
+    if C.read_begin() != 0 { return false }
+    let rc = C.cursor_open(d.posts) | C.cursor_open(d.recent) | C.cursor_open(d.likes)
+    for c in d.users { rc |= C.cursor_open(c) }
+    d.open = true
+    if rc != 0 {
+        d.close()
+        return false
+    }
+    d.stale = false
+    d.opened = now
+    d.snaps += 1
+    d.tail = d.check_tail()
+    true
+}
+
+/// Compares the head of posts_created_at_id_idx with the end of posts.
+priv fn Db.check_tail(d: Db) -> bool needs { C, std.Unsafe } {
+    let a = C.first(d.recent)
+    let b = C.last(d.posts)
+    let above: i64 = 0
+    for i in 0..FEED {
+        if a != 0 || b != 0 { return false }
+        let id = C.rowid(d.posts)
+        let s = record(d.recent, d.spill)
+        let r = Rec {}
+        if !r.decode(s, 2) || r.int(1) != id || (i > 0 && id != above - 1) { return false }
+        above = id
+        a = C.next(d.recent)
+        b = C.prev(d.posts)
+    }
+    true
+}
+
+@inline(always)
+priv fn record(c: u64, spill: u64) -> Span needs { C } {
+    let len: u32 = 0
+    let at = C.record(c, spill, SPILL.to_u32(), mut len)
+    if at == 0 { Span {} } else { Span { at, len: len.to_u64() } }
+}
+
+/// The post under the cursor `posts`, with `likes` likes. False on an error.
+@inline(always)
+@overflow(wrap)
+priv fn Db.post(d: Db, mut o: Out, id: i64, likes: u64) -> bool needs { C, std.Unsafe } {
+    let p = Rec {}
+    if !p.decode(record(d.posts, d.spill), 4) { return false }
+    let c = d.users[id.to_u64() & 31]
+    if C.seek(c, p.int(1)) != 0 { return false }
+    let u = Rec {}
+    if !u.decode(record(c, d.spill + SPILL), 2) { return false }
+    let body = p.text(2)
+    let created = p.text(3)
+    let name = u.text(1)
+    if !o.reserve((body.len + created.len + name.len) * 6 + 256) { return false }
+    o.lit(POST_ID)
+    o.num(id.to_u64())
+    o.lit(POST_BODY)
+    o.json(body)
+    o.lit(POST_CREATED)
+    if created.len == 24 { o.stamp(created.at) } else { o.json(created) }
+    o.lit(POST_AUTHOR)
+    o.json(name)
+    o.lit(POST_LIKES)
+    o.num(likes)
+    o.byte('}')
+    true
+}
+
+/// The number of likes of one post, from likes_post_id_idx.
+@inline
+priv fn Db.count(d: Db, id: i64, mut ok: bool) -> u64 needs { C, std.Unsafe } {
+    let n: u64 = 0
+    let rc = C.seek_ge(d.likes, id)
+    while rc == 0 && first_int(record(d.likes, d.spill)) == id {
+        n += 1
+        rc = C.next(d.likes)
+    }
+    if rc == 2 { ok = false }
+    n
+}
+
+pub fn Db.one(d: Db, mut o: Out, id: i64) -> Found needs { C, std.Unsafe } {
+    let rc = C.seek(d.posts, id)
+    if rc == 1 { return .No }
+    if rc != 0 { return .Error }
+    let ok = true
+    let n = d.count(id, mut ok)
+    if ok && d.post(mut o, id, n) { .Yes } else { .Error }
+}
+
+/// The 20 newest posts, separated by commas.
+@overflow(wrap)
+pub fn Db.feed(d: Db, mut o: Out) -> bool needs { C, std.Unsafe } {
+    if !d.tail { return d.feed_by_index(mut o) }
+    if C.last(d.posts) != 0 { return false }
+    let id = C.rowid(d.posts)
+    let low = id - (FEED - 1).to_i64()
+    // The likes of those 20 posts are neighbours in the index too: one walk counts them all.
+    let likes: [u64; 32] = [0; 32]
+    let rc = C.seek_ge(d.likes, low)
+    while rc == 0 {
+        let k = (first_int(record(d.likes, d.spill)) - low).to_u64()
+        if k < 32 { likes[k] += 1 }
+        rc = C.next(d.likes)
+    }
+    if rc != 1 { return false }
+    for i in 0..FEED {
+        if i > 0 {
+            if C.prev(d.posts) != 0 { return false }
+            o.byte(',')
+        }
+        let at = C.rowid(d.posts)
+        if at != id - i.to_i64() || !d.post(mut o, at, likes[(at - low).to_u64() & 31]) { return false }
+    }
+    true
+}
+
+/// The same for posts whose ids do not follow their times: the index gives the order.
+@inline(never)
+priv fn Db.feed_by_index(d: Db, mut o: Out) -> bool needs { C, std.Unsafe } {
+    let rc = C.first(d.recent)
+    for i in 0..FEED {
+        if rc != 0 { break }
+        let r = Rec {}
+        if !r.decode(record(d.recent, d.spill), 2) { return false }
+        let id = r.int(1)
+        if C.seek(d.posts, id) != 0 { return false }
+        let ok = true
+        let n = d.count(id, mut ok)
+        if !o.reserve(1) { return false }
+        if i > 0 { o.byte(',') }
+        if !ok || !d.post(mut o, id, n) { return false }
+        rc = C.next(d.recent)
+    }
+    rc != 2
+}

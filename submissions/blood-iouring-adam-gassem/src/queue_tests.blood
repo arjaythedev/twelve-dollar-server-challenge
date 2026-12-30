@@ -1,0 +1,75 @@
+namespace feed
+
+fn drain(mut q: Queue, now: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    q.advance(now)
+    let turn: u64 = 1
+    while q.len > 0 {
+        out.push(q.pop(now, turn).id)
+        turn += 1
+    }
+    assert q.late_len() == 0
+    out
+}
+
+test "the three classes and their orders" {
+    let t: i64 = 50_000_000
+    let q = Queue.new(t, 450_000, 900_000)
+    q.push(t, 1, 0)
+    q.push(t + 300_000, 3, 0)
+    q.push(t + 20_000, 2, 0)
+    q.push(t + 900_000, 6, 0)
+    q.push(t + 400_000, 4, 0)
+    q.push(t + 700_000, 5, 0)
+    let got = drain(mut q, t + 1_000_000)
+    assert got == [5, 6, 4, 3, 1, 2]
+    q.push(t + 1_000_000, 5, 0)
+    q.push(t - 1, 6, 0)
+    q.push(t + 500_000, 7, 0)
+    let again = drain(mut q, t + 1_000_000)
+    assert again == [5, 7, 6]
+}
+
+test "nothing is lost over long pauses" {
+    let t: i64 = 7_000_000
+    let q = Queue.new(t, 450_000, 900_000)
+    let pushed: u64 = 0
+    let popped: u64 = 0
+    let x: u64 = 88172645463325252
+    let now = t
+    for round in 0..4000u64 {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        now += (x % 40_000).to_i64()
+        if round % 500 == 499 { now += 5_000_000 }
+        for k in 0..x % 7 {
+            q.push(now - (((x >> 20) + k * 1_234_567) % 1_500_000).to_i64(), round.to_i64(), k.to_u32())
+            pushed += 1
+        }
+        q.advance(now)
+        for k in 0..std.num.min(q.len, (x >> 8) % 6) {
+            let it = q.pop(now, k)
+            assert it.id <= round.to_i64()
+            popped += 1
+        }
+        assert q.len == pushed - popped
+        assert q.late_len() <= q.len
+    }
+    popped += drain(mut q, now).len()
+    assert pushed == popped
+}
+
+test "late requests are not starved" {
+    let t: i64 = 10_000_000
+    let q = Queue.new(t, 450_000, 900_000)
+    q.push(t, 7, 0)
+    let now = t + 6_000_000
+    q.advance(now)
+    let seen: u64 = 99
+    for turn in 1..20u64 {
+        q.push(now, 1, 0)
+        if q.pop(now, turn).id == 7 { seen = std.num.min(seen, turn) }
+    }
+    assert seen == 8
+}

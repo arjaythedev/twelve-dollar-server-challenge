@@ -1,0 +1,70 @@
+/// The C half's entry points (csrc/shim.c). Addresses of memory Blood does not own cross as
+/// plain `u64` words; src/mem.blood is the only file that reads or writes through them.
+namespace feed
+
+@derive(Copy)
+@repr(C)
+pub struct RingInfo {
+    cqes: u64
+    bufs: u64
+    cq_mask: u32
+    ring_fd: u32
+}
+
+pub extern service C {
+    fn table_size() -> u32 = "tds_table_size";
+    fn ring_open(i: u32, sq: u32, cq: u32, table: u32, nbufs: u32, bufsize: u32, mut out: RingInfo) -> i32 = "tds_ring_open";
+    /// Submits ring `i`'s queue. With a timeout it also waits for `min` further completions;
+    /// with `harvest` it runs the ring's deferred work.
+    fn enter(i: u32, min: u32, timeout_us: u32, harvest: u32) -> i32 = "tds_enter";
+    fn sqe(i: u32) -> u64 = "tds_sqe";
+    fn cq_ready(i: u32) -> u32 = "tds_cq_ready";
+    fn cq_advance(i: u32, n: u32) = "tds_cq_advance";
+    fn buf_return(i: u32, bid: u32) = "tds_buf_return";
+    fn buf_publish(i: u32) = "tds_buf_publish";
+    /// `host` is NUL-terminated.
+    fn listen(@ptr host: [u8], port: i32, shared: i32) -> i32 = "tds_listen";
+
+    fn map(n: u64) -> u64 = "tds_map";
+    fn copy(dst: u64, src: u64, n: u64) = "tds_copy";
+    fn copy_out(@ptr mut dst: [u8], src: u64, n: u64) = "tds_copy_out";
+    fn copy_in(dst: u64, @ptr src: [u8], n: u64) = "tds_copy_in";
+    fn now_us() -> i64 = "tds_now_us";
+    fn unix_s() -> i64 = "tds_unix_s";
+    fn lock_code() -> u64 = "tds_lock_code";
+
+    /// `path` is NUL-terminated.
+    fn reader_open(@ptr path: [u8], cache_kb: i32) -> i32 = "tds_reader_open";
+    fn root(name: std.ffi.CStr, expect: std.ffi.CStr) -> i32 = "tds_root";
+    fn health() -> i32 = "tds_health";
+    fn read_begin() -> i32 = "tds_read_begin";
+    fn read_end() -> i32 = "tds_read_end";
+    fn cursor_new(root: i32, nkey: i32) -> u64 = "tds_cursor_new";
+    fn cursor_open(c: u64) -> i32 = "tds_cursor_open";
+    fn cursor_close(c: u64) = "tds_cursor_close";
+    /// Cursor steps return 0 on an entry, 1 if there is none and 2 on an error.
+    fn first(c: u64) -> i32 = "tds_first";
+    fn last(c: u64) -> i32 = "tds_last";
+    fn next(c: u64) -> i32 = "tds_next";
+    fn prev(c: u64) -> i32 = "tds_prev";
+    fn seek(c: u64, rowid: i64) -> i32 = "tds_seek";
+    fn seek_ge(c: u64, key: i64) -> i32 = "tds_seek_ge";
+    fn rowid(c: u64) -> i64 = "tds_rowid";
+    fn record(c: u64, scratch: u64, scratch_len: u32, mut len: u32) -> u64 = "tds_record";
+
+    fn writer_start(cache_kb: i32, restart_frames: u32) -> i32 = "tds_writer_start";
+    fn log_state() -> i32 = "tds_log_state";
+    fn write_start(ops: u64, n: u32) = "tds_write_start";
+    fn write_done() -> i32 = "tds_write_done";
+    fn efd_clear() = "tds_efd_clear";
+    fn stats(mut out: Stats) = "tds_stats";
+}
+
+@derive(Copy)
+@repr(C)
+pub struct Stats {
+    commits: u64 = 0
+    restarts: u64 = 0
+    frames: u64 = 0
+    backfilled: u64 = 0
+}

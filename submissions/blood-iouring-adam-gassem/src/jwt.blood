@@ -1,0 +1,89 @@
+/// Bearer tokens: HS256 JWTs, checked afresh on every request.
+namespace feed
+
+@derive(Copy)
+pub enum Verdict {
+    Ok
+    /// "invalid or expired token"
+    Invalid
+    /// "invalid token payload"
+    BadPayload
+}
+
+pub const MAX_TOKEN: u64 = 4096
+
+pub struct Jwt {
+    /// The key's two pads are hashed once; each token starts from a copy.
+    keyed: std.crypto.HmacSha256
+    part: Vec<u8>
+    /// After `Ok`: the user id, and the user name in `name[..name_len]`.
+    user: i64 = 0
+    name: Vec<u8>
+    name_len: u64 = 0
+}
+
+pub fn Jwt.new(secret: [u8]) -> Jwt {
+    Jwt { keyed: std.crypto.HmacSha256.new(secret), part: Vec.zeroed_u8(MAX_TOKEN), name: Vec.zeroed_u8(MAX_TOKEN) }
+}
+
+/// Unpadded base64url. A text that decodes in a second spelling is refused.
+priv fn b64(src: [u8], mut dst: [u8]) -> Option<u64> {
+    try { .Some(std.enc.base64_decode_into(src, .UrlNoPad, mut dst)?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn Jwt.verify(mut j: Jwt, tok: [u8], now: i64) -> Verdict {
+    // header "." payload "." signature, and a 32-byte signature is 43 characters.
+    let n = tok.len
+    if n > MAX_TOKEN || n < 46 { return .Invalid }
+    let signed = n - 44
+    if tok[signed] != '.' { return .Invalid }
+    let given: [u8; 32] = [0; 32]
+    if !(b64(tok[signed + 1..], mut given) is .Some(32)) { return .Invalid }
+    let mac: [u8; 32] = [0; 32]
+    let h = j.keyed.fork()
+    h.update(tok[..signed])
+    h.finish_into_wipe(mut mac)
+    if !std.crypto.ct_eq_fixed(mac, given) { return .Invalid }
+
+    // Only a holder of the key gets this far.
+    let dot = tok.find_byte(0, signed, '.')
+    if dot == signed { return .Invalid }
+    let at = [Range {}; 3]
+    let .Some(hn) = b64(tok[..dot], mut j.part) else { return .Invalid }
+    let head = j.part.view_of()[..hn]
+    if !object(head, ["alg", "", ""], mut at) || !same(head[at[0].from..at[0].to], "\"HS256\"") { return .Invalid }
+
+    let .Some(pn) = b64(tok[dot + 1..signed], mut j.part) else { return .Invalid }
+    let pay = j.part.view_of()[..pn]
+    if !object(pay, ["exp", "sub", "username"], mut at) { return .Invalid }
+    let exp = at[0]
+    let sub = at[1]
+    let name = at[2]
+    if !later(pay, exp, now) { return .Invalid }
+    if !is_string(pay, sub) || !is_string(pay, name) { return .BadPayload }
+    let id: [u8; 128] = [0; 128]
+    if sub.to - sub.from > 128 { return .BadPayload }
+    let k = unescape(pay, sub, mut id)
+    let user = digits(id, 0, k) ?? 0
+    if user == 0 { return .BadPayload }
+    j.user = user.to_i64()
+    j.name_len = unescape(pay, name, mut j.name)
+    .Ok
+}
+
+priv fn object(p: [u8], names: [[u8]; 3], mut at: [Range; 3]) -> bool {
+    if !std.bytes.is_valid_utf8(p) { return false }
+    try { members(p, names, mut at)? } catch { Bad { .. } => false }
+}
+
+/// Whether `p[r]` is a number greater than `now`.
+priv fn later(p: [u8], r: Range, now: i64) -> bool {
+    if r.to <= r.from { return false }
+    // The usual form: a plain integer.
+    if digits(p, r.from, r.to) is .Some(v) { return v.to_i64() > now }
+    let c = p[r.from]
+    if c < '0' || c > '9' { return false }
+    // A fraction or an exponent.
+    let v = try { std.num.parse_f64_bytes(p[r.from..r.to])? } catch { std.Malformed { .. } => return false }
+    v > now.to_f64()
+}

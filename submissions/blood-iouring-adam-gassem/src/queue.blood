@@ -1,0 +1,152 @@
+/// The reads that wait for an answer, and the order they are taken in.
+///
+/// Serving in plain order of arrival after a stall, or when requests come faster than they can
+/// be answered, passes the delay on from each request to the next until every one is late. So:
+///   1. requests younger than `good_us` go first, oldest first: all of them can be quick;
+///   2. then those younger than `late_us`, newest first: with the capacity that is left, as
+///      many as possible still avoid being very late;
+///   3. then the others in order, with a fixed share once they are STARVED_US old.
+namespace feed
+
+/// One pick in eight goes to the late ones once they are this old.
+const STARVED_US: i64 = 5_000_000
+/// Requests are kept by arrival time in steps of 2^13 us; 1024 steps are 8.4 s, more than
+/// `late_us` may be.
+const STEP: i64 = 13
+const STEPS: i64 = 1024
+
+@derive(Copy)
+pub struct Item {
+    since: i64 = 0
+    /// The post's id; 0 is the feed.
+    id: i64 = 0
+    conn: u32 = 0
+    /// Index + 1.
+    next: u32 = 0
+}
+
+@derive(Copy)
+struct List {
+    head: u32 = 0
+    tail: u32 = 0
+    n: u32 = 0
+}
+
+pub struct Queue {
+    items: Vec<Item>
+    free: u32 = 0
+    steps: [List; 1024] = [List {}; 1024]
+    good_us: i64
+    late_us: i64
+    /// Steps from `good` on are in the first class, those from `first` to `good` in the second.
+    good: i64
+    first: i64
+    /// No request of the first class is in a step before this one.
+    scan: i64
+    /// No request of the second class is in a step after this one.
+    back: i64
+    late: List = List {}
+    pub len: u64 = 0
+    /// How many of them are in the second class.
+    slow_len: u64 = 0
+}
+
+pub fn Queue.new(now: i64, good_us: i64, late_us: i64) -> Queue requires good_us <= late_us {
+    let good = (now - good_us) >> STEP
+    Queue { items: [], good_us, late_us, good, first: (now - late_us) >> STEP, scan: now >> STEP, back: good - 1 }
+}
+
+pub fn Queue.late_len(q: Queue) -> u64 { q.late.n.to_u64() }
+
+@inline
+fn slot(step: i64) -> u64 { (step & (STEPS - 1)).to_u64() }
+
+/// Puts the list `more`, which is not empty, at the end of `l`.
+fn Queue.join(mut q: Queue, l: List, more: List) -> List {
+    if l.tail == 0 { return more }
+    q.items[(l.tail - 1).to_u64()].next = more.head
+    List { head: l.head, tail: more.tail, n: l.n + more.n }
+}
+
+pub fn Queue.push(mut q: Queue, since: i64, id: i64, conn: u32) {
+    let k = q.free
+    if k == 0 {
+        q.items.push(Item {})
+        k = q.items.len().to_u32()
+    } else {
+        q.free = q.items[(k - 1).to_u64()].next
+    }
+    q.items[(k - 1).to_u64()] = Item { since, id, conn }
+    q.len += 1
+    let one = List { head: k, tail: k, n: 1 }
+    let step = since >> STEP
+    if step < q.first {
+        q.late = q.join(q.late, one)
+        return
+    }
+    q.steps[slot(step)] = q.join(q.steps[slot(step)], one)
+    if step >= q.good { q.scan = std.num.min(q.scan, step) } else {
+        q.slow_len += 1
+        q.back = std.num.max(q.back, step)
+    }
+}
+
+/// Moves every request to the class it is in at `now`.
+pub fn Queue.advance(mut q: Queue, now: i64) {
+    let good = std.num.max((now - q.good_us) >> STEP, q.good)
+    let first = std.num.max((now - q.late_us) >> STEP, q.first)
+    // After a pause longer than all the steps together, one round visits every one of them.
+    for step in std.num.max(q.good, good - STEPS)..good {
+        let n = q.steps[slot(step)].n
+        if n != 0 {
+            q.slow_len += n.to_u64()
+            q.back = step
+        }
+    }
+    for step in std.num.max(q.first, first - STEPS)..first {
+        let l = q.steps[slot(step)]
+        if l.n == 0 { continue }
+        q.late = q.join(q.late, l)
+        q.slow_len -= l.n.to_u64()
+        q.steps[slot(step)] = List {}
+    }
+    q.good = good
+    q.first = first
+    q.scan = std.num.max(q.scan, good)
+}
+
+/// Takes the next request to answer. `turn` counts up from one call to the next.
+pub fn Queue.pop(mut q: Queue, now: i64, turn: u64) -> Item requires q.len > 0 {
+    q.len -= 1
+    let late = q.late.n.to_u64()
+    if late != 0 && (q.len + 1 == late || (turn & 7 == 0 && now - q.items[(q.late.head - 1).to_u64()].since > STARVED_US)) {
+        let l = q.late
+        let it = q.take(mut l)
+        q.late = l
+        return it
+    }
+    let step = q.scan
+    if q.len + 1 == late + q.slow_len {
+        while q.steps[slot(q.back)].n == 0 { q.back -= 1 }
+        step = q.back
+        q.slow_len -= 1
+    } else {
+        while q.steps[slot(q.scan)].n == 0 { q.scan += 1 }
+        step = q.scan
+    }
+    let l = q.steps[slot(step)]
+    let it = q.take(mut l)
+    q.steps[slot(step)] = l
+    it
+}
+
+fn Queue.take(mut q: Queue, mut l: List) -> Item {
+    let k = l.head
+    let it = q.items[(k - 1).to_u64()]
+    l.n -= 1
+    l.head = it.next
+    if l.n == 0 { l = List {} }
+    q.items[(k - 1).to_u64()].next = q.free
+    q.free = k
+    it
+}

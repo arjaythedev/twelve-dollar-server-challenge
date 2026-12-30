@@ -1,0 +1,1006 @@
+/// The event loop: one thread that receives, parses, authenticates, reads and answers. It
+/// never waits for a disk write; csrc/shim.c has a thread for those.
+///
+/// One pass takes every completion there is, answers a bounded number of requests, and enters
+/// each ring once. A connection has one request in progress at a time, so answers leave in
+/// the order of the requests; bytes that arrive meanwhile wait in the connection's stash.
+namespace feed
+
+bundle Io = { C, std.Unsafe }
+
+const SQ: u32 = 2048
+const CQ: u32 = 16_384
+const BUFSIZE: u32 = 512
+const MAX_RINGS: u64 = 16
+const LISTENERS: u64 = 4
+/// Accepts in flight per listener.
+const ACCEPTS: u32 = 128
+
+/// Longer than any request, with room for the parser's 32-byte steps.
+const RX: u64 = 32_768
+const STASH_MAX: u64 = 262_144
+const STASH_ALL: u64 = 64 << 20
+
+const ARENA: u64 = 1 << 19
+/// An arena with less than this left is not written to: every answer fits.
+const ANSWER: u64 = 160 << 10
+const MAX_ARENAS: u64 = 256
+
+const BATCH: u32 = 65_536
+const BATCH_TEXT: u64 = 256 << 20
+/// A batch of this size does not wait for the window.
+const FULL: u32 = 512
+
+/// How long a connection the server is closing may take to read its last answer.
+const LINGER_US: i64 = 2_000_000
+const QUIET_PASSES: u32 = 25
+/// The longest a batch is held back for the log's restart.
+const HOLD_US: i64 = 400_000
+
+// user_data: conn(20) | arena(12) | len(24) | op(8)
+const OP_ACCEPT: u64 = 1
+const OP_RECV: u64 = 2
+const OP_SEND: u64 = 3
+const OP_CLOSE: u64 = 4
+const OP_SHUTDOWN: u64 = 5
+const OP_POLL: u64 = 6
+
+const OPEN: u8 = 1
+/// A request is in progress: queued, with the writer, or its answer is being sent.
+const BUSY: u8 = 2
+const ARMED: u8 = 4 // a receive is outstanding, or due on the `rearm` list
+const EOF: u8 = 8 // no more input
+const DEAD: u8 = 16 // the connection failed
+const LAST: u8 = 32 // close after this answer
+const CLOSING: u8 = 64 // this side has shut the connection down
+
+@derive(Copy)
+struct Conn {
+    flags: u8 = 0
+    /// Shutdowns under way. The kernel looks the place up in the table only when a worker gets
+    /// to it, so the place must not be free for another connection until they are done.
+    shuts: u8 = 0
+    /// Tells this connection from others in the same place.
+    life: u16 = 0
+    /// The arena of the answer being sent.
+    arena: u16 = 0
+    /// Index + 1 in `stashes`.
+    stash: u32 = 0
+    /// When input that found no free buffer arrived: the low 32 bits of the ms clock; 0 if none.
+    since: u32 = 0
+}
+
+@derive(Copy)
+struct Ring {
+    info: RingInfo
+    head: u32 = 0
+    live: u32 = 0
+    accepts: u32 = 0
+    polled: bool = false
+    /// What is in the completion queue arrived between these times.
+    from: i64 = 0
+    to: i64 = 0
+}
+
+@derive(Copy)
+struct Arena {
+    base: u64
+    /// Sends that read from it.
+    sends: u32 = 0
+    sealed: i64 = 0
+}
+
+/// Writes that are validated and wait for a transaction (see `struct op` in csrc/shim.c).
+@derive(Copy)
+struct Batch {
+    ops: u64
+    text: u64
+    n: u32 = 0
+    used: u64 = 0
+}
+const OP_SIZE: u64 = 72
+const LIKE: u32 = 1
+const CREATE: u32 = 2
+
+@derive(Copy)
+struct Linger {
+    until: i64
+    conn: u32
+    life: u16
+}
+
+@derive(Copy)
+pub struct Tune {
+    window_us: i64
+    good_us: i64
+    late_us: i64
+    wait_us: u32
+    wait_min: u32
+    budget: u64
+    rings: u64
+    table: u32
+    /// Receive buffers per ring, a power of two.
+    bufs: u32
+    stats: bool
+}
+
+@derive(Copy)
+struct Count {
+    passes: u64 = 0
+    reads: u64 = 0
+    writes: u64 = 0
+    batches: u64 = 0
+    late: u64 = 0
+    nobufs: u64 = 0
+    waits: u64 = 0
+    holds: u64 = 0
+    held_us: i64 = 0
+}
+
+pub struct Server {
+    db: Db
+    jwt: Jwt
+    tune: Tune
+    table: u32
+    rings: Vec<Ring>
+    /// By ring << 16 | slot.
+    conns: Vec<Conn>
+    lives: u16 = 0
+    listeners: [i32; 4]
+    accepts: [u32; 4]
+    /// No accepts are submitted before this time, after one failed.
+    accept_after: i64 = 0
+
+    out: Out
+    arena: u64 = 0
+    arenas: Vec<Arena>
+    free_arenas: Vec<u32>
+
+    queue: Queue
+    /// The estimated arrival of what is being received.
+    arrived: i64
+
+    pend: Batch
+    flight: Batch
+    writing: bool = false
+    write_at: i64 = 0
+    /// When the batch that waits for the log's restart was held back; 0 if none is.
+    held: i64 = 0
+    no_hold: i64 = 0
+    text: Vec<u8>
+
+    stashes: Vec<std.bytes.Bytes>
+    free_stashes: Vec<u32>
+    stashed: u64 = 0
+    /// By ring: connections whose receive found no buffer, in order of arrival.
+    rearm: [Vec<u32>; 16]
+    linger: Vec<Linger>
+    linger_head: u64 = 0
+
+    started: i64
+    now: i64
+    clock: i64
+    turn: u64 = 0
+    quiet: u32 = 0
+    efd: i32
+    efd_polled: bool = false
+    count: Count = Count {}
+}
+
+pub fn Server.new(path: [u8], host: [u8], port: i32, secret: [u8], cache_kb: i32, writer_kb: i32, restart: u32, tune: Tune) -> Server needs { Io } fails { Fatal } {
+    let limit = C.table_size()
+    let table = if tune.table != 0 { tune.table } else { limit }
+    if table < 256 { fail Fatal { why: "the open-file limit is too low" } }
+    let db = Db.new(path, cache_kb)?
+    let efd = C.writer_start(writer_kb, restart)
+    if efd < 0 { fail Fatal { why: "cannot start the writer" } }
+    let listeners: [i32; 4] = [-1; 4]
+    for i in 0..LISTENERS {
+        listeners[i] = C.listen(host, port, 1)
+        if listeners[i] < 0 { fail Fatal { why: "cannot listen on HOST:PORT (error ${0 - listeners[i]})" } }
+    }
+    let now = C.now_us()
+    let s = Server {
+        db: move db
+        jwt: Jwt.new(secret)
+        tune
+        table
+        rings: []
+        conns: []
+        listeners
+        accepts: [0; 4]
+        out: Out { at: 0, end: 0 }
+        arenas: []
+        free_arenas: []
+        queue: Queue.new(now, tune.good_us, tune.late_us)
+        arrived: now
+        pend: batch()
+        flight: batch()
+        text: Vec.zeroed_u8(MAX_BODY + 8)
+        stashes: []
+        free_stashes: []
+        rearm: [[], [], [], [], [], [], [], [], [], [], [], [], [], [], [], []]
+        linger: []
+        started: now
+        now
+        clock: C.unix_s()
+        efd
+    }
+    for _ in 0..std.num.max(tune.rings, 1) {
+        if !s.open_ring() {
+            if s.rings.len() == 0 { fail Fatal { why: "cannot set up io_uring" } }
+            break
+        }
+    }
+    s.next_arena()
+    s
+}
+
+fn batch() -> Batch needs { C } {
+    let ops = C.map(BATCH.to_u64() * OP_SIZE)
+    let text = C.map(BATCH_TEXT)
+    Batch { ops, text }
+}
+
+pub fn Server.run(mut s: Server) needs { Io, std.sys.Stdio } {
+    let rx = Vec.zeroed_u8(RX + 64)
+    let report = s.now + 1_000_000
+    while true {
+        s.now = C.now_us()
+        s.clock = C.unix_s()
+        s.count.passes += 1
+        let seen: u64 = 0
+        for r in 0..s.rings.len() { seen += s.harvest(r, mut rx) }
+        if s.writing && C.write_done() != 0 {
+            s.finish_writes(mut rx)
+            seen += 1
+        }
+        s.maybe_write()
+        let done = s.answer()
+        s.pump()
+        s.expire()
+        if s.tune.stats && s.now >= report {
+            report = s.now + 1_000_000
+            s.report()
+        }
+        s.enter(seen + done)
+    }
+}
+
+/// Submits everything, and waits if there is nothing to do.
+fn Server.enter(mut s: Server, work: u64) needs { Io } {
+    // A ring takes in what has arrived when it is entered, and ring 0 also while it waits.
+    let t = C.now_us()
+    for r in 1..s.rings.len() {
+        s.rings[r].from = s.rings[r].to
+        s.rings[r].to = t
+        let _ = C.enter(r.to_u32(), 0, 0, 1)
+    }
+    s.rings[0].from = s.rings[0].to
+    let ready = s.queue.len != 0
+    for r in 0..s.rings.len() { ready = ready || C.cq_ready(r.to_u32()) >= s.tune.wait_min }
+    if ready {
+        s.quiet = 0
+        let _ = C.enter(0, 0, 0, 1)
+        return
+    }
+    if work != 0 || s.writing || s.pend.n != 0 { s.quiet = 0 } else { s.quiet += 1 }
+    // With nothing to read, an outdated snapshot would only be in the way of the writer's
+    // restart of the log.
+    if s.db.outdated(s.now) { s.db.close() }
+    if s.quiet < QUIET_PASSES {
+        s.count.waits += 1
+        let _ = C.enter(0, s.tune.wait_min, s.tune.wait_us, 1)
+        return
+    }
+    // Quiet. Let go of the snapshot, watch the other rings from ring 0 and sleep.
+    s.db.close()
+    for r in 1..s.rings.len() {
+        if !s.rings[r].polled {
+            s.rings[r].polled = true
+            s.poll(s.rings[r].info.ring_fd, r)
+        }
+    }
+    if !s.efd_polled {
+        s.efd_polled = true
+        s.poll(s.efd.to_u32(), 0)
+    }
+    let _ = C.enter(0, 0, 0, 0)
+    let _ = C.enter(0, 1, 200_000, 1)
+}
+
+fn Server.poll(mut s: Server, fd: u32, who: u64) needs { Io } {
+    let q = C.sqe(0)
+    wr8(q, 6)
+    wr32(q + 4, fd)
+    wr32(q + 28, 1)
+    wr64(q + 32, OP_POLL << 56 | who)
+}
+
+fn Server.report(mut s: Server) needs { Io, std.sys.Stdio } {
+    let c = s.count
+    let live: u64 = 0
+    for r in s.rings { live += r.live.to_u64() }
+    let st = Stats {}
+    C.stats(mut st)
+    let snaps = s.db.snaps
+    let tail = s.db.tail
+    let queued = s.queue.len
+    let arenas = s.arenas.len()
+    let free = s.free_arenas.len()
+    std.sys.Stdio.eprintln(
+        "conns $live reads ${c.reads} writes ${c.writes} batches ${c.batches} passes ${c.passes} waits ${c.waits} late ${c.late} nobufs ${c.nobufs} queued $queued snaps $snaps tail $tail arenas $arenas/$free wal ${st.frames}/${st.backfilled} restarts ${st.restarts}  holds ${c.holds} held ${c.held_us} us",
+    )
+    s.count = Count {}
+    s.db.snaps = 0
+}
+
+// ---- rings and connections
+
+fn Server.open_ring(mut s: Server) -> bool needs { C } {
+    let r = s.rings.len()
+    if r >= MAX_RINGS { return false }
+    let info = RingInfo { cqes: 0, bufs: 0, cq_mask: 0, ring_fd: 0 }
+    if C.ring_open(r.to_u32(), SQ, CQ, s.table, s.tune.bufs, BUFSIZE, mut info) != 0 { return false }
+    s.rings.push(Ring { info, from: s.now, to: s.now })
+    s.conns.append_copy(Vec.filled(1 << 16, Conn {}))
+    true
+}
+
+@inline(always)
+fn ring_of(c: u32) -> u32 { c >> 16 }
+
+/// Fills a submission entry for the connection's fixed file.
+@inline(always)
+@overflow(wrap)
+fn entry(c: u32, opcode: u8, ud: u64) -> u64 needs { Io } {
+    let q = C.sqe(c >> 16)
+    wr8(q, opcode)
+    wr8(q + 1, 1)
+    wr32(q + 4, c & 0xFFFF)
+    wr64(q + 32, ud | c.to_u64())
+    q
+}
+
+fn Server.arm(mut s: Server, c: u32) needs { Io } {
+    s.conns[c.to_u64()].flags |= ARMED
+    let q = entry(c, 27, OP_RECV << 56)
+    wr8(q + 1, 1 | 32)
+    wr16(q + 2, 2)
+}
+
+/// Keeps accepts in flight on every listener, on the first ring with room.
+fn Server.pump(mut s: Server) needs { Io } {
+    if s.now < s.accept_after { return }
+    for l in 0..LISTENERS {
+        while s.accepts[l] < ACCEPTS {
+            let r = s.roomy()
+            if r == MAX_RINGS { return }
+            s.rings[r].accepts += 1
+            s.accepts[l] += 1
+            let q = C.sqe(r.to_u32())
+            wr8(q, 13)
+            wr32(q + 4, s.listeners[l].to_u32())
+            wr32(q + 44, 0xFFFF_FFFF)
+            wr64(q + 32, OP_ACCEPT << 56 | l)
+        }
+    }
+}
+
+fn Server.roomy(mut s: Server) -> u64 needs { Io } {
+    for r in 0..s.rings.len() {
+        if s.rings[r].live + s.rings[r].accepts < s.table { return r }
+    }
+    if s.open_ring() { s.rings.len() - 1 } else { MAX_RINGS }
+}
+
+/// Handles every completion that ring `r` has. Returns how many there were.
+fn Server.harvest(mut s: Server, r: u64, mut rx: Vec<u8>) -> u64 needs { Io } {
+    let n = C.cq_ready(r.to_u32())
+    if n == 0 {
+        if r == 0 { s.rings[0].to = s.now }
+        return s.rearm_some(r)
+    }
+    let info = s.rings[r].info
+    let head = s.rings[r].head
+    let high = r.to_u32() << 16
+    // Completions are in the order the data came, some time between the last two entries.
+    // Spreading them evenly tells how long each has waited, which matters after a stall.
+    let from = s.rings[r].from
+    let gap = (if r == 0 { s.now } else { s.rings[r].to }) - from
+    for i in 0..n {
+        s.arrived = from + gap * i.to_i64() / n.to_i64()
+        let e = info.cqes + ((head.wrapping_add(i)) & info.cq_mask).to_u64() * 16
+        let ud = rd64(e)
+        let res = rd32(e + 8).to_i32()
+        let flags = rd32(e + 12)
+        let c = (ud & 0xF_FFFF).to_u32()
+        match ud >> 56 {
+            OP_SEND => s.sent(c, ud, res, mut rx)
+            OP_RECV => s.received(c, info.bufs, res, flags, mut rx)
+            OP_ACCEPT => s.accepted(r, c.to_u64(), high, res)
+            OP_CLOSE => {
+                s.conns[c.to_u64()] = Conn {}
+                s.rings[r].live -= 1
+            }
+            OP_SHUTDOWN => {
+                s.conns[c.to_u64()].shuts -= 1
+                s.settle(c)
+            }
+            OP_POLL => {
+                if c == 0 {
+                    s.efd_polled = false
+                    C.efd_clear()
+                } else {
+                    s.rings[c.to_u64()].polled = false
+                }
+            }
+            _ => {}
+        }
+    }
+    s.rings[r].head = head.wrapping_add(n)
+    if r == 0 { s.rings[0].to = s.now }
+    C.cq_advance(r.to_u32(), n)
+    C.buf_publish(r.to_u32())
+    let _ = s.rearm_some(r)
+    n.to_u64()
+}
+
+/// Starts receives that found no buffer again, no more of them than there are buffers. The
+/// newest go first: after a long stall they are the ones that can still be on time.
+fn Server.rearm_some(mut s: Server, r: u64) -> u64 needs { Io } {
+    let len = s.rearm[r].len()
+    if len == 0 { return 0 }
+    let n = std.num.min(len, (s.tune.bufs / 2).to_u64())
+    for k in len - n..len { s.arm(s.rearm[r][k]) }
+    s.rearm[r].truncate(len - n)
+    n
+}
+
+fn Server.accepted(mut s: Server, r: u64, l: u64, high: u32, res: i32) needs { Io } {
+    s.rings[r].accepts -= 1
+    s.accepts[l] -= 1
+    if res < 0 {
+        // ECONNABORTED is about one connection; anything else would fail again at once.
+        if res != -103 { s.accept_after = s.now + 10_000 }
+        return
+    }
+    s.rings[r].live += 1
+    let c = high | res.to_u32()
+    s.lives = s.lives.wrapping_add(1)
+    s.conns[c.to_u64()] = Conn { flags: OPEN, life: s.lives }
+    s.arm(c)
+}
+
+fn Server.received(mut s: Server, c: u32, bufs: u64, res: i32, flags: u32, mut rx: Vec<u8>) needs { Io } {
+    if flags & 1 != 0 {
+        let bid = flags >> 16
+        if res > 0 {
+            s.take(c, bufs + bid.to_u64() * BUFSIZE.to_u64(), std.num.min(res.to_u64(), BUFSIZE.to_u64()), mut rx)
+        }
+        C.buf_return(ring_of(c), bid)
+    }
+    if flags & 2 != 0 { return }
+    if res > 0 || res == -105 {
+        // The buffers ran out, or the kernel ended the multishot receive by itself.
+        if res < 0 {
+            s.count.nobufs += 1
+            s.conns[c.to_u64()].since = std.num.max((s.arrived / 1000).to_u32(), 1)
+        }
+        // It still counts as armed: the connection cannot be closed while it is on this list.
+        s.rearm[ring_of(c).to_u64()].push(c)
+        return
+    }
+    s.conns[c.to_u64()].flags &= ~ARMED
+    s.conns[c.to_u64()].flags |= if res == 0 { EOF } else { EOF | DEAD }
+    s.settle(c)
+}
+
+/// Closes the connection once nothing refers to it any more.
+fn Server.settle(mut s: Server, c: u32) needs { Io } {
+    let k = s.conns[c.to_u64()]
+    if k.flags & (BUSY | ARMED) != 0 || k.flags & (EOF | DEAD) == 0 || k.flags & OPEN == 0 || k.shuts != 0 { return }
+    s.drop_stash(c)
+    s.conns[c.to_u64()].flags = CLOSING
+    let q = C.sqe(ring_of(c))
+    wr8(q, 19)
+    wr32(q + 44, (c & 0xFFFF) + 1)
+    wr64(q + 32, OP_CLOSE << 56 | c.to_u64())
+}
+
+/// Shuts the connection down: 1 is this side only, 2 is both.
+fn Server.shut(mut s: Server, c: u32, how: u32) needs { Io } {
+    s.conns[c.to_u64()].flags |= CLOSING
+    s.conns[c.to_u64()].shuts += 1
+    let q = entry(c, 34, OP_SHUTDOWN << 56)
+    wr32(q + 24, how)
+}
+
+fn Server.kill(mut s: Server, c: u32) needs { Io } {
+    s.conns[c.to_u64()].flags |= DEAD
+    s.drop_stash(c)
+    if s.conns[c.to_u64()].flags & ARMED != 0 { s.shut(c, 2) }
+    s.settle(c)
+}
+
+fn Server.expire(mut s: Server) needs { Io } {
+    while s.linger_head < s.linger.len() && s.linger[s.linger_head].until <= s.now {
+        let c = s.linger[s.linger_head].conn
+        let life = s.linger[s.linger_head].life
+        s.linger_head += 1
+        let f = s.conns[c.to_u64()].flags
+        if s.conns[c.to_u64()].life == life && f & OPEN != 0 && f & CLOSING != 0 && f & ARMED != 0 { s.shut(c, 2) }
+    }
+    if s.linger_head == s.linger.len() && s.linger_head != 0 {
+        s.linger.clear()
+        s.linger_head = 0
+    }
+}
+
+// ---- input
+
+/// `n` new bytes at `at`.
+fn Server.take(mut s: Server, c: u32, at: u64, n: u64, mut rx: Vec<u8>) needs { Io } {
+    let k = s.conns[c.to_u64()]
+    if k.flags & (DEAD | CLOSING | LAST) != 0 { return }
+    C.copy_out(mut rx, at, n)
+    if k.since != 0 {
+        s.arrived = s.now - (s.now / 1000).to_u32().wrapping_sub(k.since).to_i64() * 1000
+        s.conns[c.to_u64()].since = 0
+    }
+    if k.flags & BUSY == 0 && k.stash == 0 {
+        let used = s.request(c, rx, n)
+        if used < n && s.conns[c.to_u64()].flags & (DEAD | CLOSING | LAST) == 0 { s.keep(c, rx.view_of()[used..n]) }
+        return
+    }
+    s.keep(c, rx.view_of()[..n])
+    if k.flags & BUSY == 0 { s.resume(c, mut rx) }
+}
+
+fn Server.keep(mut s: Server, c: u32, bytes: [u8]) needs { Io } {
+    let k = s.conns[c.to_u64()].stash
+    if k == 0 {
+        let fresh = s.stashes.len().to_u32()
+        k = (s.free_stashes.pop() ?? fresh) + 1
+        if k - 1 == fresh { s.stashes.push(std.bytes.Bytes.new()) }
+        s.conns[c.to_u64()].stash = k
+    }
+    let i = (k - 1).to_u64()
+    if s.stashes[i].len() + bytes.len > STASH_MAX || s.stashed + bytes.len > STASH_ALL {
+        s.kill(c)
+        return
+    }
+    s.stashes[i].push_bytes(bytes)
+    s.stashed += bytes.len
+}
+
+fn Server.drop_stash(mut s: Server, c: u32) {
+    let k = s.conns[c.to_u64()].stash
+    if k == 0 { return }
+    let i = (k - 1).to_u64()
+    s.stashed -= s.stashes[i].len()
+    s.stashes[i] = std.bytes.Bytes.new()
+    s.free_stashes.push(k - 1)
+    s.conns[c.to_u64()].stash = 0
+}
+
+/// Goes on with the bytes in the connection's stash.
+fn Server.resume(mut s: Server, c: u32, mut rx: Vec<u8>) needs { Io } {
+    let k = s.conns[c.to_u64()].stash
+    if k == 0 { return }
+    let i = (k - 1).to_u64()
+    let n = std.num.min(s.stashes[i].len(), RX)
+    let _ = std.slice.copy_bytes(mut rx, s.stashes[i].view_range(0, n))
+    let used = s.request(c, rx, n)
+    if s.conns[c.to_u64()].stash == 0 { return }
+    s.stashes[i].consume(used)
+    s.stashed -= used
+    if s.stashes[i].len() == 0 { s.drop_stash(c) }
+}
+
+/// Starts the request at the head of `rx[..n]`, if it is all there. Returns its length.
+fn Server.request(mut s: Server, c: u32, rx: [u8], n: u64) -> u64 needs { Io } {
+    let r = Req {}
+    match parse_request(rx, 0, n, mut r) {
+        .Incomplete => return 0
+        .Complete => {}
+        .Bad => {
+            s.refuse(c, "400 Bad Request", "{\"error\":\"bad request\"}")
+            return n
+        }
+        .TooLarge => {
+            s.refuse(c, "413 Content Too Large", "{\"error\":\"request too large\"}")
+            return n
+        }
+    }
+    s.conns[c.to_u64()].flags |= if r.close { BUSY | LAST } else { BUSY }
+    match route(rx, r) {
+        .Feed => s.queue.push(s.arrived, 0, c)
+        .Post(0) => s.error(c, "400 Bad Request", "{\"error\":\"invalid post id\"}")
+        .Post(id) => s.queue.push(s.arrived, id, c)
+        .Create => s.create(c, rx, r)
+        .Like(id) => s.like(c, rx, r, id)
+        .Health => s.health(c)
+        .Unknown => s.error(c, "404 Not Found", "{\"error\":\"not found\"}")
+    }
+    r.next
+}
+
+/// Answers what cannot be parsed. Nothing after it can be trusted, so the connection ends.
+fn Server.refuse(mut s: Server, c: u32, status: str, body: str) needs { Io } {
+    s.conns[c.to_u64()].flags |= BUSY | LAST
+    s.drop_stash(c)
+    s.error(c, status, body)
+}
+
+/// True if the token is good; else the request has been answered.
+fn Server.auth(mut s: Server, c: u32, rx: [u8], r: Req) -> bool needs { Io } {
+    if !r.bearer {
+        s.error(c, "401 Unauthorized", "{\"error\":\"missing bearer token\"}")
+        return false
+    }
+    match s.jwt.verify(rx[r.token.from..r.token.to], s.clock) {
+        .Ok => return true
+        .Invalid => s.error(c, "401 Unauthorized", "{\"error\":\"invalid or expired token\"}")
+        .BadPayload => s.error(c, "401 Unauthorized", "{\"error\":\"invalid token payload\"}")
+    }
+    false
+}
+
+fn Server.like(mut s: Server, c: u32, rx: [u8], r: Req, id: i64) needs { Io } {
+    if !s.auth(c, rx, r) { return }
+    if id == 0 {
+        s.error(c, "400 Bad Request", "{\"error\":\"invalid post id\"}")
+        return
+    }
+    s.push_op(c, LIKE, id, rx[0..0])
+}
+
+fn Server.create(mut s: Server, c: u32, rx: [u8], r: Req) needs { Io } {
+    if !s.auth(c, rx, r) { return }
+    match read_body(rx[r.body.from..r.body.to], mut s.text) {
+        .Text(t) => {
+            let body = std.slice.to_vec<u8>(s.text.view_of()[t.from..t.to])
+            s.push_op(c, CREATE, 0, body)
+        }
+        .Malformed => s.error(c, "400 Bad Request", "{\"error\":\"malformed JSON body\"}")
+        .Required => s.error(c, "400 Bad Request", "{\"error\":\"body is required\"}")
+        .TooLong => s.error(c, "400 Bad Request", "{\"error\":\"body must be at most 500 characters\"}")
+    }
+}
+
+fn Server.push_op(mut s: Server, c: u32, kind: u32, post: i64, body: [u8]) needs { Io } {
+    let b = s.pend
+    if b.n == BATCH || BATCH_TEXT - b.used < body.len + s.jwt.name_len {
+        s.error(c, "500 Internal Server Error", "{\"error\":\"internal server error\"}")
+        return
+    }
+    let o = b.ops + b.n.to_u64() * OP_SIZE
+    let text = b.text + b.used
+    let name: u64 = 0
+    if kind == CREATE {
+        name = s.jwt.name_len
+        C.copy_in(text, body, body.len)
+        C.copy_in(text + body.len, s.jwt.name, name)
+    }
+    wr64(o, text)
+    wr64(o + 8, s.jwt.user.to_u64())
+    wr64(o + 16, post.to_u64())
+    wr32(o + 24, body.len.to_u32())
+    wr32(o + 28, name.to_u32())
+    wr32(o + 32, kind)
+    wr32(o + 36, 0)
+    wr32(o + 64, c)
+    s.pend.n = b.n + 1
+    s.pend.used = b.used + body.len + name
+}
+
+// ---- answers
+
+const OK: Lit = lit("HTTP/1.1 200 OK\r\n")
+const CREATED: Lit = lit("HTTP/1.1 201 Created\r\n")
+const TYPE: Lit = lit("Content-Type: application/json\r\n")
+const LENGTH: Lit = lit("Content-Length:       \r\n")
+const CLOSE: Lit = lit("Connection: close\r\n")
+const CRLF: Lit = lit("\r\n")
+
+/// Where an answer starts, where its length goes and where its body starts.
+@derive(Copy)
+struct Mark {
+    from: u64
+    length: u64
+    body: u64
+}
+
+@inline(always)
+@overflow(wrap)
+fn Server.begin(mut s: Server, c: u32, status: Lit) -> Mark needs { Io } {
+    if s.out.end < s.out.at + ANSWER { s.roll() }
+    let from = s.out.at
+    s.out.full = false
+    s.out.lit(status)
+    s.head(c, from)
+}
+
+@inline(always)
+@overflow(wrap)
+fn Server.head(mut s: Server, c: u32, from: u64) -> Mark needs { Io } {
+    s.out.lit(TYPE)
+    s.out.lit(LENGTH)
+    let length = s.out.at - 2
+    if s.conns[c.to_u64()].flags & LAST != 0 { s.out.lit(CLOSE) }
+    s.out.lit(CRLF)
+    Mark { from, length, body: s.out.at }
+}
+
+/// Fills in the length and sends the answer.
+@inline(always)
+@overflow(wrap)
+fn Server.finish(mut s: Server, c: u32, m: Mark) needs { Io } {
+    let n = s.out.at - m.body
+    let p = m.length
+    // The number ends where the field does; the blanks before it are optional white space.
+    while true {
+        p -= 1
+        wr8(p, (n % 10 + '0').to_u8())
+        n = n / 10
+        if n == 0 { break }
+    }
+    let len = s.out.at - m.from
+    let a = s.arena
+    s.arenas[a].sends += 1
+    s.conns[c.to_u64()].arena = a.to_u16()
+    let q = entry(c, 26, OP_SEND << 56 | len << 32 | a << 20)
+    wr64(q + 16, m.from)
+    wr32(q + 24, len.to_u32())
+    wr32(q + 28, 0x4100)
+}
+
+@inline(never)
+fn Server.error(mut s: Server, c: u32, status: str, body: str) needs { Io } {
+    if s.out.end < s.out.at + ANSWER { s.roll() }
+    let from = s.out.at
+    s.out.full = false
+    s.out.bytes("HTTP/1.1 ")
+    s.out.bytes(status)
+    s.out.bytes("\r\n")
+    let m = s.head(c, from)
+    s.out.bytes(body)
+    s.finish(c, m)
+}
+
+fn Server.failed(mut s: Server, c: u32) needs { Io } {
+    s.error(c, "500 Internal Server Error", "{\"error\":\"internal server error\"}")
+}
+
+fn Server.health(mut s: Server, c: u32) needs { Io } {
+    if C.health() == 0 {
+        s.error(
+            c, "503 Service Unavailable", "{\"status\":\"degraded\",\"db\":\"unreachable\",\"error\":\"SELECT 1 failed\"}",
+        )
+        return
+    }
+    let m = s.begin(c, OK)
+    s.out.bytes("{\"status\":\"ok\",\"db\":\"ok\",\"uptime_s\":")
+    s.out.num(((s.now - s.started) / 1_000_000).to_u64())
+    s.out.byte('}')
+    s.finish(c, m)
+}
+
+/// Moves on to an arena with room.
+@inline(never)
+fn Server.roll(mut s: Server) needs { C } {
+    s.arenas[s.arena].sealed = s.now
+    if s.arenas[s.arena].sends == 0 { s.free_arenas.push(s.arena.to_u32()) }
+    s.next_arena()
+}
+
+fn Server.next_arena(mut s: Server) needs { C } {
+    let a = s.free_arenas.pop() ?? s.arenas.len().to_u32()
+    s.arena = a.to_u64()
+    if s.arena == s.arenas.len() { s.arenas.push(Arena { base: C.map(ARENA) }) }
+    let base = s.arenas[s.arena].base
+    s.out = Out { at: base, end: base + ARENA - SLACK }
+}
+
+/// Every arena waits for clients that send requests and do not read the answers. Drops the
+/// ones the oldest arena waits for, one arena every second.
+@inline(never)
+fn Server.unblock(mut s: Server) needs { Io } {
+    let old = s.arena
+    for a in 0..s.arenas.len() {
+        if s.arenas[a].sends != 0 && a != s.arena && (old == s.arena || s.arenas[a].sealed < s.arenas[old].sealed) { old = a }
+    }
+    if old == s.arena || s.now - s.arenas[old].sealed < 1_000_000 { return }
+    for i in 0..s.conns.len() {
+        let k = s.conns[i]
+        if k.flags & BUSY != 0 && k.flags & CLOSING == 0 && k.arena.to_u64() == old {
+            s.conns[i].flags |= DEAD
+            s.shut(i.to_u32(), 2)
+        }
+    }
+    s.arenas[old].sealed = s.now
+}
+
+/// A send has finished.
+fn Server.sent(mut s: Server, c: u32, ud: u64, res: i32, mut rx: Vec<u8>) needs { Io } {
+    let a = (ud >> 20) & 0xFFF
+    s.arenas[a].sends -= 1
+    if s.arenas[a].sends == 0 {
+        if a != s.arena { s.free_arenas.push(a.to_u32()) }
+        else { s.out.at = s.arenas[a].base }
+    }
+    s.release(c, res >= 0 && res.to_u64() == ((ud >> 32) & 0xFF_FFFF), mut rx)
+}
+
+/// The connection's request is over; `ok` says whether its answer went out whole.
+fn Server.release(mut s: Server, c: u32, ok: bool, mut rx: Vec<u8>) needs { Io } {
+    let i = c.to_u64()
+    s.conns[i].flags &= ~BUSY
+    let k = s.conns[i]
+    if !ok || k.flags & DEAD != 0 {
+        s.kill(c)
+        return
+    }
+    if k.flags & LAST != 0 {
+        if k.flags & ARMED != 0 {
+            s.shut(c, 1)
+            s.linger.push(Linger { until: s.now + LINGER_US, conn: c, life: k.life })
+        }
+        s.settle(c)
+        return
+    }
+    if k.stash != 0 {
+        s.arrived = s.now
+        s.resume(c, mut rx)
+    }
+    s.settle(c)
+}
+
+// ---- reads
+
+const FEED_OPEN: Lit = lit("{\"posts\":[")
+const POST_OPEN: Lit = lit("{\"post\":")
+
+/// Answers up to `budget` queued reads, each with its own walk over the current snapshot.
+fn Server.answer(mut s: Server) -> u64 needs { Io } {
+    let n = std.num.min(s.queue.len, s.tune.budget)
+    if n == 0 { return 0 }
+    if s.free_arenas.len() == 0 && s.arenas.len() >= MAX_ARENAS && s.out.end - s.out.at < ANSWER {
+        s.unblock()
+        return 0
+    }
+    let ok = s.db.fresh(s.now)
+    s.queue.advance(s.now)
+    s.count.late = std.num.max(s.count.late, s.queue.late_len())
+    for _ in 0..n {
+        s.turn += 1
+        let it = s.queue.pop(s.now, s.turn)
+        let c = it.conn
+        if s.conns[c.to_u64()].flags & DEAD != 0 {
+            s.conns[c.to_u64()].flags &= ~BUSY
+            s.settle(c)
+            continue
+        }
+        if !ok {
+            s.failed(c)
+            continue
+        }
+        let m = s.begin(c, OK)
+        let found: Found = .Yes
+        if it.id == 0 {
+            s.out.lit(FEED_OPEN)
+            if !s.db.feed(mut s.out) { found = .Error }
+            s.out.byte(']')
+        } else {
+            s.out.lit(POST_OPEN)
+            found = s.db.one(mut s.out, it.id)
+        }
+        s.out.byte('}')
+        if found is .Yes && !s.out.full {
+            s.finish(c, m)
+        } else {
+            // Nothing has been sent; write over it.
+            s.out.at = m.from
+            if found is .No { s.error(c, "404 Not Found", "{\"error\":\"post not found\"}") } else { s.failed(c) }
+        }
+    }
+    s.count.reads += n
+    n
+}
+
+// ---- writes
+
+/// Hands the waiting writes to the writer, as one transaction, when it is idle and either a
+/// window has passed since the last one or the batch is large. A write that finds everything
+/// idle does not wait.
+fn Server.maybe_write(mut s: Server) needs { C } {
+    if s.pend.n == 0 || s.writing { return }
+    if s.now - s.write_at < s.tune.window_us && s.pend.n < FULL { return }
+    if s.now >= s.no_hold {
+        let log = C.log_state()
+        if log == 1 {
+            if s.held == 0 { s.held = s.now }
+            if s.now - s.held < HOLD_US { return }
+        }
+        // This batch starts the log over, if no snapshot stands in its way.
+        if log == 2 { s.db.close() }
+        if log != 0 { s.no_hold = s.now + 1_000_000 }
+        if s.held != 0 {
+            s.count.holds += 1
+            s.count.held_us += s.now - s.held
+            s.held = 0
+        }
+    }
+    let b = s.pend
+    s.pend = s.flight
+    s.pend.n = 0
+    s.pend.used = 0
+    s.flight = b
+    s.writing = true
+    s.write_at = s.now
+    C.write_start(b.ops, b.n)
+    s.count.batches += 1
+    s.count.writes += b.n.to_u64()
+}
+
+const LIKED: Lit = lit("{\"liked\":true,\"already_liked\":")
+const LIKED_ID: Lit = lit(",\"post_id\":")
+
+/// The transaction has ended: answers its requests.
+fn Server.finish_writes(mut s: Server, mut rx: Vec<u8>) needs { Io } {
+    s.writing = false
+    // No read answered from here on may miss what these answers confirm.
+    s.db.stale = true
+    let b = s.flight
+    for i in 0..b.n.to_u64() {
+        let o = b.ops + i * OP_SIZE
+        let c = rd32(o + 64)
+        let result = rd32(o + 36)
+        if s.conns[c.to_u64()].flags & DEAD != 0 {
+            s.release(c, false, mut rx)
+            continue
+        }
+        if result == 0 {
+            s.failed(c)
+            continue
+        }
+        let post = rd64(o + 16)
+        if rd32(o + 32) == LIKE {
+            if result == 3 {
+                s.error(c, "404 Not Found", "{\"error\":\"post not found\"}")
+                continue
+            }
+            let m = s.begin(c, if result == 1 { CREATED } else { OK })
+            s.out.lit(LIKED)
+            s.out.bytes(if result == 1 { "false" } else { "true" })
+            s.out.lit(LIKED_ID)
+            s.out.num(post)
+            s.out.byte('}')
+            s.finish(c, m)
+            continue
+        }
+        let text = rd64(o)
+        let len = rd32(o + 24).to_u64()
+        let name = Span { at: text + len, len: rd32(o + 28).to_u64() }
+        let m = s.begin(c, CREATED)
+        if !s.out.reserve((len + name.len) * 6 + 256) {
+            s.failed(c)
+            continue
+        }
+        s.out.lit(POST_OPEN)
+        s.out.lit(POST_ID)
+        s.out.num(post)
+        s.out.lit(POST_BODY)
+        s.out.json(Span { at: text, len })
+        s.out.lit(POST_CREATED)
+        s.out.stamp(o + 40)
+        s.out.lit(POST_AUTHOR)
+        s.out.json(name)
+        s.out.lit(POST_LIKES)
+        s.out.num(0)
+        s.out.byte('}')
+        s.out.byte('}')
+        s.finish(c, m)
+    }
+}

@@ -1,0 +1,552 @@
+package feed;
+
+import core$;
+import json$;
+import math$;
+import net$;
+
+/// What a connection waits for: the client's next request, the response to
+/// its last one, or that response and then the end of the connection.
+type Turn = enum [ client, server, end ];
+Bool ==(left Turn, right Turn) => left:_order() == right:_order();
+Int _order(this Turn) => match (this) { client => Int(0); server => Int(1); end => Int(2); }
+
+/// The server's whole state. One turn takes everything the clients sent,
+/// answers the reads, and commits the writes that are due together.
+type Server = #struct {
+	_store Store;
+	_network &Network;
+	_keys Keys;
+	/// The turn of each connection, at its number plus 1.
+	_turns List[Turn];
+	/// What a connection sent while no whole request had arrived, or while
+	/// its last request had no response yet.
+	_waiting Map[Int, String];
+	_writes List[Write];
+	/// When the oldest of the writes arrived.
+	_oldest Int;
+	_phase LogPhase;
+	_phaseSince Int;
+	_started Int;
+	_now Int;
+	_unixSeconds Int;
+}
+Server(store ^Store, network &Network, keys Keys) => init{
+	_store = store;
+	_network = network;
+	_keys = keys;
+	_turns = List(Int(65536), Turn.client);
+	_waiting = Map(Int, String);
+	_writes = List(Write);
+	_oldest = Int(0);
+	_phase = LogPhase.quiet;
+	_phaseSince = Int(0);
+	_started = network:milliseconds();
+	_now = network:milliseconds();
+	_unixSeconds = Int(0);
+}
+
+/// How long writes gather before they are committed together, in
+/// milliseconds, and how many are committed at once without waiting.
+_gathering Int(15);
+_enough Int(256);
+
+Unit turn(this Server) mut {
+	patience Patience = Patience.long;
+	if(~this._writes:isEmpty() or this._phase ~= LogPhase.quiet) {
+		patience = Patience.short;
+	}
+	events Int = this._network!poll(patience);
+	this._now = this._network:milliseconds();
+	this._unixSeconds = this._network:unixSeconds();
+	loop(events) {
+		(event);
+		this!_handle(event);
+	}
+	this._store!endRead();
+	if(~this._writes:isEmpty() and this._phase ~= LogPhase.holding) {
+		if(this._writes:size() >= _enough or this._now - this._oldest >= _gathering) {
+			this!_commit();
+		}
+	}
+	phase LogPhase = this._store!tendLog(this._phase, this._phaseSince, this._now);
+	if(phase ~= this._phase) {
+		this._phase = phase;
+		this._phaseSince = this._now;
+	}
+	return Unit();
+}
+
+Unit _handle(this Server, event Int) mut {
+	connection Int = this._network:connection(event);
+	if(connection >= this._turns:size()) {
+		// Numbers are spread over the rings, so they may skip some thousands.
+		more Int = (connection / 65536 + 1) * 65536 - this._turns:size();
+		this._turns!appendRange(List(more, Turn.client), Int(1), more);
+	}
+	return match (this._network:happening(event)) {
+		data => this!_receive(connection, this._network:bytes(event));
+		sent => this!_afterResponse(connection);
+		ended {
+			// The client may still read the response it waits for.
+			busy Bool = if(this._turns[connection + 1] ~= Turn.client) {
+				this._turns[connection + 1] = Turn.end;
+			}
+			busy:else() {
+				this._network!close(connection);
+			}
+			return Unit();
+		}
+		failed => this._network!close(connection);
+		closed {
+			this._turns[connection + 1] = Turn.client;
+			this!_takeWaiting(connection);
+			return Unit();
+		}
+	}
+}
+
+Unit _receive(this Server, connection Int, bytes String) mut {
+	text String = this!_takeWaiting(connection) + bytes;
+	if(this._turns[connection + 1] ~= Turn.client) {
+		// Far more than a client sends that waits for its responses.
+		if(text:byteCount() > 1048576) {
+			this._turns[connection + 1] = Turn.end;
+			return Unit();
+		}
+		this._waiting!set(connection, text);
+		return Unit();
+	}
+	return this!_answer(connection, text);
+}
+Unit _afterResponse(this Server, connection Int) mut {
+	if(this._turns[connection + 1] == Turn.end) {
+		return this._network!close(connection);
+	}
+	this._turns[connection + 1] = Turn.client;
+	text String = this!_takeWaiting(connection);
+	if(text:isEmpty()) {
+		return Unit();
+	}
+	return this!_answer(connection, text);
+}
+/// Takes what the connection has waiting, often nothing.
+String _takeWaiting(this Server, connection Int) mut {
+	if(this._waiting:isEmpty()) {
+		return String("");
+	}
+	return this._waiting!remove(connection) ?? String("");
+}
+
+/// Answers the request that starts `text`, or keeps the text until the rest of
+/// the request arrives.
+Unit _answer(this Server, connection Int, text String) mut {
+	request Request = readRequest(text);
+	if(request.reading == Reading.partial) {
+		this._waiting!set(connection, text);
+		return Unit();
+	}
+	this._turns[connection + 1] = Turn.server;
+	if(request.last) {
+		this._turns[connection + 1] = Turn.end;
+	}
+	if(request.reading ~= Reading.whole) {
+		return this!_refuse(connection, request.reading);
+	}
+	next Int = request.body.at + request.body.count;
+	if(next <= text:byteCount() and ~request.last) {
+		this._waiting!set(connection, text:slice(next, text:byteCount() - next + 1));
+	}
+	return match (request.route) {
+		feed => this!_sendFeed(connection);
+		post => this!_sendPost(connection, request.post);
+		like => this!_like(connection, request, text);
+		create => this!_create(connection, request, text);
+		health => this!_sendHealth(connection);
+		unknown => this!_fail(connection, Int(404), "not found");
+	}
+}
+
+// Responses
+/// Starts a response with the head for `status`.
+Unit _begin(this Server, connection Int, status Int) mut {
+	head String = _head(status);
+	if(this._turns[connection + 1] == Turn.end) {
+		this._network!begin(head + "Connection: close\r\n");
+		return Unit();
+	}
+	this._network!begin(head);
+	return Unit();
+}
+String _head(status Int) {
+	if(status == 200) {
+		return String("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n");
+	}
+	if(status == 201) {
+		return String("HTTP/1.1 201 Created\r\nContent-Type: application/json\r\n");
+	}
+	return "HTTP/1.1 " + String(status) + " " + _reason(status) + "\r\nContent-Type: application/json\r\n";
+}
+String _reason(status Int) {
+	if(status == 400) {
+		return String("Bad Request");
+	}
+	if(status == 401) {
+		return String("Unauthorized");
+	}
+	if(status == 404) {
+		return String("Not Found");
+	}
+	if(status == 411) {
+		return String("Length Required");
+	}
+	if(status == 413) {
+		return String("Content Too Large");
+	}
+	if(status == 431) {
+		return String("Request Header Fields Too Large");
+	}
+	if(status == 503) {
+		return String("Service Unavailable");
+	}
+	return String("Internal Server Error");
+}
+
+Unit _fail(this Server, connection Int, status Int, message String) mut {
+	this!_begin(connection, status);
+	this._network!put("{\"error\":\"");
+	this._network!put(message);
+	this._network!put("\"}");
+	return this._network!finish(connection);
+}
+Unit _break(this Server, connection Int) mut => this!_fail(connection, Int(500), "internal server error");
+
+/// Answers a request the server does not take, and ends the connection.
+Unit _refuse(this Server, connection Int, reading Reading) mut => match (reading) {
+	[malformed, whole, partial] => this!_fail(connection, Int(400), "bad request");
+	headTooLarge => this!_fail(connection, Int(431), "request headers too large");
+	bodyTooLarge => this!_fail(connection, Int(413), "request body too large");
+	chunked => this!_fail(connection, Int(411), "content-length required");
+}
+
+Unit _sendHealth(this Server, connection Int) mut {
+	this._store!ping() ? problem {
+		this!_begin(connection, Int(503));
+		this._network!put("{\"status\":\"degraded\",\"db\":\"unreachable\",\"error\":\"");
+		this._network!putEscaped(problem, Span(Int(1), problem:byteCount()), _escapes);
+		this._network!put("\"}");
+		return this._network!finish(connection);
+	}
+	this!_begin(connection, Int(200));
+	this._network!put("{\"status\":\"ok\",\"db\":\"ok\",\"uptime_s\":");
+	this._network!putNumber((this._now - this._started) / 1000);
+	this._network!put("}");
+	return this._network!finish(connection);
+}
+
+/// The bytes that a JSON string escapes: `"`, `\\` and the control characters.
+_escapes @primitives$ByteSet = @primitives$ByteSet(@primitives$ArrayRef.fill(256, @primitives$Bool(i @primitives$I64) => @primitives$Bool(_isEscaped(Int(i) - 1))));
+Bool _isEscaped(byte Int) => byte < 32 or byte == 34 or byte == 92;
+
+/// Adds a range of a text to the response as the inside of a JSON string.
+/// `escapes` is `_escapes`, which a caller with many texts reads only once.
+Unit putEscaped(this Network, text @primitives$String, range Span, escapes @primitives$ByteSet) mut {
+	from Int = range.at;
+	end Int = range.at + range.count;
+	loop(range.count + 1) {
+		at Int(text:findAny(from, end - from, escapes));
+		if(at == 0) {
+			this!put(text, from, end - from);
+			return Unit();
+		}
+		this!put(text, from, at - from);
+		this!_putEscape(Int(U8(text:byteAt(at))));
+		from = at + 1;
+	}
+	return Unit();
+}
+Unit _putEscape(this Network, byte Int) mut {
+	this!putByte(Int(92));
+	if(byte == 34 or byte == 92) {
+		return this!putByte(byte);
+	}
+	// \b, \t, \n, \f and \r have short forms.
+	if(byte > 7 and byte < 14 and byte ~= 11) {
+		return this!putByte(Int(String("btn.fr"):byteAt(byte - 7)));
+	}
+	this!put("u00");
+	this!putByte(48 + byte / 16);
+	return this!putByte(Int(String("0123456789abcdef"):byteAt(byte - byte / 16 * 16 + 1)));
+}
+
+/// Adds a post to the response, as SPEC.md writes it. Its text is in
+/// `records` and its author's name in `names`.
+Unit putPost(this Network, id Int, records @primitives$String, post Post, names @primitives$String, name Span, likes Int,
+	escapes @primitives$ByteSet) mut {
+	this!put("{\"id\":");
+	this!putNumber(id);
+	this!put(",\"body\":\"");
+	this!putEscaped(records, post.body, escapes);
+	this!put("\",\"created_at\":\"");
+	this!put(records, post.created.at, post.created.count);
+	this!put("\",\"author\":\"");
+	this!putEscaped(names, name, escapes);
+	this!put("\",\"like_count\":");
+	this!putNumber(likes);
+	return this!putByte(Int(125));
+}
+
+Unit _sendPost(this Server, connection Int, id Int) mut {
+	if(id == 0) {
+		return this!_fail(connection, Int(400), "invalid post id");
+	}
+	this._store!beginRead() ? e {
+		return this!_break(connection);
+	}
+	place Int = this._store!gatherPost(id) ? e {
+		return this!_break(connection);
+	}
+	if(place == 0) {
+		return this!_fail(connection, Int(404), "post not found");
+	}
+	records String = this._store!gathered();
+	post Post = records:postAt(place);
+	namePlace Int = this._store!gatherUser(post.author) ? e {
+		return this!_break(connection);
+	}
+	if(namePlace == 0) {
+		return this!_fail(connection, Int(404), "post not found");
+	}
+	names String = this._store!gathered();
+	this._store!countLikes(id, id) ? e {
+		return this!_break(connection);
+	}
+	this!_begin(connection, Int(200));
+	this._network!put("{\"post\":");
+	this._network!putPost(id, records, post, names, names:nameAt(namePlace), this._store:likes(id), _escapes);
+	this._network!putByte(Int(125));
+	return this._network!finish(connection);
+}
+
+Unit _sendFeed(this Server, connection Int) mut {
+	this._store!beginRead() ? e {
+		return this!_break(connection);
+	}
+	ids List[Int] = this._store!newest() ? e {
+		return this!_break(connection);
+	}
+	places List[Int] = List(_feedSize, Int(0));
+	low Int = ids[1];
+	high Int = low;
+	missing Bool(false);
+	loop(_feedSize) {
+		(i);
+		id Int = ids[i];
+		low = min(low, id);
+		high = max(high, id);
+		places[i] = this._store!gatherFeedPost(id) ? e {
+			return this!_break(connection);
+		}
+		if(places[i] == 0) {
+			missing = Bool(true);
+		}
+	}
+	// A database with fewer posts, or with likes to count over a wide range
+	// of posts because their times are out of order, takes the SQL query.
+	if(missing or high - low > 511) {
+		return this!_sendSlowFeed(connection);
+	}
+	records String = this._store!gathered();
+	posts List[Post] = List(_feedSize, Post(Int(0), Span(Int(0), Int(0)), Span(Int(0), Int(0))));
+	loop(_feedSize) {
+		(i);
+		posts[i] = records:postAt(places[i]);
+		places[i] = this._store!gatherFeedUser(i, posts[i].author) ? e {
+			return this!_break(connection);
+		}
+		if(places[i] == 0) {
+			missing = Bool(true);
+		}
+	}
+	if(missing) {
+		return this!_sendSlowFeed(connection);
+	}
+	names String = this._store!gathered();
+	this._store!countFeedLikes(low, high) ? e {
+		return this!_break(connection);
+	}
+	this!_begin(connection, Int(200));
+	this._network!put("{\"posts\":[");
+	recordText @primitives$String = @primitives$String(records);
+	nameText @primitives$String = @primitives$String(names);
+	escapes @primitives$ByteSet = _escapes;
+	loop(_feedSize) {
+		(i);
+		if(i > 1) {
+			this._network!putByte(Int(44));
+		}
+		this._network!putPost(ids[i], recordText, posts[i], nameText, names:nameAt(places[i]), this._store:likes(ids[i]), escapes);
+	}
+	this._network!put("]}");
+	return this._network!finish(connection);
+}
+/// Sends the feed that the SQL query gives.
+Unit _sendSlowFeed(this Server, connection Int) mut {
+	rows List[Row] = this._store!slowFeed() ? e {
+		return this!_break(connection);
+	}
+	this!_begin(connection, Int(200));
+	this._network!put("{\"posts\":[");
+	loop(rows:size()) {
+		(i);
+		if(i > 1) {
+			this._network!putByte(Int(44));
+		}
+		row Row = rows[i];
+		this._network!putRow(row);
+	}
+	this._network!put("]}");
+	return this._network!finish(connection);
+}
+/// Adds a post whose columns are texts of their own.
+Unit putRow(this Network, row Row) mut {
+	this!put("{\"id\":");
+	this!putNumber(row.id);
+	this!put(",\"body\":\"");
+	this!putEscaped(row.body, Span(Int(1), row.body:byteCount()), _escapes);
+	this!put("\",\"created_at\":\"");
+	this!put(row.created);
+	this!put("\",\"author\":\"");
+	this!putEscaped(row.author, Span(Int(1), row.author:byteCount()), _escapes);
+	this!put("\",\"like_count\":");
+	this!putNumber(row.likes);
+	return this!putByte(Int(125));
+}
+
+// Writes
+Unit _like(this Server, connection Int, request Request, text String) mut {
+	user User = this._keys!user(text, request.authorization, this._unixSeconds) ? problem {
+		return this!_fail(connection, Int(401), problem);
+	}
+	if(request.post == 0) {
+		return this!_fail(connection, Int(400), "invalid post id");
+	}
+	this._store!beginRead() ? e {
+		return this!_break(connection);
+	}
+	// No one deletes posts, so one that is there now is there at the commit.
+	exists Bool = this._store!hasPost(request.post) ? e {
+		return this!_break(connection);
+	}
+	if(~exists) {
+		return this!_fail(connection, Int(404), "post not found");
+	}
+	return this!_queue(Write(connection, request.last, user, request.post, String("")));
+}
+Unit _create(this Server, connection Int, request Request, text String) mut {
+	user User = this._keys!user(text, request.authorization, this._unixSeconds) ? problem {
+		return this!_fail(connection, Int(401), problem);
+	}
+	body String = _postBody(text:slice(request.body.at, request.body.count)) ? problem {
+		return this!_fail(connection, Int(400), problem);
+	}
+	return this!_queue(Write(connection, request.last, user, Int(0), body));
+}
+Unit _queue(this Server, write Write) mut {
+	if(this._writes:isEmpty()) {
+		this._oldest = this._now;
+	}
+	this._writes!push(write);
+	return Unit();
+}
+
+/// The text of the post that a request's body holds, without the space around
+/// it. Aborts with the reason a client gets.
+String?String _postBody(text String) {
+	value Json = parse(text) ? e {
+		abort String("malformed JSON body");
+	}
+	field Json = value:get("body") ? e {
+		abort String("body is required");
+	}
+	body String = field.text ? e {
+		abort String("body is required");
+	}
+	// SQLite counts code points, and no further than a zero.
+	points List[Int] = body:codePoints();
+	first Int(1);
+	last Int = points:size();
+	loop(points:size()) {
+		if(first <= last) {
+			if(_isSpace(points[first])) {
+				first = first + 1;
+			}
+		}
+		if(first <= last) {
+			if(_isSpace(points[last])) {
+				last = last - 1;
+			}
+		}
+	}
+	if(first > last) {
+		abort String("body is required");
+	}
+	if(last - first > 499) {
+		abort String("body must be at most 500 characters");
+	}
+	if(points[first] == 0) {
+		abort String("body is required");
+	}
+	return String.fromCodePoints(points:slice(first, last - first + 1));
+}
+/// Whether JavaScript's `trim` removes the code point.
+Bool _isSpace(point Int) {
+	if(point < 128) {
+		return point == 32 or point > 8 and point < 14;
+	}
+	return point == 160 or point == 5760 or point > 8191 and point < 8203 or point == 8232 or point == 8233
+		or point == 8239 or point == 8287 or point == 12288 or point == 65279;
+}
+
+/// Commits the writes that have gathered, and only then answers them.
+Unit _commit(this Server) mut {
+	writes List[Write] = this._writes;
+	this._writes = List(Write);
+	outcomes List[Outcome] = this._store!write(writes) ? e {
+		in(writes) {
+			(write);
+			this!_break(write.connection);
+		}
+		return Unit();
+	}
+	loop(writes:size()) {
+		(i);
+		this!_sendOutcome(writes[i], outcomes[i]);
+	}
+	return Unit();
+}
+Unit _sendOutcome(this Server, write Write, outcome Outcome) mut => match (outcome) {
+	created created {
+		this!_begin(write.connection, Int(201));
+		this._network!put("{\"post\":");
+		this._network!putRow(Row(created.id, write.body, created.at, write.user.name, Int(0)));
+		this._network!putByte(Int(125));
+		return this._network!finish(write.connection);
+	}
+	fresh liked {
+		status Int(200);
+		repeated String("true");
+		if(fresh) {
+			status = Int(201);
+			repeated = String("false");
+		}
+		this!_begin(write.connection, status);
+		this._network!put("{\"liked\":true,\"already_liked\":");
+		this._network!put(repeated);
+		this._network!put(",\"post_id\":");
+		this._network!putNumber(write.post);
+		this._network!putByte(Int(125));
+		return this._network!finish(write.connection);
+	}
+	refused => this!_break(write.connection);
+}

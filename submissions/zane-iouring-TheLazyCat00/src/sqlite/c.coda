@@ -1,0 +1,23 @@
+c [
+    setting  value                                  target
+    include  vendor                                 *
+    define   SQLITE_THREADSAFE=2                    *
+    define   SQLITE_DEFAULT_MEMSTATUS=0             *
+    define   SQLITE_DEFAULT_WAL_SYNCHRONOUS=1       *
+    define   SQLITE_DQS=0                           *
+    define   SQLITE_LIKE_DOESNT_MATCH_BLOBS         *
+    define   SQLITE_MAX_EXPR_DEPTH=0                *
+    define   SQLITE_USE_ALLOCA                      *
+    define   SQLITE_OMIT_DEPRECATED                 *
+    define   SQLITE_OMIT_PROGRESS_CALLBACK          *
+    define   SQLITE_OMIT_SHARED_CACHE               *
+    define   SQLITE_OMIT_LOAD_EXTENSION             *
+    define   SQLITE_OMIT_AUTOINIT                   *
+    define   SQLITE_OMIT_UTF16                      *
+    define   SQLITE_OMIT_TRACE                      *
+    define   SQLITE_OMIT_COMPLETE                   *
+    define   SQLITE_OMIT_GET_TABLE                  *
+    define   SQLITE_OMIT_TCL_VARIABLE               *
+    define   HAVE_FDATASYNC=1                       *
+    define   HAVE_USLEEP=1                          *
+]

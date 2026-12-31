@@ -1,0 +1,106 @@
+package net;
+
+import core$;
+
+/// The program's reach to TCP clients. An entry point receives it as a
+/// parameter, `network Network`. It listens on one port and serves every
+/// connection from one thread through io_uring.
+type Network = #extern{ cType = "net_server"; global = "net_here"; }
+
+/// Listens on `host`, an IPv4 address, and `port`. Aborts with the system's
+/// error number when it cannot.
+Unit?Int listen(this Network, host String, port Int) mut {
+	code Int(I32(this!_listen(host, I32.wrap(port))));
+	if(~(code == 0)) {
+		abort code;
+	}
+	return Unit();
+}
+
+/// What happened to a connection: bytes arrived; its response was sent; the
+/// client sends no more; the response could not be sent; or the connection is
+/// gone, and its number is free for another one.
+type Happening = enum [ data, sent, ended, failed, closed ];
+
+/// Hands the queued responses to the kernel and returns how many events there
+/// are. Events count from 1. `patience` determines how long it waits.
+Int poll(this Network, patience Patience) mut => match (patience) {
+	none => Int(this!_poll(I32(0)));
+	short => Int(this!_poll(I32(1)));
+	long => Int(this!_poll(I32(2)));
+}
+/// `none` waits for nothing, `short` gathers events until 10 ms after the
+/// last call, and `long` sleeps up to 100 ms while no client sends anything.
+type Patience = enum [ none, short, long ];
+Happening happening(this Network, event Int) {
+	code Int(I32(this:_kind(event)));
+	if(code == 1) {
+		return Happening.data;
+	}
+	if(code == 2) {
+		return Happening.sent;
+	}
+	if(code == 3) {
+		return Happening.ended;
+	}
+	if(code == 4) {
+		return Happening.failed;
+	}
+	return Happening.closed;
+}
+/// The connection's number, from 0. Rings of 65,536 connections are added as
+/// the numbers run out.
+Int connection(this Network, event Int) => Int(this:_connection(event));
+/// The bytes that arrived.
+String bytes(this Network, event Int) => String(this:_bytes(event));
+
+// These take strings of the storage type. A literal reaches C as it is then,
+// where a `core` string would first be copied into the caller's scope.
+/// Starts a response with `head`, its status line and headers, each ended by
+/// `\r\n`. `finish` adds the length of the body.
+@primitives$Unit begin(this Network, head @primitives$String) mut foreign "net_begin";
+/// Adds a text, or its `count` bytes from position `from`, to the response.
+@primitives$Unit put(this Network, text @primitives$String) mut foreign "net_put";
+@primitives$Unit put(this Network, text @primitives$String, from @primitives$I64, count @primitives$I64) mut foreign "net_slice";
+Unit put(this Network, text @concepts$String) mut {
+	this!put(@primitives$String(text));
+	return Unit();
+}
+/// Adds a number in decimal.
+@primitives$Unit putNumber(this Network, value @primitives$I64) mut foreign "net_number";
+/// Adds one byte.
+Unit putByte(this Network, byte Int) mut {
+	this!_byte(U8.wrap(byte));
+	return Unit();
+}
+/// Drops the response that was begun.
+@primitives$Unit drop(this Network) mut foreign "net_restart";
+/// Sends the response to `connection`, which has no other on its way. The next
+/// `poll` hands it to the kernel.
+Unit finish(this Network, connection Int) mut {
+	this!_finish(connection);
+	return Unit();
+}
+/// Ends the connection.
+Unit close(this Network, connection Int) mut {
+	this!_close(connection);
+	return Unit();
+}
+
+/// Keeps the program's code in memory and returns the bytes locked.
+Int pinCode(this Network) mut => Int(this!_pin());
+/// A clock that never goes back, and the time in seconds since 1970.
+Int milliseconds(this Network) => Int(this:_milliseconds());
+Int unixSeconds(this Network) => Int(this:_unixSeconds());
+
+@primitives$I32 _listen(this Network, host @primitives$String, port @primitives$I32) mut foreign "net_listen";
+@primitives$I64 _poll(this Network, wait @primitives$I32) mut foreign "net_poll";
+@primitives$I32 _kind(this Network, event @primitives$I64) foreign "net_event_kind";
+@primitives$I64 _connection(this Network, event @primitives$I64) foreign "net_event_connection";
+@primitives$String _bytes(this Network, event @primitives$I64) foreign "net_event_bytes";
+@primitives$Unit _byte(this Network, byte @primitives$U8) mut foreign "net_byte";
+@primitives$Unit _finish(this Network, connection @primitives$I64) mut foreign "net_finish";
+@primitives$Unit _close(this Network, connection @primitives$I64) mut foreign "net_close";
+@primitives$I64 _pin(this Network) mut foreign "net_pin_code";
+@primitives$I64 _milliseconds(this Network) foreign "net_milliseconds";
+@primitives$I64 _unixSeconds(this Network) foreign "net_unix_seconds";

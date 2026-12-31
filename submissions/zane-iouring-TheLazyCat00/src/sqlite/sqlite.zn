@@ -1,0 +1,182 @@
+package sqlite;
+
+import core$;
+
+/// The program's reach to SQLite databases, which an entry point receives as a
+/// parameter, `sqlite Sqlite`.
+type Sqlite = #extern{ cType = "sqlite_place"; global = "sqlite_here"; }
+
+/// An open database, in write-ahead-log mode, that no other process may open
+/// at the same time. A commit is durable once it returns.
+///
+/// Reads can skip the SQL engine: a `Tree` is the B-tree that holds a table or
+/// an index, and gives rows as the records SQLite stores.
+type Database = #handle{ cType = "database"; free = "database_free"; }
+
+/// A prepared SQL statement, and a table's or index's tree, of one database.
+type Statement = struct { _at Int; }
+type Tree = struct { _at Int; }
+Statement(at Int) => init{ _at = at; }
+Tree(at Int) => init{ _at = at; }
+
+/// Opens the database at `path` with a page cache of `cache` KiB. Aborts with
+/// SQLite's message.
+^Database?String open(this Sqlite, path String, cache Int) mut {
+	opened ^Database = this!_open(path, cache) ? e {
+		abort String(this:_problem());
+	}
+	return opened;
+}
+/// SQLite's message for the last call that failed.
+String problem(this Database) => String(this:_problem());
+
+// Statements
+/// Prepares `sql`. Aborts when SQLite refuses it.
+Statement?Unit prepare(this Database, sql String) mut {
+	at Int(this!_prepare(sql));
+	if(at < 0) {
+		abort Unit();
+	}
+	return Statement(at);
+}
+/// Sets the parameter at `position`, from 1.
+Unit bind(this Database, statement Statement, position Int, value Int) mut {
+	this!_bindNumber(statement._at, position, value);
+	return Unit();
+}
+Unit bind(this Database, statement Statement, position Int, value String) mut {
+	this!_bindText(statement._at, position, value);
+	return Unit();
+}
+/// Runs the statement to its next row and returns whether there is one.
+Bool?Unit step(this Database, statement Statement) mut => _found(I32(this!_step(statement._at))) ? e { abort e; }
+/// Ends the run of the statement, so that it can run again.
+Unit reset(this Database, statement Statement) mut {
+	this!_reset(statement._at);
+	return Unit();
+}
+/// Runs a statement that returns no rows from start to end.
+Unit?Unit run(this Database, statement Statement) mut {
+	row Bool = this!step(statement) ? e {
+		this!reset(statement);
+		abort Unit();
+	}
+	this!reset(statement);
+	return Unit();
+}
+/// A column of the current row, from 1.
+Int number(this Database, statement Statement, column Int) => Int(this:_number(statement._at, column));
+String text(this Database, statement Statement, column Int) => String(this:_text(statement._at, column));
+/// How many rows the last insert, update or delete changed.
+Int changes(this Database) => Int(this:_changes());
+Bool inTransaction(this Database) => Bool(this:_inTransaction());
+
+// Trees
+/// The tree of the table `name`. Aborts when there is none.
+Tree?Unit table(this Database, name String) mut => _tree(Int(this!_tree(name, Int(0), Bool(false)))) ? e { abort e; }
+/// The tree of the index `name` on `columns` columns, all descending or all
+/// ascending. Aborts when there is none.
+Tree?Unit index(this Database, name String, columns Int, descending Bool) mut => _tree(Int(this!_tree(name, columns, descending))) ? e { abort e; }
+Tree?Unit _tree(at Int) {
+	if(at < 0) {
+		abort Unit();
+	}
+	return Tree(at);
+}
+/// Starts the read transaction that tree reads run in, unless one is running.
+/// Every read until `endRead` sees the same state.
+Unit?Unit beginRead(this Database) mut => _good(Bool(this!_beginRead())) ? e { abort e; }
+Unit?Unit endRead(this Database) mut => _good(Bool(this!_endRead())) ? e { abort e; }
+/// Moves to the row numbered `row`, to the first entry, or to the next one,
+/// and returns whether there is one.
+Bool?Unit seek(this Database, tree Tree, row Int) mut => _found(I32(this!_seek(tree._at, row))) ? e { abort e; }
+Bool?Unit first(this Database, tree Tree) mut => _found(I32(this!_first(tree._at))) ? e { abort e; }
+Bool?Unit next(this Database, tree Tree) mut => _found(I32(this!_next(tree._at))) ? e { abort e; }
+/// The number of the row that an index's current entry stands for. Aborts when
+/// it cannot be read.
+Int?Unit row(this Database, tree Tree) mut {
+	number Int(this!_row(tree._at));
+	if(number == 0) {
+		abort Unit();
+	}
+	return number;
+}
+/// Adds the record of the row numbered `row` to the gathered ones, and returns
+/// the position of its first byte among them, or 0 when there is no such row.
+/// Records are in SQLite's file format.
+Int?Unit gather(this Database, tree Tree, row Int) mut {
+	at Int(this!_gather(tree._at, row));
+	if(at < 0) {
+		abort Unit();
+	}
+	return at;
+}
+/// The records gathered since the last call, one after another.
+String gathered(this Database) mut => String(this!_gathered());
+/// Counts an index's entries for each value from `low` through `high` of its
+/// first column, at most 512 values; `counted` then gives each count.
+Unit?Unit count(this Database, tree Tree, low Int, high Int) mut => _good(Bool(this!_count(tree._at, low, high))) ? e { abort e; }
+Int counted(this Database, value Int) => Int(this:_counted(value));
+
+// The log
+/// Starts the thread that copies the log into the database when `copyLog`
+/// asks for a pass. `last` promises that no write comes before the pass ends,
+/// so that the thread can also start the log over.
+Unit?Unit startCopier(this Database) mut => _good(Bool(this!_startCopier())) ? e { abort e; }
+Unit copyLog(this Database, last Bool) mut {
+	this!_copyLog(last);
+	return Unit();
+}
+/// Whether a pass that `copyLog` asked for is still running.
+Bool copyingLog(this Database) => Bool(this:_copyingLog());
+/// Copies the log on this thread, and returns whether all of it is copied.
+Bool copyLogHere(this Database) mut => Bool(this!_copyLogHere());
+/// The pages in the log after the last commit, and whether every one is in the
+/// database, so that the next write starts the log over.
+Int logFrames(this Database) => Int(this:_logFrames());
+Bool logCopied(this Database) => Bool(this:_logCopied());
+
+Bool?Unit _found(code I32) {
+	if(code < 0) {
+		abort Unit();
+	}
+	return code == 1;
+}
+Unit?Unit _good(good Bool) {
+	if(~good) {
+		abort Unit();
+	}
+	return Unit();
+}
+
+alias _Number = @primitives$I64;
+alias _Text = @primitives$String;
+^Database?@primitives$Unit _open(this Sqlite, path _Text, cache _Number) mut foreign "sqlite_open_database";
+_Text _problem(this Sqlite) foreign "sqlite_problem";
+_Text _problem(this Database) foreign "database_problem";
+_Number _prepare(this Database, sql _Text) mut foreign "database_prepare";
+@primitives$Unit _bindNumber(this Database, statement _Number, at _Number, value _Number) mut foreign "statement_bind_number";
+@primitives$Unit _bindText(this Database, statement _Number, at _Number, text _Text) mut foreign "statement_bind_text";
+@primitives$I32 _step(this Database, statement _Number) mut foreign "statement_step";
+@primitives$Unit _reset(this Database, statement _Number) mut foreign "statement_reset";
+_Number _number(this Database, statement _Number, column _Number) foreign "statement_number";
+_Text _text(this Database, statement _Number, column _Number) foreign "statement_text";
+_Number _changes(this Database) foreign "database_changes";
+@primitives$Bool _inTransaction(this Database) foreign "database_in_transaction";
+_Number _tree(this Database, name _Text, keys _Number, descending @primitives$Bool) mut foreign "database_tree";
+@primitives$Bool _beginRead(this Database) mut foreign "database_begin_read";
+@primitives$Bool _endRead(this Database) mut foreign "database_end_read";
+@primitives$I32 _seek(this Database, tree _Number, row _Number) mut foreign "tree_seek";
+@primitives$I32 _first(this Database, tree _Number) mut foreign "tree_first";
+@primitives$I32 _next(this Database, tree _Number) mut foreign "tree_next";
+_Number _row(this Database, tree _Number) mut foreign "tree_row";
+_Number _gather(this Database, tree _Number, row _Number) mut foreign "tree_gather";
+_Text _gathered(this Database) mut foreign "database_gathered";
+@primitives$Bool _count(this Database, tree _Number, low _Number, high _Number) mut foreign "tree_count";
+_Number _counted(this Database, value _Number) foreign "tree_counted";
+@primitives$Bool _startCopier(this Database) mut foreign "log_start_copier";
+@primitives$Unit _copyLog(this Database, last @primitives$Bool) mut foreign "log_copy";
+@primitives$Bool _copyingLog(this Database) foreign "log_copying";
+@primitives$Bool _copyLogHere(this Database) mut foreign "log_copy_here";
+_Number _logFrames(this Database) foreign "log_frames";
+@primitives$Bool _logCopied(this Database) foreign "log_copied";

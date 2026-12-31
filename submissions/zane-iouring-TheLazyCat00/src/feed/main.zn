@@ -1,0 +1,46 @@
+/// The social feed of the $12 server challenge: an HTTP server on one thread
+/// over io_uring, with its posts, likes and users in SQLite.
+package feed;
+
+import core$;
+import env$;
+import net$;
+import sqlite$;
+
+/// The page cache, in KiB. The database is 240 MB, and most requests read its
+/// newest part.
+_cache Int(65536);
+
+Unit?@primitives$String main(console Console, environment Environment, network Network, sqlite Sqlite) {
+	path String = environment:get("SQLITE_PATH") ? e {
+		abort @primitives$String(String("SQLITE_PATH is not set"));
+	}
+	secret String = environment:get("JWT_SECRET") ? e {
+		abort @primitives$String(String("JWT_SECRET is not set"));
+	}
+	host String = environment:get("HOST") ?? String("127.0.0.1");
+	port Int = (environment:get("PORT") ?? String("3000")):parseInt() ? e {
+		abort @primitives$String(String("PORT is no number"));
+	}
+	database ^Database = sqlite!open(path, _cache) ? message {
+		abort @primitives$String(String("cannot open the database: ") + message);
+	}
+	plan _Plan = database!plan() ? message {
+		abort @primitives$String(message);
+	}
+	store ^Store = Store(database, plan);
+	store!startCopier() ? message {
+		abort @primitives$String(message);
+	}
+	network!pinCode();
+	network!listen(host, port) ? code {
+		abort @primitives$String(String("cannot listen on ") + host + ":" + String(port) + ", error " + String(code));
+	}
+	console!print("listening on " + host + ":" + String(port) + "\n");
+	server Server(store, network, Keys(secret));
+	// Every turn takes at least a microsecond, so the turns never run out.
+	loop(Int(9000000000000000000)) {
+		server!turn();
+	}
+	return Unit();
+}

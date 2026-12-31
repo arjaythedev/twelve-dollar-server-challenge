@@ -1,0 +1,466 @@
+package feed;
+
+import core$;
+import hash$;
+import json$;
+import math$;
+
+// JSON Web Tokens signed with HMAC-SHA-256 (RFC 7515, RFC 2104). The server
+// checks every token in full, each time it arrives.
+
+/// Who sent a request.
+type User = struct { id Int; name String; }
+User(id Int, name String) => init{ id; name; }
+
+/// The state of SHA-256 after some whole blocks.
+type _Digest = struct { a I32; b I32; c I32; d I32; e I32; f I32; g I32; h I32; }
+_Digest(a I32, b I32, c I32, d I32, e I32, f I32, g I32, h I32) => init{ a; b; c; d; e; f; g; h; }
+
+/// Checks tokens against one secret. It holds the two hash states that every
+/// signature starts from, after the secret's inner and outer block, and
+/// memory for one block and one decoded text.
+type Keys = struct {
+	_inner _Digest;
+	_outer _Digest;
+	_words List[I32];
+	_bytes List[U8];
+}
+Keys(secret String) {
+	words List[I32] = List(Int(64), I32(0));
+	key List[U8] = secret:bytes();
+	if(key:size() > 64) {
+		key = sha256(key);
+	}
+	inner List[I32] = _padded(key, Int(54));
+	outer List[I32] = _padded(key, Int(92));
+	return init{
+		_inner = _mixed(_first, inner);
+		_outer = _mixed(_first, outer);
+		_words = words;
+		_bytes = List(Int(6200), U8(0));
+	}
+}
+
+/// The key as a block, each byte combined with `pad`.
+List[I32] _padded(key List[U8], pad Int) {
+	words List[I32] = List(Int(64), I32(0));
+	loop(16) {
+		(i);
+		word Int(0);
+		loop(4) {
+			(j);
+			at Int = i * 4 - 4 + j;
+			byte Int(0);
+			if(at <= key:size()) {
+				byte = Int(key[at]);
+			}
+			word = word * 256 + bitXor(byte, pad);
+		}
+		words[i] = I32.wrap(word);
+	}
+	return words;
+}
+
+/// Where SHA-256 starts, and its round constants (FIPS 180-4).
+_first _Digest(I32.wrap(Int(1779033703)), I32.wrap(Int(3144134277)), I32.wrap(Int(1013904242)), I32.wrap(Int(2773480762)), I32.wrap(Int(1359893119)), I32.wrap(Int(2600822924)), I32.wrap(Int(528734635)), I32.wrap(Int(1541459225)));
+_round List[I32] = List([
+	Int(1116352408), Int(1899447441), Int(3049323471), Int(3921009573),
+	Int(961987163), Int(1508970993), Int(2453635748), Int(2870763221),
+	Int(3624381080), Int(310598401), Int(607225278), Int(1426881987),
+	Int(1925078388), Int(2162078206), Int(2614888103), Int(3248222580),
+	Int(3835390401), Int(4022224774), Int(264347078), Int(604807628),
+	Int(770255983), Int(1249150122), Int(1555081692), Int(1996064986),
+	Int(2554220882), Int(2821834349), Int(2952996808), Int(3210313671),
+	Int(3336571891), Int(3584528711), Int(113926993), Int(338241895),
+	Int(666307205), Int(773529912), Int(1294757372), Int(1396182291),
+	Int(1695183700), Int(1986661051), Int(2177026350), Int(2456956037),
+	Int(2730485921), Int(2820302411), Int(3259730800), Int(3345764771),
+	Int(3516065817), Int(3600352804), Int(4094571909), Int(275423344),
+	Int(430227734), Int(506948616), Int(659060556), Int(883997877),
+	Int(958139571), Int(1322822218), Int(1537002063), Int(1747873779),
+	Int(1955562222), Int(2024104815), Int(2227730452), Int(2361852424),
+	Int(2428436474), Int(2756734187), Int(3204031479), Int(3329325298)]):map(I32(v Int) => I32.wrap(v));
+
+/// Mixes the block in the first 16 of `words`, whose other 48 it overwrites.
+_Digest _mix(this List[I32], from _Digest) mut {
+	loop(17, 64) {
+		(i);
+		x I32 = this[i - 15];
+		y I32 = this[i - 2];
+		early I32 = bitXor(bitXor(rotateRight(x, I32(7)), rotateRight(x, I32(18))), shiftRightLogical(x, I32(3)));
+		late I32 = bitXor(bitXor(rotateRight(y, I32(17)), rotateRight(y, I32(19))), shiftRightLogical(y, I32(10)));
+		this[i] = this[i - 16] + early + this[i - 7] + late;
+	}
+	a I32 = from.a;
+	b I32 = from.b;
+	c I32 = from.c;
+	d I32 = from.d;
+	e I32 = from.e;
+	f I32 = from.f;
+	g I32 = from.g;
+	h I32 = from.h;
+	loop(64) {
+		(i);
+		turned I32 = bitXor(bitXor(rotateRight(e, I32(6)), rotateRight(e, I32(11))), rotateRight(e, I32(25)));
+		chosen I32 = bitXor(g, bitAnd(e, bitXor(f, g)));
+		one I32 = h + turned + chosen + _round[i] + this[i];
+		spun I32 = bitXor(bitXor(rotateRight(a, I32(2)), rotateRight(a, I32(13))), rotateRight(a, I32(22)));
+		most I32 = bitXor(bitAnd(a, bitXor(b, c)), bitAnd(b, c));
+		h = g;
+		g = f;
+		f = e;
+		e = d + one;
+		d = c;
+		c = b;
+		b = a;
+		a = one + spun + most;
+	}
+	return _Digest(from.a + a, from.b + b, from.c + c, from.d + d, from.e + e, from.f + f, from.g + g, from.h + h);
+}
+_Digest _mixed(from _Digest, block List[I32]) {
+	words List[I32] = block;
+	return words!_mix(from);
+}
+
+/// The HMAC-SHA-256 of `count` bytes of `text` from position `at`.
+_Digest _signature(this Keys, text String, at Int, count Int) mut {
+	state _Digest = this._inner;
+	blocks Int = (count + 72) / 64;
+	loop(blocks) {
+		(block);
+		start Int = block * 64 - 64;
+		loop(16) {
+			(i);
+			// The text, then the byte 128, then zeros.
+			offset Int = start + i * 4 - 4;
+			word Int(0);
+			whole Bool = if(offset + 4 <= count) {
+				from Int = at + offset;
+				word = Int(text:byteAt(from)) * 16777216 + Int(text:byteAt(from + 1)) * 65536
+					+ Int(text:byteAt(from + 2)) * 256 + Int(text:byteAt(from + 3));
+			}
+			whole:else() {
+				loop(4) {
+					(j);
+					byte Int(0);
+					if(offset + j <= count) {
+						byte = Int(text:byteAt(at + offset + j - 1));
+					}
+					if(offset + j == count + 1) {
+						byte = Int(128);
+					}
+					word = word * 256 + byte;
+				}
+			}
+			this._words[i] = I32.wrap(word);
+		}
+		if(block == blocks) {
+			this._words[16] = I32.wrap((count + 64) * 8);
+		}
+		state = this._words!_mix(state);
+	}
+	this._words[1] = state.a;
+	this._words[2] = state.b;
+	this._words[3] = state.c;
+	this._words[4] = state.d;
+	this._words[5] = state.e;
+	this._words[6] = state.f;
+	this._words[7] = state.g;
+	this._words[8] = state.h;
+	this._words[9] = I32.wrap(Int(2147483648));
+	loop(10, 15) {
+		(i);
+		this._words[i] = I32(0);
+	}
+	this._words[16] = I32(768);
+	return this._words!_mix(this._outer);
+}
+
+/// The value of each byte as a digit of URL-safe Base64, and 64 for a byte
+/// that is none.
+_digits List[Int] = _digitValues("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_");
+List[Int] _digitValues(alphabet String) {
+	values List[Int] = List(Int(256), Int(64));
+	loop(64) {
+		(i);
+		values[Int(alphabet:byteAt(i)) + 1] = i - 1;
+	}
+	return values;
+}
+
+/// Decodes `count` digits of URL-safe Base64 from position `at` into the
+/// keys' memory and returns how many bytes they spell. Aborts for any other
+/// text.
+Int?Unit _decode(this Keys, text String, at Int, count Int) mut {
+	extra Int = mod(count, Int(4));
+	size Int = count / 4 * 3 + max(extra - 1, Int(0));
+	if(extra == 1 or size > this._bytes:size() - 3) {
+		abort Unit();
+	}
+	seen Int(0);
+	loop((count + 3) / 4) {
+		(group);
+		from Int = at + group * 4 - 4;
+		left Int = count - group * 4 + 4;
+		bits Int(0);
+		loop(4) {
+			(i);
+			digit Int(0);
+			if(i <= left) {
+				digit = _digits[Int(text:byteAt(from + i - 1)) + 1];
+			}
+			seen = bitOr(seen, digit);
+			bits = bits * 64 + digit;
+		}
+		to Int = group * 3 - 3;
+		this._bytes[to + 1] = U8.wrap(shiftRightLogical(bits, Int(16)));
+		this._bytes[to + 2] = U8.wrap(shiftRightLogical(bits, Int(8)));
+		this._bytes[to + 3] = U8.wrap(bits);
+	}
+	if(seen > 63) {
+		abort Unit();
+	}
+	return size;
+}
+
+Int _word(this Keys, at Int) =>
+	Int(this._bytes[at]) * 16777216 + Int(this._bytes[at + 1]) * 65536 + Int(this._bytes[at + 2]) * 256 + Int(this._bytes[at + 3]);
+
+_untrusted String("invalid or expired token");
+_unusable String("invalid token payload");
+
+/// The user that the `Authorization` header at `where` in `text` names, at
+/// the time `now` in seconds since 1970. Aborts with the reason a client gets
+/// when the header holds no valid token.
+User?String user(this Keys, text String, where Span, now Int) mut {
+	if(where.count < 7) {
+		abort String("missing bearer token");
+	}
+	if(text:slice(where.at, Int(7)) ~= "Bearer ") {
+		abort String("missing bearer token");
+	}
+	start Int = where.at + 7;
+	end Int = where.at + where.count;
+	first Int(0);
+	second Int(0);
+	dots Int(0);
+	loop(start, end - 1) {
+		(i);
+		if(text:byteAt(i) == 46) {
+			dots = dots + 1;
+			if(dots == 1) {
+				first = i;
+			}
+			if(dots == 2) {
+				second = i;
+			}
+		}
+	}
+	if(dots ~= 2) {
+		abort _untrusted;
+	}
+	if(~this!_signedWithHs256(text, start, first - start)) {
+		abort _untrusted;
+	}
+	size Int = this!_decode(text, second + 1, end - second - 1) ? e {
+		abort _untrusted;
+	}
+	if(size ~= 32) {
+		abort _untrusted;
+	}
+	given _Digest(I32.wrap(this:_word(Int(1))), I32.wrap(this:_word(Int(5))), I32.wrap(this:_word(Int(9))), I32.wrap(this:_word(Int(13))),
+		I32.wrap(this:_word(Int(17))), I32.wrap(this:_word(Int(21))), I32.wrap(this:_word(Int(25))), I32.wrap(this:_word(Int(29))));
+	made _Digest = this!_signature(text, start, second - start);
+	// Every word is compared, so the time taken gives nothing away.
+	differences I32 = bitOr(
+		bitOr(bitOr(bitXor(given.a, made.a), bitXor(given.b, made.b)), bitOr(bitXor(given.c, made.c), bitXor(given.d, made.d))),
+		bitOr(bitOr(bitXor(given.e, made.e), bitXor(given.f, made.f)), bitOr(bitXor(given.g, made.g), bitXor(given.h, made.h))));
+	if(Int(differences) ~= 0) {
+		abort _untrusted;
+	}
+	claims Int = this!_decode(text, first + 1, second - first - 1) ? e {
+		abort _untrusted;
+	}
+	return this:_claimant(claims, now) ? e { abort e; }
+}
+
+/// Whether the token's header names the algorithm HS256.
+Bool _signedWithHs256(this Keys, text String, at Int, count Int) mut {
+	// The Base64 of {"alg":"HS256","typ":"JWT"}, which nearly every library
+	// writes.
+	if(count == 36) {
+		if(text:slice(at, count) == "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9") {
+			return Bool(true);
+		}
+	}
+	size Int = this!_decode(text, at, count) ? e {
+		return Bool(false);
+	}
+	header Json = parse(String(this._bytes:slice(Int(1), size))) ? e {
+		return Bool(false);
+	}
+	algorithm Json = header:get("alg") ? e {
+		return Bool(false);
+	}
+	name String = algorithm.text ? e {
+		return Bool(false);
+	}
+	return name == "HS256";
+}
+
+/// The user that the claims in the first `size` bytes name.
+User?String _claimant(this Keys, size Int, now Int) {
+	return this:_plainClaimant(size, now) ? e {
+		// Claims the short reader leaves to a whole JSON parser.
+		claims Json = parse(String(this._bytes:slice(Int(1), size))) ? problem {
+			abort _untrusted;
+		}
+		expiry Json = claims:get("exp") ? missing {
+			abort _untrusted;
+		}
+		end Float = expiry:toFloat() ? other {
+			abort _untrusted;
+		}
+		if(end <= Float(now)) {
+			abort _untrusted;
+		}
+		subject Json = claims:get("sub") ? missing {
+			abort _unusable;
+		}
+		digits String = subject.text ? other {
+			abort _unusable;
+		}
+		named Json = claims:get("username") ? missing {
+			abort _unusable;
+		}
+		name String = named.text ? other {
+			abort _unusable;
+		}
+		id Int = _userNumber(digits) ? other {
+			abort _unusable;
+		}
+		return User(id, name);
+	}
+}
+
+/// The positive integer that `digits` spells without a leading zero.
+Int?Unit _userNumber(digits String) {
+	if(digits:startsWith("0")) {
+		abort Unit();
+	}
+	return _number(digits, Int(1), digits:byteCount()) ? e { abort e; }
+}
+
+/// The user of claims that are one flat object of strings without escapes and
+/// whole numbers, without space between them, and that are valid. Aborts for
+/// all others.
+User?Unit _plainClaimant(this Keys, size Int, now Int) {
+	text String(this._bytes:slice(Int(1), size));
+	if(~text:startsWith("{\"")) {
+		abort Unit();
+	}
+	id Int(0);
+	expiry Int(0);
+	name Span(Int(0), Int(0));
+	at Int(3);
+	loop(16) {
+		// `at` is past the quote that opens a key.
+		key Span = text:_quoted(at) ? e { abort e; }
+		value Int = key.at + key.count + 2;
+		if(value + 1 > size) {
+			abort Unit();
+		}
+		if(text:byteAt(value - 1) ~= 58) {
+			abort Unit();
+		}
+		found Span(Int(0), Int(0));
+		after Int(0);
+		quoted Bool = text:byteAt(value) == 34;
+		isText Bool = if(quoted) {
+			found = text:_quoted(value + 1) ? e { abort e; }
+			after = found.at + found.count + 1;
+		}
+		isText:else() {
+			count Int(0);
+			loop(value, size) {
+				(i);
+				byte Int(text:byteAt(i));
+				if(byte > 47 and byte < 58 and count == i - value) {
+					count = count + 1;
+				}
+			}
+			found = Span(value, count);
+			after = value + count;
+		}
+		if(key.count == 3) {
+			word String = text:slice(key.at, Int(3));
+			if(word == "sub") {
+				if(~quoted) {
+					abort Unit();
+				}
+				id = _userNumber(text:slice(found.at, found.count)) ? e { abort e; }
+			}
+			if(word == "exp") {
+				if(quoted) {
+					abort Unit();
+				}
+				expiry = _number(text, found.at, found.count) ? e { abort e; }
+			}
+		}
+		if(key.count == 8) {
+			if(text:slice(key.at, Int(8)) == "username") {
+				if(~quoted) {
+					abort Unit();
+				}
+				name = found;
+			}
+		}
+		if(after > size or after == value) {
+			abort Unit();
+		}
+		if(text:byteAt(after) == 125 and after == size) {
+			if(id == 0 or expiry <= now or name.at == 0) {
+				abort Unit();
+			}
+			return User(id, text:slice(name.at, name.count));
+		}
+		if(after + 1 >= size) {
+			abort Unit();
+		}
+		if(text:byteAt(after) ~= 44 or text:byteAt(after + 1) ~= 34) {
+			abort Unit();
+		}
+		at = after + 2;
+	}
+	abort Unit();
+}
+
+
+_escaped ByteSet = _setOf(List([Int(34), Int(92)]):_andControls());
+List[Int] _andControls(this List[Int]) {
+	all List[Int] = this;
+	loop(32) {
+		(i);
+		all!push(i - 1);
+	}
+	return all;
+}
+
+/// The text from `at` to the next quote. Aborts when an escape, a control
+/// character, a byte past ASCII or the end comes first.
+Span?Unit _quoted(this String, at Int) {
+	end Int = this:findAny(at, this:byteCount() - at + 1, _escaped);
+	if(end == 0) {
+		abort Unit();
+	}
+	if(this:byteAt(end) ~= 34) {
+		abort Unit();
+	}
+	loop(at, end) {
+		(i);
+		if(this:byteAt(i) > 127) {
+			abort Unit();
+		}
+	}
+	return Span(at, end - at);
+}

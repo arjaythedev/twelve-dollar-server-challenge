@@ -1,0 +1,409 @@
+package feed;
+
+import core$;
+import math$;
+import sqlite$;
+
+// The database. Reads take rows straight from SQLite's B-trees and give what
+// the queries of SPEC.md give; writes are the SQL statements of SPEC.md.
+
+/// The trees and statements that the server uses in the database.
+type _Plan = struct {
+	newest Tree;
+	posts Tree;
+	users Tree;
+	likes Tree;
+	/// A feed's own cursors. Feeds that follow each other in one read
+	/// transaction mostly find each on the page that it needs again.
+	feedPosts Tree;
+	feedUsers List[Tree];
+	feedLikes Tree;
+	ping Statement;
+	slowFeed Statement;
+	begin Statement;
+	commit Statement;
+	rollback Statement;
+	create Statement;
+	like Statement;
+}
+_Plan(newest Tree, posts Tree, users Tree, likes Tree, feedPosts Tree, feedUsers List[Tree], feedLikes Tree, ping Statement, slowFeed Statement, begin Statement, commit Statement,
+	rollback Statement, create Statement, like Statement) => init{
+	newest;
+	posts;
+	users;
+	likes;
+	feedPosts;
+	feedUsers;
+	feedLikes;
+	ping;
+	slowFeed;
+	begin;
+	commit;
+	rollback;
+	create;
+	like;
+}
+
+/// The challenge's database.
+type Store = #struct {
+	_database Database;
+	_plan _Plan;
+}
+Store(database ^Database, plan _Plan) => init{ _database = database; _plan = plan; }
+
+/// Prepares what `Store` needs. Aborts with a message when the tables are not
+/// those of schema.sql.
+_Plan?String plan(this Database) mut {
+	this!_expect("SELECT group_concat(name) FROM pragma_table_info('posts')", "id,user_id,body,created_at") ? e { abort e; }
+	this!_expect("SELECT group_concat(name) FROM pragma_table_info('users')", "id,username,created_at") ? e { abort e; }
+	this!_expect("SELECT group_concat(coalesce(name, 'rowid') || desc) FROM pragma_index_xinfo('posts_created_at_id_idx')",
+		"created_at1,id1,rowid0") ? e { abort e; }
+	this!_expect("SELECT group_concat(coalesce(name, 'rowid') || desc) FROM pragma_index_xinfo('likes_post_id_idx')",
+		"post_id0,rowid0") ? e { abort e; }
+	newest Tree = this!index("posts_created_at_id_idx", Int(2), Bool(true)) ? e { abort _foreign; }
+	posts Tree = this!table("posts") ? e { abort _foreign; }
+	users Tree = this!table("users") ? e { abort _foreign; }
+	likes Tree = this!index("likes_post_id_idx", Int(1), Bool(false)) ? e { abort _foreign; }
+	feedPosts Tree = this!table("posts") ? e { abort _foreign; }
+	feedUsers List[Tree] = List(Tree);
+	loop(_feedSize) {
+		feedUsers!push(this!table("users") ? e { abort _foreign; });
+	}
+	feedLikes Tree = this!index("likes_post_id_idx", Int(1), Bool(false)) ? e { abort _foreign; }
+	ping Statement = this!_statement("SELECT 1") ? e { abort e; }
+	slowFeed Statement = this!_statement(
+		"SELECT p.id, p.body, p.created_at, u.username, (SELECT count(*) FROM likes l WHERE l.post_id = p.id) FROM posts p JOIN users u ON u.id = p.user_id ORDER BY p.created_at DESC, p.id DESC LIMIT 20")
+		? e { abort e; }
+	begin Statement = this!_statement("BEGIN IMMEDIATE") ? e { abort e; }
+	commit Statement = this!_statement("COMMIT") ? e { abort e; }
+	rollback Statement = this!_statement("ROLLBACK") ? e { abort e; }
+	create Statement = this!_statement("INSERT INTO posts (user_id, body) VALUES (?1, ?2) RETURNING id, created_at") ? e { abort e; }
+	like Statement = this!_statement("INSERT INTO likes (user_id, post_id) VALUES (?1, ?2) ON CONFLICT (user_id, post_id) DO NOTHING") ? e { abort e; }
+	return _Plan(newest, posts, users, likes, feedPosts, feedUsers, feedLikes, ping, slowFeed, begin, commit, rollback, create, like);
+}
+_foreign String("the database lacks a table or an index of schema.sql");
+
+Statement?String _statement(this Database, sql String) mut {
+	return this!prepare(sql) ? e {
+		abort this:problem();
+	}
+}
+/// Aborts unless the query `sql` gives one row that holds `expected`.
+Unit?String _expect(this Database, sql String, expected String) mut {
+	query Statement = this!_statement(sql) ? e { abort e; }
+	row Bool = this!step(query) ? e { abort this:problem(); }
+	same Bool = this:text(query, Int(1)) == expected;
+	this!reset(query);
+	if(~row or ~same) {
+		abort _foreign;
+	}
+	return Unit();
+}
+
+// Records
+/// The length and place of a value, which its serial type gives
+/// (https://sqlite.org/fileformat2.html#record_format).
+Int _sizeOf(serial Int) {
+	if(serial > 11) {
+		return (serial - 12) / 2;
+	}
+	if(serial < 5) {
+		return serial;
+	}
+	if(serial == 5) {
+		return Int(6);
+	}
+	if(serial < 8) {
+		return Int(8);
+	}
+	return Int(0);
+}
+
+/// The integer of the serial type `serial` at position `at`.
+Int _integerAt(this String, at Int, serial Int) {
+	if(serial == 9) {
+		return Int(1);
+	}
+	value Int(0);
+	size Int = _sizeOf(serial);
+	loop(size) {
+		(i);
+		value = value * 256 + Int(this:byteAt(at + i - 1));
+	}
+	// Negative numbers are stored in two's complement.
+	if(size > 0 and size < 8) {
+		limit Int = shiftLeft(Int(1), size * 8 - 1);
+		if(value >= limit) {
+			value = value - limit - limit;
+		}
+	}
+	return value;
+}
+
+/// Reads the header of the record at `at` in a text, one column at a time.
+type _Columns = struct {
+	_header Int;
+	_next Int;
+	/// The serial type, the first byte and the length of the column that
+	/// `step` read.
+	serial Int;
+	at Int;
+	count Int;
+}
+_Columns(records String, at Int) => init{
+	_header = at + 1;
+	_next = at + Int(records:byteAt(at));
+	serial = Int(0);
+	at = Int(0);
+	count = Int(0);
+}
+Unit step(this _Columns, records String) mut {
+	serial Int(0);
+	loop(9) {
+		byte Int(records:byteAt(this._header));
+		this._header = this._header + 1;
+		if(byte < 128) {
+			this.serial = serial * 128 + byte;
+			this.at = this._next;
+			this.count = _sizeOf(this.serial);
+			this._next = this._next + this.count;
+			return Unit();
+		}
+		serial = serial * 128 + byte - 128;
+	}
+	return Unit();
+}
+Span span(this _Columns) => Span(this.at, this.count);
+
+/// A post's author, and the places of its text among the gathered records.
+type Post = struct { author Int; body Span; created Span; }
+Post(author Int, body Span, created Span) => init{ author; body; created; }
+
+/// The post whose record is at `at`.
+Post postAt(this String, at Int) {
+	columns _Columns(this, at);
+	// The first column is the row's number, which the record leaves out.
+	columns!step(this);
+	columns!step(this);
+	author Int = this:_integerAt(columns.at, columns.serial);
+	columns!step(this);
+	body Span = columns:span();
+	columns!step(this);
+	return Post(author, body, columns:span());
+}
+/// The place of the name of the user whose record is at `at`.
+Span nameAt(this String, at Int) {
+	columns _Columns(this, at);
+	columns!step(this);
+	columns!step(this);
+	return columns:span();
+}
+
+// Reads
+/// Starts the read transaction that the reads until `endRead` share, unless
+/// one is running.
+Unit?Unit beginRead(this Store) mut {
+	this._database!beginRead() ? e { abort e; }
+	return Unit();
+}
+Unit endRead(this Store) mut {
+	this._database!endRead() ?? Unit();
+	return Unit();
+}
+
+/// Whether there is a post `id`.
+Bool?Unit hasPost(this Store, id Int) mut => this._database!seek(this._plan.posts, id) ? e { abort e; }
+
+/// Adds the record of a post or of a user to those `gathered` returns next,
+/// and returns its place there, or 0 when there is none.
+Int?Unit gatherPost(this Store, id Int) mut => this._database!gather(this._plan.posts, id) ? e { abort e; }
+Int?Unit gatherUser(this Store, id Int) mut => this._database!gather(this._plan.users, id) ? e { abort e; }
+/// The same for a feed: any of its posts, and the author of the one at `place`.
+Int?Unit gatherFeedPost(this Store, id Int) mut => this._database!gather(this._plan.feedPosts, id) ? e { abort e; }
+Int?Unit gatherFeedUser(this Store, place Int, id Int) mut => this._database!gather(this._plan.feedUsers[place], id) ? e { abort e; }
+String gathered(this Store) mut => this._database!gathered();
+
+/// Counts the likes of the posts from `low` through `high`, at most 512, which
+/// `likes` then gives.
+Unit?Unit countLikes(this Store, low Int, high Int) mut {
+	this._database!count(this._plan.likes, low, high) ? e { abort e; }
+	return Unit();
+}
+Unit?Unit countFeedLikes(this Store, low Int, high Int) mut {
+	this._database!count(this._plan.feedLikes, low, high) ? e { abort e; }
+	return Unit();
+}
+Int likes(this Store, post Int) => this._database:counted(post);
+
+/// The number of posts in a feed.
+_feedSize Int(20);
+
+/// The numbers of the newest posts, the newest first, with a 0 in each place
+/// for which there is no post.
+List[Int]?Unit newest(this Store) mut {
+	posts List[Int] = List(_feedSize, Int(0));
+	any Bool = this._database!first(this._plan.newest) ? e { abort e; }
+	if(~any) {
+		return posts;
+	}
+	loop(_feedSize) {
+		(i);
+		posts[i] = this._database!row(this._plan.newest) ? e { abort e; }
+		if(i < _feedSize) {
+			more Bool = this._database!next(this._plan.newest) ? e { abort e; }
+			if(~more) {
+				return posts;
+			}
+		}
+	}
+	return posts;
+}
+
+/// One row of the feed, read through SQL.
+type Row = struct { id Int; body String; created String; author String; likes Int; }
+Row(id Int, body String, created String, author String, likes Int) => init{ id; body; created; author; likes; }
+/// The feed through SQL, for a feed with a post whose author has no row.
+List[Row]?Unit slowFeed(this Store) mut {
+	rows List[Row] = List(Row);
+	query Statement = this._plan.slowFeed;
+	loop(20) {
+		row Bool = this._database!step(query) ? e {
+			this._database!reset(query);
+			abort e;
+		}
+		if(row) {
+			rows!push(Row(this._database:number(query, Int(1)), this._database:text(query, Int(2)), this._database:text(query, Int(3)),
+				this._database:text(query, Int(4)), this._database:number(query, Int(5))));
+		}
+	}
+	this._database!reset(query);
+	return rows;
+}
+
+/// Runs `SELECT 1`. Aborts with SQLite's message.
+Unit?String ping(this Store) mut {
+	row Bool = this._database!step(this._plan.ping) ? e {
+		this._database!reset(this._plan.ping);
+		abort this._database:problem();
+	}
+	this._database!reset(this._plan.ping);
+	return Unit();
+}
+
+// Writes
+/// A new post, or a like when `post` is not 0.
+type Write = struct { connection Int; last Bool; user User; post Int; body String; }
+Write(connection Int, last Bool, user User, post Int, body String) => init{ connection; last; user; post; body; }
+
+/// What a write did: the number and the time of the new post; whether the
+/// like is a new one; or that SQLite refused it.
+type Outcome = variant { created Created; liked Bool; refused Unit; }
+type Created = struct { id Int; at String; }
+Created(id Int, at String) => init{ id; at; }
+
+/// Runs the writes in one transaction, and returns what each did once all are
+/// committed. Aborts when none is stored.
+List[Outcome]?Unit write(this Store, writes List[Write]) mut {
+	this!endRead();
+	outcomes List[Outcome] = List(Outcome);
+	this._database!run(this._plan.begin) ? e { abort e; }
+	in(writes) {
+		(write);
+		outcomes!push(this!_write(write));
+	}
+	// A failure such as a full disk rolls all of the transaction back.
+	if(~this._database:inTransaction()) {
+		abort Unit();
+	}
+	this._database!run(this._plan.commit) ? e {
+		if(this._database:inTransaction()) {
+			this._database!run(this._plan.rollback) ?? Unit();
+		}
+		abort e;
+	}
+	return outcomes;
+}
+Outcome _write(this Store, write Write) mut {
+	if(write.post > 0) {
+		this._database!bind(this._plan.like, Int(1), write.user.id);
+		this._database!bind(this._plan.like, Int(2), write.post);
+		this._database!run(this._plan.like) ? e {
+			return Outcome.refused(Unit());
+		}
+		return Outcome.liked(this._database:changes() == 1);
+	}
+	this._database!bind(this._plan.create, Int(1), write.user.id);
+	this._database!bind(this._plan.create, Int(2), write.body);
+	row Bool = this._database!step(this._plan.create) ?? Bool(false);
+	if(~row) {
+		this._database!reset(this._plan.create);
+		return Outcome.refused(Unit());
+	}
+	created Created(this._database:number(this._plan.create, Int(1)), this._database:text(this._plan.create, Int(2)));
+	this._database!run(this._plan.create) ? e {
+		return Outcome.refused(Unit());
+	}
+	return Outcome.created(created);
+}
+
+// The log
+// SQLite starts its write-ahead log over only when a write begins after every
+// page of the log has been copied into the database. Copying on the server's
+// thread would stall every client, so a thread of low priority copies while
+// the server goes on, and then once more while the server holds its writes
+// for the few pages added since.
+
+/// `quiet` while the log is short, `copying` during the first pass, `holding`
+/// during the second, and `late` when the second takes too long and writes go
+/// on beside it.
+type LogPhase = enum [ quiet, copying, holding, late ];
+Bool ==(left LogPhase, right LogPhase) => left:_order() == right:_order();
+Int _order(this LogPhase) => match (this) { quiet => Int(0); copying => Int(1); holding => Int(2); late => Int(3); }
+
+/// The pages in the log at which it is copied: 64 MB. Each copy costs the same
+/// few flushes of the disk, so a longer log means fewer of them.
+_longLog Int(16000);
+/// The pages at which the server copies the log itself: 400 MB. The log gets
+/// there only when the low-priority thread hardly runs.
+_hugeLog Int(100000);
+/// The most milliseconds that writes are held for a log of `frames` pages: 640
+/// at first. A hold lasts for three flushes of the disk, which take over
+/// 100 ms each on a slow one. When a hold is too short the log keeps growing, so a
+/// longer log allows a longer hold.
+Int _longestHold(frames Int) => frames / 25;
+
+/// Starts the thread that copies the log.
+Unit?String startCopier(this Store) mut {
+	this._database!startCopier() ? e {
+		abort String("cannot start the thread that copies the log");
+	}
+	return Unit();
+}
+
+/// Starts the next pass over the log when one is due, and returns the phase
+/// after `phase`, which began at `since`. Times are in milliseconds.
+LogPhase tendLog(this Store, phase LogPhase, since Int, now Int) mut {
+	if(this._database:copyingLog()) {
+		if(phase == LogPhase.holding and now - since > _longestHold(this._database:logFrames())) {
+			return LogPhase.late;
+		}
+		return phase;
+	}
+	if(phase == LogPhase.copying) {
+		this._database!copyLog(Bool(true));
+		return LogPhase.holding;
+	}
+	frames Int = this._database:logFrames();
+	if(frames < _longLog) {
+		return LogPhase.quiet;
+	}
+	if(this._database:logCopied()) {
+		return LogPhase.quiet;
+	}
+	if(frames > _hugeLog) {
+		this._database!copyLogHere();
+		return LogPhase.quiet;
+	}
+	this._database!copyLog(Bool(false));
+	return LogPhase.copying;
+}

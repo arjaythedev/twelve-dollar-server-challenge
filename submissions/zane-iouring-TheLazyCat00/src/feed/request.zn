@@ -1,0 +1,318 @@
+package feed;
+
+import core$;
+
+// Reading HTTP/1.1 requests. A request is read once, into positions in the
+// received text, and none of its bytes are copied.
+
+type Route = enum [ health, feed, post, create, like, unknown ];
+
+/// Whether the text holds a whole request or only the start of one, or why
+/// the server does not take it. The server answers a request it does not take
+/// with an error and closes the connection.
+type Reading = enum [ whole, partial, malformed, headTooLarge, bodyTooLarge, chunked ];
+Bool ==(left Reading, right Reading) => left:_order() == right:_order();
+Int _order(this Reading) => match (this) {
+	whole => Int(0);
+	partial => Int(1);
+	malformed => Int(2);
+	headTooLarge => Int(3);
+	bodyTooLarge => Int(4);
+	chunked => Int(5);
+}
+
+/// A range of a text, from position `at`, counted from 1.
+type Span = struct { at Int; count Int; }
+Span(at Int, count Int) => init{ at; count; }
+
+type Request = struct {
+	reading Reading;
+	route Route;
+	/// The post in the path, or 0 when its number is no positive integer.
+	post Int;
+	/// The value of the `Authorization` header. `at` is 0 without one.
+	authorization Span;
+	body Span;
+	/// Whether the connection ends after the response.
+	last Bool;
+}
+Request(reading Reading, route Route, post Int, authorization Span, body Span, last Bool) => init{
+	reading;
+	route;
+	post;
+	authorization;
+	body;
+	last;
+}
+Request _without(reading Reading) => Request(reading, Route.unknown, Int(0), Span(Int(0), Int(0)), Span(Int(0), Int(0)), Bool(true));
+
+type _Target = struct { route Route; post Int; }
+_Target(route Route, post Int) => init{ route; post; }
+
+_mostHead Int(8192);
+_mostBody Int(65536);
+_lineBreak ByteSet = _setOf(List([Int(10)]));
+_queryMark ByteSet = _setOf(List([Int(63)]));
+
+/// Whether `other` stands at position `at`.
+Bool _holds(this String, at Int, other String) {
+	count Int = other:byteCount();
+	if(at + count - 1 > this:byteCount()) {
+		return Bool(false);
+	}
+	loop(count) {
+		(i);
+		if(this:byteAt(at + i - 1) ~= other:byteAt(i)) {
+			return Bool(false);
+		}
+	}
+	return Bool(true);
+}
+
+/// The set of the given bytes.
+ByteSet _setOf(bytes List[Int]) {
+	members ArrayRef[Bool, 256] = ArrayRef.fill(256, Bool(i Int) => Bool(false));
+	in(bytes) {
+		(byte);
+		members[byte + 1] = Bool(true);
+	}
+	return members:byteSet();
+}
+
+/// Reads the request that starts `text`.
+Request readRequest(text String) {
+	size Int = text:byteCount();
+	lineEnd Int = text:findAny(Int(1), size, _lineBreak);
+	if(lineEnd == 0) {
+		return _unfinished(size);
+	}
+	get Bool = text:_holds(Int(1), "GET /");
+	if(~get) {
+		if(~text:_holds(Int(1), "POST /")) {
+			return _otherMethod(text, size, lineEnd);
+		}
+	}
+	return _rest(text, size, lineEnd, get, Bool(true));
+}
+
+Request _unfinished(size Int) {
+	if(size > _mostHead) {
+		return _without(Reading.headTooLarge);
+	}
+	return _without(Reading.partial);
+}
+
+/// A request with a method no path takes, `HEAD` included, or no HTTP at all.
+Request _otherMethod(text String, size Int, lineEnd Int) {
+	loop(lineEnd) {
+		(i);
+		byte Int(text:byteAt(i));
+		if(byte == 32 and i > 1) {
+			return _rest(text, size, lineEnd, Bool(false), Bool(false));
+		}
+		if(byte < 65 or byte > 90) {
+			return _without(Reading.malformed);
+		}
+	}
+	return _without(Reading.malformed);
+}
+
+/// Reads the target and the headers. `known` is false for a method that no
+/// path takes.
+Request _rest(text String, size Int, lineEnd Int, get Bool, known Bool) {
+	// The request line ends in ` HTTP/1.1\r\n`.
+	version Int = lineEnd - 10;
+	if(version < 5) {
+		return _without(Reading.malformed);
+	}
+	minor Int(text:byteAt(lineEnd - 2));
+	good Bool = text:_holds(version, " HTTP/1.") and Int(text:byteAt(lineEnd - 1)) == 13;
+	if(~good or minor < 48 or minor > 49) {
+		return _without(Reading.malformed);
+	}
+	target _Target = _targetOf(text, version, get, known);
+	last Bool = minor == 48;
+	authorization Span(Int(0), Int(0));
+	length Int(0);
+	start Int = lineEnd + 1;
+	loop(size) {
+		end Int = text:findAny(start, size - start + 1, _lineBreak);
+		if(end == 0) {
+			return _unfinished(size);
+		}
+		if(end > _mostHead) {
+			return _without(Reading.headTooLarge);
+		}
+		first Int(text:byteAt(start));
+		if(first == 13 and end == start + 1) {
+			if(length > _mostBody) {
+				return _without(Reading.bodyTooLarge);
+			}
+			if(size - end < length) {
+				return _without(Reading.partial);
+			}
+			return Request(Reading.whole, target.route, target.post, authorization, Span(end + 1, length), last);
+		}
+		// Only headers that start with A, C or T, in either case, matter.
+		if(first == 97 or first == 65 or first == 99 or first == 67 or first == 84 or first == 116) {
+			if(_named(text, start, end, "authorization:")) {
+				if(authorization.at == 0) {
+					authorization = _valueOf(text, start + 14, end);
+				}
+			}
+			if(_named(text, start, end, "content-length:")) {
+				value Span = _valueOf(text, start + 15, end);
+				length = _number(text, value.at, value.count) ? e {
+					return _without(Reading.malformed);
+				}
+			}
+			if(_named(text, start, end, "transfer-encoding:")) {
+				return _without(Reading.chunked);
+			}
+			if(_named(text, start, end, "connection:")) {
+				value Span = _valueOf(text, start + 11, end);
+				choice String = text:slice(value.at, value.count):toLower();
+				if(choice:contains("close")) {
+					last = Bool(true);
+				}
+				if(choice:contains("keep-alive")) {
+					last = Bool(false);
+				}
+			}
+		}
+		start = end + 1;
+	}
+	return _without(Reading.partial);
+}
+
+/// Whether the line from `start` to `end` starts with `name`, a lower-case
+/// header name and its colon, in any case.
+Bool _named(text String, start Int, end Int, name String) {
+	count Int = name:byteCount();
+	if(end - start < count) {
+		return Bool(false);
+	}
+	loop(count) {
+		(i);
+		byte Int(text:byteAt(start + i - 1));
+		wanted Int(name:byteAt(i));
+		if(~(byte == wanted) and ~(byte + 32 == wanted and wanted > 96)) {
+			return Bool(false);
+		}
+	}
+	return Bool(true);
+}
+
+/// A header's value, from `start` to the line break at `end`, without the
+/// space around it.
+Span _valueOf(text String, start Int, end Int) {
+	from Int = start;
+	to Int = end - 1;
+	loop(end - start) {
+		if(from > to) {
+			return Span(from, Int(0));
+		}
+		opening Int(text:byteAt(from));
+		closing Int(text:byteAt(to));
+		before Bool = opening == 32 or opening == 9;
+		after Bool = closing == 32 or closing == 9 or closing == 13;
+		if(before) {
+			from = from + 1;
+		}
+		if(after) {
+			to = to - 1;
+		}
+		if(~before and ~after) {
+			return Span(from, to - from + 1);
+		}
+	}
+	return Span(from, Int(0));
+}
+
+/// The number that `count` decimal digits spell. A number past 18 digits
+/// becomes one past every post's and every size's. Aborts for anything else.
+Int?Unit _number(text String, at Int, count Int) {
+	if(count < 1) {
+		abort Unit();
+	}
+	value Int(0);
+	loop(count) {
+		(i);
+		digit Int = Int(text:byteAt(at + i - 1)) - 48;
+		if(digit < 0 or digit > 9) {
+			abort Unit();
+		}
+		if(i < 19) {
+			value = value * 10 + digit;
+		}
+	}
+	if(count > 18) {
+		return Int(999999999999999999);
+	}
+	return value;
+}
+
+/// The route of the target, which ends before `end` and starts at the first
+/// `/` of the request line.
+_Target _targetOf(text String, end Int, get Bool, known Bool) {
+	if(~known) {
+		return _Target(Route.unknown, Int(0));
+	}
+	start Int(6);
+	if(get) {
+		start = Int(5);
+	}
+	// The query string says nothing here.
+	stop Int = text:findAny(start, end - start, _queryMark);
+	if(stop == 0) {
+		stop = end;
+	}
+	count Int = stop - start;
+	if(count > 7) {
+		if(text:_holds(start, "/posts/")) {
+			return _postTarget(text, start + 7, count - 7, get);
+		}
+	}
+	path String = text:slice(start, count);
+	if(get) {
+		if(path == "/feed") {
+			return _Target(Route.feed, Int(0));
+		}
+		if(path == "/health") {
+			return _Target(Route.health, Int(0));
+		}
+		return _Target(Route.unknown, Int(0));
+	}
+	if(path == "/posts") {
+		return _Target(Route.create, Int(0));
+	}
+	return _Target(Route.unknown, Int(0));
+}
+
+/// The route of a target after `/posts/`: a post's number, and `/like` after
+/// it for a `POST`.
+_Target _postTarget(text String, at Int, count Int, get Bool) {
+	digits Int = count;
+	route Route = Route.post;
+	if(~get) {
+		digits = count - 5;
+		route = Route.like;
+		if(digits < 1) {
+			return _Target(Route.unknown, Int(0));
+		}
+		if(text:slice(at + digits, Int(5)) ~= "/like") {
+			return _Target(Route.unknown, Int(0));
+		}
+	}
+	number Int = _number(text, at, digits) ? e {
+		if(text:slice(at, digits):contains("/")) {
+			return _Target(Route.unknown, Int(0));
+		}
+		resolve Int(0);
+	}
+	// `007` is no number of a post.
+	if(text:byteAt(at) == 48) {
+		number = Int(0);
+	}
+	return _Target(route, number);
+}
